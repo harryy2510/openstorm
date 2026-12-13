@@ -80,6 +80,7 @@ git fetch origin && git show origin/main:TASKS.md
 - `concurrency: cancel-in-progress` cancels the older run when a branch gets a new push. A cancelled run on an old head is not a failure; the gate only reads the head. A job cancelled at the head itself (by hand, or by a runner problem) shows up as `rerun ci`.
 - PR CI tests the head merged with main as it was when CI ran. If main has moved since, a green PR can still break main after merging; the check of main after each merge catches it.
 - Workflow `Nightly` runs on every push to main and replaces the `nightly` prerelease. Check it after each merge.
+- `Swatinem/rust-cache` keys its cache by job id, not workflow, so jobs with the same id in different workflows (`macos` in CI and in Nightly) need distinct `key:` values (`ci-test`, `nightly-release`), or one workflow's cache hides the other's artifacts.
 - `main` has no branch protection. The rules in CLAUDE.md are the only protection, so follow them exactly.
 
 ## Agents working side by side
