@@ -13,6 +13,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  agent-scripts:
+    runs-on: ubuntu-latest
+    env:
+      # The tests must ignore these; bogus values prove it.
+      AGENT_REPO: nobody/nothing
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/agent/test.sh
+
   linux:
     runs-on: ubuntu-latest
     steps:

@@ -4,11 +4,17 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D5 One orchestrator, no run lock (2026-12-13)
+
+- Context: the run lock (`scripts/agent/lock.sh`) existed because hourly cloud runs could overlap. Each review of it found a new race, and the harness it was built for is gone.
+- Decision: the OpenStorm agent on agentes.chat is the only orchestrator and owns every agent PR, branch and worktree. It runs continuously, with passes driven by events (a subagent returning, CI finishing) and at least every 10 minutes. The lock script, its tests and the `agent-lock` branch are removed. Roles whose harness cannot run `gh` hand their PR body or comment back as a file, and the orchestrator posts it unchanged.
+- Consequences: never start a second orchestrator; the owner stops the old one before any handover. The two-key gate, the comment protocol and fix-round rules from D2 are unchanged. This supersedes the lock parts of D2's amendment.
+
 ## D4 Editor layout on a monospace grid (2026-12-13)
 
 - Context: T3 needs caret placement and click hit-testing that headless tests can check without a real text system.
-- Decision: the editor lays text out on a grid of one cell per char, sized from the bundled JetBrains Mono advance; layout math lives in `storm-editor/src/layout.rs` with no GPUI types.
-- Consequences: wide glyphs from fallback fonts (CJK, emoji) and tabs can drift from the caret until a later task measures shaped lines.
+- Decision: the editor lays text out on a grid of one cell per char, sized from the bundled JetBrains Mono advance; layout math lives in `storm-editor/src/layout.rs` with no GPUI types. A tab advances to the next 4-cell tab stop. Caret x, selection rects, hit-testing and the clip of long lines all map a char column to a display column through `display_column`, and the clipped text has its tabs expanded to spaces so the shaped width matches the grid. Only the first screen width of each line is scanned or shaped, so frame cost does not grow with line length.
+- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines.
 
 ## D3 GPUI through gpui-kit (2026-12-13)
 
@@ -21,6 +27,13 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 - Context: the owner wants the build to run overnight without waiting for his review.
 - Decision: hourly cloud runs fan out up to 3 parallel Implementers; a PR merges only with green CI and a Reviewer approval for its head commit, plus Perf guard for budget-sensitive crates.
 - Consequences: review quality rests on the Reviewer and the tests, so both are held to the bar in `.claude/agents/reviewer.md` and `.claude/skills/testing`.
+- Amended 2026-12-13 (handoff to a continuous harness):
+    - The orchestrator runs continuously instead of hourly. Hourly runs lost an hour whenever a run died holding a lock that went stale only after 75 minutes, and the cloud proxy refused the branch deletion that released it.
+    - (Superseded by D5.) The lock was a heartbeat (`scripts/agent/lock.sh`): beaten every pass, stale after 10 minutes, taken and released with `--force-with-lease`, released by a backdated `unlock` commit rather than deletion.
+    - The gate is one script (`scripts/agent/gate.sh`) so every harness applies it the same way. It counts only comments from the owner account, because the repo is public, and any `CHANGES` or `FAIL` verdict for a head blocks it even if an approval follows. A cancelled CI job is re-run by the orchestrator, not handed back as a failure.
+    - Reviewer and Perf guard start as soon as a head is pushed, in parallel with CI.
+    - "2 failed attempts" means 2 fix rounds that left an item they were handed unfixed (or 4 rounds in all), tracked with `ATTEMPT` comments, one per handed-back head. New findings in a later review do not count against a round.
+    - Tasks carry a `crates` field so parallel picks can be checked mechanically.
 
 ## D1 Name: OpenStorm (2026-12-13)
 

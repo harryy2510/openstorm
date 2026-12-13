@@ -1,6 +1,7 @@
 //! The OpenStorm application shell: the app menu, the main window and its
 //! light or dark theme, and the app-level key bindings.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
@@ -25,6 +26,32 @@ actions!(
         CloseWindow
     ]
 );
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Print the version and exit.
+    Version,
+    /// Open a window, with `path` in an editor when given.
+    Open { path: Option<PathBuf> },
+}
+
+/// Parses the arguments after the program name. Arguments are read as OS
+/// strings, so a path that is not UTF-8 still opens. Arguments that start
+/// with `-` are flags and never a path: macOS passes `-psn_...` when it
+/// launches an app bundle.
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Command {
+    let mut path = None;
+    for arg in args {
+        if arg == "--version" || arg == "-V" {
+            return Command::Version;
+        }
+        if path.is_none() && !arg.to_string_lossy().starts_with('-') {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    Command::Open { path }
+}
 
 /// Key bindings from the IntelliJ macOS keymap that the app shell owns.
 fn key_bindings() -> Vec<KeyBinding> {
@@ -208,6 +235,46 @@ mod tests {
         let task = cx.update(|cx| open_main_window(None, cx));
         cx.run_until_parked();
         task.await.expect("main window opens")
+    }
+
+    fn args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_the_command_line() {
+        let open = |path: Option<&str>| Command::Open {
+            path: path.map(PathBuf::from),
+        };
+        assert_eq!(parse_args(args(&[])), open(None));
+        assert_eq!(parse_args(args(&["a.ts"])), open(Some("a.ts")));
+        assert_eq!(parse_args(args(&["a.ts", "b.ts"])), open(Some("a.ts")));
+        assert_eq!(parse_args(args(&["--version"])), Command::Version);
+        assert_eq!(parse_args(args(&["a.ts", "-V"])), Command::Version);
+        // macOS adds a process serial number when it launches the bundle.
+        assert_eq!(parse_args(args(&["-psn_0_12345"])), open(None));
+        assert_eq!(
+            parse_args(args(&["-psn_0_12345", "a.ts"])),
+            open(Some("a.ts"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_kept_as_is() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = vec![b'f', 0xff, b'.', b't', b's'];
+        let arg = OsString::from_vec(bytes.clone());
+        assert!(arg.to_str().is_none());
+        assert_eq!(
+            parse_args([arg]),
+            Command::Open {
+                path: Some(PathBuf::from(OsString::from_vec(bytes))),
+            }
+        );
+        // A flag that is not UTF-8 is still a flag.
+        let flag = OsString::from_vec(vec![b'-', 0xff]);
+        assert_eq!(parse_args([flag]), Command::Open { path: None });
     }
 
     #[gpui_kit::test]

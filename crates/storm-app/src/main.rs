@@ -1,12 +1,13 @@
-use std::path::PathBuf;
+use storm_app::Command;
 
 fn main() {
-    let version = env!("CARGO_PKG_VERSION");
-    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
-        println!("openstorm {version}");
-        return;
-    }
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let path = match storm_app::parse_args(std::env::args_os().skip(1)) {
+        Command::Version => {
+            println!("openstorm {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Command::Open { path } => path,
+    };
 
     gpui_kit::application().run(move |cx| {
         storm_app::init(cx);

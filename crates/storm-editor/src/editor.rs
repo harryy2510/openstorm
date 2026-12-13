@@ -2,14 +2,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    App, Bounds, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
-    ShapedLine, SharedString, Styled as _, TextAlign, TextRun, Window, WindowAppearance, canvas,
-    div, fill, font, point, px, rgb, size,
+    App, Bounds, ContentMask, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
+    ScrollEvent, ShapedLine, SharedString, Styled as _, TextAlign, TextRun, Window,
+    WindowAppearance, canvas, div, fill, font, point, px, rgb, size,
 };
 use storm_buffer::Buffer;
 
-use crate::layout::{Layout, Metrics};
+use crate::layout::{Layout, Metrics, clip_line, line_chars};
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
@@ -57,10 +57,12 @@ pub struct Editor {
     path: Option<PathBuf>,
     anchor: usize,
     head: usize,
-    scroll_top: f32,
+    scroll_top: f64,
     selecting: bool,
     bounds: Bounds<Pixels>,
     metrics: Metrics,
+    /// Set once the bundled font has been measured.
+    measured: bool,
     focus_handle: FocusHandle,
 }
 
@@ -78,6 +80,7 @@ impl Editor {
                 line_height: FONT_SIZE * LINE_SPACING,
                 cell_width: FONT_SIZE * 0.6,
             },
+            measured: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -104,7 +107,7 @@ impl Editor {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 
-    pub fn scroll_top(&self) -> f32 {
+    pub fn scroll_top(&self) -> f64 {
         self.scroll_top
     }
 
@@ -129,7 +132,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
@@ -165,12 +168,18 @@ impl Editor {
 
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.metrics.line_height));
-        self.scroll_by(-delta.y.as_f32(), cx);
+        self.scroll_by(-f64::from(delta.y.as_f32()), cx);
     }
 
-    /// Measures the bundled font. Falls back to the default metrics when the
-    /// text system cannot measure it.
+    /// Measures the bundled font, once: the font and size never change while
+    /// the editor lives, and the bundled font is registered before any
+    /// window opens. Falls back to the default metrics when the text system
+    /// cannot measure it.
     fn measure(&mut self, window: &Window) {
+        if self.measured {
+            return;
+        }
+        self.measured = true;
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&font(FONT_FAMILY));
         if let Ok(advance) = text_system.advance(font_id, px(FONT_SIZE), 'm') {
@@ -220,13 +229,16 @@ impl Editor {
         let rope = self.buffer.rope();
         let selection = self.selection();
         let caret = self.buffer.offset_to_point(self.head);
+        // Only the cells that fit on screen are copied, shaped and measured,
+        // so the cost of a frame does not grow with line length.
+        let max_cells = layout.cells_in(width.as_f32());
 
         let mut lines = Vec::new();
         let mut selection_rects = Vec::new();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
-            let text = rope.slice(start..start + len).to_string();
+            let text = clip_line(line_chars(&self.buffer, line), max_cells);
             let text_len = text.len();
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
@@ -244,23 +256,17 @@ impl Editor {
             );
             lines.push((line, shaped, number));
 
-            let line_end = start + len;
-            if selection.start <= line_end && selection.end > start {
-                let from = selection.start.max(start) - start;
-                let to = selection.end.min(line_end) - start;
-                // A selection that runs past the line break covers one more cell.
-                let to_x = if selection.end > line_end {
-                    layout.column_x(to + 1)
-                } else {
-                    layout.column_x(to)
-                };
-                let from_x = layout.column_x(from);
-                if to_x > from_x {
-                    selection_rects.push(Bounds::new(
-                        origin + point(px(from_x), px(layout.line_y(line))),
-                        size(px(to_x - from_x), line_height),
-                    ));
-                }
+            if let Some(span) = layout.selection_span(
+                line_chars(&self.buffer, line),
+                start,
+                len,
+                &selection,
+                max_cells,
+            ) {
+                selection_rects.push(Bounds::new(
+                    origin + point(px(span.start), px(layout.line_y(line))),
+                    size(px(span.end - span.start), line_height),
+                ));
             }
         }
 
@@ -271,12 +277,13 @@ impl Editor {
             lines,
             selection: selection_rects,
             caret: (focused && caret_visible).then(|| {
+                let x = layout.caret_x(
+                    line_chars(&self.buffer, caret.line),
+                    caret.column,
+                    max_cells,
+                );
                 Bounds::new(
-                    origin
-                        + point(
-                            px(layout.column_x(caret.column)),
-                            px(layout.line_y(caret.line)),
-                        ),
+                    origin + point(px(x), px(layout.line_y(caret.line))),
                     size(px(CARET_WIDTH), line_height),
                 )
             }),
@@ -295,36 +302,47 @@ fn paint(bounds: Bounds<Pixels>, frame: Frame, window: &mut Window, cx: &mut App
         caret_row,
     } = frame;
     let line_height = px(layout.metrics.line_height);
-    window.paint_quad(fill(bounds, colors.background));
-    if let Some(row) = caret_row {
-        window.paint_quad(fill(row, colors.caret_row));
-    }
-    for rect in selection {
-        window.paint_quad(fill(rect, colors.selection));
-    }
-    let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
-    for (line, text, number) in lines {
-        let y = px(layout.line_y(line));
-        let number_x = px(gutter_right) - number.width();
-        let _ = number.paint(
-            bounds.origin + point(number_x, y),
-            line_height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        let _ = text.paint(
-            bounds.origin + point(px(layout.text_left()), y),
-            line_height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-    }
-    if let Some(caret) = caret {
-        window.paint_quad(fill(caret, colors.caret));
+    // The first line may be only partly visible: keep everything inside the
+    // editor's bounds.
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.paint_quad(fill(bounds, colors.background));
+        if let Some(row) = caret_row {
+            window.paint_quad(fill(row, colors.caret_row));
+        }
+        for rect in selection {
+            window.paint_quad(fill(rect, colors.selection));
+        }
+        let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
+        for (line, text, number) in lines {
+            let y = px(layout.line_y(line));
+            let number_x = px(gutter_right) - number.width();
+            report(number.paint(
+                bounds.origin + point(number_x, y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            ));
+            report(text.paint(
+                bounds.origin + point(px(layout.text_left()), y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            ));
+        }
+        if let Some(caret) = caret {
+            window.paint_quad(fill(caret, colors.caret));
+        }
+    });
+}
+
+/// Logs a failed text paint instead of dropping it.
+fn report(result: gpui_kit::Result<()>) {
+    if let Err(error) = result {
+        eprintln!("openstorm: could not paint text: {error:#}");
     }
 }
 
