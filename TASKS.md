@@ -1,6 +1,6 @@
 # Tasks
 
-Statuses: `todo`, `done`. The agent takes the first `todo` task whose `needs` are all `done` and that has no open agent PR. Its PR flips the task to `done`, so merging the PR is all it takes.
+Statuses: `todo`, `done`. The agent takes the first `todo` task whose `needs` are all `done` and that has no open agent PR. Its PR flips the task to `done`, and the agent merges its own PRs once CI is green. The agent plans M1 to M4 here as each milestone finishes.
 
 ## M0 Foundations
 
