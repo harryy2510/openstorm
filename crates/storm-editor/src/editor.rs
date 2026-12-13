@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     App, Bounds, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollWheelEvent, ShapedLine, SharedString, Styled as _, TextAlign, TextRun, Window,
-    WindowAppearance, canvas, div, fill, font, point, px, rgb, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
+    ShapedLine, SharedString, Styled as _, TextAlign, TextRun, Window, WindowAppearance, canvas,
+    div, fill, font, point, px, rgb, size,
 };
 use storm_buffer::Buffer;
 
@@ -163,7 +163,7 @@ impl Editor {
         self.selecting = false;
     }
 
-    fn scroll_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.metrics.line_height));
         self.scroll_by(-delta.y.as_f32(), cx);
     }
@@ -339,7 +339,7 @@ impl Render for Editor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .child(
                 canvas(
                     move |bounds, window, cx| {
