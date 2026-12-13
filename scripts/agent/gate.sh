@@ -4,7 +4,7 @@
 # Usage: scripts/agent/gate.sh <pr> [--merge | --json | --dump]
 #   (default)  key=value lines, including decision= and reasons=
 #   --json     the result as one JSON object
-#   --dump     the raw API input (to build a test case in testdata/)
+#   --dump     the filtered API input gate.jq reads (for testdata/ cases)
 #   --merge    squash-merge if and only if the decision is MERGE, pinned to the
 #              head sha so a late push cannot slip in. Beat the lock first.
 #

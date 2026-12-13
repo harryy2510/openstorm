@@ -89,6 +89,16 @@ check "perf ok after perf fail still blocks" \
   "$(gate '.comments = [{author_association: "OWNER", body: ("REVIEW APPROVE " + .pr.head.sha)},
                         {author_association: "OWNER", body: ("PERF FAIL " + .pr.head.sha)},
                         {author_association: "OWNER", body: ("PERF OK " + .pr.head.sha)}]')"
+check "a malformed CHANGES line for the head still blocks" \
+  "FIX|review changes; perf fail|0|false" \
+  "$(gate '.comments = [{author_association: "OWNER", body: ("**REVIEW CHANGES " + .pr.head.sha[0:7] + "**")},
+                        {author_association: "OWNER", body: ("PERF FAIL " + .pr.head.sha + " (see below)")},
+                        {author_association: "OWNER", body: ("REVIEW APPROVE " + .pr.head.sha)},
+                        {author_association: "OWNER", body: ("PERF OK " + .pr.head.sha)}]')"
+check "a malformed APPROVE does not count" \
+  "WAIT|start reviewer|0|false" \
+  "$(gate '.comments = [{author_association: "OWNER", body: ("**REVIEW APPROVE " + .pr.head.sha + "**")},
+                        {author_association: "OWNER", body: ("PERF OK " + .pr.head.sha)}]')"
 check "running ci waits" \
   "WAIT|wait for ci|0|false" \
   "$(gate "$keys | .checks[0].status = \"in_progress\" | .checks[0].conclusion = null")"
@@ -307,6 +317,31 @@ check "beat succeeds when the push lands but reports an error" "exit:0 beat" "$(
 check "the lock is really held after those errors" "exit:3 busy" "$(lock b take)"
 check "release succeeds when the push lands but reports an error" "exit:0 released" "$(FAKE_PUSH_ERROR=1 lock a release)"
 check "the lock is really free after that release" "exit:0 free" "$(lock b status)"
+
+lock a take >/dev/null
+check "a second take by the holder keeps the lock" "exit:0 taken" "$(lock a take)"
+check "and it is still held" "exit:3 busy" "$(lock b take)"
+
+parallel() { # parallel <run> <cmd1> <cmd2> -> "<exit1> <exit2>"
+  (cd "$tmp/$1" && "$here/lock.sh" "$2" >/dev/null 2>&1; echo $? > "$tmp/p1") &
+  (cd "$tmp/$1" && "$here/lock.sh" "$3" >/dev/null 2>&1; echo $? > "$tmp/p2") &
+  wait
+  echo "$(cat "$tmp/p1") $(cat "$tmp/p2")"
+}
+ok=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  r=$(parallel a beat beat)
+  remote=$(git -C "$tmp/a" ls-remote origin refs/heads/agent-lock | cut -f1)
+  [ "$r" = "0 0" ] && [ "$(cat "$tmp/a/.git/agent-lock-sha")" = "$remote" ] && ok=$((ok + 1))
+done
+check "parallel beats from one clone both succeed and agree with the remote" "10" "$ok"
+ok=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  lock a take >/dev/null
+  parallel a beat release >/dev/null
+  [ "$(lock b status)" = "exit:0 free" ] && ok=$((ok + 1))
+done
+check "a release racing a beat from one clone leaves the lock free" "10" "$ok"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

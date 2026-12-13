@@ -37,9 +37,15 @@ def words: split(" ") | map(select(length > 0));
                else split("/")[0] end
              | select(IN("TASKS.md", "CLAUDE.md", "AGENTS.md", "README.md", "SPEC.md", "NOTICE", "docs", ".claude") | not)]
    | unique) as $crates
-| (if ($review_words | index("CHANGES")) then "changes" elif ($review_words | index("APPROVE")) then "approve" else "none" end) as $review
+# Fail closed: a blocking verdict that names the head but is malformed
+# (bold, trailing text, short sha) still blocks. Approvals must be exact.
+| ([$lines[] | select(test("REVIEW CHANGES") and contains($head[0:7]))] | length > 0) as $loose_changes
+| ([$lines[] | select(test("PERF FAIL") and contains($head[0:7]))] | length > 0) as $loose_fail
+| (if ($review_words | index("CHANGES")) or $loose_changes then "changes"
+   elif ($review_words | index("APPROVE")) then "approve" else "none" end) as $review
 | (if ($perf_required | not) then "not-required"
-   elif ($perf_words | index("FAIL")) then "fail" elif ($perf_words | index("OK")) then "ok" else "none" end) as $perf
+   elif ($perf_words | index("FAIL")) or $loose_fail then "fail"
+   elif ($perf_words | index("OK")) then "ok" else "none" end) as $perf
 | ([$lines[] | select(test("^ATTEMPT [0-9]+ \\S+ [0-9a-f]{40}$")) | words[3]] | unique) as $attempt_shas
 | (if $pr.mergeable == true then "yes" elif $pr.mergeable == false then "no" else "unknown" end) as $mergeable
 | ([ (if $ci == "red" then "ci red: " + ($failing | join(", ")) else empty end),

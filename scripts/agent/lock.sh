@@ -9,6 +9,8 @@
 # because some proxies (Claude Code cloud) refuse branch deletion.
 #
 # Usage: scripts/agent/lock.sh take|beat|release|status [note]
+# Safe to call in parallel from one clone (a background beat loop and a beat
+# before a merge): a beat that loses to its sibling adopts the sibling's commit.
 # Exit codes: 0 ok, 1 error (network or git), 3 busy, 4 lost (another run
 # took the lock: stop working at once).
 #
@@ -26,6 +28,10 @@ stale=${AGENT_LOCK_STALE:-600}
 ref=refs/heads/agent-lock
 git_dir=$(git rev-parse --git-common-dir 2>/dev/null) || { echo "lock: not in a git repo" >&2; exit 1; }
 state=${AGENT_LOCK_STATE:-$git_dir/agent-lock-sha}
+# Every lock commit this clone has pushed since its take. A beat that loses a
+# lease race to a parallel beat from the same clone finds the winner here.
+# Unlock commits are never listed, so a beat after a release reads as lost.
+mine_log=$state.mine
 
 # Prints "<sha>" of the remote lock, or nothing when there is none.
 remote_sha() {
@@ -62,6 +68,8 @@ holder_note() {
   printf 'lock pid=%s nonce=%s%s %s' "$$" "$RANDOM" "$RANDOM" "${1:-}"
 }
 
+is_mine() { [ -n "$1" ] && [ -f "$mine_log" ] && grep -qx "$1" "$mine_log"; }
+
 cmd=${1:-status}
 note=${2:-}
 
@@ -81,18 +89,22 @@ case $cmd in
 
   take)
     sha=$(remote_sha) || { echo "lock: cannot reach $remote" >&2; exit 1; }
+    held=no
     if [ -n "$sha" ]; then
       fetch_lock || { echo "lock: fetch failed" >&2; exit 1; }
       # Lease on the commit whose age was judged, not on the earlier ls-remote.
       sha=$(git rev-parse refs/agent-lock/remote)
       msg=$(git log -1 --format=%s refs/agent-lock/remote)
       age=$(( $(date +%s) - $(git log -1 --format=%ct refs/agent-lock/remote) ))
-      if [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
+      if [ -f "$state" ] && is_mine "$sha"; then
+        held=yes
+      elif [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
         echo "busy: age=${age}s msg=$msg"
         exit 3
       fi
     fi
     new=$(new_commit "$(holder_note "$note")") || exit 1
+    if [ "$held" = yes ]; then printf '%s\n' "$new" >> "$mine_log"; else printf '%s\n' "$new" > "$mine_log"; fi
     if push_lease "$new" "$sha" || [ "$(remote_sha)" = "$new" ]; then
       # The second test covers a push that landed but reported an error.
       printf '%s\n' "$new" > "$state"
@@ -106,45 +118,55 @@ case $cmd in
     ;;
 
   beat)
-    [ -f "$state" ] || { echo "lost: this run does not hold the lock"; exit 4; }
-    mine=$(cat "$state")
-    new=$(new_commit "$(holder_note "$note")") || exit 1
-    if push_lease "$new" "$mine"; then
-      printf '%s\n' "$new" > "$state"
-      echo "beat: $new"
-    else
-      now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
-      if [ "$now" = "$new" ]; then
-        # The push landed but reported an error.
+    for _ in 1 2 3; do
+      [ -f "$state" ] || { echo "lost: this run does not hold the lock"; exit 4; }
+      mine=$(cat "$state")
+      new=$(new_commit "$(holder_note "$note")") || exit 1
+      printf '%s\n' "$new" >> "$mine_log"
+      if push_lease "$new" "$mine"; then
         printf '%s\n' "$new" > "$state"
         echo "beat: $new"
         exit 0
       fi
-      if [ "$now" != "$mine" ]; then
-        rm -f "$state"
-        echo "lost: lock is now $now"
-        exit 4
+      now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
+      [ "$now" = "$mine" ] && continue  # nothing moved: a transient push failure
+      if is_mine "$now"; then
+        # This push landed but reported an error, or a parallel beat from
+        # this clone moved the lock first. Either way this run still holds it.
+        printf '%s\n' "$now" > "$state"
+        echo "beat: $now"
+        exit 0
       fi
-      echo "lock: push failed, retry" >&2
-      exit 1
-    fi
+      rm -f "$state" "$mine_log"
+      echo "lost: lock is now $now"
+      exit 4
+    done
+    echo "lock: push failed, retry" >&2
+    exit 1
     ;;
 
   release)
     [ -f "$state" ] || { echo "release: this run does not hold the lock"; exit 0; }
-    mine=$(cat "$state")
     new=$(new_commit unlock backdated) || exit 1
-    if push_lease "$new" "$mine"; then
-      rm -f "$state"
-      echo "released"
-    else
+    for _ in 1 2 3; do
+      mine=$(cat "$state" 2>/dev/null) || { echo "released"; exit 0; }
+      if push_lease "$new" "$mine"; then
+        rm -f "$state" "$mine_log"
+        echo "released"
+        exit 0
+      fi
       # Keep the state file on a network error so release can be retried.
       now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
-      if [ "$now" = "$new" ]; then rm -f "$state"; echo "released"; exit 0; fi
-      if [ "$now" != "$mine" ]; then rm -f "$state"; echo "released: another run already holds it"; exit 0; fi
-      echo "lock: release push failed, retry" >&2
-      exit 1
-    fi
+      if [ "$now" = "$new" ]; then rm -f "$state" "$mine_log"; echo "released"; exit 0; fi
+      [ "$now" = "$mine" ] && continue
+      # A parallel beat from this clone moved the lock: release that commit.
+      if is_mine "$now"; then printf '%s\n' "$now" > "$state"; continue; fi
+      rm -f "$state" "$mine_log"
+      echo "released: another run already holds it"
+      exit 0
+    done
+    echo "lock: release push failed, retry" >&2
+    exit 1
     ;;
 
   *)

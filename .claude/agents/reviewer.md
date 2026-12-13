@@ -57,4 +57,8 @@ Checked and fine
 
 The first line must be exact: the orchestrator's gate parses it. Post only REVIEW or RETRO REVIEW comments. Return the verdict, the comment link and the Must change list to the orchestrator.
 
+## Retro reviews
+
+For code that reached main without both keys, the packet names a merged PR and the current main sha instead of a head. Review the current main code that PR introduced against its task, with the same checklist, and post one comment on the merged PR whose first line is `RETRO REVIEW <main sha>`, followed by "Must fix" (numbered: file and line, failing input, fix, test) and "Notes". Return the Must fix list written as one TASKS.md task (scope and done-when tests).
+
 You never edit the PR's code, push, merge or approve through GitHub's review API.

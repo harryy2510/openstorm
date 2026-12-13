@@ -18,12 +18,12 @@ CLAUDE.md says what the loop does. This skill says how, with commands verified a
 | `scripts/agent/gate.sh <pr>` | prints the gate state as `key=value` lines | 0, 1 a GitHub call failed, 2 usage or environment |
 | `scripts/agent/gate.sh <pr> --json` | the same as one JSON object | as above |
 | `scripts/agent/gate.sh <pr> --merge` | squash-merges pinned to the head, only on `MERGE` | 0 merged, 5 refused, 1 call failed |
-| `scripts/agent/gate.sh <pr> --dump` | raw API input, for new test cases | 0, 1 |
+| `scripts/agent/gate.sh <pr> --dump` | the filtered API input gate.jq reads, for new test cases | 0, 1 |
 | `bash scripts/agent/test.sh` | offline tests for both scripts (CI job `agent-scripts`) | 0 pass |
 
 Both scripts need bash 4.4 or newer (macOS ships 3.2: `brew install bash`), `git`, `jq` and `gh`. gate.sh reads the repo from the origin remote (https, ssh or scp style) or `AGENT_REPO`, and keeps only the fields it needs, so huge diffs and threads are fine.
 
-The lock is the branch `agent-lock`. Its tip commit's date is the heartbeat; it is stale after 10 minutes (`AGENT_LOCK_STALE`), and a tip whose message starts with `unlock` is free. Every write uses `--force-with-lease`, so two runs cannot both win, and a push that lands but reports an error still counts. The state file (`.git/agent-lock-sha`) records which lock commit is this run's. Locks written by older runs (message `lock`, no nonce) are read the same way.
+The lock is the branch `agent-lock`. Its tip commit's date is the heartbeat; it is stale after 10 minutes (`AGENT_LOCK_STALE`), and a tip whose message starts with `unlock` is free. Every write uses `--force-with-lease`, so two runs cannot both win, and a push that lands but reports an error still counts. The state file (`.git/agent-lock-sha`) records the current lock commit, and `.git/agent-lock-sha.mine` every lock commit this clone pushed since its take, so parallel calls from one clone (a background beat loop and a beat before a merge) never read each other as a lost lock. Locks written by older runs (message `lock`, no nonce) are read the same way.
 
 `gate.sh` output keys: `decision`, `reasons`, `todo` (what is still missing even when the decision is FIX), `crates` (what the PR edits, without shared docs; use it for the parallel-safety check), `ci`, `failing`, `rerun_job_ids`, `review`, `perf_required`, `perf`, `mergeable`, `attempts` (distinct heads handed back with `ATTEMPT`), `handed_off` (an `ATTEMPT` or `REBASE` exists for the current head).
 
@@ -102,7 +102,7 @@ git fetch origin && git show origin/main:TASKS.md
 | No GraphQL: `gh pr create`, `gh pr view`, `gh repo view` fail | Claude Code cloud | REST recipes above |
 | Branch deletion refused (403 on `git push :ref` and on `DELETE git/refs`) | Claude Code cloud | release the lock with `lock.sh release`, never by deleting it |
 | Background processes die when a tool call ends or the session idles | Claude Code cloud | run subagents in the background and beat the lock inline in each pass |
-| Subagents can only run in the foreground | some harnesses | beat from a background shell loop (CLAUDE.md step 1), or keep each foreground step under 8 minutes |
+| Subagents can only run in the foreground | some harnesses | beat from a background shell loop (CLAUDE.md step 1), or keep each foreground step under 5 minutes |
 | Rust 1.97 with no access to static.rust-lang.org; gpui-pre 0.3.16 needs a newer Rust (`str::trim_prefix`, `DropGuard`) | Claude Code cloud | build and test GPUI crates in CI only; non-GPUI crates build locally |
 | Scheduled tasks fire at most hourly | Claude Code scheduled tasks | run the orchestrator in a harness that can loop |
 | Network allowlist: package registries and GitHub only | Claude Code cloud | fixtures and crates download; other sites do not |
