@@ -14,7 +14,7 @@ use storm_search::{Cancel, FileEvent, FileIndex, Match, Snapshot};
 use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
-use super::MainWindow;
+use super::{MainWindow, editor_panes};
 
 actions!(openstorm, [GoToFile, FindAction, RecentFiles]);
 
@@ -95,6 +95,17 @@ impl ProjectSearch {
 }
 
 impl MainWindow {
+    pub(super) fn project_find_inputs(&self) -> Option<(PathBuf, Snapshot)> {
+        Some((self.search.root.clone()?, self.search.index.snapshot()))
+    }
+
+    pub(super) fn perf_search_inputs(&self) -> Option<(PathBuf, Snapshot)> {
+        if self.search.indexing.is_some() {
+            return None;
+        }
+        Some((self.search.root.clone()?, self.search.index.snapshot()))
+    }
+
     pub(super) fn start_project_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.search.root = Some(root.clone());
         let cancel = self.search.index_cancel.clone();
@@ -112,6 +123,7 @@ impl MainWindow {
                     }
                     view.update_project_index(cx);
                     view.refresh_search(cx);
+                    view.refresh_project_find(cx);
                 })
                 .ok();
         }));
@@ -165,6 +177,7 @@ impl MainWindow {
                     view.search.index = index;
                     view.update_project_index(cx);
                     view.refresh_search(cx);
+                    view.refresh_project_find(cx);
                 })
                 .ok();
         }));
@@ -204,6 +217,7 @@ impl MainWindow {
     }
 
     pub(super) fn open_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_find = None;
         let theme = storm_ui::Theme::from_appearance(window.appearance());
         let picker = cx.new(|cx| Picker::new(theme, cx));
         let subscription =
@@ -226,7 +240,7 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.popup = None;
         self.focus_active(window, cx);
         cx.notify();
@@ -244,9 +258,8 @@ impl MainWindow {
         match target {
             Target::File(path) => self.open_file(path, cx),
             Target::Action(name) => {
-                if let Some(action) = search_bindings()
+                if let Some(action) = search_actions()
                     .into_iter()
-                    .map(|binding| binding.action().boxed_clone())
                     .find(|action| action.name() == name)
                 {
                     window.dispatch_action(action, cx);
@@ -309,15 +322,23 @@ impl MainWindow {
     }
 }
 
-fn search_bindings() -> Vec<KeyBinding> {
+fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
     storm_editor::actions::key_bindings()
         .into_iter()
         .chain(super::key_bindings())
+        .map(|binding| binding.action().boxed_clone())
+        .chain(editor_panes::actions())
         .collect()
 }
 
 fn action_label(name: &str) -> String {
     let name = name.rsplit_once("::").map_or(name, |(_, name)| name);
+    match name {
+        "SplitVertically" => return "Split Right".into(),
+        "SplitHorizontally" => return "Split Down".into(),
+        "NextSplitter" => return "Go to Next Splitter".into(),
+        _ => {}
+    }
     let mut label = String::new();
     let mut previous_lowercase = false;
     for ch in name.chars() {
@@ -362,8 +383,8 @@ fn search_results(
     let mut actions = Vec::new();
     if mode != Mode::Files {
         let query = query.to_lowercase();
-        for binding in search_bindings() {
-            let name = binding.action().name();
+        for binding in search_actions() {
+            let name = binding.name();
             let label = action_label(name);
             if label.to_ascii_lowercase().contains(&query) {
                 actions.push((label, name));
@@ -393,6 +414,35 @@ fn search_results(
             send(rows(&batch.matches));
         }
     });
+}
+
+pub(super) fn perf_first_file<T>(
+    root: &Path,
+    files: &Snapshot,
+    query: &str,
+    first_result: impl FnOnce() -> T,
+) -> Option<T> {
+    let cancel = Cancel::new();
+    let mut first = None;
+    let mut first_result = Some(first_result);
+    search_results(
+        Mode::Everywhere,
+        Some(root),
+        files,
+        None,
+        query,
+        &cancel,
+        |rows| {
+            if rows
+                .iter()
+                .any(|(_, target)| matches!(target, Target::File(_)))
+            {
+                first = first_result.take().map(|record| record());
+                cancel.cancel();
+            }
+        },
+    );
+    first
 }
 
 #[cfg(test)]
@@ -444,7 +494,7 @@ mod tests {
         window
             .update(&mut cx, |view, _, _| {
                 assert_eq!(
-                    view.tabs.active_path(),
+                    view.tabs().active_path(),
                     Some(root.join("beta.ts").as_path())
                 );
             })

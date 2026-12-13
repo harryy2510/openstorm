@@ -1,0 +1,326 @@
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{
+    Config, Osc52, RenderableCursor, Term, TermMode, viewport_to_point,
+};
+use alacritty_terminal::tty::{self, Options, Pty, Shell};
+use async_channel::{Receiver, Sender, bounded};
+
+pub(crate) const HISTORY_LINES: usize = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub rows: u16,
+    pub columns: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl From<Size> for WindowSize {
+    fn from(size: Size) -> Self {
+        Self {
+            num_lines: size.rows,
+            num_cols: size.columns,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
+        }
+    }
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows.into()
+    }
+
+    fn columns(&self) -> usize {
+        self.columns.into()
+    }
+}
+
+#[derive(Clone)]
+struct TerminalEvents(Sender<Event>);
+
+impl EventListener for TerminalEvents {
+    fn send_event(&self, event: Event) {
+        // Output can arrive faster than the UI paints. Once the queue is full,
+        // an already queued event will still refresh the latest visible grid.
+        let _ = self.0.try_send(event);
+    }
+}
+
+type Reader = JoinHandle<(EventLoop<Pty, TerminalEvents>, State)>;
+
+pub(crate) struct Session {
+    term: Arc<FairMutex<Term<TerminalEvents>>>,
+    sender: EventLoopSender,
+    _reader: Reader,
+}
+
+pub(crate) struct VisibleCell {
+    pub point: Point,
+    pub cell: Cell,
+    pub selected: bool,
+}
+
+pub(crate) struct Screen {
+    pub cells: Vec<VisibleCell>,
+    pub cursor: RenderableCursor,
+    pub display_offset: usize,
+    pub colors: Colors,
+    pub mode: TermMode,
+}
+
+impl Session {
+    pub fn login(root: &Path, size: Size) -> io::Result<(Self, Receiver<Event>)> {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.is_empty())
+            .map(|shell| Shell::new(shell, vec!["-l".into()]));
+        Self::open(root, size, shell)
+    }
+
+    pub fn headless(root: &Path, size: Size) -> io::Result<(Self, Receiver<Event>)> {
+        Self::open(root, size, Some(Shell::new("/bin/sh".into(), vec![])))
+    }
+
+    pub fn visible_text(&self) -> Option<String> {
+        let term = self.term.try_lock_unfair()?;
+        let first = -(term.grid().display_offset() as i32);
+        let last = first + term.screen_lines() as i32 - 1;
+        let start = Point::new(alacritty_terminal::index::Line(first), Column(0));
+        let end = Point::new(
+            alacritty_terminal::index::Line(last),
+            Column(term.columns() - 1),
+        );
+        Some(term.bounds_to_string(start, end))
+    }
+
+    fn open(root: &Path, size: Size, shell: Option<Shell>) -> io::Result<(Self, Receiver<Event>)> {
+        if !root.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "terminal working directory",
+            ));
+        }
+        let options = Options {
+            shell,
+            working_directory: Some(root.to_path_buf()),
+            drain_on_exit: true,
+            env: [
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+            ]
+            .into(),
+        };
+        let pty = tty::new(&options, size.into(), 0)?;
+        let (events, receiver) = bounded(32);
+        let events = TerminalEvents(events);
+        let config = Config {
+            scrolling_history: HISTORY_LINES,
+            osc52: Osc52::Disabled,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, events.clone())));
+        let event_loop = EventLoop::new(term.clone(), events, pty, options.drain_on_exit, false)?;
+        let sender = event_loop.channel();
+        let reader = event_loop.spawn();
+        Ok((
+            Self {
+                term,
+                sender,
+                _reader: reader,
+            },
+            receiver,
+        ))
+    }
+
+    pub fn screen(&self) -> Option<Screen> {
+        let term = self.term.try_lock_unfair()?;
+        let content = term.renderable_content();
+        let cells = content
+            .display_iter
+            .map(|indexed| VisibleCell {
+                point: indexed.point,
+                cell: indexed.cell.clone(),
+                selected: content.selection.is_some_and(|selection| {
+                    selection.contains_cell(&indexed, content.cursor.point, content.cursor.shape)
+                }),
+            })
+            .collect();
+        Some(Screen {
+            cells,
+            cursor: content.cursor,
+            display_offset: content.display_offset,
+            colors: *content.colors,
+            mode: content.mode,
+        })
+    }
+
+    pub fn resize(&self, size: Size) -> bool {
+        let Some(mut term) = self.term.try_lock_unfair() else {
+            return false;
+        };
+        term.resize(size);
+        let _ = self.sender.send(Msg::Resize(size.into()));
+        true
+    }
+
+    pub fn write(&self, input: Vec<u8>) {
+        let _ = self.sender.send(Msg::Input(input.into()));
+    }
+
+    pub fn scroll(&self, scroll: Scroll) {
+        if let Some(mut term) = self.term.try_lock_unfair() {
+            term.scroll_display(scroll);
+        }
+    }
+
+    pub fn select(&self, row: usize, column: usize, side: Side, extend: bool) {
+        let Some(mut term) = self.term.try_lock_unfair() else {
+            return;
+        };
+        let point = viewport_to_point(
+            term.grid().display_offset(),
+            Point::new(
+                row.min(term.screen_lines() - 1),
+                Column(column.min(term.columns() - 1)),
+            ),
+        );
+        if let Some(selection) = term.selection.as_mut().filter(|_| extend) {
+            selection.update(point, side);
+        } else {
+            term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.try_lock_unfair()?.selection_to_string()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Dropping the handle detaches it. The loop releases its PTY on the reader
+        // thread after handling Shutdown, without waiting on the UI thread.
+        let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use alacritty_terminal::index::Line;
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+    use super::*;
+
+    const INITIAL: Size = Size {
+        rows: 8,
+        columns: 60,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    fn await_condition(mut test: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !test() {
+            assert!(Instant::now() < end, "PTY did not reach expected state");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open() -> (Session, Receiver<Event>) {
+        Session::open(
+            Path::new("/"),
+            INITIAL,
+            Some(Shell::new("/bin/sh".into(), vec![])),
+        )
+        .unwrap()
+    }
+
+    fn grid_text(session: &Session) -> Option<String> {
+        let term = session.term.try_lock_unfair()?;
+        Some(term.bounds_to_string(
+            Point::new(Line(0), Column(0)),
+            Point::new(Line(7), Column(59)),
+        ))
+    }
+
+    #[test]
+    fn shell_output_appears_in_the_grid_with_ansi_color() {
+        let (session, _events) = open();
+        session.write(b"printf '\\033[31m\\122ED\\033[0m\\n'; pwd\n".to_vec());
+        await_condition(|| {
+            session.screen().is_some_and(|screen| {
+                screen
+                    .cells
+                    .iter()
+                    .any(|cell| cell.cell.c == 'R' && cell.cell.fg == Color::Named(NamedColor::Red))
+            }) && grid_text(&session)
+                .is_some_and(|text| text.lines().any(|line| line.trim() == "/"))
+        });
+    }
+
+    #[test]
+    fn resizing_reaches_the_pty_and_scrollback_is_bounded() {
+        let (session, _events) = open();
+        await_condition(|| {
+            session.resize(Size {
+                rows: 7,
+                columns: 50,
+                ..INITIAL
+            })
+        });
+        session.write(b"stty size; n=0; while [ $n -lt 10050 ]; do printf 'line %s\\n' \"$n\"; n=$((n+1)); done\n".to_vec());
+        await_condition(|| {
+            let Some(term) = session.term.try_lock_unfair() else {
+                return false;
+            };
+            term.history_size() == HISTORY_LINES
+                && term
+                    .bounds_to_string(
+                        Point::new(Line(0), Column(0)),
+                        Point::new(Line(6), Column(49)),
+                    )
+                    .contains("line 10049")
+        });
+        assert_eq!(session.term.lock().grid().columns(), 50);
+        assert_eq!(session.term.lock().grid().screen_lines(), 7);
+        session.write(b"stty size\n".to_vec());
+        await_condition(|| {
+            session.term.try_lock_unfair().is_some_and(|term| {
+                term.bounds_to_string(
+                    Point::new(Line(0), Column(0)),
+                    Point::new(Line(6), Column(49)),
+                )
+                .lines()
+                .any(|line| line.trim() == "7 50")
+            })
+        });
+    }
+
+    #[test]
+    fn dropping_the_session_releases_the_reader() {
+        let (session, _events) = open();
+        let term = Arc::downgrade(&session.term);
+        drop(session);
+        await_condition(|| term.upgrade().is_none());
+    }
+}

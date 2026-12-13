@@ -168,21 +168,21 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: headless tests: double Shift opens the popup, a typed query lists the matching file first, Enter opens it in a tab, Esc closes with focus back in the editor, Find Action runs Save, and Recent Files lists the files in reverse open order.
 
 ### T23 `storm-terminal`
-- status: todo
+- status: done
 - needs: T18
 - crates: storm-terminal
 - scope: new crate `storm-terminal` on `alacritty_terminal` 0.26: a PTY running the user's login shell in the project root, its reader on one thread (SPEC "Threads"), and a GPUI view that paints the grid in JetBrains Mono with ANSI colors from the theme, cursor, scrollback, selection and copy, and paste. Keys go to the PTY except the IDE's own bindings.
 - done when: tests run `printf` through a real PTY and check the grid cells and colors; resize changes the PTY size; scrollback holds 10,000 lines and no more; the reader thread ends when the view is dropped.
 
 ### T24 Terminal tool window
-- status: todo
+- status: done
 - needs: T22, T23
 - crates: storm-app
 - scope: Opt+F12 toggles a Terminal tool window in the bottom dock with tabs of terminals (Cmd+T new, Cmd+W closes the focused one); focus moves between the editor and the terminal with Esc and Opt+F12.
 - done when: headless tests open the terminal with Opt+F12, type `echo hi` and see it in the grid, open a second tab, close it, and return focus to the editor with Esc.
 
 ### T25 Editor splits
-- status: todo
+- status: done
 - needs: T17
 - crates: storm-workspace
 - scope: a pane tree in `storm-workspace`: split right and split down (actions with IntelliJ's ids, no default keys, as IntelliJ), each pane with its own tabs; Ctrl+Tab stays within the pane, and "Goto next splitter" moves focus to the next pane. The same file open in two panes shares one buffer and one undo history. Closing the last tab of a pane removes the pane.
@@ -210,7 +210,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests: after undo the spans match a fresh parse with no frame painted without colors in between (paint probe); after a drag ends no frame is requested (frame counter stays still for 1 s of executor time).
 
 ### T29 Perf sessions for M1
-- status: todo
+- status: done
 - needs: T21, T22
 - crates: storm-perf, storm-app, .github/workflows
 - scope: two more harness sessions: 100 Search Everywhere queries on the 50,000-file fixture (time to first results, p50 and p99) and one Find in Files query on it (time to first results), with budget rows in `METRICS` and the fixture cached on the macOS runner. Main's app does not know the new sessions (it ignores an unknown `OPENSTORM_PERF` value), so the side-by-side run (D15) measures them on the PR alone until main has them.
@@ -218,7 +218,14 @@ M1 ends when every task below is done, every budget (including the two search bu
 
 ### T30 M1 gate
 - status: todo
-- needs: T16, T17, T19, T22, T24, T25, T27, T28, T29
+- needs: T16, T17, T19, T22, T24, T25, T27, T28, T29, T31
 - crates: docs
 - scope: every budget green on the reference MacBook, the M1 checklist in HANDOFF, and tightened budgets.
 - done when: a reference run of main's macOS binaries on the MacBook shows every metric under budget, and HANDOFF lists the manual pass the owner runs there.
+
+### T31 Find in Files panel
+- status: done
+- needs: T21, T22
+- crates: storm-app, storm-ui
+- scope: Shift+Cmd+F shows streamed project matches with case, whole word, regex and a file mask. Tab switches fields, Enter opens the selected match at its line and column, and Esc returns focus to the editor.
+- done when: the app test searches a project, filters by file mask and opens the match in the editor at the correct Unicode character offset.

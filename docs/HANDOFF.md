@@ -13,8 +13,12 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 
 - **Main:** M0 tasks T0 through T15 are merged (PRs #1 to #10). The nightly prerelease `OpenStorm-macos-arm64.zip` is published from main. [CI](https://github.com/harryy2510/openstorm/actions/runs/49168466665) and [Nightly](https://github.com/harryy2510/openstorm/actions/runs/49168466667) passed at `c75e16f`.
 - **M0 closed:** Main's published CI binaries passed every reference budget on the M4 Max: 145.96 ms cold start, 150.87 ms to highlight, 0.95 ms keystroke p99, 3.69 ms scroll p99, zero missed keystrokes or dropped frames, 0.02% idle CPU and 78.39 MB RSS. CI gates regressions against main on the same macOS VM (D15).
-- **Next:** M1 in batches of 5 or 6 tasks with no shared crates; TASKS.md "M1 Daily editor" names the first batch.
-- **Follow-ups found in review** are now tasks: the modified-tab prompt and file watcher (T17), colors through undo and the autoscroll tick (T28).
+- **M1:** PRs [#11](https://github.com/harryy2510/openstorm/pull/11) and [#12](https://github.com/harryy2510/openstorm/pull/12) shipped the editor actions, file watching, format and search engines, editor Find and Replace, and Search Everywhere. The terminal, split panes, project Find in Files and search performance sessions are the final planned feature batch before T30.
+- **T30:** Run the main CI binaries on the reference MacBook after the final M1 batch merges, including the 50,000-file search sessions. Record the results against SPEC before closing M1.
+
+## M1 manual pass
+
+Use the main Nightly on one real TypeScript or React project for a normal workday. Open files with Search Everywhere, edit and move lines using the IntelliJ bindings, save a formatted change, find and replace inside an editor, open a project-wide search result, edit the same file in both splits, and run a package script in the terminal. Note the project, the Nightly commit and any task that sends you back to WebStorm.
 
 ## What happened today, and the lesson from each
 

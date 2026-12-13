@@ -79,11 +79,17 @@ jobs:
             echo "app=target/release/openstorm" >> "$GITHUB_OUTPUT"
             echo "self_check=1" >> "$GITHUB_OUTPUT"
           fi
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/search-fixture/search-fixture-v1
+            target/search-fixture/search-fixture-v1.ready
+          key: search-fixture-v1-${{ hashFiles('crates/storm-perf/src/search_fixture.rs') }}
       - name: Perf run
         run: |
           base=()
           if [ -n "${{ steps.main.outputs.app }}" ]; then base=(--base "${{ steps.main.outputs.app }}" --base-out perf-main.json); fi
-          target/release/storm-perf run --app target/release/openstorm "${base[@]}" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf
+          target/release/storm-perf run --app target/release/openstorm "${base[@]}" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf --search-cache target/search-fixture
       - name: Perf gate
         run: |
           baseline=()
@@ -94,13 +100,23 @@ jobs:
       - name: Perf gate self-check
         if: always() && steps.main.outputs.self_check == '1'
         run: |
-          target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_DELAY_US=3000 --base target/release/openstorm --base-out perf-self-main.json --runs 1 --launches 3 --idle-secs 5 --out perf-self.json --work target/perf-self
+          target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_DELAY_US=3000 --base target/release/openstorm --base-out perf-self-main.json --runs 1 --launches 3 --idle-secs 5 --out perf-self.json --work target/perf-self --search-cache target/search-fixture
           status=0
           target/release/storm-perf compare --report perf-self.json --baseline perf-self-main.json --budgets show --summary self-check.md || status=$?
           if [ "$status" -ne 1 ]; then
             echo "::error::the gate should fail a 3 ms injected slowdown with exit 1, got $status"; exit 1
           fi
           { echo "### Gate self-check: a 3 ms injected slowdown fails"; cat self-check.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Search perf gate self-check
+        if: github.event_name == 'pull_request'
+        run: |
+          target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_SEARCH_DELAY_US=50000 --base target/release/openstorm --base-out perf-search-self-main.json --search-only --out perf-search-self.json --work target/perf-search-self --search-cache target/search-fixture
+          status=0
+          target/release/storm-perf compare --report perf-search-self.json --baseline perf-search-self-main.json --budgets show --search-only --summary search-self-check.md || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::the search gate should fail the 50 ms slowdown with exit 1, got $status"; exit 1
+          fi
+          { echo "### Search self-check: the 50 ms slowdown fails"; cat search-self-check.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -109,6 +125,7 @@ jobs:
             perf-*.json
             target/perf/**/*.log
             target/perf-self/**/*.log
+            target/perf-search-self/**/*.log
           if-no-files-found: ignore
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).

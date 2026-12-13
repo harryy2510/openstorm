@@ -22,6 +22,8 @@ use storm_editor::{Editor, Painted};
 
 use crate::MainWindow;
 
+mod search;
+
 /// The environment variable that turns perf mode on and names the session.
 pub const ENV: &str = "OPENSTORM_PERF";
 /// Every perf line on stdout starts with this.
@@ -49,6 +51,10 @@ pub enum Session {
     Type,
     /// As `Open`, then scroll to the end, [`SCROLL_LINES`] lines per frame.
     Scroll,
+    /// Measure first file results for 100 Search Everywhere queries in a project.
+    Search,
+    /// Measure the first file with a text match in a project.
+    FindInFiles,
 }
 
 impl Session {
@@ -58,6 +64,8 @@ impl Session {
             "open" => Some(Self::Open),
             "type" => Some(Self::Type),
             "scroll" => Some(Self::Scroll),
+            "search" => Some(Self::Search),
+            "find_in_files" => Some(Self::FindInFiles),
             _ => None,
         }
     }
@@ -151,8 +159,10 @@ pub(crate) fn on_window_open(window: &mut Window) {
 
 /// Starts `session` in the window that opened. Called once the first window has opened.
 pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
-    if session == Session::Startup {
-        return;
+    match session {
+        Session::Startup => return,
+        Session::Search | Session::FindInFiles => return search::run(session, handle, cx),
+        _ => {}
     }
     let editor = handle
         .read(cx)
@@ -236,7 +246,7 @@ impl Driver {
             self.missed += 1;
         }
         match self.session {
-            Session::Startup | Session::Open => Step::Done,
+            Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
             Session::Type => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
@@ -253,7 +263,7 @@ impl Driver {
         let event = match self.session {
             Session::Type => "keystrokes",
             Session::Scroll => "scroll",
-            Session::Startup | Session::Open => "done",
+            Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
         };
         let samples: Vec<String> = self.samples_us.iter().map(u64::to_string).collect();
         format!(
