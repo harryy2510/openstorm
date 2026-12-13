@@ -32,7 +32,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 
 - Context: T3 needs caret placement and click hit-testing that headless tests can check without a real text system.
 - Decision: the editor lays text out on a grid of one cell per char, sized from the bundled JetBrains Mono advance; layout math lives in `storm-editor/src/layout.rs` with no GPUI types. A tab advances to the next 4-cell tab stop. Caret x, selection rects, hit-testing and the clip of long lines all map a char column to a display column through `display_column`, and the clipped text has its tabs expanded to spaces so the shaped width matches the grid. Only the first screen width of each line is scanned or shaped, so frame cost does not grow with line length.
-- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines.
+- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines. T15 maps wide chars to two cells and combining marks to none with `unicode-width` per char; ZWJ emoji sequences and variation selectors still count per char, not per cluster.
 
 ## D3 GPUI through gpui-kit (2026-12-13)
 
