@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use gpui_kit::App;
 
-pub use editor::{Editor, EditorColors, FONT_FAMILY};
+pub use editor::{Editor, EditorColors, FONT_FAMILY, PaintProbe, Painted};
 
 /// JetBrains Mono Regular, SIL Open Font License 1.1 (see assets/fonts/OFL.txt).
 static JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");

@@ -25,7 +25,7 @@ v1 is a native macOS IDE for TypeScript, JavaScript, React and Node that keeps W
 
 ## Performance budgets
 
-These budgets are hard limits: CI fails a PR that breaks one or regresses any metric by more than 5% against main. They are starting targets, measured on an M-series MacBook, and get tightened once real numbers exist.
+These budgets are hard limits on an M-series MacBook, the reference machine, and get tightened once real numbers exist. CI fails a PR that regresses any metric by more than 5% against main, measured side by side on the same macOS runner; the runner is a shared VM slower than the reference, so it shows the budgets but does not gate them (D15). A milestone closes only when every budget is green on the reference MacBook.
 
 | Metric | Budget | Measured by |
 | --- | --- | --- |
@@ -216,7 +216,7 @@ Every PR passes correctness tests on Linux and the perf gate on an Apple-silicon
 - **UI tests:** headless GPUI tests (`gpui::test`) for views, keymap dispatch and tool windows.
 - **Perf harness:** scripted sessions (cold start, open fixture, type 1,000 characters, scroll 10,000 lines, 100 Search Everywhere queries, 5 projects open) recording RSS, CPU and frame times against the main baseline.
 - **Fixtures:** a Vite React app, a pnpm monorepo, a Node API and one 50,000-file stress repo, all pinned by commit.
-- **Where it runs:** correctness on Linux (cloud agent and CI); rendering and perf on a macOS runner; a manual pass on the MacBook before each milestone closes.
+- **Where it runs:** correctness on Linux (cloud agent and CI); rendering and perf regressions on a macOS runner, against main on the same runner; budgets and a manual pass on the MacBook before each milestone closes (D15).
 
 ## Delivery system
 

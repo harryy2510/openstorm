@@ -20,6 +20,8 @@ use storm_buffer::Buffer;
 use storm_editor::Editor;
 use storm_workspace::{ChangeKind, Entry, FileChange, FileWatcher, ProjectTree, Row, Tabs};
 
+pub mod perf;
+
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
 
@@ -399,6 +401,7 @@ fn open_window(
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
+        perf::on_window_open(window);
         cx.new(|cx| MainWindow::new(file, root, window, cx))
     });
     cx.spawn(async move |cx| {
@@ -1033,6 +1036,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::on_render();
         if std::mem::take(&mut self.close_requested) {
             window.remove_window();
         }
@@ -1063,6 +1067,7 @@ impl Render for MainWindow {
                     .child(tab_bar)
                     .child(div().flex_1().children(self.editor().cloned())),
             )
+            .children(perf::paint_marker())
     }
 }
 

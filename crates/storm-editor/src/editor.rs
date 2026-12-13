@@ -4,11 +4,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
     App, Bounds, ContentMask, Context, DispatchPhase, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    InteractiveElement as _, IntoElement, KeyDownEvent, LineLayout, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ShapedLine,
     SharedString, Styled as _, Task, TextAlign, TextRun, Window, WindowAppearance, canvas, div,
     fill, font, point, px, rgb, size,
@@ -64,6 +65,17 @@ fn token_color(theme: &Theme, kind: TokenKind) -> Hsla {
     let color = theme.color(kind);
     rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
+
+/// What one painted frame of an editor showed, for a [`PaintProbe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Painted {
+    /// Some visible text had syntax colors.
+    pub highlighted: bool,
+}
+
+/// Called at the end of every paint of an editor, inside the window's draw. The perf harness
+/// uses it to time a keystroke or a scroll step to the frame that shows it.
+pub type PaintProbe = Rc<dyn Fn(Painted)>;
 
 /// Editor colors of the JetBrains light and dark themes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +142,7 @@ pub struct Editor {
     highlighter: Option<Highlighter>,
     /// The reparse that runs on the background executor, if any.
     highlight_task: Option<Task<()>>,
+    paint_probe: Option<PaintProbe>,
 }
 
 impl Editor {
@@ -160,7 +173,14 @@ impl Editor {
             save_error: None,
             highlighter,
             highlight_task: None,
+            paint_probe: None,
         }
+    }
+
+    /// Sets or clears the function called after each paint. Without one, painting does no
+    /// extra work.
+    pub fn set_paint_probe(&mut self, probe: Option<PaintProbe>) {
+        self.paint_probe = probe;
     }
 
     /// Whether a save is writing.
@@ -591,10 +611,23 @@ impl Editor {
 struct Frame {
     layout: Layout,
     colors: EditorColors,
-    lines: Vec<(usize, ShapedLine, ShapedLine)>,
+    lines: Vec<(usize, ColoredLine, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
+    probe: Option<(PaintProbe, Painted)>,
+}
+
+/// A line shaped once in one run, with its syntax colors kept aside as `(bytes, color)` runs.
+///
+/// GPUI's `shape_line` starts a new font run at every color change, and the shaping cache is
+/// keyed by those runs. On macOS each run is shaped on its own, so a line with a dozen colors
+/// cost a dozen shapes, and a line that gained its colors was shaped again. Shaping the text in
+/// one run and coloring the glyphs at paint time keeps the cost of a line to one shape, cached
+/// by its text alone.
+struct ColoredLine {
+    layout: Arc<LineLayout>,
+    colors: Vec<(usize, Hsla)>,
 }
 
 impl Editor {
@@ -637,22 +670,22 @@ impl Editor {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
             let StyledLine { text, runs } = self.styled_line(line, max_cells);
-            let mut runs: Vec<TextRun> = runs
+            let line_colors = runs
                 .into_iter()
                 .map(|(bytes, kind)| {
                     let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
-                    run(bytes, color)
+                    (bytes, color)
                 })
                 .collect();
-            if runs.is_empty() {
-                runs.push(run(0, colors.text));
-            }
-            let shaped = window.text_system().shape_line(
-                SharedString::from(text),
-                px(FONT_SIZE),
-                &runs,
-                None,
-            );
+            let shaped = ColoredLine {
+                layout: window.text_system().layout_line(
+                    text.as_str(),
+                    px(FONT_SIZE),
+                    &[run(text.len(), colors.text)],
+                    None,
+                ),
+                colors: line_colors,
+            };
             let number = (line + 1).to_string();
             let number_len = number.len();
             let number = window.text_system().shape_line(
@@ -695,6 +728,13 @@ impl Editor {
                 )
             }),
             caret_row: caret_visible.then(|| row(caret.line)),
+            probe: self.paint_probe.clone().map(|probe| {
+                let highlighted = self
+                    .highlighter
+                    .as_ref()
+                    .is_some_and(|highlighter| !highlighter.spans().is_empty());
+                (probe, Painted { highlighted })
+            }),
         }
     }
 }
@@ -727,6 +767,7 @@ fn paint(
         selection,
         caret,
         caret_row,
+        probe,
     } = frame;
     let line_height = px(layout.metrics.line_height);
     // The first line may be only partly visible: keep everything inside the
@@ -751,11 +792,11 @@ fn paint(
                 window,
                 cx,
             ));
-            report(text.paint(
+            report(paint_colored(
                 bounds.origin + point(px(layout.text_left()), y),
                 line_height,
-                TextAlign::Left,
-                None,
+                &text,
+                colors.text,
                 window,
                 cx,
             ));
@@ -764,6 +805,83 @@ fn paint(
             window.paint_quad(fill(caret, colors.caret));
         }
     });
+    if let Some((probe, painted)) = probe {
+        probe(painted);
+    }
+}
+
+/// Paints `line` glyph by glyph in the color of the run each glyph starts in, as GPUI's
+/// `ShapedLine::paint` does for a line with no wrapping, underline or background. Glyphs outside
+/// the content mask are skipped.
+fn paint_colored(
+    origin: gpui_kit::Point<Pixels>,
+    line_height: Pixels,
+    line: &ColoredLine,
+    default: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Result<()> {
+    let layout = &line.layout;
+    let baseline = point(
+        px(0.),
+        (line_height - layout.ascent - layout.descent) / 2. + layout.ascent,
+    );
+    let mask = window.content_mask().bounds;
+    let text_system = cx.text_system().clone();
+    let mut colors = ColorCursor::new(&line.colors, default);
+    for run in &layout.runs {
+        let glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+        for glyph in run.glyphs.iter() {
+            let color = colors.at(glyph.index);
+            let at = point(origin.x + glyph.position.x, origin.y);
+            if !Bounds::new(at, glyph_size).intersects(&mask) {
+                continue;
+            }
+            let at = at + baseline + point(px(0.), glyph.position.y);
+            if glyph.is_emoji {
+                window.paint_emoji(at, run.font_id, glyph.id, layout.font_size)?;
+            } else {
+                window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walks `(bytes, color)` runs forward: the color of the run a byte index falls in. Indices past
+/// the last run get `default`; an index before the current run keeps its color.
+struct ColorCursor<'a> {
+    runs: std::slice::Iter<'a, (usize, Hsla)>,
+    run_end: usize,
+    color: Hsla,
+    default: Hsla,
+}
+
+impl<'a> ColorCursor<'a> {
+    fn new(runs: &'a [(usize, Hsla)], default: Hsla) -> Self {
+        Self {
+            runs: runs.iter(),
+            run_end: 0,
+            color: default,
+            default,
+        }
+    }
+
+    fn at(&mut self, index: usize) -> Hsla {
+        while index >= self.run_end {
+            match self.runs.next() {
+                Some(&(len, color)) => {
+                    self.run_end += len;
+                    self.color = color;
+                }
+                None => {
+                    self.run_end = usize::MAX;
+                    self.color = self.default;
+                }
+            }
+        }
+        self.color
+    }
 }
 
 /// Logs a failed text paint instead of dropping it.
@@ -806,6 +924,23 @@ impl Render for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_colors_follow_the_byte_runs() {
+        let red = gpui_kit::red();
+        let blue = gpui_kit::blue();
+        let text = gpui_kit::black();
+        let runs = [(3, red), (0, blue), (2, blue), (1, red)];
+        let mut cursor = ColorCursor::new(&runs, text);
+        let colors: Vec<Hsla> = [0, 1, 2, 3, 4, 5, 6, 9].map(|i| cursor.at(i)).to_vec();
+        assert_eq!(colors, [red, red, red, blue, blue, red, text, text]);
+        // A ligature's glyph takes the color of its first byte, and the next glyph may skip
+        // a whole run.
+        let mut cursor = ColorCursor::new(&runs, text);
+        assert_eq!(cursor.at(0), red);
+        assert_eq!(cursor.at(5), red);
+        assert_eq!(ColorCursor::new(&[], text).at(0), text);
+    }
     use std::sync::{Arc, Mutex};
     use std::task::{Poll, Waker};
 
@@ -1225,6 +1360,47 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
         })
+    }
+
+    #[gpui_kit::test]
+    fn the_paint_probe_sees_every_frame_and_the_first_colors(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "const a = 'x';\n");
+        let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(Some(Rc::new(move |frame| seen.borrow_mut().push(frame))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            painted
+                .borrow()
+                .last()
+                .is_some_and(|frame| frame.highlighted),
+            "the parse that the first frame started ends with a colored frame"
+        );
+        let frames = painted.borrow().len();
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(
+            painted.borrow().len() > frames,
+            "a keystroke paints a frame"
+        );
+
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let frames = painted.borrow().len();
+        cx.simulate_input("y");
+        cx.run_until_parked();
+        assert_eq!(
+            painted.borrow().len(),
+            frames,
+            "a cleared probe is not called"
+        );
     }
 
     #[gpui_kit::test]
