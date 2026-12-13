@@ -126,14 +126,14 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: a dispatch test per binding; tests for comment toggle on a mixed block (some lines already commented), move line at the first and last line, indent of a selection ending at column 0, auto-close skipping inside a string, and go to a line past the end.
 
 ### T17 Dirty tabs, save all and the file watcher
-- status: todo
+- status: done
 - needs: T6
 - crates: storm-workspace
 - scope: tabs track modified state; closing a modified tab or quitting asks Save, Don't Save or Cancel (the prompt is a GPUI `window.prompt`); Cmd+S saves, Opt+Cmd+S saves all. A shared `notify` watcher (one per app, SPEC "Shared once") reloads unmodified open buffers on an external change and marks modified ones as changed on disk, and refreshes the project tree. Default exclusions apply to watch events.
 - done when: headless tests: a modified tab's close shows the prompt and Cancel keeps it open; Don't Save closes without writing; an external write reloads an unmodified buffer within one event batch; an external write to a modified buffer leaves its text and flags the conflict; events under `node_modules` are dropped.
 
 ### T18 `storm-ui` components
-- status: todo
+- status: done
 - needs: T6
 - crates: storm-ui
 - scope: new crate `storm-ui` on gpui-kit: theme tokens shared by the app (light and dark, no hard-coded colors outside it), a popup picker (text input, virtual list, Up/Down/Enter/Esc, match highlight ranges per item) and a dock with left and bottom tool-window slots that remember their size. No app wiring.
@@ -147,14 +147,14 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests for each mode, an invalid regex showing an error and no matches, wrap-around at the file end, Replace All as one undo, and a stale search result for an old version being dropped. A benchmark records find-all on a 10,000-line file.
 
 ### T20 `storm-search` file index and fuzzy match
-- status: todo
+- status: done
 - needs: T6, T7
 - crates: storm-search
 - scope: new crate `storm-search`: a file list of the project built with `ignore` (gitignore plus SPEC default exclusions) on the background executor, kept current from watch events, and `nucleo-matcher` ranking for Go to File with path-segment and camel-hump matches. Results stream in batches so the first ones show before the whole list is scored.
 - done when: tests for exclusions, ranking (`edcomp` finds `editor/component.ts` first, an exact file name beats a path match), and an update after a create and a delete event. A benchmark runs 100 queries on the 50,000-file fixture and records time to first results against the 30 ms budget.
 
 ### T21 Find in Files engine
-- status: todo
+- status: done
 - needs: T20
 - crates: storm-search
 - scope: Find in Files on `grep-searcher` and `grep-regex` over the T20 file list: plain, case, whole word, regex and a file mask; results stream per file with line, column and a preview clipped to the visible width; a new query cancels the old one. Replace in Files returns per-file edits that the app applies as one undo per file.
@@ -189,7 +189,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests: split right, open a file in both panes, an edit in one shows in the other, undo in either undoes it once; closing the last tab collapses the split; focus moves between panes.
 
 ### T26 Format with Oxfmt
-- status: todo
+- status: done
 - needs: T6
 - crates: storm-format
 - scope: new crate `storm-format`: format TS, TSX, JS and JSON in process with Oxc's formatter. `oxc_formatter` is not on crates.io (only a 2023 placeholder; it is `publish = false` in the oxc repo), so depend on the oxc git repo at a pinned rev for it, and record the rev in DECISIONS so M2 takes every oxc crate from the same rev. Read `.oxfmtrc.json` / `.prettierrc` options the formatter supports. Formatting returns minimal edits, not a whole-text replace, so the caret and undo stay sane.

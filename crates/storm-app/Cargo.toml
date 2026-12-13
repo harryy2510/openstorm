@@ -9,6 +9,7 @@ name = "openstorm"
 path = "src/main.rs"
 
 [dependencies]
+futures = "0.3"
 gpui-kit.workspace = true
 storm-buffer = { path = "../storm-buffer" }
 storm-editor = { path = "../storm-editor" }

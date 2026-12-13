@@ -1,0 +1,1002 @@
+use std::fmt;
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use grep_matcher::{Captures, LineTerminator, Matcher};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkFinish, SinkMatch};
+use ignore::overrides::{Override, OverrideBuilder};
+
+use crate::Cancel;
+use crate::index::Snapshot;
+
+/// Files larger than this are skipped (SPEC: large-file mode).
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const DEFAULT_PREVIEW_WIDTH: usize = 120;
+const DEFAULT_MAX_RESULTS: usize = 10_000;
+
+/// What to look for and where.
+#[derive(Clone, Debug)]
+pub struct FindOptions {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    /// False searches for the query as plain text.
+    pub regex: bool,
+    /// Comma or space separated globs such as `*.ts, !*.test.ts`. A glob
+    /// starting with `!` excludes. Empty means every file in the list.
+    pub file_mask: String,
+    /// The most characters a preview line may have.
+    pub preview_width: usize,
+    /// Files above this size are skipped.
+    pub max_file_bytes: u64,
+    /// The search stops after this many hits (or edits).
+    pub max_results: usize,
+}
+
+impl FindOptions {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            file_mask: String::new(),
+            preview_width: DEFAULT_PREVIEW_WIDTH,
+            max_file_bytes: MAX_FILE_BYTES,
+            max_results: DEFAULT_MAX_RESULTS,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FindError {
+    EmptyQuery,
+    /// The regex did not compile, or the plain text could not be searched.
+    Pattern(String),
+    /// A glob in the file mask did not parse.
+    Mask(String),
+}
+
+impl fmt::Display for FindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FindError::EmptyQuery => write!(f, "the search text is empty"),
+            FindError::Pattern(message) => write!(f, "invalid search pattern: {message}"),
+            FindError::Mask(message) => write!(f, "invalid file mask: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for FindError {}
+
+/// One match. The preview is clipped to the visible width around the match,
+/// so a 5 MB line costs a few hundred bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// 1-based line number.
+    pub line: u64,
+    /// 1-based column in characters.
+    pub column: usize,
+    pub preview: String,
+    /// The matched text inside `preview`, as byte offsets.
+    pub highlight: Range<usize>,
+}
+
+/// All hits of one file, in line order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHits {
+    pub path: PathBuf,
+    pub hits: Vec<Hit>,
+}
+
+/// One replacement inside one line. Offsets are bytes inside the line, not
+/// counting its line break.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    /// 1-based line number.
+    pub line: u64,
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+}
+
+/// The edits of one file. The app applies them as one undo step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEdits {
+    pub path: PathBuf,
+    pub edits: Vec<Edit>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindSummary {
+    pub files_searched: usize,
+    /// Binary files, files over the size limit and files that could not be
+    /// read.
+    pub files_skipped: usize,
+    pub total_results: usize,
+    /// The search stopped at `max_results`.
+    pub truncated: bool,
+    pub cancelled: bool,
+}
+
+/// Searches the files of `files` (paths relative to `root`) and calls
+/// `on_file` for each file that has hits, as soon as it is searched. Files
+/// are visited in list order. A cancelled search stops before the next file
+/// and returns a summary with `cancelled` set. Run it on the background
+/// executor.
+pub fn find_in_files(
+    root: &Path,
+    files: &Snapshot,
+    options: &FindOptions,
+    cancel: &Cancel,
+    mut on_file: impl FnMut(FileHits),
+) -> Result<FindSummary, FindError> {
+    run(
+        root,
+        files,
+        options,
+        None,
+        cancel,
+        &mut |found: FileResult| {
+            on_file(FileHits {
+                path: found.path,
+                hits: found.hits,
+            });
+        },
+    )
+}
+
+/// Like `find_in_files`, but returns the edits that replace each match with
+/// `replacement`. In regex mode `$1` and `${name}` refer to capture groups;
+/// in plain mode the replacement is used as typed. Nothing is written to
+/// disk: the app applies each `FileEdits` to its buffer, so every file is
+/// one undo step.
+pub fn replace_in_files(
+    root: &Path,
+    files: &Snapshot,
+    options: &FindOptions,
+    replacement: &str,
+    cancel: &Cancel,
+    mut on_file: impl FnMut(FileEdits),
+) -> Result<FindSummary, FindError> {
+    run(
+        root,
+        files,
+        options,
+        Some(replacement),
+        cancel,
+        &mut |found: FileResult| {
+            on_file(FileEdits {
+                path: found.path,
+                edits: found.edits,
+            });
+        },
+    )
+}
+
+/// Applies the edits of one file to its text. Lines are split at `\n`; a
+/// `\r` before it is kept. Edits must come from the same text in ascending line and byte order.
+pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut edits = edits.iter().peekable();
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let number = index as u64 + 1;
+        let body_end = line.strip_suffix('\n').map_or(line.len(), |body| {
+            body.strip_suffix('\r').map_or(body.len(), str::len)
+        });
+        let (body, eol) = line.split_at(body_end);
+        let mut cursor = 0;
+        while let Some(edit) = edits.next_if(|edit| edit.line <= number) {
+            if edit.line != number
+                || edit.start < cursor
+                || edit.start > edit.end
+                || !body.is_char_boundary(edit.start)
+                || !body.is_char_boundary(edit.end)
+            {
+                continue;
+            }
+            out.push_str(&body[cursor..edit.start]);
+            out.push_str(&edit.replacement);
+            cursor = edit.end;
+        }
+        out.push_str(&body[cursor..]);
+        out.push_str(eol);
+    }
+    out
+}
+
+struct FileResult {
+    path: PathBuf,
+    hits: Vec<Hit>,
+    edits: Vec<Edit>,
+}
+
+fn run(
+    root: &Path,
+    files: &Snapshot,
+    options: &FindOptions,
+    replacement: Option<&str>,
+    cancel: &Cancel,
+    on_file: &mut dyn FnMut(FileResult),
+) -> Result<FindSummary, FindError> {
+    if options.query.is_empty() {
+        return Err(FindError::EmptyQuery);
+    }
+    let matcher = build_matcher(options)?;
+    let mask = build_mask(root, &options.file_mask)?;
+    let mut builder = SearcherBuilder::new();
+    builder
+        .line_number(true)
+        .line_terminator(LineTerminator::crlf())
+        // Binary files are skipped whole: the sink drops a file's hits when
+        // the searcher reports binary data.
+        .binary_detection(BinaryDetection::quit(0))
+        // Keep offsets in the raw bytes of the file, not in transcoded text.
+        .bom_sniffing(false)
+        .max_bytes(Some(options.max_file_bytes));
+    let mut searcher = builder.build();
+
+    let limit = options.max_results.max(1);
+    let mut summary = FindSummary::default();
+    for entry in files.iter() {
+        if cancel.is_cancelled() {
+            summary.cancelled = true;
+            break;
+        }
+        if !mask_allows(mask.as_ref(), entry.relative_path()) {
+            continue;
+        }
+        let path = root.join(entry.relative_path());
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= options.max_file_bytes => {}
+            _ => {
+                summary.files_skipped += 1;
+                continue;
+            }
+        }
+        let remaining = limit - summary.total_results;
+        let mut sink = Collector {
+            matcher: &matcher,
+            cancel,
+            replacement,
+            regex: options.regex,
+            preview_width: options.preview_width,
+            cap: remaining,
+            hits: Vec::new(),
+            edits: Vec::new(),
+            binary: false,
+            cancelled: false,
+        };
+        if searcher.search_path(&matcher, &path, &mut sink).is_err() {
+            summary.files_skipped += 1;
+            continue;
+        }
+        if sink.cancelled {
+            summary.cancelled = true;
+            break;
+        }
+        if sink.binary {
+            summary.files_skipped += 1;
+            continue;
+        }
+        summary.files_searched += 1;
+        let found = sink.hits.len() + sink.edits.len();
+        if found == 0 {
+            continue;
+        }
+        summary.total_results += found;
+        on_file(FileResult {
+            path,
+            hits: sink.hits,
+            edits: sink.edits,
+        });
+        if summary.total_results >= limit {
+            summary.truncated = true;
+            break;
+        }
+    }
+    Ok(summary)
+}
+
+fn build_matcher(options: &FindOptions) -> Result<RegexMatcher, FindError> {
+    let mut builder = RegexMatcherBuilder::new();
+    builder
+        .case_insensitive(!options.case_sensitive)
+        .word(options.whole_word)
+        .fixed_strings(!options.regex)
+        // Line breaks are `\n` or `\r\n`, so `$` matches before either.
+        .crlf(true);
+    builder
+        .build(&options.query)
+        .map_err(|error| FindError::Pattern(error.to_string()))
+}
+
+fn build_mask(root: &Path, mask: &str) -> Result<Option<Override>, FindError> {
+    let globs: Vec<&str> = mask
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|glob| !glob.is_empty())
+        .collect();
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = OverrideBuilder::new(root);
+    for glob in globs {
+        builder
+            .add(glob)
+            .map_err(|error| FindError::Mask(error.to_string()))?;
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|error| FindError::Mask(error.to_string()))
+}
+
+/// With whitelist globs only the matching files pass, and a `!` glob drops
+/// the files it matches (`Override::matched` returns Ignore for both).
+fn mask_allows(mask: Option<&Override>, relative: &Path) -> bool {
+    mask.is_none_or(|mask| !mask.matched(relative, false).is_ignore())
+}
+
+/// Collects the hits or edits of one file.
+struct Collector<'a> {
+    matcher: &'a RegexMatcher,
+    cancel: &'a Cancel,
+    replacement: Option<&'a str>,
+    regex: bool,
+    preview_width: usize,
+    cap: usize,
+    hits: Vec<Hit>,
+    edits: Vec<Edit>,
+    binary: bool,
+    cancelled: bool,
+}
+
+impl Collector<'_> {
+    fn collect_hits(&mut self, line: u64, bytes: &[u8]) -> io::Result<bool> {
+        let matcher = self.matcher;
+        let cap = self.cap;
+        let width = self.preview_width;
+        let hits = &mut self.hits;
+        let mut last_byte = 0;
+        let mut last_column = 1;
+        matcher
+            .find_iter(bytes, |found| {
+                let column = last_column + count_chars(&bytes[last_byte..found.start()]);
+                last_byte = found.start();
+                last_column = column;
+                let (preview, highlight) = clip_preview(bytes, found.start(), found.end(), width);
+                hits.push(Hit {
+                    line,
+                    column,
+                    preview,
+                    highlight,
+                });
+                hits.len() < cap
+            })
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(self.hits.len() < cap)
+    }
+
+    fn collect_edits(&mut self, line: u64, bytes: &[u8], replacement: &str) -> io::Result<bool> {
+        let matcher = self.matcher;
+        let cap = self.cap;
+        let regex = self.regex;
+        let edits = &mut self.edits;
+        let mut captures = matcher
+            .new_captures()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        matcher
+            .captures_iter(bytes, &mut captures, |captures| {
+                let Some(found) = captures.get(0) else {
+                    return true;
+                };
+                let mut expanded = Vec::new();
+                if regex {
+                    captures.interpolate(
+                        |name| matcher.capture_index(name),
+                        bytes,
+                        replacement.as_bytes(),
+                        &mut expanded,
+                    );
+                } else {
+                    expanded.extend_from_slice(replacement.as_bytes());
+                }
+                edits.push(Edit {
+                    line,
+                    start: found.start(),
+                    end: found.end(),
+                    replacement: String::from_utf8_lossy(&expanded).into_owned(),
+                });
+                edits.len() < cap
+            })
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(self.edits.len() < cap)
+    }
+}
+
+impl Sink for Collector<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, found: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Ok(false);
+        }
+        let line = found.line_number().unwrap_or(0);
+        let bytes = trim_line_break(found.bytes());
+        match self.replacement {
+            Some(replacement) => self.collect_edits(line, bytes, replacement),
+            None => self.collect_hits(line, bytes),
+        }
+    }
+
+    fn binary_data(&mut self, _searcher: &Searcher, _offset: u64) -> Result<bool, io::Error> {
+        self.binary = true;
+        Ok(false)
+    }
+
+    fn finish(&mut self, _searcher: &Searcher, finish: &SinkFinish) -> Result<(), io::Error> {
+        if finish.binary_byte_offset().is_some() {
+            self.binary = true;
+        }
+        Ok(())
+    }
+}
+
+fn trim_line_break(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n")
+        .map_or(line, |body| body.strip_suffix(b"\r").unwrap_or(body))
+}
+
+/// Characters in a byte run: everything except UTF-8 continuation bytes.
+fn count_chars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count()
+}
+
+/// Cuts a window of at most `width` characters around the match
+/// `start..end` of `line` and returns it with the match's byte range inside
+/// the window. Only bytes near the match are read, so the cost does not grow
+/// with the line. Invalid UTF-8 becomes U+FFFD.
+fn clip_preview(line: &[u8], start: usize, end: usize, width: usize) -> (String, Range<usize>) {
+    let width = width.max(1);
+    // A character is at most 4 bytes, so this many bytes cover `width` chars.
+    let reach = width.saturating_mul(4);
+
+    let matched_end = end.min(start.saturating_add(reach));
+    let matched: String = String::from_utf8_lossy(&line[start..matched_end])
+        .chars()
+        .take(width)
+        .collect();
+    let room = width - matched.chars().count();
+
+    let before_from = start.saturating_sub(reach);
+    let before_text = String::from_utf8_lossy(&line[before_from..start]);
+    let before_room = room / 3;
+    let before_chars = before_text.chars().count();
+    let before: String = before_text
+        .chars()
+        .skip(before_chars.saturating_sub(before_room))
+        .collect();
+
+    let after_room = room - before.chars().count();
+    let after_to = end.saturating_add(reach).min(line.len());
+    let after: String = String::from_utf8_lossy(&line[end..after_to])
+        .chars()
+        .take(after_room)
+        .collect();
+
+    let highlight = before.len()..before.len() + matched.len();
+    (format!("{before}{matched}{after}"), highlight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::scan;
+    use crate::testutil::TempDir;
+
+    fn files_of(dir: &TempDir) -> Snapshot {
+        scan(dir.path(), &Cancel::new()).unwrap().snapshot()
+    }
+
+    fn find(dir: &TempDir, options: &FindOptions) -> Vec<FileHits> {
+        let mut found = Vec::new();
+        find_in_files(
+            dir.path(),
+            &files_of(dir),
+            options,
+            &Cancel::new(),
+            |file| found.push(file),
+        )
+        .unwrap();
+        found
+    }
+
+    fn names(dir: &TempDir, found: &[FileHits]) -> Vec<String> {
+        found
+            .iter()
+            .map(|file| {
+                file.path
+                    .strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_zero_width_regex_can_insert_at_a_line_boundary() {
+        let folder = crate::testutil::TempDir::new("zero-width");
+        let path = "example.ts";
+        let text = "a\r\nb\n";
+        folder.file(path, text);
+        let files = crate::FileIndex::from_relative_paths([PathBuf::from(path)]).snapshot();
+        let mut options = FindOptions::new("^");
+        options.regex = true;
+        let mut output = None;
+        let summary = replace_in_files(
+            folder.path(),
+            &files,
+            &options,
+            "// ",
+            &Cancel::new(),
+            |file| {
+                output = Some(apply_edits(text, &file.edits));
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.total_results, 2);
+        assert_eq!(output.as_deref(), Some("// a\r\n// b\n"));
+    }
+
+    #[test]
+    fn plain_mode_matches_the_text_literally_and_ignores_case() {
+        let dir = TempDir::new("find-plain");
+        dir.file("a.ts", "let a = x.y;\nlet b = xzy;\nlet c = X.Y;\n");
+
+        let found = find(&dir, &FindOptions::new("x.y"));
+
+        let hits = &found[0].hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].line, hits[0].column), (1, 9));
+        assert_eq!((hits[1].line, hits[1].column), (3, 9));
+        assert_eq!(&hits[0].preview[hits[0].highlight.clone()], "x.y");
+    }
+
+    #[test]
+    fn case_sensitive_mode_skips_other_cases() {
+        let dir = TempDir::new("find-case");
+        dir.file("a.ts", "Todo\ntodo\nTODO\n");
+        let mut options = FindOptions::new("todo");
+        options.case_sensitive = true;
+
+        let found = find(&dir, &options);
+
+        let lines: Vec<u64> = found[0].hits.iter().map(|hit| hit.line).collect();
+        assert_eq!(lines, [2]);
+    }
+
+    #[test]
+    fn whole_word_mode_skips_longer_words() {
+        let dir = TempDir::new("find-word");
+        dir.file("a.ts", "use user users\nuser_name\nthe user.\n");
+        let mut options = FindOptions::new("user");
+        options.whole_word = true;
+
+        let found = find(&dir, &options);
+
+        let spots: Vec<(u64, usize)> = found[0]
+            .hits
+            .iter()
+            .map(|hit| (hit.line, hit.column))
+            .collect();
+        assert_eq!(spots, [(1, 5), (3, 5)]);
+    }
+
+    #[test]
+    fn regex_mode_uses_the_pattern() {
+        let dir = TempDir::new("find-regex");
+        dir.file("a.ts", "foo1 foo22 fooX\n");
+        let mut options = FindOptions::new(r"foo\d+");
+        options.regex = true;
+
+        let found = find(&dir, &options);
+
+        let texts: Vec<&str> = found[0]
+            .hits
+            .iter()
+            .map(|hit| &hit.preview[hit.highlight.clone()])
+            .collect();
+        assert_eq!(texts, ["foo1", "foo22"]);
+    }
+
+    #[test]
+    fn plain_mode_does_not_treat_regex_symbols_as_a_pattern() {
+        let dir = TempDir::new("find-plain-symbols");
+        dir.file("a.ts", "a(b\nab\n");
+
+        let found = find(&dir, &FindOptions::new("a(b"));
+
+        assert_eq!(found[0].hits.len(), 1);
+        assert_eq!(found[0].hits[0].line, 1);
+    }
+
+    #[test]
+    fn an_invalid_regex_and_an_empty_query_are_errors() {
+        let dir = TempDir::new("find-errors");
+        dir.file("a.ts", "x\n");
+        let files = files_of(&dir);
+        let mut bad = FindOptions::new("(");
+        bad.regex = true;
+
+        let pattern = find_in_files(dir.path(), &files, &bad, &Cancel::new(), |_| {});
+        let empty = find_in_files(
+            dir.path(),
+            &files,
+            &FindOptions::new(""),
+            &Cancel::new(),
+            |_| {},
+        );
+
+        assert!(matches!(pattern, Err(FindError::Pattern(_))));
+        assert_eq!(empty, Err(FindError::EmptyQuery));
+    }
+
+    #[test]
+    fn the_file_mask_includes_and_excludes_files() {
+        let dir = TempDir::new("find-mask");
+        dir.file("src/a.ts", "needle\n");
+        dir.file("src/a.test.ts", "needle\n");
+        dir.file("src/b.js", "needle\n");
+        dir.file("lib/c.ts", "needle\n");
+
+        let mut ts = FindOptions::new("needle");
+        ts.file_mask = "*.ts".to_string();
+        let mut not_tests = FindOptions::new("needle");
+        not_tests.file_mask = "*.ts, !*.test.ts".to_string();
+        let mut only_src = FindOptions::new("needle");
+        only_src.file_mask = "src/**".to_string();
+        let mut skip_js = FindOptions::new("needle");
+        skip_js.file_mask = "!*.js".to_string();
+
+        assert_eq!(
+            names(&dir, &find(&dir, &ts)),
+            ["lib/c.ts", "src/a.test.ts", "src/a.ts"]
+        );
+        assert_eq!(
+            names(&dir, &find(&dir, &not_tests)),
+            ["lib/c.ts", "src/a.ts"]
+        );
+        assert_eq!(
+            names(&dir, &find(&dir, &only_src)),
+            ["src/a.test.ts", "src/a.ts", "src/b.js"]
+        );
+        assert_eq!(
+            names(&dir, &find(&dir, &skip_js)),
+            ["lib/c.ts", "src/a.test.ts", "src/a.ts"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_file_mask_is_an_error() {
+        let dir = TempDir::new("find-bad-mask");
+        dir.file("a.ts", "x\n");
+        let mut options = FindOptions::new("x");
+        options.file_mask = "[a".to_string();
+
+        let result = find_in_files(
+            dir.path(),
+            &files_of(&dir),
+            &options,
+            &Cancel::new(),
+            |_| {},
+        );
+
+        assert!(matches!(result, Err(FindError::Mask(_))));
+    }
+
+    #[test]
+    fn a_binary_file_is_skipped_even_when_its_text_matches() {
+        let dir = TempDir::new("find-binary");
+        dir.bytes("image.png", b"needle\n\x00\x01\x02 needle\n");
+        // The NUL comes after the first read buffer, with a match before it.
+        let mut late = b"needle\n".to_vec();
+        late.extend(std::iter::repeat_n(b'x', 200_000));
+        late.extend_from_slice(b"\n\x00\n");
+        dir.bytes("late.bin", &late);
+        dir.file("text.ts", "needle\n");
+        let mut found = Vec::new();
+
+        let summary = find_in_files(
+            dir.path(),
+            &files_of(&dir),
+            &FindOptions::new("needle"),
+            &Cancel::new(),
+            |file| found.push(file),
+        )
+        .unwrap();
+
+        assert_eq!(names(&dir, &found), ["text.ts"]);
+        assert_eq!(summary.files_skipped, 2);
+        assert_eq!(summary.files_searched, 1);
+    }
+
+    #[test]
+    fn a_file_over_ten_megabytes_is_skipped() {
+        let dir = TempDir::new("find-large");
+        let mut big = b"needle\n".to_vec();
+        big.resize(10 * 1024 * 1024 + 1, b'x');
+        dir.bytes("big.txt", &big);
+        dir.file("small.txt", "needle\n");
+        let files = files_of(&dir);
+        let mut found = Vec::new();
+
+        let summary = find_in_files(
+            dir.path(),
+            &files,
+            &FindOptions::new("needle"),
+            &Cancel::new(),
+            |file| found.push(file),
+        )
+        .unwrap();
+
+        assert_eq!(names(&dir, &found), ["small.txt"]);
+        assert_eq!(summary.files_skipped, 1);
+    }
+
+    #[test]
+    fn cancelling_stops_the_walk_before_the_next_file() {
+        let dir = TempDir::new("find-cancel");
+        for name in ["a", "b", "c", "d", "e"] {
+            dir.file(&format!("{name}.ts"), "needle\n");
+        }
+        let files = files_of(&dir);
+        let cancel = Cancel::new();
+        let mut seen = Vec::new();
+
+        let summary = find_in_files(
+            dir.path(),
+            &files,
+            &FindOptions::new("needle"),
+            &cancel,
+            |file| {
+                seen.push(file.path);
+                cancel.cancel();
+            },
+        )
+        .unwrap();
+
+        assert_eq!(seen.len(), 1);
+        assert!(summary.cancelled);
+        assert_eq!(summary.files_searched, 1);
+    }
+
+    #[test]
+    fn a_five_megabyte_line_gets_a_clipped_preview() {
+        let dir = TempDir::new("find-long-line");
+        let mut line = "x".repeat(2_500_000);
+        line.push_str("needle");
+        line.push_str(&"y".repeat(2_500_000));
+        dir.file("bundle.min.js", &line);
+        let mut options = FindOptions::new("needle");
+        options.preview_width = 40;
+
+        let found = find(&dir, &options);
+
+        let hit = &found[0].hits[0];
+        assert_eq!(hit.line, 1);
+        assert_eq!(hit.column, 2_500_001);
+        assert!(hit.preview.chars().count() <= 40);
+        assert_eq!(&hit.preview[hit.highlight.clone()], "needle");
+    }
+
+    #[test]
+    fn columns_count_characters_not_bytes() {
+        let dir = TempDir::new("find-columns");
+        dir.file("a.ts", "caf\u{e9} \u{1f600} needle needle\n");
+
+        let found = find(&dir, &FindOptions::new("needle"));
+
+        let columns: Vec<usize> = found[0].hits.iter().map(|hit| hit.column).collect();
+        assert_eq!(columns, [8, 15]);
+    }
+
+    #[test]
+    fn crlf_files_report_clean_previews_and_end_anchors_match() {
+        let dir = TempDir::new("find-crlf");
+        dir.bytes("a.ts", b"first needle\r\nsecond\r\nthird needle\r\n");
+        let mut options = FindOptions::new(r"needle$");
+        options.regex = true;
+
+        let found = find(&dir, &options);
+
+        let hits = &found[0].hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].preview, "first needle");
+        assert_eq!(
+            (hits[1].line, hits[1].preview.as_str()),
+            (3, "third needle")
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_line_still_matches_and_previews_with_replacement_chars() {
+        let dir = TempDir::new("find-non-utf8");
+        dir.bytes("a.txt", b"caf\xe9 needle\n");
+
+        let found = find(&dir, &FindOptions::new("needle"));
+
+        let hit = &found[0].hits[0];
+        assert_eq!(hit.preview, "caf\u{fffd} needle");
+        assert_eq!(&hit.preview[hit.highlight.clone()], "needle");
+    }
+
+    #[test]
+    fn the_result_cap_stops_the_search_and_says_so() {
+        let dir = TempDir::new("find-cap");
+        dir.file("a.ts", "needle\nneedle\nneedle\n");
+        dir.file("b.ts", "needle\n");
+        let mut options = FindOptions::new("needle");
+        options.max_results = 2;
+        let mut found = Vec::new();
+
+        let summary = find_in_files(
+            dir.path(),
+            &files_of(&dir),
+            &options,
+            &Cancel::new(),
+            |file| found.push(file),
+        )
+        .unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].hits.len(), 2);
+        assert!(summary.truncated);
+    }
+
+    #[test]
+    fn a_file_that_is_listed_but_gone_is_skipped() {
+        let dir = TempDir::new("find-vanished");
+        dir.file("a.ts", "needle\n");
+        dir.file("b.ts", "needle\n");
+        let files = files_of(&dir);
+        std::fs::remove_file(dir.path().join("a.ts")).unwrap();
+        let mut found = Vec::new();
+
+        let summary = find_in_files(
+            dir.path(),
+            &files,
+            &FindOptions::new("needle"),
+            &Cancel::new(),
+            |file| found.push(file),
+        )
+        .unwrap();
+
+        assert_eq!(names(&dir, &found), ["b.ts"]);
+        assert_eq!(summary.files_skipped, 1);
+    }
+
+    fn replace(dir: &TempDir, options: &FindOptions, replacement: &str) -> Vec<FileEdits> {
+        let mut edits = Vec::new();
+        replace_in_files(
+            dir.path(),
+            &files_of(dir),
+            options,
+            replacement,
+            &Cancel::new(),
+            |file| edits.push(file),
+        )
+        .unwrap();
+        edits
+    }
+
+    fn applied(dir: &TempDir, edits: &[FileEdits], relative: &str) -> String {
+        let path = dir.path().join(relative);
+        let file = edits.iter().find(|file| file.path == path).unwrap();
+        apply_edits(&std::fs::read_to_string(&path).unwrap(), &file.edits)
+    }
+
+    #[test]
+    fn plain_replace_edits_match_a_str_replace_reference() {
+        let dir = TempDir::new("replace-plain");
+        let text = "let foo = 1; foo += foo;\nno match here\nFOO and foo\n";
+        dir.file("a.ts", text);
+        dir.file("b.ts", "untouched\n");
+
+        let edits = replace(&dir, &FindOptions::new("foo"), "bar");
+
+        assert_eq!(edits.len(), 1, "files without a match have no edits");
+        let expected = text.replace("foo", "bar").replace("FOO", "bar");
+        assert_eq!(applied(&dir, &edits, "a.ts"), expected);
+    }
+
+    #[test]
+    fn plain_replace_uses_the_replacement_as_typed() {
+        let dir = TempDir::new("replace-dollar");
+        dir.file("a.ts", "price\n");
+
+        let edits = replace(&dir, &FindOptions::new("price"), "$1 ${x}");
+
+        assert_eq!(applied(&dir, &edits, "a.ts"), "$1 ${x}\n");
+    }
+
+    #[test]
+    fn regex_replace_expands_capture_groups() {
+        let dir = TempDir::new("replace-regex");
+        dir.file("a.ts", "import {a} from 'x';\nimport {bb} from 'y';\n");
+        let mut options = FindOptions::new(r"import \{(\w+)\} from '(\w)'");
+        options.regex = true;
+
+        let edits = replace(&dir, &options, "const $1 = require('$2')");
+
+        assert_eq!(
+            applied(&dir, &edits, "a.ts"),
+            "const a = require('x');\nconst bb = require('y');\n"
+        );
+    }
+
+    #[test]
+    fn replace_keeps_crlf_line_breaks_and_a_missing_final_newline() {
+        let dir = TempDir::new("replace-crlf");
+        dir.bytes("a.ts", b"one a\r\ntwo\r\nthree a");
+
+        let edits = replace(&dir, &FindOptions::new("a"), "b");
+
+        assert_eq!(applied(&dir, &edits, "a.ts"), "one b\r\ntwo\r\nthree b");
+    }
+
+    #[test]
+    fn replace_edits_count_bytes_in_lines_with_multibyte_text() {
+        let dir = TempDir::new("replace-multibyte");
+        dir.file("a.ts", "caf\u{e9} x \u{1f600} x\n");
+
+        let edits = replace(&dir, &FindOptions::new("x"), "yy");
+
+        assert_eq!(applied(&dir, &edits, "a.ts"), "caf\u{e9} yy \u{1f600} yy\n");
+    }
+
+    #[test]
+    fn replace_respects_the_mask_and_skips_binary_files() {
+        let dir = TempDir::new("replace-skips");
+        dir.file("a.ts", "needle\n");
+        dir.file("a.js", "needle\n");
+        dir.bytes("c.ts", b"needle\x00\n");
+        let mut options = FindOptions::new("needle");
+        options.file_mask = "*.ts".to_string();
+
+        let edits = replace(&dir, &options, "pin");
+
+        let paths: Vec<_> = edits.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(paths, [dir.path().join("a.ts")]);
+    }
+
+    #[test]
+    fn apply_edits_leaves_text_without_edits_unchanged() {
+        assert_eq!(apply_edits("a\r\nb\n\nc", &[]), "a\r\nb\n\nc");
+        assert_eq!(apply_edits("", &[]), "");
+    }
+
+    #[test]
+    fn clip_preview_keeps_the_match_inside_the_width() {
+        let line = format!("{}needle{}", "a".repeat(100), "b".repeat(100));
+
+        let (preview, highlight) = clip_preview(line.as_bytes(), 100, 106, 30);
+
+        assert_eq!(preview.chars().count(), 30);
+        assert_eq!(&preview[highlight], "needle");
+    }
+
+    #[test]
+    fn clip_preview_cuts_a_match_longer_than_the_width() {
+        let line = "z".repeat(500);
+
+        let (preview, highlight) = clip_preview(line.as_bytes(), 10, 400, 20);
+
+        assert_eq!(preview, "z".repeat(20));
+        assert_eq!(highlight, 0..20);
+    }
+}

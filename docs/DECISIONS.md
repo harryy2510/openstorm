@@ -4,6 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D16 Formatter libraries and configuration (2026-12-14)
+
+- TypeScript, TSX, JavaScript and JSX use Oxc's formatter directly. The workspace pins the unpublished library and its sibling crates at `f6bebcc93578755daa0e9701e19090cefb0fd284`. Later Oxc consumers should use the same revision.
+- The formatter reads supported options from the nearest `.oxfmtrc.json` or `.prettierrc`. Its JSON and JSONC printer is in Rust because the Oxc formatter library handles JS-family source. The formatter produces byte-range replacements suitable for a single editor undo group and runs on a background executor.
+
 ## D15 Where perf is judged (2026-12-14)
 
 - Context: SPEC sets the budgets on an M-series MacBook. On the owner's M4 Max every budget passes (cold start 177 ms, open to highlight 173 ms, keystroke p99 5.2 ms, no dropped scroll frames, 78 MB). The same binaries on GitHub's free macOS runner, an M1 VM with no GPU acceleration, start about 3.5 times slower (630 ms) and drop scroll frames now and then. Between runs on the same commit that runner's cold start ranged from 199 to 653 ms, so a baseline stored from one run says little about the next.

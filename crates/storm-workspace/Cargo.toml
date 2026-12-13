@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 ignore = "0.4.35"
+notify = "9.0.0"
 
 [lints]
 workspace = true

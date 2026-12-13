@@ -252,6 +252,11 @@ impl Buffer {
         self.saved_version = version;
     }
 
+    /// The revision of the current text. Undo and redo restore their original revision.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// Whether the current version differs from the last load or save.
     pub fn is_modified(&self) -> bool {
         self.version != self.saved_version
