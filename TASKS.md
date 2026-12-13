@@ -46,7 +46,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: snapshot tests cover highlight spans, and a benchmark records reparse time on a 5,000-line file after one keystroke.
 
 ### T6 Project tree and tabs
-- status: todo
+- status: done
 - needs: T4
 - crates: storm-workspace, storm-app
 - scope: `storm-workspace`: `openstorm <dir>` opens a folder; a lazy project tree that respects .gitignore and the SPEC default exclusions; files open in editor tabs; Ctrl+Tab switches and Cmd+W closes a tab.
