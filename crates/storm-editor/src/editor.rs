@@ -18,7 +18,9 @@ use storm_buffer::{Buffer, Point, Snapshot};
 use storm_syntax::{Appearance, Theme, TokenKind};
 
 use crate::actions::{self, Command};
-use crate::highlight::{Highlighter, JobOutput, StyledLine, style_line, text_edit};
+use crate::highlight::{
+    Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
+};
 use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
 
@@ -123,7 +125,6 @@ pub struct Editor {
     selecting: bool,
     /// The last pointer position of a drag, in window coordinates.
     pointer: gpui_kit::Point<Pixels>,
-    autoscrolling: bool,
     autoscroll: Option<Task<()>>,
     bounds: Bounds<Pixels>,
     metrics: Metrics,
@@ -157,7 +158,6 @@ impl Editor {
             goal_column: None,
             selecting: false,
             pointer: gpui_kit::Point::default(),
-            autoscrolling: false,
             autoscroll: None,
             bounds: Bounds::default(),
             metrics: Metrics {
@@ -289,15 +289,20 @@ impl Editor {
                 self.insert_text(ending, cx);
             }
             Command::Tab => self.insert_text("\t", cx),
-            Command::Undo => {
-                if let Some(range) = self.buffer.undo() {
-                    self.reset_highlights();
-                    self.set_caret(range.end, cx);
-                }
-            }
-            Command::Redo => {
-                if let Some(range) = self.buffer.redo() {
-                    self.reset_highlights();
+            Command::Undo | Command::Redo => {
+                let highlighter = &mut self.highlighter;
+                let record =
+                    |rope: &storm_buffer::Rope, range, inserted: storm_buffer::RopeSlice<'_>| {
+                        if let Some(highlighter) = highlighter {
+                            highlighter.record_edit(history_text_edit(rope, range, inserted));
+                        }
+                    };
+                let changed = if command == Command::Undo {
+                    self.buffer.undo_with(record)
+                } else {
+                    self.buffer.redo_with(record)
+                };
+                if let Some(range) = changed {
                     self.set_caret(range.end, cx);
                 }
             }
@@ -352,13 +357,6 @@ impl Editor {
             highlighter.record_edit(text_edit(self.buffer.rope(), range.clone(), text));
         }
         self.buffer.edit(range, text)
-    }
-
-    /// Undo and redo give no edit list: the next reparse starts from scratch.
-    fn reset_highlights(&mut self) {
-        if let Some(highlighter) = &mut self.highlighter {
-            highlighter.reset();
-        }
     }
 
     /// Starts the background reparse the buffer needs, if there is one and none is running:
@@ -518,11 +516,14 @@ impl Editor {
         }
         if event.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
+            self.autoscroll = None;
             return;
         }
         self.pointer = event.position;
         self.extend_to_pointer(cx);
-        if self.autoscroll_step() != 0. {
+        if self.autoscroll_step() == 0. {
+            self.autoscroll = None;
+        } else {
             self.start_autoscroll(cx);
         }
     }
@@ -530,6 +531,7 @@ impl Editor {
     fn pointer_released(&mut self, event: &MouseUpEvent) {
         if event.button == MouseButton::Left {
             self.selecting = false;
+            self.autoscroll = None;
         }
     }
 
@@ -555,10 +557,9 @@ impl Editor {
     /// While the pointer stays above or below the editor, no move events
     /// arrive, so a timer keeps scrolling and extending the selection.
     fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
-        if self.autoscrolling {
+        if self.autoscroll.is_some() {
             return;
         }
-        self.autoscrolling = true;
         self.autoscroll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
@@ -574,7 +575,7 @@ impl Editor {
     fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let delta = self.autoscroll_step();
         if !self.selecting || delta == 0. {
-            self.autoscrolling = false;
+            self.autoscroll = None;
             return false;
         }
         self.scroll_by(delta, cx);
@@ -1486,6 +1487,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undo_and_redo_paint_colors_through_a_grouped_edit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let original = "const a = 'x';\r\nconst b = 'é';\r\n";
+        let (editor, cx) = open_ts(cx, original);
+        run_highlights(&editor, cx);
+        let spans = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                editor.highlighter.as_ref().unwrap().spans().to_vec()
+            })
+        };
+        let original_spans = spans(&editor, cx);
+        assert!(!original_spans.is_empty());
+
+        let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(Some(Rc::new(move |frame| seen.borrow_mut().push(frame))));
+            editor.buffer.start_group();
+            editor.edit_buffer(0..0, "let earlier = '🙂';\r\n");
+            editor.edit_buffer(4..11, "renamed");
+            editor.buffer.end_group();
+            cx.notify();
+        });
+        run_highlights(&editor, cx);
+        let changed_spans = spans(&editor, cx);
+        let changed = state(&editor, cx).0;
+        assert_ne!(changed_spans, original_spans);
+
+        for (keys, text, expected) in [
+            ("cmd-z", original, &original_spans),
+            ("shift-cmd-z", changed.as_str(), &changed_spans),
+        ] {
+            painted.borrow_mut().clear();
+            cx.simulate_keystrokes(keys);
+            run_highlights(&editor, cx);
+            assert_eq!(state(&editor, cx).0, text);
+            assert_eq!(&spans(&editor, cx), expected);
+            let frames = painted.borrow();
+            assert!(!frames.is_empty());
+            assert!(frames.iter().all(|frame| frame.highlighted));
+        }
+    }
+
+    #[gpui_kit::test]
     fn scrolling_to_new_lines_colors_them(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let text: String = (0..500).map(|n| format!("const v{n} = {n};\n")).collect();
@@ -1539,6 +1584,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_drag_goes_on_after_the_pointer_leaves_the_editor(cx: &mut TestAppContext) {
         cx.update(crate::init);
+        let executor = cx.executor();
         let text: String = (0..100).map(|n| format!("line {n}\n")).collect();
         let (editor, cx) = open(cx, &text, None);
         editor.update(cx, |editor, cx| editor.scroll_by(500., cx));
@@ -1580,7 +1626,7 @@ mod tests {
         assert!(line < first);
         assert_eq!(state(&editor, cx).1, anchor);
         assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
-        assert!(editor.read_with(cx, |editor, _| editor.autoscrolling));
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_some()));
 
         // The timer scrolls up and the selection follows.
         let top = editor.read_with(cx, |editor, _| editor.scroll_top());
@@ -1598,8 +1644,29 @@ mod tests {
         assert!(line > first);
         assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
 
-        // Letting go outside the editor ends the drag.
+        // Re-entering stops and dropping back outside restarts the timer.
+        cx.simulate_mouse_move(
+            point(origin.x + px(5.), origin.y + px(50.)),
+            MouseButton::Left,
+            left,
+        );
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_none()));
+        cx.simulate_mouse_move(below, MouseButton::Left, left);
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_some()));
+
+        // Letting go outside the editor cancels the timer immediately.
+        let paints = Rc::new(std::cell::Cell::new(0));
+        let seen = paints.clone();
+        editor.update(cx, |editor, _| {
+            editor.set_paint_probe(Some(Rc::new(move |_| seen.set(seen.get() + 1))));
+        });
         cx.simulate_mouse_up(below, MouseButton::Left, left);
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_none()));
+        cx.run_until_parked();
+        let painted_before = paints.get();
+        executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), painted_before);
         let head = state(&editor, cx).2;
         cx.simulate_mouse_move(above, MouseButton::Left, left);
         assert_eq!(state(&editor, cx).2, head);

@@ -203,7 +203,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests: Reformat Code produces the T26 output with one undo restoring the original; the caret stays on the same token; an edit while formatting drops the result; format on save writes the formatted text.
 
 ### T28 Highlighting through undo and the autoscroll tick
-- status: todo
+- status: done
 - needs: T14
 - crates: storm-editor
 - scope: from the M0 review. Undo and redo re-run the incremental parse with the edit they apply, so colors never flash off; the drag autoscroll timer stops as soon as the pointer is back inside the editor or the button is up, so an idle window schedules no frames.
