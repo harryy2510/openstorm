@@ -47,7 +47,7 @@ M0 ends when T1 to T9 are done and every budget is green on the macOS runner.
 - done when: headless tests cover tree loading and exclusions.
 
 ### T7 Fixtures
-- status: todo
+- status: done
 - needs: T0
 - scope: `cargo xtask fixtures` downloads pinned fixture repos (a Vite React app, a pnpm monorepo, a Node API, and a 50,000-file stress repo) at pinned commits into `fixtures/`, which stays gitignored.
 - done when: the command is idempotent and CI caches the fixtures.
