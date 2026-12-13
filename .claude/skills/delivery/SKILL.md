@@ -85,10 +85,10 @@ git fetch origin && git show origin/main:TASKS.md
 
 ## Agents working side by side
 
-- `<scratch>` is the scratch root the orchestrator puts in every packet. On the OpenStorm agentes server it is `/home/ag-7aef86f6/openstorm-7aef86f6/scratch`, because `/tmp` there holds only about 19 GB; elsewhere `/tmp` is fine.
-- Every agent uses its own directories under it, named by role and target: `wt-<task>`, `rv-<pr>-<sha7>`, `pg-<pr>-<sha7>`, `rv-<pr>-scratch`, `pg-<pr>-files`. Output files for the orchestrator to post are `out-<role>-<pr or task>-<sha7>.md` inside the agent's own dir. Never write into a shared scratch folder; parallel agents have overwritten each other's files there.
+- `<scratch>` is the agent's scratch root. On the OpenStorm agentes server it is `/home/ag-7aef86f6/openstorm-7aef86f6/scratch`, because `/tmp` there holds only about 19 GB; elsewhere `/tmp` is fine.
+- Directories under it are named by target: `wt-<task or batch>` for worktrees, `rv-<pr>-<sha7>` for checking a head. Comment bodies go in files next to them and are posted with `-F body=@<file>`.
 - `CARGO_TARGET_DIR=<scratch>/storm-target` is shared so dependencies build once. Cargo holds a lock on it, so parallel builds queue; that is expected.
-- Two Implementers never touch the same crate at the same time (the `crates` field in TASKS.md, and gate.sh's `crates` for open PRs). Docs files that every task edits (TASKS.md, a skill, DECISIONS.md) may conflict; merge main and keep both sides.
+- Two open PRs never touch the same crate (the `crates` field in TASKS.md, and gate.sh's `crates` for open PRs). Docs files that every task edits (TASKS.md, a skill, DECISIONS.md) may conflict; merge main and keep both sides.
 - Once `Cargo.lock` is committed (T10), every task that adds a crate or a dependency changes it, so two such tasks conflict there; the second merges main and lets cargo update the lock. Stage files by path, never `git add -A`, so nothing stray lands in a commit.
 
 ## Harness limits
@@ -97,9 +97,8 @@ The orchestrator is the OpenStorm agent on agentes.chat (D5), on the "Harryy.Co 
 
 | Limit | What to do |
 | --- | --- |
-| Background agent sessions cannot run `gh` (refused) | the role writes its PR body or comment to an `out-*.md` file and returns the path; the orchestrator posts it unchanged (CLAUDE.md "Posting for roles") |
 | `/tmp` holds about 19 GB | keep worktrees, `CARGO_TARGET_DIR` and scratch under `<scratch>` |
-| No C toolchain or GPUI system packages until the owner installs the apt list in the gpui skill | GPUI crates are checked in CI only; non-GPUI crates build locally |
-| Other agents share the machine's CPUs and memory | check free capacity before a heavy build; at most 3 Implementer sessions; the orchestrator builds and fixes what they return (D13) |
+| No system C compiler, no root | zig 0.17.1 at `/srv/agentes/shared/tools/zig-x86_64-linux-0.17.1` behind `cc`/`c++`/`ar` wrappers first on `PATH`; with it the whole workspace, GPUI crates included, builds and tests locally |
+| Other agents share the machine's CPUs and memory | check free capacity (`agentes-runner computer`) before a heavy build (D13: the agent writes and builds everything itself) |
 
 On a machine with current stable Rust and the Linux packages from the gpui skill, everything builds locally and only macOS rendering and perf need CI.

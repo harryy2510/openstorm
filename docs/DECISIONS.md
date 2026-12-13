@@ -4,11 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
-## D13 The orchestrator writes and fixes code itself (2026-12-14)
+## D13 The OpenStorm agent does the work itself (2026-12-14)
 
-- Context: the owner wants the OpenStorm agent to do the work, not only hand tasks to Implementer sessions and relay their output. Hand-offs cost a round trip per fix and left the agent unable to answer for the code.
-- Decision: the orchestrator writes product code, runs every fix round itself and posts `FIXED`. Implementer sessions are optional extra hands for parallel tasks; the orchestrator builds, tests and fixes whatever they return. Reviewer and Perf guard stay separate fresh sessions, so no code is approved by its author, and the gate is unchanged.
-- Consequences: CLAUDE.md "Roles", "The loop", "Fix rounds" and the comment protocol table changed to match. The PR #4 lesson in HANDOFF now concerns fix rounds carrying exact items, not who writes code.
+- Context: the owner wants the OpenStorm agent to do the work, not hand tasks to Claude Code sessions and subagents and relay their output ("you do the job and update claude md"). Hand-offs cost a round trip per step, the sessions could not run cargo or gh, and the agent could not answer for the code.
+- Decision: the agent writes the code, builds, tests, reviews, perf-checks and merges in its own session. The role files in `.claude/agents/` become checklists it reads before each step. It posts `REVIEW` and `PERF` keys itself after going through `reviewer.md` and `perf-guard.md` at that head and running the benches that cover it. gate.sh and the merge rule are unchanged: CI green on linux, macos and agent-scripts, both keys for the head, mergeable.
+- Consequences: CLAUDE.md "Who does what", "The loop", "Fix rounds" and the comment protocol table changed to match. The PR #4 lesson in HANDOFF now concerns fix rounds carrying exact items.
 
 ## D11 Editor highlighting runs one coalesced job at a time (2026-12-13)
 
