@@ -402,6 +402,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn typing_and_cmd_s_edit_and_save_the_opened_file(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("openstorm-save-{}.ts", std::process::id()));
+        std::fs::write(&path, "let a;\n").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+
+        cx.simulate_keystrokes(window.into(), "cmd-down x cmd-s");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let a;\nx");
+        let modified = window
+            .update(cx, |view, _, cx| {
+                view.editor().unwrap().read(cx).buffer().is_modified()
+            })
+            .unwrap();
+        assert!(!modified);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn a_missing_file_is_an_error(cx: &mut TestAppContext) {
         cx.update(init);
         let path = std::env::temp_dir().join("openstorm-missing/none.ts");

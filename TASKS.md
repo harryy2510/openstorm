@@ -31,7 +31,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: headless tests cover layout math (line to y, hit-testing a click to an offset).
 
 ### T4 Actions and core keymap
-- status: todo
+- status: done
 - needs: T3, T12
 - crates: storm-app, storm-editor
 - scope: action registry with stable ids. IntelliJ macOS keymap subset: typing, Backspace, Delete, arrows, Opt+arrows by word, Cmd+arrows to line and file ends, Shift to select, Cmd+Z, Shift+Cmd+Z, Cmd+D duplicate line, Cmd+Backspace delete line, Cmd+S save.
