@@ -1,6 +1,6 @@
 # Tasks
 
-Statuses: `todo`, `review`, `done`. The agent takes the first `todo` task whose `needs` are all `done`. You move a task to `done` when its PR merges.
+Statuses: `todo`, `done`. The agent takes the first `todo` task whose `needs` are all `done` and that has no open agent PR. Its PR flips the task to `done`, so merging the PR is all it takes.
 
 ## M0 Foundations
 
