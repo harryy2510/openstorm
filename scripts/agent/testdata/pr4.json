@@ -14,7 +14,8 @@
     "base": {
       "repo": {
         "full_name": "harryy2510/openstorm"
-      }
+      },
+      "ref": "main"
     },
     "labels": [
       {

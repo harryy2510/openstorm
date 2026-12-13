@@ -15,17 +15,19 @@ CLAUDE.md says what the loop does. This skill says how, with commands verified a
 | `scripts/agent/lock.sh beat [note]` | refreshes it (every pass, at most 5 min apart) | 0, 4 lost: stop now, 1 network: retry |
 | `scripts/agent/lock.sh release` | frees it with a backdated `unlock` commit | 0, 1 network: retry |
 | `scripts/agent/lock.sh status` | prints `free` or `busy`, age and holder | 0, 1 network |
-| `scripts/agent/gate.sh <pr>` | prints the gate state as `key=value` lines | 0, 1 a GitHub call failed, 2 usage |
+| `scripts/agent/gate.sh <pr>` | prints the gate state as `key=value` lines | 0, 1 a GitHub call failed, 2 usage or environment |
 | `scripts/agent/gate.sh <pr> --json` | the same as one JSON object | as above |
 | `scripts/agent/gate.sh <pr> --merge` | squash-merges pinned to the head, only on `MERGE` | 0 merged, 5 refused, 1 call failed |
 | `scripts/agent/gate.sh <pr> --dump` | raw API input, for new test cases | 0, 1 |
 | `bash scripts/agent/test.sh` | offline tests for both scripts (CI job `agent-scripts`) | 0 pass |
 
+Both scripts need bash 4.4 or newer (macOS ships 3.2: `brew install bash`), `git`, `jq` and `gh`. gate.sh reads the repo from the origin remote (https, ssh or scp style) or `AGENT_REPO`, and keeps only the fields it needs, so huge diffs and threads are fine.
+
 The lock is the branch `agent-lock`. Its tip commit's date is the heartbeat; it is stale after 10 minutes (`AGENT_LOCK_STALE`), and a tip whose message starts with `unlock` is free. Every write uses `--force-with-lease`, so two runs cannot both win, and a push that lands but reports an error still counts. The state file (`.git/agent-lock-sha`) records which lock commit is this run's. Locks written by older runs (message `lock`, no nonce) are read the same way.
 
 `gate.sh` output keys: `decision`, `reasons`, `todo` (what is still missing even when the decision is FIX), `crates` (what the PR edits, without shared docs; use it for the parallel-safety check), `ci`, `failing`, `rerun_job_ids`, `review`, `perf_required`, `perf`, `mergeable`, `attempts` (distinct heads handed back with `ATTEMPT`), `handed_off` (an `ATTEMPT` or `REBASE` exists for the current head).
 
-Decisions: `MERGE` (all keys present, mergeable), `FIX` (red checks by name, review changes, perf fail, merge conflict), `WAIT` (start reviewer, start perf guard, rerun ci for cancelled jobs, wait for ci, wait for mergeable), `SKIP` (no `agent` label, a fork, or a draft), `CLOSED`. Only OWNER comments count by default, because the repo is public and anyone can comment. Any `CHANGES` or `FAIL` verdict for the head blocks, even if an approval follows. The latest run of each check name counts, so a re-run replaces an older failure; `cancelled` and `stale` runs ask for a re-run, and `timed_out` is red.
+Decisions: `MERGE` (all keys present, mergeable), `FIX` (red checks by name, review changes, perf fail, merge conflict), `WAIT` (start reviewer, start perf guard, rerun ci for cancelled jobs, wait for ci, wait for mergeable), `SKIP` (no `agent` label, a fork, a draft, a base other than main, or a `BLOCKED` comment), `CLOSED`. Only OWNER comments count by default, because the repo is public and anyone can comment. Any `CHANGES` or `FAIL` verdict for the head blocks, even if an approval follows. The latest run of each check name counts, so a re-run replaces an older failure; `cancelled` and `stale` runs ask for a re-run, and `timed_out` is red.
 
 ## GitHub REST recipes
 

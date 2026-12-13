@@ -5,7 +5,7 @@ Written 2026-12-13 around 17:00 UTC, when delivery moved from hourly Claude Code
 ## Start here
 
 0. **Is PR #5 merged?** It brings this file, the scripts, the delivery skill and tasks T10 to T14. If it is still open, finishing it is the first job. Gate it like any PR with the docs from its branch `agent/handoff-runbook`, and start no new task until it is on main.
-1. **Tools.** `git`, `bash`, `jq`, and `gh` signed in as the owner account (harryy2510) with push access to harryy2510/openstorm: `gh api repos/harryy2510/openstorm --jq .permissions.push` prints `true`. To build GPUI crates locally you also need current stable Rust and the Linux packages listed in the gpui skill. Without them, GPUI crates are checked by CI only.
+1. **Tools.** `git`, bash 4.4 or newer, `jq`, and `gh` signed in as the owner account (harryy2510) with push access to harryy2510/openstorm: `gh api repos/harryy2510/openstorm --jq .permissions.push` prints `true`. To build GPUI crates locally you also need current stable Rust and the Linux packages listed in the gpui skill. Without them, GPUI crates are checked by CI only.
 2. **Read** CLAUDE.md (the loop, the rules, the comment protocol), this file, `.claude/skills/delivery/SKILL.md`, TASKS.md and SPEC.md.
 3. **Check the tools.** `bash scripts/agent/test.sh` should end with `0 failed`. `scripts/agent/gate.sh 4` should print `decision=FIX`.
 4. **Take the lock.** `scripts/agent/lock.sh take "<your harness name>"`. The handoff session releases the lock when it finishes. If it says busy, wait and retry every 5 minutes; a lock nobody refreshes is free after 10 minutes.

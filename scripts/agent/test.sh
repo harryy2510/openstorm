@@ -7,7 +7,7 @@
 set -uo pipefail
 
 # Never inherit settings that could point the tests at a real lock or repo.
-for v in $(compgen -e | grep '^AGENT_'); do unset "$v"; done
+for v in $(compgen -e | grep -E '^(AGENT_|GIT_)'); do unset "$v"; done
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 real_git=$(command -v git)
@@ -141,6 +141,11 @@ check "fork PRs are skipped" \
   "$(gate "$keys | .pr.head.repo.full_name = \"someone/openstorm\"")"
 check "PRs without the agent label are skipped" \
   "SKIP|no agent label|0|false" "$(gate "$keys | .pr.labels = []")"
+check "a PR against another base is skipped" \
+  "SKIP|base is not main|0|false" "$(gate "$keys | .pr.base.ref = \"release\"")"
+check "a blocked PR is skipped" \
+  "SKIP|blocked; see the BLOCKED comment|0|false" \
+  "$(gate '.comments += [{author_association: "OWNER", body: "BLOCKED T3\nreason"}]')"
 check "closed PRs are reported" \
   "CLOSED|pr is not open|0|false" "$(gate "$keys | .pr.state = \"closed\"")"
 check "attempts count distinct handed-off heads, from the owner only" \
@@ -219,6 +224,25 @@ check "a failed comments page stops gate.sh before any merge" \
 check "a non-JSON page stops gate.sh before any merge" \
   "exit:1  puts:0" "$(FAKE_GH_HTML=/check-runs gate_sh "$tmp/ready.json" 4 --merge)"
 check "a bad PR number is a usage error" "exit:2  puts:0" "$(gate_sh "$base" abc)"
+
+# A huge diff and a long thread must not hit the argument size limit.
+jq '.files[0].patch = ("x" * 200000)
+    | .comments += [range(20) | {author_association: "NONE", body: ("y" * 10000)}]' \
+  "$tmp/ready.json" > "$tmp/huge.json"
+check "a PR with a 200 KB diff and 200 KB of comments still merges" \
+  "exit:0 merged: merged0 puts:1" "$(gate_sh "$tmp/huge.json" 4 --merge)"
+
+remote_repo() { # remote_repo <origin url> -> the owner/name gate.sh calls
+  git init -q "$tmp/remote-$1-repo"
+  git -C "$tmp/remote-$1-repo" remote add origin "$2"
+  : > "$tmp/gh.log"
+  (cd "$tmp/remote-$1-repo" && PATH="$tmp/bin:$PATH" FAKE_GH_DATA=$tmp/ready.json FAKE_GH_LOG=$tmp/gh.log \
+    "$here/gate.sh" 4 >/dev/null 2>&1)
+  head -1 "$tmp/gh.log" | sed -E 's|^GET repos/([^/]+/[^/]+)/.*|\1|'
+}
+check "an https remote with a token names the repo" "o/r" "$(remote_repo token https://x-access-token:abc@github.com/o/r.git)"
+check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@github.com/o/r.git)"
+check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 # ---------------------------------------------------------------- lock.sh
 

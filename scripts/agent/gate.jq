@@ -57,6 +57,8 @@ def words: split(" ") | map(select(length > 0));
    elif ($pr.head.repo.full_name // "") != $pr.base.repo.full_name then {d: "SKIP", r: ["head is on a fork; agents never gate fork PRs"]}
    elif ([$pr.labels[].name] | index("agent")) == null then {d: "SKIP", r: ["no agent label"]}
    elif $pr.draft == true then {d: "SKIP", r: ["draft; agents open ready PRs only"]}
+   elif ($pr.base.ref // "main") != "main" then {d: "SKIP", r: ["base is not main"]}
+   elif ([$lines[] | select(startswith("BLOCKED "))] | length) > 0 then {d: "SKIP", r: ["blocked; see the BLOCKED comment"]}
    elif ($blockers | length) > 0 then {d: "FIX", r: $blockers}
    elif ($todo | length) == 0 then {d: "MERGE", r: []}
    else {d: "WAIT", r: $todo} end) as $decision

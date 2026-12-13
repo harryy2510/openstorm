@@ -32,10 +32,12 @@ What blocks: a reachable bug, a rule violation, a done-when item without a real 
 
 ## Post the verdict
 
-Post exactly one comment: `gh api repos/{owner}/{repo}/issues/<n>/comments -F body=@<file>`. Layout:
+Post exactly one comment: `gh api repos/{owner}/{repo}/issues/<n>/comments -F body=@<file>`.
+
+The first line is exactly `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` with the full 40-character head sha, and nothing else. The layout, for example:
 
 ```
-REVIEW APPROVE <full 40-char head sha>      (or REVIEW CHANGES <sha>)
+REVIEW CHANGES 37c961cef8fbae7846f3b2f63062dc3e6de347fc
 
 Earlier findings          (only if there were any)
 1. fixed: ... (evidence)

@@ -57,8 +57,9 @@ push_lease() {
 
 # The nonce keeps two lock commits made in the same second distinct; without
 # it they hash the same and a run that lost the lock could still beat.
+# No hostname: the repo is public. Pass a note (harness name) to tell runs apart.
 holder_note() {
-  printf 'lock %s pid=%s nonce=%s%s %s' "$(hostname 2>/dev/null || echo host)" "$$" "$RANDOM" "$RANDOM" "${1:-}"
+  printf 'lock pid=%s nonce=%s%s %s' "$$" "$RANDOM" "$RANDOM" "${1:-}"
 }
 
 cmd=${1:-status}
