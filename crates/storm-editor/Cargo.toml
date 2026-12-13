@@ -7,10 +7,15 @@ publish.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 storm-buffer = { path = "../storm-buffer" }
+storm-syntax = { path = "../storm-syntax" }
 unicode-width.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+
+[[bench]]
+name = "highlight"
+harness = false
 
 [lints]
 workspace = true

@@ -1,0 +1,795 @@
+//! Syntax highlighting for the editor, without any GPUI types.
+//!
+//! The state machine here keeps one `storm-syntax` tree per buffer. The editor reports every
+//! edit with [`Highlighter::record_edit`] and asks [`Highlighter::request`] for a [`Job`]. A job
+//! owns the tree, the pending edits and a cheap clone of the rope, so it can run on a background
+//! executor ([`Job::run`]). Its [`JobOutput`] goes back through [`Highlighter::finish`], which
+//! keeps the spans only if no edit came in since the job started. Only one job runs at a time:
+//! edits that arrive meanwhile queue up and the next job applies them all in one reparse.
+//!
+//! Columns in the editor are chars and cells, while `storm-syntax` spans are bytes. The paint
+//! path converts with [`style_line`], which walks the same chars as `layout::clip_line`.
+
+use std::mem;
+use std::ops::Range;
+use std::path::Path;
+
+use storm_buffer::Rope;
+use storm_syntax::{
+    HighlightSpan, Language, Point, SyntaxError, SyntaxTree, TextEdit, TextSource, TokenKind,
+};
+
+use crate::layout::{MAX_ZERO_WIDTH_RUN, advance};
+
+/// Buffers over this size are not highlighted: a parse of them would hold a core for seconds
+/// and the tree takes several times the text in memory.
+pub const MAX_HIGHLIGHT_BYTES: usize = 8 * 1024 * 1024;
+/// Edits kept while a parse runs. Past this the tree is parsed again from scratch.
+const MAX_PENDING_EDITS: usize = 1024;
+/// Lines asked for above and below the visible ones, so a short scroll needs no new job.
+const MIN_MARGIN_LINES: usize = 20;
+/// Most bytes of text one job highlights, so a minified single-line file costs no more than
+/// any other.
+const MAX_WINDOW_BYTES: usize = 256 * 1024;
+
+/// The rope as parser input, read chunk by chunk without copying.
+pub struct RopeText(pub Rope);
+
+impl TextSource for RopeText {
+    fn chunk(&self, byte: usize) -> &[u8] {
+        if byte >= self.0.len_bytes() {
+            return &[];
+        }
+        // `chunk_at_byte` is the chunk that contains `byte` (ropey 1.6.1 rope.rs 850).
+        let (chunk, chunk_start, _, _) = self.0.chunk_at_byte(byte);
+        &chunk.as_bytes()[byte - chunk_start..]
+    }
+}
+
+/// The tree edit for replacing the chars `range` of `rope` with `text`. Call it before the
+/// rope changes. It costs a few lookups in the rope, not a scan.
+///
+/// Rows count the line breaks of the rope. A file with lone CR line breaks (old Mac files) has
+/// rows that differ from the parser's, which only counts `\n`.
+pub fn text_edit(rope: &Rope, range: Range<usize>, text: &str) -> TextEdit {
+    let start_byte = rope.char_to_byte(range.start);
+    let old_end_byte = rope.char_to_byte(range.end);
+    TextEdit::new(
+        start_byte,
+        old_end_byte,
+        point_at(rope, range.start, start_byte),
+        point_at(rope, range.end, old_end_byte),
+        text,
+    )
+}
+
+fn point_at(rope: &Rope, char_index: usize, byte: usize) -> Point {
+    let row = rope.char_to_line(char_index);
+    Point::new(row, byte - rope.line_to_byte(row))
+}
+
+/// Where `byte` goes when `edit` is applied. A byte inside the replaced text goes to `inside`.
+fn shift(byte: usize, edit: &TextEdit, inside: usize) -> usize {
+    if byte <= edit.start_byte {
+        byte
+    } else if byte >= edit.old_end_byte {
+        byte - edit.old_end_byte + edit.new_end_byte
+    } else {
+        inside
+    }
+}
+
+/// Moves spans to where `edit` leaves their text, so the colors stay on the right words while
+/// the reparse runs. A span that covers the edit grows or shrinks with it; spans inside the
+/// replaced text are dropped.
+fn shift_spans(spans: &mut Vec<HighlightSpan>, edit: &TextEdit) {
+    spans.retain_mut(|span| {
+        let start = shift(span.range.start, edit, edit.new_end_byte);
+        let end = shift(span.range.end, edit, edit.start_byte);
+        span.range = start..end;
+        start < end
+    });
+}
+
+fn shift_window(window: Range<usize>, edit: &TextEdit) -> Range<usize> {
+    let start = shift(window.start, edit, edit.new_end_byte);
+    let end = shift(window.end, edit, edit.start_byte);
+    if start < end { start..end } else { 0..0 }
+}
+
+/// The byte range the visible lines need, and the larger range a job highlights so a short
+/// scroll stays inside it. Both start at the visible lines and are capped in length.
+fn wanted(rope: &Rope, visible: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let lines = rope.len_lines();
+    let first_visible = visible.start.min(lines);
+    let end_visible = visible.end.clamp(first_visible, lines);
+    let start = rope.line_to_byte(first_visible);
+    let limit = start + MAX_WINDOW_BYTES;
+    let need = start..rope.line_to_byte(end_visible).min(limit);
+    let margin = (end_visible - first_visible).max(MIN_MARGIN_LINES);
+    let first = first_visible.saturating_sub(margin);
+    let last = (end_visible + margin).min(lines);
+    let window = rope.line_to_byte(first)..rope.line_to_byte(last).min(limit);
+    (need, window)
+}
+
+/// One parse and highlight pass. It owns everything it reads, so it can run on any thread.
+pub struct Job {
+    language: Language,
+    tree: Option<SyntaxTree>,
+    edits: Vec<TextEdit>,
+    full: bool,
+    text: RopeText,
+    version: u64,
+    window: Range<usize>,
+}
+
+/// What a [`Job`] found, to hand to [`Highlighter::finish`].
+pub struct JobOutput {
+    tree: Option<SyntaxTree>,
+    version: u64,
+    window: Range<usize>,
+    result: Result<Vec<HighlightSpan>, SyntaxError>,
+}
+
+impl Job {
+    /// Applies the edits, reparses and reads the spans of the window. This is the slow part:
+    /// run it off the UI thread.
+    pub fn run(self) -> JobOutput {
+        let Job {
+            language,
+            tree,
+            edits,
+            full,
+            text,
+            version,
+            window,
+        } = self;
+        let mut tree = match tree {
+            Some(tree) => tree,
+            None => match SyntaxTree::new(language) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    return JobOutput {
+                        tree: None,
+                        version,
+                        window,
+                        result: Err(error),
+                    };
+                }
+            },
+        };
+        let parsed = if full || !tree.has_tree() {
+            tree.parse(&text)
+        } else if edits.is_empty() {
+            Ok(())
+        } else {
+            for edit in &edits {
+                tree.edit(edit);
+            }
+            tree.reparse(&text).map(|_| ())
+        };
+        let result = parsed.map(|()| tree.highlights(&text, window.clone()));
+        JobOutput {
+            tree: Some(tree),
+            version,
+            window,
+            result,
+        }
+    }
+}
+
+/// The highlight state of one buffer.
+pub struct Highlighter {
+    language: Language,
+    /// `None` until the first job has built it, and while a job holds it.
+    tree: Option<SyntaxTree>,
+    running: bool,
+    /// Set after an error, so a broken grammar is not retried on every frame.
+    disabled: bool,
+    /// Counts every change of the text. A job result is kept only for the current one.
+    version: u64,
+    /// Edits since the last job started.
+    pending: Vec<TextEdit>,
+    /// The next job parses from scratch.
+    full: bool,
+    /// Sorted, non-overlapping spans, kept in step with edits until the next result.
+    spans: Vec<HighlightSpan>,
+    /// The bytes `spans` is complete for.
+    covered: Range<usize>,
+    /// Results thrown away because the text changed while they were computed.
+    dropped: usize,
+}
+
+impl Highlighter {
+    pub fn new(language: Language) -> Self {
+        Self {
+            language,
+            tree: None,
+            running: false,
+            disabled: false,
+            version: 0,
+            pending: Vec::new(),
+            full: true,
+            spans: Vec::new(),
+            covered: 0..0,
+            dropped: 0,
+        }
+    }
+
+    /// A highlighter for the language of `path`, or `None` for an unknown extension.
+    pub fn for_path(path: &Path) -> Option<Self> {
+        Language::from_path(path).map(Self::new)
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// How many times the text has changed.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// How many job results were thrown away because they were for an older version.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Whether a job is out and has not been finished.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Every span held, in byte order.
+    pub fn spans(&self) -> &[HighlightSpan] {
+        &self.spans
+    }
+
+    /// The spans that touch the bytes `bytes`. A binary search, so it costs the length of the
+    /// answer and not the number of spans held.
+    pub fn spans_for(&self, bytes: Range<usize>) -> &[HighlightSpan] {
+        let from = self
+            .spans
+            .partition_point(|span| span.range.end <= bytes.start);
+        let to = self
+            .spans
+            .partition_point(|span| span.range.start < bytes.end);
+        &self.spans[from..to.max(from)]
+    }
+
+    /// Notes one change of the text, in order. Call it with [`text_edit`] before the rope
+    /// changes. The spans held move with the edit at once, and the edit is queued for the
+    /// next reparse.
+    pub fn record_edit(&mut self, edit: TextEdit) {
+        self.version += 1;
+        shift_spans(&mut self.spans, &edit);
+        self.covered = shift_window(self.covered.clone(), &edit);
+        if self.full {
+            // The tree is going to be built again, so the edit is not needed.
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_EDITS {
+            self.invalidate();
+            return;
+        }
+        self.pending.push(edit);
+    }
+
+    /// Notes a change that has no edit list (undo and redo). The next job parses from scratch.
+    pub fn reset(&mut self) {
+        self.version += 1;
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
+        self.pending.clear();
+        self.full = true;
+        self.spans.clear();
+        self.covered = 0..0;
+    }
+
+    /// The job to run now, if the text has changed or the `visible` lines are outside the spans
+    /// held. `None` while a job is out: its edits and any newer ones go in the next job.
+    pub fn request(&mut self, rope: &Rope, visible: Range<usize>) -> Option<Job> {
+        if self.running || self.disabled {
+            return None;
+        }
+        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
+            self.invalidate();
+            return None;
+        }
+        let (need, window) = wanted(rope, visible);
+        let covered = self.covered.start <= need.start && need.end <= self.covered.end;
+        if !self.full && self.pending.is_empty() && covered {
+            return None;
+        }
+        self.running = true;
+        Some(Job {
+            language: self.language,
+            tree: self.tree.take(),
+            edits: mem::take(&mut self.pending),
+            full: mem::take(&mut self.full),
+            text: RopeText(rope.clone()),
+            version: self.version,
+            window,
+        })
+    }
+
+    /// Takes the result of a job. The tree always comes back, so edits stay incremental. The
+    /// spans are kept only if the text has not changed since the job started, and dropped
+    /// otherwise. Returns whether the spans held changed.
+    pub fn finish(&mut self, output: JobOutput) -> bool {
+        self.running = false;
+        self.tree = output.tree;
+        match output.result {
+            Ok(spans) if output.version == self.version => {
+                self.spans = spans;
+                self.covered = output.window;
+                true
+            }
+            Ok(_) => {
+                self.dropped += 1;
+                false
+            }
+            Err(error) => {
+                eprintln!("openstorm: highlighting stopped: {error}");
+                self.disabled = true;
+                self.invalidate();
+                true
+            }
+        }
+    }
+}
+
+/// One line ready to shape: its text with tabs expanded, and its colors as runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledLine {
+    pub text: String,
+    /// `(bytes of text, kind)` in order. The lengths add up to `text.len()`. Neighbors differ
+    /// in kind. `None` is plain text.
+    pub runs: Vec<(usize, Option<TokenKind>)>,
+}
+
+impl StyledLine {
+    /// The kind of the text at byte `byte` of `text`.
+    pub fn kind_at(&self, byte: usize) -> Option<TokenKind> {
+        let mut end = 0;
+        for &(len, kind) in &self.runs {
+            end += len;
+            if byte < end {
+                return kind;
+            }
+        }
+        None
+    }
+}
+
+/// Clips a line to `max_cells` display cells the way `layout::clip_line` does (tabs become
+/// spaces, a wide char at the limit stays whole) and colors it from `spans`.
+///
+/// `line_start` is the byte offset of the line in the buffer, and `spans` hold byte ranges of
+/// the buffer. The walk stops at the clip, so the cost follows the visible width, not the
+/// length of the line or the number of spans.
+pub fn style_line(
+    chars: impl Iterator<Item = char>,
+    line_start: usize,
+    spans: &[HighlightSpan],
+    max_cells: usize,
+) -> StyledLine {
+    let mut text = String::new();
+    let mut runs: Vec<(usize, Option<TokenKind>)> = Vec::new();
+    let mut display = 0;
+    let mut zero_run = 0;
+    let mut byte = line_start;
+    let mut at = 0;
+    for ch in chars {
+        let next = advance(display, ch);
+        if next == display {
+            zero_run += 1;
+            if zero_run > MAX_ZERO_WIDTH_RUN {
+                break;
+            }
+        } else {
+            zero_run = 0;
+            if display >= max_cells {
+                break;
+            }
+        }
+        while at < spans.len() && spans[at].range.end <= byte {
+            at += 1;
+        }
+        let kind = spans
+            .get(at)
+            .filter(|span| span.range.start <= byte)
+            .map(|span| span.kind);
+        let before = text.len();
+        if ch == '\t' {
+            text.extend(std::iter::repeat_n(' ', next - display));
+        } else {
+            text.push(ch);
+        }
+        let added = text.len() - before;
+        match runs.last_mut() {
+            Some((len, last)) if *last == kind => *len += added,
+            _ => runs.push((added, kind)),
+        }
+        display = next;
+        byte += ch.len_utf8();
+    }
+    StyledLine { text, runs }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::clip_line;
+
+    fn span(range: Range<usize>, kind: TokenKind) -> HighlightSpan {
+        HighlightSpan { range, kind }
+    }
+
+    /// Runs the job a request gives, as the editor does on its executor.
+    fn settle(highlighter: &mut Highlighter, rope: &Rope, visible: Range<usize>) -> bool {
+        match highlighter.request(rope, visible) {
+            Some(job) => highlighter.finish(job.run()),
+            None => false,
+        }
+    }
+
+    fn line_at(highlighter: &Highlighter, rope: &Rope, line: usize) -> StyledLine {
+        let start = rope.line_to_byte(line);
+        let bytes = start..start + rope.line(line).len_bytes();
+        style_line(
+            rope.line(line).chars().filter(|&ch| ch != '\n'),
+            start,
+            highlighter.spans_for(bytes),
+            200,
+        )
+    }
+
+    /// The kind at the first byte of `needle` in the line.
+    fn kind_of(line: &StyledLine, needle: &str) -> Option<TokenKind> {
+        let at = line
+            .text
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in {:?}", line.text));
+        line.kind_at(at)
+    }
+
+    #[test]
+    fn rope_text_reads_every_byte_across_chunks() {
+        let text: String = (0..4000).map(|n| format!("l\u{e9}{n}\n")).collect();
+        let source = RopeText(Rope::from_str(&text));
+        let mut read = Vec::new();
+        let mut at = 0;
+        loop {
+            let chunk = source.chunk(at);
+            if chunk.is_empty() {
+                break;
+            }
+            read.extend_from_slice(chunk);
+            at += chunk.len();
+        }
+        assert_eq!(read, text.as_bytes());
+        assert!(source.chunk(text.len() + 10).is_empty());
+    }
+
+    #[test]
+    fn text_edit_converts_chars_to_bytes_and_rows() {
+        // Chars: a b \n e-acute z \n q. Bytes: e-acute takes two.
+        let rope = Rope::from_str("ab\n\u{e9}z\nq");
+        let edit = text_edit(&rope, 3..5, "w\nv");
+        assert_eq!(
+            edit,
+            TextEdit::new(3, 6, Point::new(1, 0), Point::new(1, 3), "w\nv")
+        );
+        assert_eq!(edit.new_end, Point::new(2, 1));
+        let edit = text_edit(&rope, 7..7, "");
+        assert_eq!(edit.start_byte, 8);
+        assert_eq!(edit.start, Point::new(2, 1));
+    }
+
+    #[test]
+    fn spans_follow_an_insertion_and_a_deletion() {
+        let mut spans = vec![
+            span(0..3, TokenKind::Keyword),
+            span(4..5, TokenKind::Variable),
+            span(8..12, TokenKind::String),
+        ];
+        // Typing one char inside the string grows it, and the spans before stay.
+        let rope = Rope::from_str("let a = 'xyz';");
+        shift_spans(&mut spans, &text_edit(&rope, 10..10, "q"));
+        assert_eq!(
+            spans,
+            vec![
+                span(0..3, TokenKind::Keyword),
+                span(4..5, TokenKind::Variable),
+                span(8..13, TokenKind::String),
+            ]
+        );
+        // Typing at the end of the keyword leaves it, and moves what follows.
+        shift_spans(&mut spans, &text_edit(&rope, 3..3, "// "));
+        assert_eq!(spans[0], span(0..3, TokenKind::Keyword));
+        assert_eq!(spans[1], span(7..8, TokenKind::Variable));
+        assert_eq!(spans[2], span(11..16, TokenKind::String));
+        // Deleting the variable removes its span.
+        let rope = Rope::from_str("let// a = 'xyzq';");
+        shift_spans(&mut spans, &text_edit(&rope, 7..8, ""));
+        assert_eq!(
+            spans.iter().map(|span| span.kind).collect::<Vec<_>>(),
+            [TokenKind::Keyword, TokenKind::String]
+        );
+        assert_eq!(spans[1].range, 10..15);
+    }
+
+    #[test]
+    fn a_window_shrinks_when_its_edge_is_deleted() {
+        let rope = Rope::from_str("0123456789");
+        let edit = text_edit(&rope, 8..10, "");
+        assert_eq!(shift_window(2..9, &edit), 2..8);
+        assert_eq!(shift_window(8..10, &edit), 0..0);
+        let edit = text_edit(&rope, 0..0, "abc");
+        assert_eq!(shift_window(2..9, &edit), 5..12);
+    }
+
+    #[test]
+    fn wanted_adds_a_margin_and_caps_the_length() {
+        let text = "0123456789\n".repeat(1000);
+        let rope = Rope::from_str(&text);
+        let (need, window) = wanted(&rope, 100..110);
+        assert_eq!(need, 1100..1210);
+        // The margin is 20 lines (the minimum) on each side.
+        assert_eq!(window, 880..1430);
+        let (need, window) = wanted(&rope, 0..0);
+        assert_eq!(need, 0..0);
+        assert_eq!(window, 0..220);
+        // Lines past the end are clamped.
+        let (need, window) = wanted(&rope, 990..2000);
+        assert_eq!(need.end, text.len());
+        assert_eq!(window.end, text.len());
+
+        // One huge line is capped, and the window still holds what is needed.
+        let long = Rope::from_str(&"x".repeat(2 * MAX_WINDOW_BYTES));
+        let (need, window) = wanted(&long, 0..1);
+        assert_eq!(need, 0..MAX_WINDOW_BYTES);
+        assert_eq!(window, 0..MAX_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn a_first_job_colors_keywords_and_strings() {
+        let rope = Rope::from_str("const a = 'x';\nlet b = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut highlighter, &rope, 0..3));
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+        assert_eq!(kind_of(&line, "'x'"), Some(TokenKind::String));
+        let line = line_at(&highlighter, &rope, 1);
+        assert_eq!(kind_of(&line, "let"), Some(TokenKind::Keyword));
+        assert_eq!(kind_of(&line, "1"), Some(TokenKind::Number));
+        // Nothing changed, so there is nothing to do.
+        assert!(highlighter.request(&rope, 0..3).is_none());
+    }
+
+    #[test]
+    fn colors_follow_the_text_after_an_edit() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..2);
+        assert_eq!(
+            kind_of(&line_at(&highlighter, &rope, 0), "1"),
+            Some(TokenKind::Number)
+        );
+
+        highlighter.record_edit(text_edit(&rope, 8..9, "'s'"));
+        rope.remove(8..9);
+        rope.insert(8, "'s'");
+        // Until the reparse is back, the old color is moved along with the text.
+        assert_eq!(
+            kind_of(&line_at(&highlighter, &rope, 0), "'s'"),
+            Some(TokenKind::Number)
+        );
+        assert!(settle(&mut highlighter, &rope, 0..2));
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(line.text, "let a = 's';");
+        assert_eq!(kind_of(&line, "'s'"), Some(TokenKind::String));
+        assert_eq!(kind_of(&line, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[test]
+    fn a_result_for_an_old_version_is_dropped() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        let job = highlighter.request(&rope, 0..2).expect("a first job");
+        assert!(highlighter.is_running());
+        assert!(
+            highlighter.request(&rope, 0..2).is_none(),
+            "one job at a time"
+        );
+
+        // The text changes while the job runs.
+        highlighter.record_edit(text_edit(&rope, 0..3, "const"));
+        rope.remove(0..3);
+        rope.insert(0, "const");
+
+        assert!(!highlighter.finish(job.run()));
+        assert_eq!(highlighter.dropped(), 1);
+        assert!(
+            highlighter.spans().is_empty(),
+            "the old spans were not kept"
+        );
+
+        // The tree came back, so the queued edit is applied to it and not to a new one.
+        let job = highlighter.request(&rope, 0..2).expect("a follow-up job");
+        assert_eq!(job.edits.len(), 1);
+        assert!(!job.full);
+        assert!(highlighter.finish(job.run()));
+        assert_eq!(highlighter.dropped(), 1);
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(line.text, "const a = 1;");
+        assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+    }
+
+    #[test]
+    fn edits_during_a_parse_share_one_follow_up_job() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        let job = highlighter.request(&rope, 0..2).unwrap();
+        for _ in 0..5 {
+            highlighter.record_edit(text_edit(&rope, 0..0, "x"));
+            rope.insert(0, "x");
+        }
+        assert_eq!(highlighter.version(), 5);
+        highlighter.finish(job.run());
+        let job = highlighter.request(&rope, 0..2).unwrap();
+        assert_eq!(job.edits.len(), 5, "all five edits in one reparse");
+        assert_eq!(job.version, 5);
+        assert!(highlighter.finish(job.run()));
+        assert!(highlighter.request(&rope, 0..2).is_none());
+        assert_eq!(highlighter.dropped(), 1);
+    }
+
+    #[test]
+    fn too_many_pending_edits_fall_back_to_a_full_parse() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..2);
+        let job = highlighter.request(&rope, 0..2);
+        assert!(job.is_none());
+        for _ in 0..=MAX_PENDING_EDITS {
+            highlighter.record_edit(text_edit(&rope, 0..0, "x"));
+            rope.insert(0, "x");
+        }
+        assert!(highlighter.pending.is_empty());
+        assert!(highlighter.full);
+        assert!(settle(&mut highlighter, &rope, 0..2));
+        assert_eq!(highlighter.version(), 1025);
+        assert!(!highlighter.spans().is_empty());
+    }
+
+    #[test]
+    fn scrolling_to_lines_outside_the_spans_asks_for_a_new_window() {
+        let text: String = (0..500).map(|n| format!("const v{n} = {n};\n")).collect();
+        let rope = Rope::from_str(&text);
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..30);
+        assert!(highlighter.request(&rope, 10..40).is_none());
+        let line = line_at(&highlighter, &rope, 400);
+        assert_eq!(kind_of(&line, "const"), None, "line 400 has no spans yet");
+
+        let job = highlighter.request(&rope, 400..430).expect("a new window");
+        assert!(job.edits.is_empty(), "scrolling does not reparse");
+        highlighter.finish(job.run());
+        let line = line_at(&highlighter, &rope, 400);
+        assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+        assert!(highlighter.request(&rope, 400..430).is_none());
+    }
+
+    #[test]
+    fn a_reset_parses_again_from_scratch() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..2);
+        rope.insert(0, "// ");
+        highlighter.reset();
+        assert!(highlighter.spans().is_empty());
+        let job = highlighter.request(&rope, 0..2).unwrap();
+        assert!(job.full);
+        highlighter.finish(job.run());
+        assert_eq!(
+            kind_of(&line_at(&highlighter, &rope, 0), "let"),
+            Some(TokenKind::Comment)
+        );
+    }
+
+    #[test]
+    fn a_buffer_over_the_limit_is_not_parsed() {
+        let rope = Rope::from_str(&"a;\n".repeat(MAX_HIGHLIGHT_BYTES / 3 + 10));
+        let mut highlighter = Highlighter::new(Language::JavaScript);
+        assert!(highlighter.request(&rope, 0..10).is_none());
+        assert!(!highlighter.is_running());
+    }
+
+    #[test]
+    fn the_language_comes_from_the_path() {
+        assert!(Highlighter::for_path(Path::new("a/b.tsx")).is_some());
+        assert!(Highlighter::for_path(Path::new("a/b.rs")).is_none());
+        assert!(Highlighter::for_path(Path::new("README")).is_none());
+    }
+
+    #[test]
+    fn spans_for_finds_only_the_spans_that_touch_the_range() {
+        let mut highlighter = Highlighter::new(Language::Json);
+        highlighter.spans = vec![
+            span(0..2, TokenKind::Keyword),
+            span(5..8, TokenKind::String),
+            span(8..9, TokenKind::Number),
+            span(20..30, TokenKind::Comment),
+        ];
+        assert!(highlighter.spans_for(2..5).is_empty());
+        assert_eq!(highlighter.spans_for(1..6).len(), 2);
+        assert_eq!(highlighter.spans_for(8..20).len(), 1);
+        assert_eq!(highlighter.spans_for(0..100).len(), 4);
+        assert!(highlighter.spans_for(40..50).is_empty());
+    }
+
+    #[test]
+    fn style_line_maps_bytes_to_cells_for_tabs_and_wide_chars() {
+        // Bytes 100.. : tab (1), CJK char (3), x (1).
+        let spans = [
+            span(101..104, TokenKind::Keyword),
+            span(104..105, TokenKind::String),
+        ];
+        let line = style_line("\t\u{4e2d}x".chars(), 100, &spans, 40);
+        assert_eq!(line.text, "    \u{4e2d}x");
+        assert_eq!(
+            line.runs,
+            vec![
+                (4, None),
+                (3, Some(TokenKind::Keyword)),
+                (1, Some(TokenKind::String)),
+            ]
+        );
+        assert_eq!(line.kind_at(4), Some(TokenKind::Keyword));
+        assert_eq!(line.kind_at(7), Some(TokenKind::String));
+        assert_eq!(line.kind_at(8), None);
+    }
+
+    #[test]
+    fn style_line_clips_like_clip_line() {
+        let lines = [
+            "",
+            "plain",
+            "\tfoo\u{4e2d}x\u{301}bar",
+            "a\u{4e2d}\u{4e2d}\u{4e2d}b",
+            "\u{301}\u{301}x",
+            "\t\t\tdeep",
+        ];
+        for line in lines {
+            let spans = [span(0..3, TokenKind::Keyword)];
+            for max_cells in 0..14 {
+                let styled = style_line(line.chars(), 0, &spans, max_cells);
+                assert_eq!(
+                    styled.text,
+                    clip_line(line.chars(), max_cells),
+                    "{line:?} at {max_cells}"
+                );
+                let total: usize = styled.runs.iter().map(|&(len, _)| len).sum();
+                assert_eq!(total, styled.text.len());
+                assert!(styled.runs.windows(2).all(|pair| pair[0].1 != pair[1].1));
+            }
+        }
+    }
+
+    #[test]
+    fn style_line_on_a_huge_line_walks_only_the_visible_cells() {
+        let line = "ab ".repeat(100_000);
+        let spans: Vec<HighlightSpan> = (0..100_000)
+            .map(|n| span(n * 3..n * 3 + 2, TokenKind::Variable))
+            .collect();
+        let styled = style_line(line.chars(), 0, &spans, 100);
+        assert_eq!(styled.text.len(), 100);
+        assert_eq!(styled.runs[0], (2, Some(TokenKind::Variable)));
+        assert_eq!(styled.runs[1], (1, None));
+    }
+}

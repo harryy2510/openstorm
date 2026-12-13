@@ -101,7 +101,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: a test creates an empty `fixtures/app/.git` inside a temp parent repo with a committed file, an uncommitted edit and no `.git/shallow`, and after sync the fixture is at its pin while the parent's HEAD, edit and non-shallow state are unchanged; a test syncs, edits a tracked file, adds an untracked and an ignored file, syncs the same pin, and finds the tracked file restored and both extras gone, then one more sync returns `UpToDate`; an integration test runs the xtask binary with a root whose `fixtures` is a regular file and it exits non-zero naming that path, with no network call.
 
 ### T14 Highlighting in the editor
-- status: todo
+- status: done
 - needs: T4, T5, T12
 - crates: storm-editor
 - scope: wire `storm-syntax` into `storm-editor`. Each edit sends the change and the buffer version (from T12's snapshot API) to an incremental reparse on the background executor; the editor paints the visible lines with the latest highlight spans in theme colors, and drops results for a buffer version that is no longer current. SPEC's "open project to first highlighted file" budget depends on this, so T8 needs it.
