@@ -11,6 +11,7 @@
 # Usage: scripts/agent/lock.sh take|beat|release|status [note]
 # Safe to call in parallel from one clone (a background beat loop and a beat
 # before a merge): a beat that loses to its sibling adopts the sibling's commit.
+# One orchestrator per clone: the state files live in the clone's git dir.
 # Exit codes: 0 ok, 1 error (network or git), 3 busy, 4 lost (another run
 # took the lock: stop working at once).
 #
@@ -89,22 +90,21 @@ case $cmd in
 
   take)
     sha=$(remote_sha) || { echo "lock: cannot reach $remote" >&2; exit 1; }
-    held=no
     if [ -n "$sha" ]; then
       fetch_lock || { echo "lock: fetch failed" >&2; exit 1; }
       # Lease on the commit whose age was judged, not on the earlier ls-remote.
       sha=$(git rev-parse refs/agent-lock/remote)
       msg=$(git log -1 --format=%s refs/agent-lock/remote)
       age=$(( $(date +%s) - $(git log -1 --format=%ct refs/agent-lock/remote) ))
-      if [ -f "$state" ] && is_mine "$sha"; then
-        held=yes
-      elif [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
+      # A fresh lock is busy even when this clone wrote it: a second
+      # orchestrator in the same clone or a worktree must never get in.
+      if [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
         echo "busy: age=${age}s msg=$msg"
         exit 3
       fi
     fi
     new=$(new_commit "$(holder_note "$note")") || exit 1
-    if [ "$held" = yes ]; then printf '%s\n' "$new" >> "$mine_log"; else printf '%s\n' "$new" > "$mine_log"; fi
+    printf '%s\n' "$new" > "$mine_log"
     if push_lease "$new" "$sha" || [ "$(remote_sha)" = "$new" ]; then
       # The second test covers a push that landed but reported an error.
       printf '%s\n' "$new" > "$state"
@@ -123,6 +123,8 @@ case $cmd in
       mine=$(cat "$state")
       new=$(new_commit "$(holder_note "$note")") || exit 1
       printf '%s\n' "$new" >> "$mine_log"
+      # Keep the log short; only recent commits can win a race.
+      if [ "$(wc -l < "$mine_log")" -gt 200 ]; then tail -n 50 "$mine_log" > "$mine_log.tmp" && mv "$mine_log.tmp" "$mine_log"; fi
       if push_lease "$new" "$mine"; then
         printf '%s\n' "$new" > "$state"
         echo "beat: $new"

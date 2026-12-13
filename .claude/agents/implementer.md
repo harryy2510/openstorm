@@ -52,4 +52,4 @@ Run every `gh api` call from inside the worktree so `{owner}` and `{repo}` resol
 
 PR number and link, head sha, crates touched, test results, CI state, anything left to CI, and anything you could not do.
 
-Never merge, never push to main, never edit another task's files, and never delete, skip or loosen a test to get green.
+Never merge, never push to main, never touch the lock (`scripts/agent/lock.sh` is the orchestrator's), never edit another task's files, and never delete, skip or loosen a test to get green.

@@ -39,8 +39,8 @@ def words: split(" ") | map(select(length > 0));
    | unique) as $crates
 # Fail closed: a blocking verdict that names the head but is malformed
 # (bold, trailing text, short sha) still blocks. Approvals must be exact.
-| ([$lines[] | select(test("REVIEW CHANGES") and contains($head[0:7]))] | length > 0) as $loose_changes
-| ([$lines[] | select(test("PERF FAIL") and contains($head[0:7]))] | length > 0) as $loose_fail
+| ([$lines[] | select(test("REVIEW\\W+CHANGES"; "i") and (ascii_downcase | contains($head[0:7])))] | length > 0) as $loose_changes
+| ([$lines[] | select(test("PERF\\W+FAIL"; "i") and (ascii_downcase | contains($head[0:7])))] | length > 0) as $loose_fail
 | (if ($review_words | index("CHANGES")) or $loose_changes then "changes"
    elif ($review_words | index("APPROVE")) then "approve" else "none" end) as $review
 | (if ($perf_required | not) then "not-required"

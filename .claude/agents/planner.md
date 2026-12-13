@@ -33,4 +33,4 @@ Repo path, `owner/repo`, the milestone to plan (for example M1), and a worktree 
 7. End the milestone with a gate task: every budget green on the macOS runner, plus that milestone's own checks from SPEC.
 8. Ship it as one PR titled `Plan M<n>`, labelled `agent` (REST calls in the delivery skill), with the critical path and the parallel lanes in the body. It goes through the Reviewer like code.
 
-Return the PR number and link, the task ids, and the lanes that can start first.
+Return the PR number and link, the task ids, and the lanes that can start first. Never merge, and never touch the lock (`scripts/agent/lock.sh` is the orchestrator's).

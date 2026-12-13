@@ -95,6 +95,11 @@ check "a malformed CHANGES line for the head still blocks" \
                         {author_association: "OWNER", body: ("PERF FAIL " + .pr.head.sha + " (see below)")},
                         {author_association: "OWNER", body: ("REVIEW APPROVE " + .pr.head.sha)},
                         {author_association: "OWNER", body: ("PERF OK " + .pr.head.sha)}]')"
+check "a lowercase, double-spaced CHANGES line for the head still blocks" \
+  "FIX|review changes|0|false" \
+  "$(gate '.comments = [{author_association: "OWNER", body: ("review  changes: " + .pr.head.sha[0:7])},
+                        {author_association: "OWNER", body: ("REVIEW APPROVE " + .pr.head.sha)},
+                        {author_association: "OWNER", body: ("PERF OK " + .pr.head.sha)}]')"
 check "a malformed APPROVE does not count" \
   "WAIT|start reviewer|0|false" \
   "$(gate '.comments = [{author_association: "OWNER", body: ("**REVIEW APPROVE " + .pr.head.sha + "**")},
@@ -319,8 +324,12 @@ check "release succeeds when the push lands but reports an error" "exit:0 releas
 check "the lock is really free after that release" "exit:0 free" "$(lock b status)"
 
 lock a take >/dev/null
-check "a second take by the holder keeps the lock" "exit:0 taken" "$(lock a take)"
-check "and it is still held" "exit:3 busy" "$(lock b take)"
+check "a second take from the holder's own clone is busy" "exit:3 busy" "$(lock a take)"
+git -C "$tmp/a" commit -q --allow-empty -m base 2>/dev/null ||
+  git -C "$tmp/a" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m base
+git -C "$tmp/a" worktree add -q --detach "$tmp/a-wt" 2>/dev/null
+check "a take from a worktree of the holder's clone is busy" "exit:3 busy" "$(lock a-wt take)"
+check "the holder still beats" "exit:0 beat" "$(lock a beat)"
 
 parallel() { # parallel <run> <cmd1> <cmd2> -> "<exit1> <exit2>"
   (cd "$tmp/$1" && "$here/lock.sh" "$2" >/dev/null 2>&1; echo $? > "$tmp/p1") &

@@ -8,7 +8,7 @@ Written 2026-12-13 around 17:00 UTC, when delivery moved from hourly Claude Code
 1. **Tools.** `git`, bash 4.4 or newer, `jq`, and `gh` signed in as the owner account (harryy2510) with push access to harryy2510/openstorm: `gh api repos/harryy2510/openstorm --jq .permissions.push` prints `true`. To build GPUI crates locally you also need current stable Rust and the Linux packages listed in the gpui skill. Without them, GPUI crates are checked by CI only.
 2. **Read** CLAUDE.md (the loop, the rules, the comment protocol), this file, `.claude/skills/delivery/SKILL.md`, TASKS.md and SPEC.md.
 3. **Check the tools.** `bash scripts/agent/test.sh` should end with `0 failed`. `scripts/agent/gate.sh 4` should print `decision=FIX`.
-4. **Take the lock.** `scripts/agent/lock.sh take "<your harness name>"`. The handoff session releases the lock when it finishes. If it says busy, wait and retry every 5 minutes; a lock nobody refreshes is free after 10 minutes.
+4. **Take the lock** from your own fresh clone: `scripts/agent/lock.sh take "<your harness name>"`. Run one orchestrator per clone. The handoff session releases the lock when it finishes. If it says busy, wait and retry every 5 minutes; a lock nobody refreshes is free after 10 minutes.
 5. **Run the loop** in CLAUDE.md. Role prompts are in `.claude/agents/`, and the packet each role needs is in CLAUDE.md "Roles".
 
 ## State
