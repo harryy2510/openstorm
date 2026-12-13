@@ -252,8 +252,9 @@ impl Dock {
     }
 }
 
-impl Render for Dock {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Dock {
+    /// Builds the dock around content supplied by the owning window for this frame.
+    pub fn render_with(&mut self, content: impl IntoElement, cx: &mut Context<Self>) -> Div {
         let colors = self.theme.colors();
         let left = self.render_slot(Slot::Left, cx);
         let bottom = self.render_slot(Slot::Bottom, cx);
@@ -304,9 +305,15 @@ impl Render for Dock {
                     .flex_col()
                     .flex_1()
                     .h_full()
-                    .child(div().flex_1().w_full().children(self.content.clone()))
+                    .child(div().min_h_0().flex_1().w_full().child(content))
                     .children(bottom),
             )
+    }
+}
+
+impl Render for Dock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_with(div().size_full().children(self.content.clone()), cx)
     }
 }
 

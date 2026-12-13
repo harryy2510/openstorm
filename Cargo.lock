@@ -7243,6 +7243,7 @@ dependencies = [
  "storm-buffer",
  "storm-editor",
  "storm-search",
+ "storm-terminal",
  "storm-ui",
  "storm-workspace",
 ]

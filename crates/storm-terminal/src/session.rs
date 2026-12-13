@@ -94,6 +94,22 @@ impl Session {
         Self::open(root, size, shell)
     }
 
+    pub fn headless(root: &Path, size: Size) -> io::Result<(Self, Receiver<Event>)> {
+        Self::open(root, size, Some(Shell::new("/bin/sh".into(), vec![])))
+    }
+
+    pub fn visible_text(&self) -> Option<String> {
+        let term = self.term.try_lock_unfair()?;
+        let first = -(term.grid().display_offset() as i32);
+        let last = first + term.screen_lines() as i32 - 1;
+        let start = Point::new(alacritty_terminal::index::Line(first), Column(0));
+        let end = Point::new(
+            alacritty_terminal::index::Line(last),
+            Column(term.columns() - 1),
+        );
+        Some(term.bounds_to_string(start, end))
+    }
+
     fn open(root: &Path, size: Size, shell: Option<Shell>) -> io::Result<(Self, Receiver<Event>)> {
         if !root.metadata()?.is_dir() {
             return Err(io::Error::new(

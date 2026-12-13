@@ -175,7 +175,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests run `printf` through a real PTY and check the grid cells and colors; resize changes the PTY size; scrollback holds 10,000 lines and no more; the reader thread ends when the view is dropped.
 
 ### T24 Terminal tool window
-- status: todo
+- status: done
 - needs: T22, T23
 - crates: storm-app
 - scope: Opt+F12 toggles a Terminal tool window in the bottom dock with tabs of terminals (Cmd+T new, Cmd+W closes the focused one); focus moves between the editor and the terminal with Esc and Opt+F12.

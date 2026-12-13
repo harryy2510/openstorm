@@ -54,7 +54,14 @@ impl Terminal {
             .map_or(px(f32::from(INITIAL.cell_width)), |size| {
                 size.width.max(px(1.))
             });
-        let open = cx.background_spawn(async move { Session::login(&root, INITIAL) });
+        let headless = cx.is_test();
+        let open = cx.background_spawn(async move {
+            if headless {
+                Session::headless(&root, INITIAL)
+            } else {
+                Session::login(&root, INITIAL)
+            }
+        });
         let events = cx.spawn(async move |entity, cx| {
             let rx = match open.await {
                 Ok((session, rx)) => {
@@ -78,6 +85,11 @@ impl Terminal {
                     return;
                 }
             };
+            // Native PTY threads cannot wake GPUI's deterministic test executor.
+            // Headless integration checks the real screen directly from the test thread.
+            if headless {
+                return;
+            }
             while let Ok(event) = rx.recv().await {
                 if entity
                     .update(cx, |view, cx| {
@@ -110,6 +122,11 @@ impl Terminal {
             scroll_lines: 0.,
             _events: events,
         }
+    }
+
+    /// The current grid text, ordered by viewport row.
+    pub fn visible_text(&self) -> Option<String> {
+        self.session.as_ref()?.visible_text()
     }
 
     fn terminal_event(&mut self, event: Event) {

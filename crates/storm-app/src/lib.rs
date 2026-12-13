@@ -18,12 +18,15 @@ use gpui_kit::{
 };
 use storm_buffer::Buffer;
 use storm_editor::Editor;
+use storm_ui::{Dock, Slot};
 use storm_workspace::{ChangeKind, Entry, FileChange, FileWatcher, ProjectTree, Row, Tabs};
 
 pub mod perf;
 mod search_picker;
+mod terminal_panel;
 
 use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
+use terminal_panel::{CloseTerminal, LeaveTerminal, NewTerminal, TerminalPanel, ToggleTerminal};
 
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
@@ -103,6 +106,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
     cx.bind_keys(search_picker::key_bindings());
+    cx.bind_keys(terminal_panel::key_bindings());
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
@@ -470,6 +474,7 @@ impl Theme {
 pub struct MainWindow {
     format_on_save: bool,
     search: ProjectSearch,
+    terminal: Option<(Entity<Dock>, Entity<TerminalPanel>)>,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -532,6 +537,7 @@ impl MainWindow {
         let mut this = Self {
             format_on_save: false,
             search: ProjectSearch::default(),
+            terminal: None,
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -610,6 +616,56 @@ impl MainWindow {
     }
 
     /// Focuses the active editor, or the window when no tab is open.
+    fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.is_none() {
+            let root = self
+                .tree
+                .as_ref()
+                .map(ProjectTree::root)
+                .or_else(|| self.tabs.active_path().and_then(Path::parent))
+                .filter(|root| !root.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let panel = cx.new(|_| TerminalPanel::new(root));
+            let theme = storm_ui::Theme::from_appearance(window.appearance());
+            let dock = cx.new(|_| Dock::new(theme));
+            dock.update(cx, |dock, _| dock.add_panel("terminal", panel.clone()));
+            self.terminal = Some((dock, panel));
+        }
+        let Some((dock, panel)) = self.terminal.as_ref() else {
+            return;
+        };
+        let open = dock.read(cx).state().is_open(Slot::Bottom);
+        dock.update(cx, |dock, cx| {
+            if open {
+                dock.close(Slot::Bottom, cx);
+            } else {
+                dock.open(Slot::Bottom, "terminal", cx);
+            }
+        });
+        if open {
+            self.focus_active(window, cx);
+        } else {
+            panel.update(cx, |panel, cx| panel.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, panel)) = self.terminal.as_ref() {
+            panel.update(cx, |panel, cx| panel.new_tab(window, cx));
+        }
+    }
+
+    fn close_terminal(&mut self, _: &CloseTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((dock, panel)) = self.terminal.as_ref()
+            && panel.update(cx, |panel, cx| panel.close_tab(window, cx))
+        {
+            dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = match self.editor() {
             Some(editor) => editor.read(cx).focus_handle().clone(),
@@ -1093,6 +1149,21 @@ impl Render for MainWindow {
         }
         let tree_panel = self.render_tree(cx);
         let tab_bar = self.render_tabs(cx);
+        let editor_area = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(tab_bar)
+            .child(div().min_h_0().flex_1().children(self.editor().cloned()));
+        let body = if let Some((dock, _)) = self.terminal.as_ref() {
+            let theme = storm_ui::Theme::from_appearance(window.appearance());
+            dock.update(cx, |dock, cx| {
+                dock.set_theme(theme, cx);
+                dock.render_with(editor_area, cx)
+            })
+        } else {
+            editor_area
+        };
         div()
             .relative()
             .key_context(Self::KEY_CONTEXT)
@@ -1113,21 +1184,19 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_modified(cx)))
             .on_action(cx.listener(Self::toggle_format_on_save))
+            .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::new_terminal))
+            .on_action(cx.listener(Self::close_terminal))
+            .on_action(cx.listener(|this, _: &LeaveTerminal, window, cx| {
+                this.focus_active(window, cx);
+            }))
             .size_full()
             .flex()
             .flex_row()
             .bg(self.theme.background())
             .text_color(self.theme.foreground())
             .children(tree_panel)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .h_full()
-                    .child(tab_bar)
-                    .child(div().flex_1().children(self.editor().cloned())),
-            )
+            .child(div().min_w_0().flex_1().h_full().child(body))
             .children(self.search.picker().cloned().map(|picker| {
                 div()
                     .absolute()
