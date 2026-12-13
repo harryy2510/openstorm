@@ -168,7 +168,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: headless tests: double Shift opens the popup, a typed query lists the matching file first, Enter opens it in a tab, Esc closes with focus back in the editor, Find Action runs Save, and Recent Files lists the files in reverse open order.
 
 ### T23 `storm-terminal`
-- status: todo
+- status: done
 - needs: T18
 - crates: storm-terminal
 - scope: new crate `storm-terminal` on `alacritty_terminal` 0.26: a PTY running the user's login shell in the project root, its reader on one thread (SPEC "Threads"), and a GPUI view that paints the grid in JetBrains Mono with ANSI colors from the theme, cursor, scrollback, selection and copy, and paste. Keys go to the PTY except the IDE's own bindings.

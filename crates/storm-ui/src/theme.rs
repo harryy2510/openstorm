@@ -89,3 +89,20 @@ mod tests {
         assert_ne!(light.divider, dark.divider);
     }
 }
+
+impl Theme {
+    /// Terminal base and bright colors adjusted for the theme's tool surface.
+    pub fn terminal_ansi(self) -> [Hsla; 16] {
+        let palette = match self {
+            Self::Light => [
+                0x202124, 0xb01e2e, 0x227238, 0x825c00, 0x2457b2, 0x8540a0, 0x096c77, 0x656972,
+                0x535863, 0xc92236, 0x258141, 0x8c6604, 0x2d66c4, 0x933eb0, 0x067787, 0x282b30,
+            ],
+            Self::Dark => [
+                0x242529, 0xe26b76, 0x77b07d, 0xd8b36c, 0x79a9ec, 0xbf8bd8, 0x72bcc6, 0xc3c6ce,
+                0x73767f, 0xff8a94, 0x94ce99, 0xf3cb84, 0x9ac4ff, 0xd6a8ed, 0x8fdee7, 0xf1f2f5,
+            ],
+        };
+        palette.map(|color| rgb(color).into())
+    }
+}
