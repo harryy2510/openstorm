@@ -25,7 +25,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: unit and property tests pass, and a benchmark records the load time of a 100 MB file.
 
 ### T3 Editor view
-- status: todo
+- status: done
 - needs: T1, T2
 - scope: `storm-editor`: paint a buffer in JetBrains Mono (bundled, OFL licence) with caret, selection, vertical scrolling and a line-number gutter. `openstorm <file>` opens the file.
 - done when: headless tests cover layout math (line to y, hit-testing a click to an offset).
@@ -36,6 +36,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - crates: storm-app, storm-editor
 - scope: action registry with stable ids. IntelliJ macOS keymap subset: typing, Backspace, Delete, arrows, Opt+arrows by word, Cmd+arrows to line and file ends, Shift to select, Cmd+Z, Shift+Cmd+Z, Cmd+D duplicate line, Cmd+Backspace delete line, Cmd+S save.
 - done when: a dispatch test exists for every binding.
+- note (from the review of T3, PR #4): drag selection stops when the pointer leaves the editor, because GPUI mouse listeners only fire while hovered (`gpui-pre` elements/div.rs:302-312). Keep extending the selection after the pointer leaves the editor's bounds (`on_mouse_up_out` for the release, or a window-level listener for the moves), and autoscroll while the pointer is above or below the editor.
 
 ### T5 Syntax highlighting
 - status: todo
@@ -105,3 +106,10 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - crates: storm-editor
 - scope: wire `storm-syntax` into `storm-editor`. Each edit sends the change and the buffer version (from T12's snapshot API) to an incremental reparse on the background executor; the editor paints the visible lines with the latest highlight spans in theme colors, and drops results for a buffer version that is no longer current. SPEC's "open project to first highlighted file" budget depends on this, so T8 needs it.
 - done when: headless tests show that a TS buffer's visible lines get keyword and string colors after the parse settles; that after an edit the colors follow the new text; and that a parse result for an old version is dropped. A benchmark records the time from an edit to new spans on a 5,000-line file.
+
+### T15 Wide glyphs and combining marks
+- status: todo
+- needs: T3
+- crates: storm-editor
+- scope: from the review of T3 (PR #4); D4 defers it. The editor lays text on a grid of one cell per char (tabs aside), so CJK and emoji, which take two cells, and combining marks, which take none, put the caret, selection and clicks out of line with the shaped text. Map char columns to display cells with char widths (two for wide chars, zero for combining marks) in `layout.rs`, and use the map for the caret, selection, hit-testing and the clip of long lines. Keep the cost bounded by the visible width.
+- done when: layout tests cover a line with CJK, an emoji and a combining mark: caret x, selection span, a click on either half of a wide char, and a clip that does not cut a wide char in half; the 5 MB single-line test still passes.

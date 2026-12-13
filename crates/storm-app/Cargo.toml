@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
+storm-buffer = { path = "../storm-buffer" }
+storm-editor = { path = "../storm-editor" }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
