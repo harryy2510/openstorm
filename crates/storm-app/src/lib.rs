@@ -548,6 +548,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::on_render();
         if std::mem::take(&mut self.focus_editor) {
             self.focus_active(window, cx);
         }
@@ -574,6 +575,7 @@ impl Render for MainWindow {
                     .child(tab_bar)
                     .child(div().flex_1().children(self.editor().cloned())),
             )
+            .children(perf::paint_marker())
     }
 }
 

@@ -11,9 +11,13 @@
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use gpui_kit::{App, Entity, Keystroke, Modifiers, Window, WindowHandle};
+use gpui_kit::{
+    App, Entity, IntoElement, Keystroke, Modifiers, Styled as _, Window, WindowHandle, canvas,
+};
 use storm_editor::{Editor, Painted};
 
 use crate::MainWindow;
@@ -55,9 +59,10 @@ impl Session {
         }
     }
 
-    /// The session `OPENSTORM_PERF` names, if any.
+    /// The session `OPENSTORM_PERF` names, if any. Read once: render calls this every frame.
     pub fn from_env() -> Option<Self> {
-        std::env::var(ENV).ok().as_deref().and_then(Self::parse)
+        static SESSION: OnceLock<Option<Session>> = OnceLock::new();
+        *SESSION.get_or_init(|| std::env::var(ENV).ok().as_deref().and_then(Self::parse))
     }
 }
 
@@ -93,6 +98,27 @@ pub fn phase(phase: &str) {
     if Session::from_env() == Some(Session::Startup) {
         emit(&format!(r#"{{"event":"phase","phase":"{phase}"}}"#));
     }
+}
+
+/// As [`phase`], but only the first time it is called with this `flag`.
+fn phase_once(flag: &AtomicBool, name: &str) {
+    if Session::from_env() == Some(Session::Startup) && !flag.swap(true, Ordering::Relaxed) {
+        phase(name);
+    }
+}
+
+/// The main window's first render started: phase `render1`.
+pub(crate) fn on_render() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    phase_once(&DONE, "render1");
+}
+
+/// In the startup session, an empty element painted after everything else in the main window,
+/// so the first paint's end shows as phase `paint1`. Elsewhere, nothing.
+pub(crate) fn paint_marker() -> Option<impl IntoElement> {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    (Session::from_env() == Some(Session::Startup))
+        .then(|| canvas(|_, _, _| {}, |_, _, _, _| phase_once(&DONE, "paint1")).absolute())
 }
 
 /// Called as a main window opens, before its first frame. In the startup session, reports the

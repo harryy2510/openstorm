@@ -79,3 +79,13 @@ jobs:
             perf-report.json
             target/perf/*.log
           if-no-files-found: ignore
+      # The same binaries, to rerun the sessions on a reference MacBook (perf skill).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-binaries
+          path: |
+            target/release/openstorm
+            target/release/storm-perf
+          retention-days: 3
+          if-no-files-found: ignore
