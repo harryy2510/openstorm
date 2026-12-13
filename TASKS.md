@@ -1,6 +1,6 @@
 # Tasks
 
-Statuses: `todo`, `done`. The agent takes the first `todo` task whose `needs` are all `done` and that has no open agent PR. Its PR flips the task to `done`, and the agent merges its own PRs once CI is green. The agent plans M1 to M4 here as each milestone finishes.
+Statuses: `todo`, `done`, `blocked`. Each run picks up to 3 `todo` tasks whose `needs` are all `done`, with no open agent PR, no needs between them and no crate in common, and builds them in parallel. A task's PR flips it to `done`; it merges only through the gate in CLAUDE.md. A task that fails twice becomes `blocked` with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
 
 ## M0 Foundations
 

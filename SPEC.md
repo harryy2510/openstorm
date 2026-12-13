@@ -218,30 +218,21 @@ Every PR passes correctness tests on Linux and the perf gate on an Apple-silicon
 - **Fixtures:** a Vite React app, a pnpm monorepo, a Node API and one 50,000-file stress repo, all pinned by commit.
 - **Where it runs:** correctness on Linux (cloud agent and CI); rendering and perf on a macOS runner; a manual pass on the MacBook before each milestone closes.
 
-## Cloud agent workflow
+## Delivery system
 
-A scheduled cloud agent works through TASKS.md one task per run and opens one PR per task. You review and merge; the agent never merges.
+The build runs unattended: an hourly cloud run fans independent tasks out to parallel subagents, and nothing merges without green CI and an independent reviewer's approval. The run loop lives in CLAUDE.md, the agent roles in `.claude/agents`, and verified know-how in `.claude/skills`.
 
-**Each run**
+| Agent | Job |
+| --- | --- |
+| Orchestrator | the hourly run: lock, gate open PRs, pick up to 3 independent tasks, fan them out, merge |
+| Implementer | builds one task in its own worktree and opens its PR |
+| Reviewer | fresh-context review; posts `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
+| Perf guard | checks budget-sensitive PRs; posts `PERF OK <sha>` or `PERF FAIL <sha>` |
+| Planner | splits the next milestone into PR-sized, maximally independent tasks |
 
-1. Pull main; read CLAUDE.md, SPEC.md and TASKS.md.
-2. Take the top unblocked task, and only that task.
-3. Implement it with tests; run tests, clippy and rustfmt.
-4. Push a branch and open a PR: what changed, test results, open questions.
-5. Mark the task in review in TASKS.md and stop.
+**Merge rule:** every CI check green, `REVIEW APPROVE` on the head commit, and `PERF OK` on it when perf guard is required.
 
-**Rules in CLAUDE.md**
-
-- The budgets in section 2 are hard constraints.
-- No new dependency without a one-line reason in the PR; no webview, JVM or Electron crates.
-- No code copied from Zed's GPL crates.
-- No stubs or TODO features on main; each feature ships with its tests.
-- PRs stay under about 800 changed lines; bigger tasks get split in TASKS.md first.
-
-**Limits**
-
-- Cloud runs are Linux with no GPU. They build, test and run headless GPUI tests. Anything visual or perf-related is checked by the macOS CI runner and by you.
-- Throughput is capped by how fast PRs get reviewed. Start with a few runs a day and raise it once review keeps up.
+**Test layers:** unit and property (proptest), snapshot (insta), headless UI (GPUI test context), golden fixtures (pinned real repos), type server integration (pinned TypeScript 7), benchmarks and perf harness (macOS CI).
 
 ## Milestones
 

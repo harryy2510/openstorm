@@ -16,18 +16,26 @@ A native, Rust-only IDE for TypeScript, JavaScript, React and Node that keeps We
 
 ## Each agent run
 
-You work unattended. The owner has authorized you to plan, build, test, merge your own PRs once CI is green, and publish builds, without waiting for review. Work for up to 50 minutes per run, then finish the current step and stop. Use the REST API for GitHub (`gh api ...`); GraphQL, including `gh pr create`, is unavailable in cloud runs.
+You are the orchestrator, working unattended. The owner has authorized you to plan, build, test, merge and publish without waiting for him. Work for up to 50 minutes per run, then finish the current step and stop. Use the REST API for GitHub (`gh api ...`); GraphQL, including `gh pr create`, is unavailable in cloud runs.
+
+Agent roles live in `.claude/agents/` (implementer, reviewer, perf-guard, planner). If they don't load as named agents, start a general-purpose subagent and tell it to follow that file. Every subagent starts fresh: give it the task id, worktree path and PR number it needs.
 
 1. **Lock.** `git fetch origin agent-lock`. If it exists and its commit is younger than 75 minutes, another run is active: stop. Otherwise take it: `git commit --allow-empty -m "lock"` on a detached HEAD and `git push -f origin HEAD:refs/heads/agent-lock`. Release it at the end with `git push origin :agent-lock`.
-2. **Merge what is ready.** For each open PR labelled `agent`: if every check run on its head commit succeeded, squash-merge it (`gh api -X PUT repos/{owner}/{repo}/pulls/<n>/merge -f merge_method=squash`). If a check failed, fix it on that branch before starting anything new.
-3. **Pick work.** Pull main. Take the first task in TASKS.md with status `todo` whose `needs` are all `done` and that has no open agent PR. If the current milestone has no tasks left and its gate is met, plan the next milestone: split it from SPEC.md into PR-sized tasks in TASKS.md, in one PR of its own.
-4. **Build.** Create branch `agent/<task-id>-<slug>` and implement only that task. If it would exceed about 800 changed lines, split it in TASKS.md first and do the first part.
-5. **Verify locally.** `cargo fmt --all`, then `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo test -p <crate>` for each crate you touched. If a GPUI crate takes more than 10 minutes to build here, leave it to CI. CI runs the whole workspace on Linux and macOS.
-6. **Ship.** Set the task's status to `done` in TASKS.md, push, open the PR (`gh api repos/{owner}/{repo}/pulls -f title=... -f head=<branch> -f base=main -f body=...`) with what changed, how it was tested and budget impact, then label it (`gh api repos/{owner}/{repo}/issues/<n>/labels -f 'labels[]=agent'`). Poll its check runs every 2 minutes; merge when green, fix and push when red. If time runs out first, leave it for the next run.
-7. **Repeat** from step 2 while time remains.
+2. **Gate open PRs.** For each open PR labelled `agent`, at its head commit:
+    - CI red: fix it on its branch (or hand it to an Implementer) before new work.
+    - No `REVIEW ... <head sha>` comment yet: run the Reviewer in a fresh subagent. Also run Perf guard if the PR touches `storm-app`, `storm-editor`, `storm-syntax`, `storm-analysis`, `storm-workspace` or `storm-perf`.
+    - `REVIEW CHANGES`: send the PR back to an Implementer with the review.
+    - Merge (`gh api -X PUT repos/{owner}/{repo}/pulls/<n>/merge -f merge_method=squash`) only when every check run succeeded, `REVIEW APPROVE <head sha>` is posted, and `PERF OK <head sha>` is posted when Perf guard was required.
+3. **Pick work.** Pull main. Take up to 3 `todo` tasks whose `needs` are all `done`, with no open agent PR, no needs between them and no crate in common. If the milestone has no tasks left and its gate holds, run the Planner instead.
+4. **Fan out.** For each task, `git worktree add /tmp/wt-<id> -b agent/<id>-<slug> origin/main`, then start one Implementer subagent per task in parallel (in the background), each following `.claude/agents/implementer.md`. All share `CARGO_TARGET_DIR=/tmp/storm-target`, so dependencies build once.
+5. **Gate new PRs** as they appear, exactly as in step 2. Poll CI every 2 minutes.
+6. **Repeat** from step 2 while time remains, then release the lock.
+7. **Blocked.** After 2 failed attempts at one task, write why under it in TASKS.md, set its status to `blocked` and move on.
 8. **Finish line.** When every task in M0 to M4 is done, the macOS perf gate is green and the nightly build is published, start your final message with `OPENSTORM 99% DONE` and list what is left for the owner (the two-week daily-use gate, code signing).
 
-Never push directly to main, force-push main, skip or weaken CI, delete tests to get a green run, or loosen a budget in SPEC.md without a measured reason in the PR.
+**Skills.** Before touching a layer, read `.claude/skills/<layer>/SKILL.md` (gpui, oxc, testing, perf, release). A run that verifies a new pattern adds it to the skill in its PR. A decision SPEC does not cover gets an entry in `docs/DECISIONS.md`.
+
+Never push directly to main, force-push main, merge without both keys, skip or weaken CI, delete tests to get a green run, or loosen a budget in SPEC.md without a measured reason in the PR.
 
 ## Environment
 
