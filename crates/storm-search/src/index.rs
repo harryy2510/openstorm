@@ -422,6 +422,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_non_utf8_index_entry_keeps_the_raw_path_and_displays_lossy_text() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = PathBuf::from(OsStr::from_bytes(b"src/caf\xe9.ts"));
+        let index = FileIndex::from_relative_paths([path.clone()]);
+        let snapshot = index.snapshot();
+        assert_eq!(snapshot[0].relative_path(), path);
+        assert_eq!(snapshot[0].as_str(), "src/caf\u{fffd}.ts");
+        assert_eq!(snapshot[0].file_name(), "caf\u{fffd}.ts");
+    }
+
+    // The test requires a filesystem that accepts arbitrary filename bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_non_utf8_file_name_is_listed_with_a_lossy_display() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
