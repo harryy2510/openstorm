@@ -34,7 +34,7 @@ Skills hold verified know-how. Read `.claude/skills/<name>/SKILL.md` before the 
 
 ## The loop
 
-There is one orchestrator: the OpenStorm agent on agentes.chat (D4). It runs continuously and owns the repo: every open agent PR, branch and worktree is its to drive. The owner has authorized it to plan, build, test, merge and publish without waiting for him. It writes no product code; Implementers do. It may write TASKS.md-only PRs (see "Blocked tasks"). There is no run lock: a second orchestrator is never started, and the owner stops the old one before handing over.
+There is one orchestrator: the OpenStorm agent on agentes.chat (D5). It runs continuously and owns the repo: every open agent PR, branch and worktree is its to drive. The owner has authorized it to plan, build, test, merge and publish without waiting for him. It writes no product code; Implementers do. It may write TASKS.md-only PRs (see "Blocked tasks"). There is no run lock: a second orchestrator is never started, and the owner stops the old one before handing over.
 
 **Start.** Make sure `gh` (with push access), `git`, `jq` and bash 4.4 or newer work in the repo clone, and that `bash scripts/agent/test.sh` ends with `0 failed`. `<scratch>` below is the orchestrator's scratch root (delivery skill, "Agents working side by side").
 

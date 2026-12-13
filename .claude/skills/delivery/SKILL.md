@@ -92,7 +92,7 @@ git fetch origin && git show origin/main:TASKS.md
 
 ## Harness limits
 
-The orchestrator is the OpenStorm agent on agentes.chat (D4), on the "Harryy.Co Server" Linux machine (28 cores, about 94 GB RAM), with `gh` signed in as the owner.
+The orchestrator is the OpenStorm agent on agentes.chat (D5), on the "Harryy.Co Server" Linux machine (28 cores, about 94 GB RAM), with `gh` signed in as the owner.
 
 | Limit | What to do |
 | --- | --- |
