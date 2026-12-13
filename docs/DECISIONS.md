@@ -4,6 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D16 Formatter libraries and configuration (2026-12-14)
+
+- TypeScript, TSX, JavaScript and JSX use Oxc's formatter directly. The workspace pins the unpublished library and its sibling crates at `f6bebcc93578755daa0e9701e19090cefb0fd284`. Later Oxc consumers should use the same revision.
+- The formatter reads supported options from the nearest `.oxfmtrc.json` or `.prettierrc`. Its JSON and JSONC printer is in Rust because the Oxc formatter library handles JS-family source. The formatter produces byte-range replacements suitable for a single editor undo group and runs on a background executor.
+
 ## D13 The OpenStorm agent does the work itself (2026-12-14)
 
 - Context: the owner wants the OpenStorm agent to do the work, not hand tasks to Claude Code sessions and subagents and relay their output ("you do the job and update claude md"). Hand-offs cost a round trip per step, the sessions could not run cargo or gh, and the agent could not answer for the code.

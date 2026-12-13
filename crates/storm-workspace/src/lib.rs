@@ -4,6 +4,10 @@
 
 mod tabs;
 mod tree;
+mod watch;
 
 pub use tabs::Tabs;
 pub use tree::{EXCLUDED_DIRS, Entry, ProjectTree, Row, is_excluded_dir, read_dir};
+pub use watch::{
+    ChangeKind, FileChange, FileWatcher, changes_from_event, coalesce, is_excluded_path,
+};

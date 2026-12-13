@@ -177,6 +177,21 @@ impl Editor {
         &self.buffer
     }
 
+    /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
+    pub fn reload_from_disk(&mut self, buffer: Buffer, cx: &mut Context<Self>) -> bool {
+        if self.buffer.is_modified() || self.saving {
+            return false;
+        }
+        self.buffer = buffer;
+        self.head = self.head.min(self.buffer.len_chars());
+        self.anchor = self.anchor.min(self.buffer.len_chars());
+        if let Some(highlighter) = &mut self.highlighter {
+            highlighter.reset();
+        }
+        self.after_change(cx);
+        true
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

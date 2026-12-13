@@ -1,22 +1,24 @@
 //! The OpenStorm application shell: the app menu, the main window and its
 //! light or dark theme, and the app-level key bindings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, ParentElement as _,
-    Render, Styled as _, Subscription, Task, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
-    uniform_list,
+    App, AppContext as _, BorrowAppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global,
+    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
+    MouseDownEvent, ParentElement as _, PromptLevel, Render, Styled as _, Subscription, Task,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowHandle,
+    WindowOptions, actions, div, px, rgb, size, uniform_list,
 };
 use storm_buffer::Buffer;
 use storm_editor::Editor;
-use storm_workspace::{Entry, ProjectTree, Row, Tabs};
+use storm_workspace::{ChangeKind, Entry, FileChange, FileWatcher, ProjectTree, Row, Tabs};
 
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
@@ -32,7 +34,9 @@ actions!(
         /// window instead.
         CloseTab,
         /// Activates the next editor tab, wrapping after the last.
-        NextTab
+        NextTab,
+        /// Saves every tab with unsaved changes.
+        SaveAll
     ]
 );
 
@@ -69,6 +73,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseTab, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("alt-cmd-s", SaveAll, Some(MainWindow::KEY_CONTEXT)),
     ]
 }
 
@@ -76,6 +81,7 @@ fn key_bindings() -> Vec<KeyBinding> {
 pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu::new(APP_NAME).items([MenuItem::action("Quit OpenStorm", Quit)]),
+        Menu::new("File").items([MenuItem::action("Save All", SaveAll)]),
         Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
     ]
 }
@@ -85,8 +91,222 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Deferred: the action may run while the focused window is updating, and
+    // `quit` updates windows.
+    cx.on_action(|_: &Quit, cx| cx.defer(quit));
     cx.set_menus(app_menus());
+}
+
+/// The open main windows, so app-level work (quit, file events) can reach
+/// them. A window that has closed is dropped the next time it is reached.
+#[derive(Default)]
+struct Windows(Vec<WindowHandle<MainWindow>>);
+
+impl Global for Windows {}
+
+fn register_window(handle: WindowHandle<MainWindow>, cx: &mut App) {
+    if !cx.has_global::<Windows>() {
+        cx.set_global(Windows::default());
+    }
+    cx.update_global::<Windows, _>(|windows, _| windows.0.push(handle));
+}
+
+/// The open windows, minus the ones that have closed. A window is open
+/// while the app lists it; asking it to update would fail for a window that
+/// is in the middle of an update.
+fn open_windows(cx: &mut App) -> Vec<WindowHandle<MainWindow>> {
+    if !cx.has_global::<Windows>() {
+        return Vec::new();
+    }
+    let live: Vec<_> = cx
+        .windows()
+        .iter()
+        .map(|window| window.window_id())
+        .collect();
+    let open: Vec<_> = cx
+        .global::<Windows>()
+        .0
+        .iter()
+        .copied()
+        .filter(|handle| live.contains(&handle.window_id()))
+        .collect();
+    cx.update_global::<Windows, _>(|windows, _| windows.0.clone_from(&open));
+    open
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuitState {
+    Prompt,
+    Saving,
+    Idle,
+}
+
+impl Global for QuitState {}
+
+fn quit(cx: &mut App) {
+    if cx
+        .try_global::<QuitState>()
+        .is_some_and(|state| *state != QuitState::Idle)
+    {
+        return;
+    }
+    let dirty_window = open_windows(cx).into_iter().find(|handle| {
+        handle
+            .update(cx, |view, _, _| view.tabs.has_modified())
+            .unwrap_or(false)
+    });
+    let Some(handle) = dirty_window else {
+        cx.quit();
+        return;
+    };
+    cx.set_global(QuitState::Prompt);
+    let answer = handle.update(cx, |_, window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            "Save changes before quitting OpenStorm?",
+            None,
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        )
+    });
+    cx.spawn(async move |cx| {
+        let answer = match answer {
+            Ok(prompt) => prompt.await.ok(),
+            Err(_) => None,
+        };
+        cx.update(|cx| match answer {
+            Some(0) => {
+                cx.set_global(QuitState::Saving);
+                for handle in open_windows(cx) {
+                    handle.update(cx, |view, _, cx| view.save_modified(cx)).ok();
+                }
+                finish_quit(cx);
+            }
+            Some(1) => cx.quit(),
+            _ => cx.set_global(QuitState::Idle),
+        });
+    })
+    .detach();
+}
+
+fn finish_quit(cx: &mut App) {
+    if cx.try_global::<QuitState>() != Some(&QuitState::Saving) {
+        return;
+    }
+    let mut dirty = false;
+    for handle in open_windows(cx) {
+        let status = handle.update(cx, |view, _, cx| {
+            view.tabs
+                .modified_paths()
+                .into_iter()
+                .fold((false, false), |(_, stopped), path| {
+                    (true, stopped || !view.editors[path].read(cx).is_saving())
+                })
+        });
+        if let Ok((modified, stopped)) = status {
+            if stopped {
+                cx.set_global(QuitState::Idle);
+                return;
+            }
+            dirty |= modified;
+        }
+    }
+    if !dirty {
+        cx.set_global(QuitState::Idle);
+        cx.quit();
+    }
+}
+
+enum WatchRequest {
+    Add(PathBuf, bool),
+    Remove(PathBuf, bool),
+}
+
+/// The app shares one watcher. Registration may traverse a directory tree, so this
+/// global holds only a channel to the thread that owns the watcher and registrations.
+struct AppWatcher(std::sync::mpsc::Sender<WatchRequest>);
+
+impl Global for AppWatcher {}
+
+fn run_watcher(
+    requests: std::sync::mpsc::Receiver<WatchRequest>,
+    events: mpsc::UnboundedSender<Vec<FileChange>>,
+) {
+    let mut watcher = match FileWatcher::new(move |batch| {
+        let _ = events.unbounded_send(batch);
+    }) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            eprintln!("openstorm: cannot watch files: {error}");
+            return;
+        }
+    };
+    let mut counts = HashMap::<PathBuf, (usize, usize)>::new();
+    for request in requests {
+        let (path, recursive, adding) = match request {
+            WatchRequest::Add(path, recursive) => (path, recursive, true),
+            WatchRequest::Remove(path, recursive) => (path, recursive, false),
+        };
+        let previous = counts.get(&path).copied().unwrap_or_default();
+        let (mut direct, mut nested) = previous;
+        let count = if recursive { &mut nested } else { &mut direct };
+        if adding {
+            *count += 1;
+        } else {
+            *count = count.saturating_sub(1);
+        }
+        let result = match (previous, (direct, nested)) {
+            ((0, 0), (0, 0)) => Ok(()),
+            (_, (0, 0)) => watcher.unwatch(&path),
+            ((0, 0), _) => watcher.watch(&path, nested > 0),
+            ((_, old_nested), _) if (old_nested > 0) != (nested > 0) => {
+                watcher.watch(&path, nested > 0)
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "openstorm: cannot change watch for {}: {error}",
+                path.display()
+            );
+        } else if (direct, nested) == (0, 0) {
+            counts.remove(&path);
+        } else {
+            counts.insert(path, (direct, nested));
+        }
+    }
+}
+
+fn ensure_watcher(cx: &mut App) -> bool {
+    if cx.has_global::<AppWatcher>() {
+        return true;
+    }
+    let (events, mut receiver) = mpsc::unbounded::<Vec<FileChange>>();
+    let (sender, requests) = std::sync::mpsc::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("storm-watch-registration".into())
+        .spawn(move || run_watcher(requests, events))
+    {
+        eprintln!("openstorm: cannot start file watcher: {error}");
+        return false;
+    }
+    cx.set_global(AppWatcher(sender));
+    cx.spawn(async move |cx| {
+        while let Some(batch) = receiver.next().await {
+            cx.update(|cx| apply_changes(&batch, cx));
+        }
+    })
+    .detach();
+    true
+}
+
+/// Hands one batch of file changes to every open window.
+fn apply_changes(batch: &[FileChange], cx: &mut App) {
+    for handle in open_windows(cx) {
+        handle
+            .update(cx, |view, _, cx| view.apply_changes(batch, cx))
+            .ok();
+    }
 }
 
 /// What `open` found at the path it was given.
@@ -103,6 +323,7 @@ pub fn open(
 ) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
     let load = path.map(|path| {
         cx.background_spawn(async move {
+            let path = std::path::absolute(path)?;
             if path.is_dir() {
                 return Ok(Opened::Folder(path));
             }
@@ -177,8 +398,13 @@ fn open_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, |window, cx| {
         cx.new(|cx| MainWindow::new(file, root, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let handle = opened.await?;
+        cx.update(|cx| register_window(handle, cx));
+        Ok(handle)
     })
 }
 
@@ -238,9 +464,26 @@ pub struct MainWindow {
     tabs: Tabs,
     /// One editor per open tab, by path.
     editors: HashMap<PathBuf, Entity<Editor>>,
+    /// Watches each editor so the tab follows its modified state.
+    observers: HashMap<PathBuf, Subscription>,
     /// Focus the active editor on the next render.
     focus_editor: bool,
+    /// Remove the window on the next render. Set by code that has no
+    /// `Window`, such as the answer to a save prompt.
+    close_requested: bool,
+    /// A save prompt is open, so another one is not stacked on it.
+    prompt_open: bool,
+    /// Tabs whose close waits for their save to finish.
+    closing_after_save: HashSet<PathBuf>,
+    /// Close this window once every modified tab has been saved.
+    close_after_save: bool,
+    /// Files being re-read after a change on disk. The value is whether
+    /// another change came in meanwhile, so the file is read once more.
+    reloading: HashMap<PathBuf, bool>,
+    /// The roots this window registered with the app's file watcher.
+    watched: Vec<(PathBuf, bool)>,
     _appearance: Subscription,
+    _release: Subscription,
 }
 
 impl MainWindow {
@@ -258,6 +501,14 @@ impl MainWindow {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_appearance(window.appearance(), cx);
         });
+        // The window's watches end with it.
+        let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
+            if let Some(watcher) = cx.try_global::<AppWatcher>() {
+                for (path, recursive) in std::mem::take(&mut this.watched) {
+                    let _ = watcher.0.send(WatchRequest::Remove(path, recursive));
+                }
+            }
+        });
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
@@ -268,17 +519,52 @@ impl MainWindow {
             rows_built: 0,
             tabs: Tabs::new(),
             editors: HashMap::new(),
+            observers: HashMap::new(),
             focus_editor: false,
+            close_requested: false,
+            prompt_open: false,
+            closing_after_save: HashSet::new(),
+            close_after_save: false,
+            reloading: HashMap::new(),
+            watched: Vec::new(),
             _appearance: appearance,
+            _release: release,
         };
         if let Some((path, buffer)) = file {
             this.add_tab(path, buffer, cx);
         }
         if let Some(root) = root {
+            this.watch(root.clone(), true, cx);
             this.load_dir(root, cx);
+        } else if let Some(dir) = this
+            .tabs
+            .active_path()
+            .and_then(Path::parent)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+        {
+            // A lone file: its folder, without what is below it.
+            this.watch(dir, false, cx);
         }
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |view, cx| !view.confirm_window_close(window, cx))
+                .unwrap_or(true)
+        });
         this.focus_active(window, cx);
         this
+    }
+
+    /// Registers `path` with the app's file watcher for the life of the
+    /// window. A failure is reported and the window works without events.
+    fn watch(&mut self, path: PathBuf, recursive: bool, cx: &mut Context<Self>) {
+        if !ensure_watcher(cx) {
+            return;
+        }
+        let request = WatchRequest::Add(path.clone(), recursive);
+        if cx.global::<AppWatcher>().0.send(request).is_ok() {
+            self.watched.push((path, recursive));
+        }
     }
 
     pub fn theme(&self) -> Theme {
@@ -312,10 +598,55 @@ impl MainWindow {
     /// Adds a tab for a loaded buffer and makes it active.
     fn add_tab(&mut self, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
         let editor = cx.new(|cx| Editor::new(buffer, Some(path.clone()), cx));
+        self.watch_editor(path.clone(), &editor, cx);
         self.editors.insert(path.clone(), editor);
         self.tabs.open(path);
         self.focus_editor = true;
         cx.notify();
+    }
+
+    /// Follows `editor`: it notifies on every edit and when a save ends, and
+    /// the tab's modified state is read back from its buffer then.
+    fn watch_editor(&mut self, path: PathBuf, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let key = path.clone();
+        let observer = cx.observe(editor, move |this, _, cx| this.editor_changed(&key, cx));
+        self.observers.insert(path, observer);
+    }
+
+    /// An editor changed: update its tab's modified state, and finish what
+    /// waited for a save.
+    fn editor_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let (modified, failed) = match self.editors.get(path) {
+            Some(editor) => {
+                let editor = editor.read(cx);
+                (editor.buffer().is_modified(), editor.save_error().is_some())
+            }
+            None => return,
+        };
+        let was_modified = self.tabs.is_modified(path);
+        self.tabs.set_modified(path, modified);
+        if was_modified != modified {
+            if !modified {
+                // Saved over what changed on disk: nothing left to resolve.
+                self.tabs.set_conflict(path, false);
+            }
+            cx.notify();
+        }
+        if !modified && self.closing_after_save.remove(path) {
+            self.close_path(path.to_path_buf(), cx);
+        } else if failed {
+            // The save failed: the tab stays open and so does the app.
+            self.closing_after_save.remove(path);
+            self.close_after_save = false;
+        }
+        if self.close_after_save && !self.tabs.has_modified() {
+            self.close_after_save = false;
+            self.close_requested = true;
+            cx.notify();
+        }
+        if cx.try_global::<QuitState>() == Some(&QuitState::Saving) {
+            cx.defer(finish_quit);
+        }
     }
 
     /// Opens `path` in a tab, or activates its tab when it is open. The file
@@ -422,17 +753,166 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Closes the active tab. The last tab, or none, closes the window.
+    fn save_modified(&mut self, cx: &mut Context<Self>) {
+        for path in self.tabs.modified_paths() {
+            self.editors[path].update(cx, Editor::save);
+        }
+    }
+
+    fn close_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.tabs.close(&path) {
+            self.observers.remove(&path);
+            self.reloading.remove(&path);
+            self.closing_after_save.remove(&path);
+            self.editors.remove(&path);
+            self.close_requested = self.tabs.is_empty();
+            self.focus_editor = true;
+            cx.notify();
+        }
+    }
+
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 {
+        let Some(path) = self.tabs.active_path().map(Path::to_path_buf) else {
             window.remove_window();
             return;
+        };
+        if self.tabs.is_modified(&path) {
+            self.prompt_save(Some(path), window, cx);
+        } else if self.tabs.len() == 1 {
+            window.remove_window();
+        } else {
+            self.close_path(path, cx);
+            self.focus_active(window, cx);
         }
-        if let Some(path) = self.tabs.close_active() {
-            self.editors.remove(&path);
+    }
+
+    /// Returns true if the close is waiting for a decision.
+    fn confirm_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tabs.has_modified() {
+            self.prompt_save(None, window, cx);
+            true
+        } else {
+            false
         }
-        self.focus_active(window, cx);
-        cx.notify();
+    }
+
+    fn prompt_save(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_open {
+            return;
+        }
+        self.prompt_open = true;
+        let message = match &path {
+            Some(path) => format!("Save changes to {}?", path.display()),
+            None => "Save changes before closing the window?".into(),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            None,
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.ok();
+            this.update(cx, |this, cx| {
+                this.prompt_open = false;
+                match (answer, path) {
+                    (Some(0), Some(path)) if this.tabs.is_modified(&path) => {
+                        this.closing_after_save.insert(path.clone());
+                        this.editors[&path].update(cx, Editor::save);
+                    }
+                    (Some(0 | 1), Some(path)) => this.close_path(path, cx),
+                    (Some(0), None) if this.tabs.has_modified() => {
+                        this.close_after_save = true;
+                        this.save_modified(cx);
+                    }
+                    (Some(0 | 1), None) => {
+                        this.close_requested = true;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        let mut refresh = HashSet::new();
+        for change in changes {
+            if change.kind != ChangeKind::Modified
+                && let Some(parent) = change.path.parent()
+                && self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.is_expanded(parent))
+            {
+                refresh.insert(parent.to_path_buf());
+            }
+            self.reload_path(&change.path, cx);
+        }
+        for dir in refresh {
+            self.load_dir(dir, cx);
+        }
+    }
+
+    fn reload_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(editor) = self.editors.get(path) else {
+            return;
+        };
+        if editor.read(cx).is_saving() {
+            return;
+        }
+        if editor.read(cx).buffer().is_modified() {
+            self.tabs.set_conflict(path, true);
+            cx.notify();
+            return;
+        }
+        if let Some(again) = self.reloading.get_mut(path) {
+            *again = true;
+            return;
+        }
+        self.reloading.insert(path.to_path_buf(), false);
+        let editor = editor.clone();
+        let path = path.to_path_buf();
+        let read_path = path.clone();
+        let current = editor.read(cx).buffer();
+        let (version, rope, bom) = (current.version(), current.rope().clone(), current.has_bom());
+        let read = cx.background_executor().spawn(async move {
+            Buffer::load(&read_path)
+                .map(|buffer| (buffer.has_bom() != bom || buffer.rope() != &rope).then_some(buffer))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |this, cx| {
+                if this.editors.get(&path) != Some(&editor) {
+                    return;
+                }
+                if this.reloading.remove(&path).unwrap_or(false) {
+                    this.reload_path(&path, cx);
+                    return;
+                }
+                if editor.read(cx).is_saving() {
+                    return;
+                }
+                if editor.read(cx).buffer().version() != version {
+                    this.reload_path(&path, cx);
+                    return;
+                }
+                let conflict = match result {
+                    Ok(Some(buffer)) => {
+                        !editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx))
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                this.tabs.set_conflict(&path, conflict);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The tree panel. Its rows are a `uniform_list`: GPUI asks `render_rows`
@@ -505,6 +985,12 @@ impl MainWindow {
                     || path.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
+                let name = match (self.tabs.is_modified(path), self.tabs.has_conflict(path)) {
+                    (true, true) => format!("{name} • (changed on disk)"),
+                    (false, true) => format!("{name} (changed on disk)"),
+                    (true, false) => format!("{name} •"),
+                    (false, false) => name,
+                };
                 let background = if active == Some(path.as_path()) {
                     self.theme.tab_active()
                 } else {
@@ -538,13 +1024,18 @@ impl MainWindow {
         }
     }
 
-    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.confirm_window_close(window, cx) {
+            window.remove_window();
+        }
     }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.close_requested) {
+            window.remove_window();
+        }
         if std::mem::take(&mut self.focus_editor) {
             self.focus_active(window, cx);
         }
@@ -556,6 +1047,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_modified(cx)))
             .size_full()
             .flex()
             .flex_row()
@@ -684,7 +1176,7 @@ mod tests {
         let menus = cx.update(|cx| cx.get_menus()).expect("menus are set");
 
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, [APP_NAME, "Window"]);
+        assert_eq!(names, [APP_NAME, "File", "Window"]);
 
         let actions: Vec<(String, &str)> = menus
             .iter()
@@ -700,6 +1192,7 @@ mod tests {
             actions,
             [
                 ("Quit OpenStorm".to_string(), Quit.name()),
+                ("Save All".to_string(), SaveAll.name()),
                 ("Close Window".to_string(), CloseWindow.name()),
             ]
         );
@@ -1007,6 +1500,95 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "cmd-w");
         assert!(cx.windows().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn dirty_tab_close_waits_for_cancel_or_discard(cx: &mut TestAppContext) {
+        let root = temp_project("dirty-close");
+        let path = root.join("a.ts");
+        std::fs::write(&path, "original").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.simulate_keystrokes(window.into(), "x cmd-w");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(
+            window
+                .update(cx, |view, _, _| view.tabs.is_modified(&path))
+                .unwrap()
+        );
+        cx.simulate_keystrokes(window.into(), "cmd-w");
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn save_all_writes_dirty_tabs_including_the_inactive_tab(cx: &mut TestAppContext) {
+        let root = temp_project("save-all");
+        let a = root.join("a.ts");
+        let b = root.join("b.ts");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(a.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.simulate_keystrokes(window.into(), "x");
+        window
+            .update(cx, |view, _, cx| view.open_file(b.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "y alt-cmd-s");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "xa");
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "yb");
+        assert!(
+            !window
+                .update(cx, |view, _, _| view.tabs.has_modified())
+                .unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn file_event_reloads_clean_tab_and_marks_dirty_tab(cx: &mut TestAppContext) {
+        let root = temp_project("reload");
+        let path = root.join("a.ts");
+        std::fs::write(&path, "original").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let change = FileChange {
+            path: path.clone(),
+            kind: ChangeKind::Modified,
+        };
+        let read = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, cx| {
+                    let text = view.editor().unwrap().read(cx).buffer().rope().to_string();
+                    (text, view.tabs.has_conflict(&path))
+                })
+                .unwrap()
+        };
+        std::fs::write(&path, "from disk").unwrap();
+        cx.update(|cx| apply_changes(std::slice::from_ref(&change), cx));
+        cx.run_until_parked();
+        assert_eq!(read(cx), ("from disk".into(), false));
+        cx.simulate_keystrokes(window.into(), "x");
+        let (edited, _) = read(cx);
+        assert_ne!(edited, "from disk");
+        std::fs::write(&path, "external edit").unwrap();
+        cx.update(|cx| apply_changes(&[change], cx));
+        cx.run_until_parked();
+        assert_eq!(read(cx), (edited, true));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
