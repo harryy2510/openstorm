@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D12 Buffer save and undo history (2026-12-13)
+
+- Context: T12 makes saves independent of the live buffer and bounds the history kept per document.
+- Decision: keep at most 100 groups and 8 MiB of recorded edit text and edit records per buffer. Evict the oldest groups first. Drop a group in full if it exceeds the cap by itself.
+- Consequences: a save syncs the temp file and atomically replaces the target. This preserves permission bits. Inode metadata such as ownership, ACLs and xattrs, hard-link identity, and durability of the directory entry after power loss are outside this save contract. A caller should serialize saves for one buffer so saved-version updates follow the on-disk write order.
+
 ## D6 xtask finds the workspace root at run time (2026-12-13)
 
 - Context: `env!("CARGO_MANIFEST_DIR")` bakes the build-time path into the binary. Worktrees share one `CARGO_TARGET_DIR`, so one worktree's xtask binary can run from another worktree and would write fixtures into the wrong checkout.
