@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D12 Buffer save and undo history (2026-12-13)
+
+- Context: T12 makes saves independent of the live buffer and bounds the history kept per document.
+- Decision: keep at most 100 groups and 8 MiB of recorded edit text and edit records per buffer. Evict the oldest groups first. Drop a group in full if it exceeds the cap by itself.
+- Consequences: a save syncs the temp file and atomically replaces the target. This preserves permission bits. Inode metadata such as ownership, ACLs and xattrs, hard-link identity, and durability of the directory entry after power loss are outside this save contract. A caller should serialize saves for one buffer so saved-version updates follow the on-disk write order.
+
 ## D5 One orchestrator, no run lock (2026-12-13)
 
 - Context: the run lock (`scripts/agent/lock.sh`) existed because hourly cloud runs could overlap. Each review of it found a new race, and the harness it was built for is gone.

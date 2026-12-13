@@ -50,6 +50,9 @@ proptest! {
     ) {
         let mut buffer = Buffer::new(&initial);
         let mut model = initial.clone();
+        let mut history = vec![initial];
+        let mut group_depth = 0usize;
+        let mut group_has_edit = false;
         for op in &ops {
             match op {
                 Op::Edit { start, len, text } => {
@@ -58,22 +61,41 @@ proptest! {
                     prop_assert_eq!(range, start..start + text.chars().count());
                     let (from, to) = (byte_index(&model, start), byte_index(&model, end));
                     model.replace_range(from..to, text);
+                    if from != to || !text.is_empty() {
+                        if group_depth == 0 || !group_has_edit {
+                            history.push(model.clone());
+                        } else {
+                            *history.last_mut().unwrap() = model.clone();
+                        }
+                        group_has_edit = true;
+                    }
                 }
-                Op::StartGroup => buffer.start_group(),
-                Op::EndGroup => buffer.end_group(),
+                Op::StartGroup => {
+                    buffer.start_group();
+                    if group_depth == 0 {
+                        group_has_edit = false;
+                    }
+                    group_depth += 1;
+                }
+                Op::EndGroup => {
+                    buffer.end_group();
+                    group_depth = group_depth.saturating_sub(1);
+                }
             }
             prop_assert_eq!(buffer.rope().to_string(), model.clone());
         }
 
-        let mut undone = 0;
-        while buffer.undo().is_some() {
-            undone += 1;
+        for expected in history.iter().rev().skip(1) {
+            prop_assert!(buffer.undo().is_some());
+            prop_assert_eq!(buffer.rope().to_string(), expected.as_str());
         }
-        prop_assert_eq!(buffer.rope().to_string(), initial);
-        for _ in 0..undone {
+        prop_assert_eq!(buffer.undo(), None);
+        prop_assert!(!buffer.is_modified());
+        for expected in history.iter().skip(1) {
             prop_assert!(buffer.redo().is_some());
+            prop_assert_eq!(buffer.rope().to_string(), expected.as_str());
         }
-        prop_assert_eq!(buffer.rope().to_string(), model);
+        prop_assert_eq!(buffer.redo(), None);
     }
 
     #[test]

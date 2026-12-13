@@ -86,7 +86,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: a headless GPUI test opens the main window, closes it with Cmd+W, calls the reopen function and sees exactly one window, then calls it again with a window open and still sees one; nightly.yml checks `plutil -extract CFBundleIdentifier raw` and a non-empty version; the next nightly's release body contains the xattr command.
 
 ### T12 Buffer save and undo hardening
-- status: todo
+- status: done
 - needs: T2
 - crates: storm-buffer
 - scope: from the retro review of T2 (PR #1). Keep `Buffer::load` and the read API unchanged. (1) `Buffer::snapshot() -> Snapshot` holds a rope clone, the BOM flag and a version; `Snapshot` is `Send`; taking one ends the open undo group. The atomic write moves to `Snapshot::save(&self, path)`, and `Buffer::mark_saved(version)` marks only that version, so a save can run off the main thread without losing edits made meanwhile. (2) Each save writes a unique temp file (pid plus counter) opened with `create_new(true)`, retrying on `AlreadyExists`, so a planted symlink or a second save cannot corrupt it. (3) Saving over an existing read-only file returns `PermissionDenied` and writes nothing. (4) Undo history is capped by group count (default 100) and by total bytes, oldest first; deleted text is stored as a `Rope` slice copy, not a `String`; once history has been dropped, an empty undo stack no longer reads as unmodified.
