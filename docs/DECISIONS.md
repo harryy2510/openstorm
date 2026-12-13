@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D9 Editor actions, undo groups and save queue (2026-12-13)
+
+- Context: T4 binds the core keymap to GPUI actions and adds Cmd+S. The T12 review (D12) left save ordering to T4: two saves finishing out of order could mark the buffer saved at an older version.
+- Decision: action ids are `editor::<Name>` and never change meaning once shipped. Each typed char or key is its own undo group for now. No IME composition or dead keys yet, since no platform input handler is registered. A Cmd+S during a running write is queued, not dropped: one fresh save starts when the write ends if the buffer is still modified, so saves of one buffer never overlap. Drag autoscroll uses a 16 ms timer that runs only while a drag is outside the viewport.
+- Consequences: coalescing typed runs into one undo step, IME and dead keys are later work. The headless drag test calls the autoscroll tick directly, because the test clock does not advance on its own.
+
 ## D8 Highlighting runs the query on our own incremental tree (2026-12-13)
 
 - Context: T5 needs a reparse per keystroke. `tree-sitter-highlight` parses the source from scratch on every call (`highlight.rs` 0.27.2, `HighlightIterLayer::new`, passes `None` as the old tree), so it cannot be incremental.
