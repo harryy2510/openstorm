@@ -15,12 +15,21 @@ use gpui_kit::{
     fill, font, point, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point, Snapshot};
-use storm_syntax::{Appearance, Theme, TokenKind};
+use storm_syntax::{Appearance, Language, Theme, TokenKind};
 
 use crate::actions::{self, Command};
-use crate::highlight::{Highlighter, JobOutput, StyledLine, style_line, text_edit};
+use crate::edit::{self, Change};
+use crate::highlight::{
+    Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
+};
 use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
+
+mod find_bar;
+mod reformat;
+
+use find_bar::FindBar;
+use reformat::Formatting;
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
@@ -120,10 +129,12 @@ pub struct Editor {
     scroll_top: f64,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
+    selection_history: Vec<(usize, usize)>,
+    go_to_input: Option<String>,
+    find: Option<FindBar>,
     selecting: bool,
     /// The last pointer position of a drag, in window coordinates.
     pointer: gpui_kit::Point<Pixels>,
-    autoscrolling: bool,
     autoscroll: Option<Task<()>>,
     bounds: Bounds<Pixels>,
     metrics: Metrics,
@@ -138,6 +149,9 @@ pub struct Editor {
     save_again: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
+    format_on_save: bool,
+    formatting: Option<Formatting>,
+    format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
     /// The reparse that runs on the background executor, if any.
@@ -155,9 +169,11 @@ impl Editor {
             head: 0,
             scroll_top: 0.,
             goal_column: None,
+            selection_history: Vec::new(),
+            go_to_input: None,
+            find: None,
             selecting: false,
             pointer: gpui_kit::Point::default(),
-            autoscrolling: false,
             autoscroll: None,
             bounds: Bounds::default(),
             metrics: Metrics {
@@ -171,6 +187,9 @@ impl Editor {
             save_again: false,
             save_task: None,
             save_error: None,
+            format_on_save: false,
+            formatting: None,
+            format_error: None,
             highlighter,
             highlight_task: None,
             paint_probe: None,
@@ -203,6 +222,8 @@ impl Editor {
             return false;
         }
         self.buffer = buffer;
+        self.formatting = None;
+        self.format_error = None;
         self.head = self.head.min(self.buffer.len_chars());
         self.anchor = self.anchor.min(self.buffer.len_chars());
         if let Some(highlighter) = &mut self.highlighter {
@@ -246,6 +267,7 @@ impl Editor {
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
         self.set_head(offset, extend);
+        self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
         cx.notify();
@@ -265,7 +287,14 @@ impl Editor {
     }
 
     /// Runs one editor action.
-    pub(crate) fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.go_to_input.is_some() {
+            self.run_go_to_command(command, cx);
+            return;
+        }
+        if self.find_action(command, window, cx) {
+            return;
+        }
         match command {
             Command::Move(motion, select) => self.move_caret(motion, select, cx),
             Command::Backspace => self.delete_selection_or(motion::prev_char, cx),
@@ -285,24 +314,127 @@ impl Editor {
                 self.after_change(cx);
             }
             Command::Newline => {
-                let ending = self.buffer.line_ending().as_str();
-                self.insert_text(ending, cx);
+                let unit = edit::indent_unit(&self.buffer);
+                self.apply_edit(
+                    edit::newline(&self.buffer, self.anchor, self.head, &unit),
+                    cx,
+                );
             }
-            Command::Tab => self.insert_text("\t", cx),
-            Command::Undo => {
-                if let Some(range) = self.buffer.undo() {
-                    self.reset_highlights();
+            Command::Tab | Command::Outdent => {
+                let unit = edit::indent_unit(&self.buffer);
+                let change = if command == Command::Outdent {
+                    edit::outdent_lines(&self.buffer, self.anchor, self.head, &unit)
+                } else if self.anchor == self.head {
+                    self.insert_text(&unit, cx);
+                    return;
+                } else {
+                    edit::indent_lines(&self.buffer, self.anchor, self.head, &unit)
+                };
+                if let Some(change) = change {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::ToggleLineComment => {
+                let style = self
+                    .path
+                    .as_deref()
+                    .and_then(Language::from_path)
+                    .and_then(Language::comment_style);
+                if let Some(style) = style
+                    && let Some(change) =
+                        edit::toggle_comment(&self.buffer, self.anchor, self.head, style)
+                {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::MoveLine(down) => {
+                if let Some(change) = edit::move_lines(&self.buffer, self.anchor, self.head, down) {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::ExtendSelection | Command::ShrinkSelection => {
+                self.resize_selection(command == Command::ExtendSelection, cx);
+            }
+            Command::GoToLine => {
+                self.go_to_input = Some(String::new());
+                cx.notify();
+            }
+            Command::DismissGoToLine | Command::FindNext(_) => cx.propagate(),
+            Command::OpenFind(_) => unreachable!("handled by find_action"),
+            Command::Undo | Command::Redo => {
+                let highlighter = &mut self.highlighter;
+                let record =
+                    |rope: &storm_buffer::Rope, range, inserted: storm_buffer::RopeSlice<'_>| {
+                        if let Some(highlighter) = highlighter {
+                            highlighter.record_edit(history_text_edit(rope, range, inserted));
+                        }
+                    };
+                let changed = if command == Command::Undo {
+                    self.buffer.undo_with(record)
+                } else {
+                    self.buffer.redo_with(record)
+                };
+                if let Some(range) = changed {
                     self.set_caret(range.end, cx);
                 }
             }
-            Command::Redo => {
-                if let Some(range) = self.buffer.redo() {
-                    self.reset_highlights();
-                    self.set_caret(range.end, cx);
-                }
+            Command::Reformat => {
+                self.format_buffer(None, cx);
             }
             Command::Save => self.save(cx),
         }
+    }
+
+    fn apply_edit(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.edit_buffer(change.range, &change.text);
+        self.anchor = change.anchor;
+        self.head = change.head;
+        self.after_change(cx);
+    }
+
+    fn resize_selection(&mut self, grow: bool, cx: &mut Context<Self>) {
+        if grow {
+            let Some(range) = edit::next_selection(&self.buffer, &self.selection()) else {
+                return;
+            };
+            self.selection_history.push((self.anchor, self.head));
+            (self.anchor, self.head) = if self.anchor <= self.head {
+                (range.start, range.end)
+            } else {
+                (range.end, range.start)
+            };
+        } else if let Some(selection) = self.selection_history.pop() {
+            (self.anchor, self.head) = selection;
+        } else {
+            return;
+        }
+        self.goal_column = None;
+        self.reveal_caret();
+        cx.notify();
+    }
+
+    fn run_go_to_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::DismissGoToLine => self.go_to_input = None,
+            Command::Backspace => {
+                if let Some(input) = &mut self.go_to_input {
+                    input.pop();
+                }
+            }
+            Command::Newline => {
+                if let Some((line, column)) = self
+                    .go_to_input
+                    .as_deref()
+                    .and_then(edit::parse_line_column)
+                {
+                    self.go_to_input = None;
+                    self.set_caret(edit::go_to(&self.buffer, line, column), cx);
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
     }
 
     fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
@@ -317,6 +449,7 @@ impl Editor {
             _ => motion::target(&self.buffer, self.head, goal, motion),
         };
         self.set_head(to, select);
+        self.selection_history.clear();
         self.reveal_caret();
         self.goal_column = matches!(motion, Motion::Up | Motion::Down).then_some(goal);
         cx.notify();
@@ -352,13 +485,6 @@ impl Editor {
             highlighter.record_edit(text_edit(self.buffer.rope(), range.clone(), text));
         }
         self.buffer.edit(range, text)
-    }
-
-    /// Undo and redo give no edit list: the next reparse starts from scratch.
-    fn reset_highlights(&mut self) {
-        if let Some(highlighter) = &mut self.highlighter {
-            highlighter.reset();
-        }
     }
 
     /// Starts the background reparse the buffer needs, if there is one and none is running:
@@ -414,16 +540,23 @@ impl Editor {
     }
 
     fn after_change(&mut self, cx: &mut Context<Self>) {
+        self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.restart_find(cx);
+        self.cancel_edited_format();
         cx.notify();
     }
 
     /// Typed text. Keys held with Cmd, Ctrl or Fn are shortcuts, not text,
     /// and keys that make control chars (Enter, Tab) have their own actions.
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if modifiers.platform && self.find_input_shortcut(&keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.platform || modifiers.control || modifiers.function {
             return;
         }
@@ -433,7 +566,22 @@ impl Editor {
         if text.is_empty() || text.chars().any(char::is_control) {
             return;
         }
-        self.insert_text(text, cx);
+        if self.type_find(text, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(input) = &mut self.go_to_input {
+            input.extend(
+                text.chars()
+                    .filter(|ch| ch.is_ascii_digit() || *ch == ':')
+                    .take(48usize.saturating_sub(input.len())),
+            );
+            cx.notify();
+        } else if matches!(text, "(" | ")" | "[" | "]" | "{" | "}" | "\"" | "'" | "`") {
+            self.apply_edit(edit::typed(&self.buffer, self.anchor, self.head, text), cx);
+        } else {
+            self.insert_text(text, cx);
+        }
         cx.stop_propagation();
     }
 
@@ -453,6 +601,10 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if self.format_on_save && self.format_buffer(Some(path.clone()), cx) {
+            self.saving = true;
+            return;
+        }
         self.start_save(path, cx);
     }
 
@@ -518,11 +670,14 @@ impl Editor {
         }
         if event.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
+            self.autoscroll = None;
             return;
         }
         self.pointer = event.position;
         self.extend_to_pointer(cx);
-        if self.autoscroll_step() != 0. {
+        if self.autoscroll_step() == 0. {
+            self.autoscroll = None;
+        } else {
             self.start_autoscroll(cx);
         }
     }
@@ -530,6 +685,7 @@ impl Editor {
     fn pointer_released(&mut self, event: &MouseUpEvent) {
         if event.button == MouseButton::Left {
             self.selecting = false;
+            self.autoscroll = None;
         }
     }
 
@@ -555,10 +711,9 @@ impl Editor {
     /// While the pointer stays above or below the editor, no move events
     /// arrive, so a timer keeps scrolling and extending the selection.
     fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
-        if self.autoscrolling {
+        if self.autoscroll.is_some() {
             return;
         }
-        self.autoscrolling = true;
         self.autoscroll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
@@ -574,7 +729,7 @@ impl Editor {
     fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let delta = self.autoscroll_step();
         if !self.selecting || delta == 0. {
-            self.autoscrolling = false;
+            self.autoscroll = None;
             return false;
         }
         self.scroll_by(delta, cx);
@@ -613,6 +768,7 @@ struct Frame {
     colors: EditorColors,
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
+    find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
@@ -666,6 +822,8 @@ impl Editor {
 
         let mut lines = Vec::new();
         let mut selection_rects = Vec::new();
+        let mut find_rects = Vec::new();
+        let mut hits = self.find_visible().peekable();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
@@ -696,6 +854,30 @@ impl Editor {
             );
             lines.push((line, shaped, number));
 
+            while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
+                if *hit_line != line {
+                    continue;
+                }
+                let span = if range.is_empty() {
+                    let column = range.start.saturating_sub(start);
+                    let x = layout.caret_x(line_chars(&self.buffer, line), column, max_cells);
+                    Some(x..x + CARET_WIDTH)
+                } else {
+                    layout.selection_span(
+                        line_chars(&self.buffer, line),
+                        start,
+                        len,
+                        range,
+                        max_cells,
+                    )
+                };
+                if let Some(span) = span {
+                    find_rects.push(Bounds::new(
+                        origin + point(px(span.start), px(layout.line_y(line))),
+                        size(px(span.end - span.start), line_height),
+                    ));
+                }
+            }
             if let Some(span) = layout.selection_span(
                 line_chars(&self.buffer, line),
                 start,
@@ -716,6 +898,7 @@ impl Editor {
             colors,
             lines,
             selection: selection_rects,
+            find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
                 let x = layout.caret_x(
                     line_chars(&self.buffer, caret.line),
@@ -765,6 +948,7 @@ fn paint(
         colors,
         lines,
         selection,
+        find_hits,
         caret,
         caret_row,
         probe,
@@ -776,6 +960,9 @@ fn paint(
         window.paint_quad(fill(bounds, colors.background));
         if let Some(row) = caret_row {
             window.paint_quad(fill(row, colors.caret_row));
+        }
+        for rect in find_hits {
+            window.paint_quad(fill(rect, rgb(0xcb9332).opacity(0.55)));
         }
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
@@ -896,28 +1083,82 @@ impl Render for Editor {
         self.measure(window);
         let entity = cx.entity();
         let paint_entity = entity.clone();
+        let colors = EditorColors::for_appearance(window.appearance());
+        let go_to_prompt = self.go_to_input.as_ref().map(|input| {
+            div()
+                .absolute()
+                .top_2()
+                .right_2()
+                .rounded_md()
+                .border_1()
+                .border_color(colors.line_number)
+                .bg(colors.background)
+                .text_color(colors.text)
+                .px_3()
+                .py_2()
+                .child(if input.is_empty() {
+                    "Go to Line (line:column)".into()
+                } else {
+                    SharedString::from(format!("Go to Line  {input}"))
+                })
+        });
+        let find_bar = self.find_bar(colors, cx);
+        let format_status = self.format_error.as_ref().map(|error| {
+            div()
+                .absolute()
+                .bottom_2()
+                .right_2()
+                .rounded_md()
+                .border_1()
+                .border_color(colors.line_number)
+                .bg(colors.background)
+                .text_color(colors.text)
+                .px_3()
+                .py_2()
+                .child(SharedString::from(format!("Could not reformat: {error}")))
+        });
         let editor = div()
+            .relative()
+            .flex()
+            .flex_col()
             .key_context(actions::KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_key_down(cx.listener(Self::key_down))
+            .on_key_down(cx.listener(Self::key_down));
+        let content = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_scroll(cx.listener(Self::scroll_wheel));
-        actions::listen(editor, cx).child(
-            canvas(
-                move |bounds, window, cx| {
-                    let colors = EditorColors::for_appearance(window.appearance());
-                    entity.update(cx, |editor, cx| {
-                        editor.bounds = bounds;
-                        editor.sync_highlights(cx);
-                        let focused = editor.focus_handle.is_focused(window);
-                        editor.frame(bounds.origin, colors, focused, window)
-                    })
-                },
-                move |bounds, frame, window, cx| paint(bounds, frame, &paint_entity, window, cx),
-            )
-            .size_full(),
-        )
+            .on_scroll(cx.listener(Self::scroll_wheel))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let colors = EditorColors::for_appearance(window.appearance());
+                        entity.update(cx, |editor, cx| {
+                            editor.bounds = bounds;
+                            editor.sync_highlights(cx);
+                            let layout = editor.layout();
+                            editor.sync_find_viewport(
+                                layout,
+                                layout.cells_in(bounds.size.width.as_f32()),
+                                cx,
+                            );
+                            let focused = editor.focus_handle.is_focused(window);
+                            editor.frame(bounds.origin, colors, focused, window)
+                        })
+                    },
+                    move |bounds, frame, window, cx| {
+                        paint(bounds, frame, &paint_entity, window, cx)
+                    },
+                )
+                .size_full(),
+            );
+        actions::listen(editor, cx)
+            .children(find_bar)
+            .child(content)
+            .children(go_to_prompt)
+            .children(format_status)
     }
 }
 
@@ -1000,7 +1241,7 @@ mod tests {
 
     /// Opens a focused editor. Call `cx.update(crate::init)` once first: it
     /// registers the key bindings.
-    fn open<'a>(
+    pub(super) fn open<'a>(
         cx: &'a mut TestAppContext,
         text: &str,
         path: Option<PathBuf>,
@@ -1084,8 +1325,25 @@ mod tests {
         case("shift-alt-right", (0, 0), TEXT, (0, 3)),
         case("shift-cmd-left", (12, 12), TEXT, (12, 8)),
         case("shift-cmd-right", (9, 9), TEXT, (9, 18)),
-        case("shift-cmd-up", (12, 12), TEXT, (12, 0)),
-        case("shift-cmd-down", (12, 12), TEXT, (12, 23)),
+        case("shift-cmd-home", (12, 12), TEXT, (12, 0)),
+        case("shift-cmd-end", (12, 12), TEXT, (12, 23)),
+        case(
+            "shift-cmd-up",
+            (12, 12),
+            "three four\none two\nfive",
+            (4, 4),
+        ),
+        case(
+            "shift-cmd-down",
+            (12, 12),
+            "one two\nfive\nthree four",
+            (17, 17),
+        ),
+        case("alt-up", (2, 2), TEXT, (0, 3)),
+        case("alt-up alt-down", (2, 2), TEXT, (2, 2)),
+        case("cmd-l 9 enter", (2, 2), TEXT, (19, 19)),
+        case("cmd-l 9 escape", (2, 2), TEXT, (2, 2)),
+        case("shift-tab", (1, 1), TEXT, (1, 1)),
         case("backspace", (3, 3), "on two\nthree four\nfive", (2, 2)),
         case("delete", (3, 3), "onetwo\nthree four\nfive", (3, 3)),
         case("cmd-backspace", (10, 10), "one two\nfive", (10, 10)),
@@ -1110,8 +1368,16 @@ mod tests {
     fn every_binding_has_a_dispatch_case() {
         let tested: Vec<&str> = CASES
             .iter()
-            .map(|case| case.keys.rsplit(' ').next().unwrap())
-            .chain(["cmd-s"])
+            .flat_map(|case| case.keys.split(' '))
+            .chain([
+                "cmd-s",
+                "cmd-/",
+                "cmd-f",
+                "cmd-r",
+                "cmd-g",
+                "shift-cmd-g",
+                "alt-cmd-l",
+            ])
             .collect();
         for entry in REGISTRY {
             assert!(
@@ -1137,6 +1403,37 @@ mod tests {
                 case.keys
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn line_comment_binding_dispatches_with_the_language_comment_style(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "a();\n// b();");
+        select(&editor, 0, 12, cx);
+        cx.simulate_keystrokes("cmd-/");
+        assert_eq!(state(&editor, cx).0, "// a();\n// // b();");
+        cx.simulate_keystrokes("cmd-/");
+        assert_eq!(state(&editor, cx).0, "a();\n// b();");
+    }
+
+    #[gpui_kit::test]
+    fn indentation_and_pairing_dispatch_through_the_editor(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "a\nb\nc");
+        select(&editor, 0, 4, cx);
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state(&editor, cx).0, "\ta\n\tb\nc");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(state(&editor, cx).0, "a\nb\nc");
+
+        let (editor, cx) = open_ts(&mut cx.cx, "");
+        cx.simulate_input("(");
+        assert_eq!(state(&editor, cx), ("()".into(), 1, 1));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(&editor, cx), ("(\n\t\n)".into(), 3, 3));
+        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_input(")");
+        assert_eq!(state(&editor, cx), ("()".into(), 2, 2));
     }
 
     #[gpui_kit::test]
@@ -1486,6 +1783,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undo_and_redo_paint_colors_through_a_grouped_edit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let original = "const a = 'x';\r\nconst b = 'é';\r\n";
+        let (editor, cx) = open_ts(cx, original);
+        run_highlights(&editor, cx);
+        let spans = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                editor.highlighter.as_ref().unwrap().spans().to_vec()
+            })
+        };
+        let original_spans = spans(&editor, cx);
+        assert!(!original_spans.is_empty());
+
+        let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(Some(Rc::new(move |frame| seen.borrow_mut().push(frame))));
+            editor.buffer.start_group();
+            editor.edit_buffer(0..0, "let earlier = '🙂';\r\n");
+            editor.edit_buffer(4..11, "renamed");
+            editor.buffer.end_group();
+            cx.notify();
+        });
+        run_highlights(&editor, cx);
+        let changed_spans = spans(&editor, cx);
+        let changed = state(&editor, cx).0;
+        assert_ne!(changed_spans, original_spans);
+
+        for (keys, text, expected) in [
+            ("cmd-z", original, &original_spans),
+            ("shift-cmd-z", changed.as_str(), &changed_spans),
+        ] {
+            painted.borrow_mut().clear();
+            cx.simulate_keystrokes(keys);
+            run_highlights(&editor, cx);
+            assert_eq!(state(&editor, cx).0, text);
+            assert_eq!(&spans(&editor, cx), expected);
+            let frames = painted.borrow();
+            assert!(!frames.is_empty());
+            assert!(frames.iter().all(|frame| frame.highlighted));
+        }
+    }
+
+    #[gpui_kit::test]
     fn scrolling_to_new_lines_colors_them(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let text: String = (0..500).map(|n| format!("const v{n} = {n};\n")).collect();
@@ -1539,6 +1880,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_drag_goes_on_after_the_pointer_leaves_the_editor(cx: &mut TestAppContext) {
         cx.update(crate::init);
+        let executor = cx.executor();
         let text: String = (0..100).map(|n| format!("line {n}\n")).collect();
         let (editor, cx) = open(cx, &text, None);
         editor.update(cx, |editor, cx| editor.scroll_by(500., cx));
@@ -1580,7 +1922,7 @@ mod tests {
         assert!(line < first);
         assert_eq!(state(&editor, cx).1, anchor);
         assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
-        assert!(editor.read_with(cx, |editor, _| editor.autoscrolling));
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_some()));
 
         // The timer scrolls up and the selection follows.
         let top = editor.read_with(cx, |editor, _| editor.scroll_top());
@@ -1598,8 +1940,29 @@ mod tests {
         assert!(line > first);
         assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
 
-        // Letting go outside the editor ends the drag.
+        // Re-entering stops and dropping back outside restarts the timer.
+        cx.simulate_mouse_move(
+            point(origin.x + px(5.), origin.y + px(50.)),
+            MouseButton::Left,
+            left,
+        );
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_none()));
+        cx.simulate_mouse_move(below, MouseButton::Left, left);
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_some()));
+
+        // Letting go outside the editor cancels the timer immediately.
+        let paints = Rc::new(std::cell::Cell::new(0));
+        let seen = paints.clone();
+        editor.update(cx, |editor, _| {
+            editor.set_paint_probe(Some(Rc::new(move |_| seen.set(seen.get() + 1))));
+        });
         cx.simulate_mouse_up(below, MouseButton::Left, left);
+        assert!(editor.read_with(cx, |editor, _| editor.autoscroll.is_none()));
+        cx.run_until_parked();
+        let painted_before = paints.get();
+        executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(paints.get(), painted_before);
         let head = state(&editor, cx).2;
         cx.simulate_mouse_move(above, MouseButton::Left, left);
         assert_eq!(state(&editor, cx).2, head);

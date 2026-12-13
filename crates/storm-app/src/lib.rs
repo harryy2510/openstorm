@@ -21,6 +21,9 @@ use storm_editor::Editor;
 use storm_workspace::{ChangeKind, Entry, FileChange, FileWatcher, ProjectTree, Row, Tabs};
 
 pub mod perf;
+mod search_picker;
+
+use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
 
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
@@ -38,7 +41,9 @@ actions!(
         /// Activates the next editor tab, wrapping after the last.
         NextTab,
         /// Saves every tab with unsaved changes.
-        SaveAll
+        SaveAll,
+        /// Toggles formatting before saves in the focused window.
+        ToggleFormatOnSave
     ]
 );
 
@@ -83,7 +88,10 @@ fn key_bindings() -> Vec<KeyBinding> {
 pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu::new(APP_NAME).items([MenuItem::action("Quit OpenStorm", Quit)]),
-        Menu::new("File").items([MenuItem::action("Save All", SaveAll)]),
+        Menu::new("File").items([
+            MenuItem::action("Save All", SaveAll),
+            MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
+        ]),
         Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
     ]
 }
@@ -93,6 +101,8 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
+    storm_ui::init(cx);
+    cx.bind_keys(search_picker::key_bindings());
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
@@ -458,6 +468,8 @@ impl Theme {
 
 /// The root view of a main window.
 pub struct MainWindow {
+    format_on_save: bool,
+    search: ProjectSearch,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -518,6 +530,8 @@ impl MainWindow {
             }
         });
         let mut this = Self {
+            format_on_save: false,
+            search: ProjectSearch::default(),
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -543,6 +557,7 @@ impl MainWindow {
         }
         if let Some(root) = root {
             this.watch(root.clone(), true, cx);
+            this.start_project_index(root.clone(), cx);
             this.load_dir(root, cx);
         } else if let Some(dir) = this
             .tabs
@@ -605,9 +620,14 @@ impl MainWindow {
 
     /// Adds a tab for a loaded buffer and makes it active.
     fn add_tab(&mut self, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
-        let editor = cx.new(|cx| Editor::new(buffer, Some(path.clone()), cx));
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(buffer, Some(path.clone()), cx);
+            editor.set_format_on_save(self.format_on_save);
+            editor
+        });
         self.watch_editor(path.clone(), &editor, cx);
         self.editors.insert(path.clone(), editor);
+        self.search.opened(&path);
         self.tabs.open(path);
         self.focus_editor = true;
         cx.notify();
@@ -661,6 +681,7 @@ impl MainWindow {
     /// is read on a background thread.
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.tabs.contains(&path) {
+            self.search.opened(&path);
             self.tabs.open(path);
             self.focus_editor = true;
             cx.notify();
@@ -676,6 +697,7 @@ impl MainWindow {
                 Ok(buffer) if this.tabs.contains(&path) => {
                     // A second click finished first: keep that tab.
                     drop(buffer);
+                    this.search.opened(&path);
                     this.tabs.open(path);
                     this.focus_editor = true;
                     cx.notify();
@@ -750,6 +772,7 @@ impl MainWindow {
     }
 
     fn activate_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.opened(&path);
         self.tabs.open(path);
         self.focus_active(window, cx);
         cx.notify();
@@ -758,6 +781,21 @@ impl MainWindow {
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.next();
         self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_format_on_save(
+        &mut self,
+        _: &ToggleFormatOnSave,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.format_on_save = !self.format_on_save;
+        for editor in self.editors.values() {
+            editor.update(cx, |editor, _| {
+                editor.set_format_on_save(self.format_on_save)
+            });
+        }
         cx.notify();
     }
 
@@ -847,6 +885,7 @@ impl MainWindow {
     }
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        self.update_index_for_changes(changes, cx);
         let mut refresh = HashSet::new();
         for change in changes {
             if change.kind != ChangeKind::Modified
@@ -1028,6 +1067,10 @@ impl MainWindow {
         let theme = Theme::from_appearance(appearance);
         if theme != self.theme {
             self.theme = theme;
+            if let Some(picker) = self.search.picker() {
+                let theme = storm_ui::Theme::from_appearance(appearance);
+                picker.update(cx, |picker, cx| picker.set_theme(theme, cx));
+            }
             cx.notify();
         }
     }
@@ -1051,12 +1094,25 @@ impl Render for MainWindow {
         let tree_panel = self.render_tree(cx);
         let tab_bar = self.render_tabs(cx);
         div()
+            .relative()
             .key_context(Self::KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_modifiers_changed(cx.listener(Self::search_modifiers))
+            .capture_key_down(cx.listener(|this, _, _, _| this.search.reset_shift()))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| {
+                this.open_search(SearchMode::Files, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindAction, window, cx| {
+                this.open_search(SearchMode::Actions, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RecentFiles, window, cx| {
+                this.open_search(SearchMode::Recent, window, cx)
+            }))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_modified(cx)))
+            .on_action(cx.listener(Self::toggle_format_on_save))
             .size_full()
             .flex()
             .flex_row()
@@ -1072,6 +1128,16 @@ impl Render for MainWindow {
                     .child(tab_bar)
                     .child(div().flex_1().children(self.editor().cloned())),
             )
+            .children(self.search.picker().cloned().map(|picker| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_8()
+                    .flex()
+                    .justify_center()
+                    .child(picker)
+            }))
             .children(perf::paint_marker())
     }
 }
@@ -1203,6 +1269,10 @@ mod tests {
             [
                 ("Quit OpenStorm".to_string(), Quit.name()),
                 ("Save All".to_string(), SaveAll.name()),
+                (
+                    "Toggle Format on Save".to_string(),
+                    ToggleFormatOnSave.name(),
+                ),
                 ("Close Window".to_string(), CloseWindow.name()),
             ]
         );
@@ -1302,7 +1372,7 @@ mod tests {
     }
 
     /// A fresh project directory under the system temp dir.
-    fn temp_project(name: &str) -> PathBuf {
+    pub(super) fn temp_project(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("openstorm-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

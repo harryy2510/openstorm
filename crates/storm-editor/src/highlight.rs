@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use storm_buffer::Rope;
+use storm_buffer::{Rope, RopeSlice};
 use storm_syntax::{
     HighlightSpan, Language, Point, SyntaxError, SyntaxTree, TextEdit, TextSource, TokenKind,
 };
@@ -63,6 +63,32 @@ pub fn text_edit(rope: &Rope, range: Range<usize>, text: &str) -> TextEdit {
         point_at(rope, range.end, old_end_byte),
         text,
     )
+}
+
+/// Reads the same edit positions from a history slice, without walking or copying
+/// the restored text. As for `text_edit`, lone CR lines use rope row coordinates.
+pub fn history_text_edit(rope: &Rope, range: Range<usize>, inserted: RopeSlice<'_>) -> TextEdit {
+    let start_byte = rope.char_to_byte(range.start);
+    let old_end_byte = rope.char_to_byte(range.end);
+    let start = point_at(rope, range.start, start_byte);
+    let old_end = point_at(rope, range.end, old_end_byte);
+    let new_lines = inserted.len_lines() - 1;
+    let new_end = if new_lines == 0 {
+        Point::new(start.row, start.column + inserted.len_bytes())
+    } else {
+        Point::new(
+            start.row + new_lines,
+            inserted.len_bytes() - inserted.line_to_byte(new_lines),
+        )
+    };
+    TextEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte: start_byte + inserted.len_bytes(),
+        start,
+        old_end,
+        new_end,
+    }
 }
 
 fn point_at(rope: &Rope, char_index: usize, byte: usize) -> Point {
@@ -304,7 +330,7 @@ impl Highlighter {
         self.pending.push(edit);
     }
 
-    /// Notes a change that has no edit list (undo and redo). The next job parses from scratch.
+    /// Notes a change that has no edit list. The next job parses from scratch.
     pub fn reset(&mut self) {
         self.version += 1;
         self.cancel.store(true, Ordering::Relaxed);

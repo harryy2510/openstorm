@@ -13,6 +13,8 @@ futures = "0.3"
 gpui-kit.workspace = true
 storm-buffer = { path = "../storm-buffer" }
 storm-editor = { path = "../storm-editor" }
+storm-search = { path = "../storm-search" }
+storm-ui = { path = "../storm-ui" }
 storm-workspace = { path = "../storm-workspace" }
 
 [dev-dependencies]

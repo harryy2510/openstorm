@@ -119,7 +119,7 @@ M0 ends when every task below is done and every budget is green on the reference
 M1 ends when every task below is done, every budget (including the two search budgets) is green on the reference MacBook (D15), and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
 
 ### T16 Editor keymap, IntelliJ editing subset
-- status: todo
+- status: done
 - needs: T4
 - crates: storm-editor
 - scope: the IntelliJ macOS editing actions the daily loop needs, as new action ids with bindings: Cmd+/ line comment (per-language comment token from storm-syntax's language table, read only), Shift+Cmd+Up/Down move line, Tab/Shift+Tab indent and outdent the selected lines, Enter keeps the line's indent and adds one level after `{`, `(` or `[`, typed `(`, `[`, `{`, quotes and backticks auto-close and skip over their closer, Opt+Up/Down extend and shrink selection by word, line and file, Cmd+L go to line:column.
@@ -140,7 +140,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: headless tests drive the picker with keys and check the selection and Enter result; the list renders only the visible rows of 50,000 items (counted with a test hook); the dock opens, resizes within limits and closes a panel.
 
 ### T19 Find and Replace in the editor
-- status: todo
+- status: done
 - needs: T16
 - crates: storm-editor
 - scope: Cmd+F find bar and Cmd+R replace inside the editor: plain, match case, whole word and regex (the `regex` crate), every match highlighted in the visible lines, Enter / Cmd+G next, Shift+Cmd+G previous, Replace and Replace All as one undo group. Matching runs on the background executor per buffer version and is cancelled by the next edit or query.
@@ -161,7 +161,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests for each mode, a binary file and a file over 10 MB skipped, cancellation stopping the walk, and replace edits that match a reference result. A benchmark on the 50,000-file fixture records time to first results against the 300 ms budget.
 
 ### T22 Search Everywhere, Go to File and Recent Files
-- status: todo
+- status: done
 - needs: T18, T20
 - crates: storm-app
 - scope: double Shift opens Search Everywhere on the T18 picker with files (T20) and actions (the action registry's names); Shift+Cmd+O Go to File, Shift+Cmd+A Find Action, Cmd+E Recent Files (the last 50 opened files, per project). Enter opens the file in a tab or runs the action.
@@ -196,14 +196,14 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: snapshot tests format each language; a file with a syntax error returns an error and no edits; config options change the output; edits applied to the input give the formatted text. A benchmark records formatting a 5,000-line file.
 
 ### T27 Reformat Code and format on save
-- status: todo
+- status: done
 - needs: T19, T26
 - crates: storm-editor, storm-app
 - scope: Opt+Cmd+L Reformat Code (the selection or the whole file) and an opt-in format on save, applying T26's edits as one undo group off the main thread, dropped if the buffer changed meanwhile.
 - done when: tests: Reformat Code produces the T26 output with one undo restoring the original; the caret stays on the same token; an edit while formatting drops the result; format on save writes the formatted text.
 
 ### T28 Highlighting through undo and the autoscroll tick
-- status: todo
+- status: done
 - needs: T14
 - crates: storm-editor
 - scope: from the M0 review. Undo and redo re-run the incremental parse with the edit they apply, so colors never flash off; the drag autoscroll timer stops as soon as the pointer is back inside the editor or the button is up, so an idle window schedules no frames.

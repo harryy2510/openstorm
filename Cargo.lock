@@ -7173,6 +7173,8 @@ dependencies = [
  "gpui-kit",
  "storm-buffer",
  "storm-editor",
+ "storm-search",
+ "storm-ui",
  "storm-workspace",
 ]
 
@@ -7189,7 +7191,9 @@ name = "storm-editor"
 version = "0.0.1"
 dependencies = [
  "gpui-kit",
+ "regex",
  "storm-buffer",
+ "storm-format",
  "storm-syntax",
  "unicode-width",
 ]

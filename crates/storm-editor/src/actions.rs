@@ -21,6 +21,16 @@ pub enum Command {
     DuplicateLine,
     Newline,
     Tab,
+    Outdent,
+    ToggleLineComment,
+    MoveLine(bool),
+    ExtendSelection,
+    ShrinkSelection,
+    GoToLine,
+    OpenFind(bool),
+    FindNext(bool),
+    Reformat,
+    DismissGoToLine,
     Undo,
     Redo,
     Save,
@@ -89,16 +99,29 @@ registry! {
     SelectWordRight, "shift-alt-right", Command::Move(Motion::WordRight, true);
     SelectToLineStart, "shift-cmd-left", Command::Move(Motion::LineStart, true);
     SelectToLineEnd, "shift-cmd-right", Command::Move(Motion::LineEnd, true);
-    SelectToFileStart, "shift-cmd-up", Command::Move(Motion::FileStart, true);
-    SelectToFileEnd, "shift-cmd-down", Command::Move(Motion::FileEnd, true);
+    SelectToFileStart, "shift-cmd-home", Command::Move(Motion::FileStart, true);
+    SelectToFileEnd, "shift-cmd-end", Command::Move(Motion::FileEnd, true);
     Backspace, "backspace", Command::Backspace;
     DeleteForward, "delete", Command::DeleteForward;
     DeleteLine, "cmd-backspace", Command::DeleteLine;
     DuplicateLine, "cmd-d", Command::DuplicateLine;
     InsertNewline, "enter", Command::Newline;
     InsertTab, "tab", Command::Tab;
+    OutdentLines, "shift-tab", Command::Outdent;
+    ToggleLineComment, "cmd-/", Command::ToggleLineComment;
+    MoveLineUp, "shift-cmd-up", Command::MoveLine(false);
+    MoveLineDown, "shift-cmd-down", Command::MoveLine(true);
+    ExtendSelection, "alt-up", Command::ExtendSelection;
+    ShrinkSelection, "alt-down", Command::ShrinkSelection;
+    GoToLine, "cmd-l", Command::GoToLine;
+    Find, "cmd-f", Command::OpenFind(false);
+    Replace, "cmd-r", Command::OpenFind(true);
+    FindNext, "cmd-g", Command::FindNext(true);
+    FindPrevious, "shift-cmd-g", Command::FindNext(false);
+    DismissGoToLine, "escape", Command::DismissGoToLine;
     Undo, "cmd-z", Command::Undo;
     Redo, "shift-cmd-z", Command::Redo;
+    ReformatCode, "alt-cmd-l", Command::Reformat;
     Save, "cmd-s", Command::Save;
 }
 

@@ -405,11 +405,25 @@ impl Buffer {
     /// Reverts the last group. Returns the range of the restored text of
     /// its first edit, where the caret belongs.
     pub fn undo(&mut self) -> Option<Range<usize>> {
+        self.undo_with(|_, _, _| {})
+    }
+
+    /// Calls `before_edit` with the old rope, replaced char range and inserted text
+    /// in the order each edit in the undo group is applied.
+    pub fn undo_with(
+        &mut self,
+        mut before_edit: impl FnMut(&Rope, Range<usize>, RopeSlice<'_>),
+    ) -> Option<Range<usize>> {
         let group = self.undo.pop_back()?;
         let mut changed = None;
         for edit in group.edits.iter().rev() {
-            self.rope
-                .remove(edit.offset..edit.offset + edit.inserted_chars);
+            let range = edit.offset..edit.offset + edit.inserted_chars;
+            let inserted = edit
+                .deleted
+                .as_ref()
+                .map_or_else(|| RopeSlice::from(""), |deleted| deleted.slice(..));
+            before_edit(&self.rope, range.clone(), inserted);
+            self.rope.remove(range);
             let mut end = edit.offset;
             if let Some(deleted) = &edit.deleted {
                 let tail = self.rope.split_off(edit.offset);
@@ -429,11 +443,25 @@ impl Buffer {
     /// Reapplies the last undone group. Returns the range of the text its
     /// last edit inserted.
     pub fn redo(&mut self) -> Option<Range<usize>> {
+        self.redo_with(|_, _, _| {})
+    }
+
+    /// Calls `before_edit` before each edit, as in [`Self::undo_with`].
+    pub fn redo_with(
+        &mut self,
+        mut before_edit: impl FnMut(&Rope, Range<usize>, RopeSlice<'_>),
+    ) -> Option<Range<usize>> {
         let group = self.redo.pop()?;
         let mut changed = None;
         for edit in &group.edits {
             let deleted_chars = edit.deleted.as_ref().map_or(0, Rope::len_chars);
-            self.rope.remove(edit.offset..edit.offset + deleted_chars);
+            let range = edit.offset..edit.offset + deleted_chars;
+            before_edit(
+                &self.rope,
+                range.clone(),
+                RopeSlice::from(edit.inserted.as_str()),
+            );
+            self.rope.remove(range);
             self.rope.insert(edit.offset, &edit.inserted);
             changed = Some(edit.offset..edit.offset + edit.inserted_chars);
         }

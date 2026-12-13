@@ -2,6 +2,15 @@
 
 use std::path::Path;
 
+/// How a language writes a comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentStyle {
+    /// A token before the text of a line.
+    Line(&'static str),
+    /// A pair around the text of a line, for languages with no line comment.
+    Block(&'static str, &'static str),
+}
+
 /// A language with a bundled grammar and highlight query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -51,6 +60,15 @@ impl Language {
         path.extension()
             .and_then(|extension| extension.to_str())
             .and_then(Language::from_extension)
+    }
+
+    /// The comment style of a language. JSON has no comments, so Cmd+/ does nothing there.
+    pub fn comment_style(self) -> Option<CommentStyle> {
+        match self {
+            Self::TypeScript | Self::Tsx | Self::JavaScript => Some(CommentStyle::Line("//")),
+            Self::Css => Some(CommentStyle::Block("/*", "*/")),
+            Self::Json => None,
+        }
     }
 
     /// The tree-sitter grammar.
