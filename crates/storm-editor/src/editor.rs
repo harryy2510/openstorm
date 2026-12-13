@@ -16,7 +16,7 @@ use gpui_kit::{
     TextAlign, TextRun, WeakEntity, Window, WindowAppearance, canvas, div, fill, font, point, px,
     rgb, size,
 };
-use storm_buffer::{Buffer, Point, Snapshot};
+use storm_buffer::{Buffer, Point, Rope, Snapshot};
 use storm_syntax::{Appearance, Language, TextEdit, Theme, TokenKind};
 
 use crate::actions::{self, Command};
@@ -130,15 +130,13 @@ struct DocumentEdit {
     syntax: TextEdit,
 }
 
-impl DocumentEdit {
-    fn move_offset(self, offset: usize) -> usize {
-        if offset <= self.start {
-            offset
-        } else if offset < self.end {
-            self.start + (offset - self.start).min(self.inserted)
-        } else {
-            offset - (self.end - self.start) + self.inserted
-        }
+fn move_offset(offset: usize, start: usize, end: usize, inserted: usize) -> usize {
+    if offset <= start {
+        offset
+    } else if offset < end {
+        start + (offset - start).min(inserted)
+    } else {
+        offset - (end - start) + inserted
     }
 }
 
@@ -285,8 +283,8 @@ impl Editor {
     fn document_changed(&mut self, change: DocumentChange, cx: &mut Context<Self>) {
         match change {
             DocumentChange::Edit(edit) => {
-                self.head = edit.move_offset(self.head);
-                self.anchor = edit.move_offset(self.anchor);
+                self.head = move_offset(self.head, edit.start, edit.end, edit.inserted);
+                self.anchor = move_offset(self.anchor, edit.start, edit.end, edit.inserted);
                 if let Some(highlighter) = &mut self.highlighter {
                     highlighter.record_edit(edit.syntax);
                 }
@@ -332,6 +330,36 @@ impl Editor {
 
     pub fn buffer(&self) -> Ref<'_, Buffer> {
         self.buffer.borrow()
+    }
+
+    /// Apply replacements prepared from a clone of the current text as a single undo step.
+    /// A clone of the rope shares its root until a mutation or a reload changes it.
+    pub fn apply_replacements(
+        &mut self,
+        source: &Rope,
+        edits: Vec<(Range<usize>, String)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.saving || !self.buffer.borrow().rope().is_instance(source) {
+            return false;
+        }
+        let mut last_end = 0;
+        for (range, _) in &edits {
+            if range.start < last_end || range.start > range.end || range.end > source.len_chars() {
+                return false;
+            }
+            last_end = range.end;
+        }
+        self.buffer.borrow_mut().start_group();
+        for (range, text) in edits.into_iter().rev() {
+            let (start, end) = (range.start, range.end);
+            let inserted = self.edit_buffer(range, &text, cx).len();
+            self.head = move_offset(self.head, start, end, inserted);
+            self.anchor = move_offset(self.anchor, start, end, inserted);
+        }
+        self.buffer.borrow_mut().end_group();
+        self.after_change(cx);
+        true
     }
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.

@@ -12,8 +12,8 @@ mod testutil;
 
 pub use cancel::Cancel;
 pub use find::{
-    Edit, FileEdits, FileHits, FindError, FindOptions, FindSummary, Hit, apply_edits,
-    find_in_files, replace_in_files,
+    Edit, FileEdits, FileHits, FindError, FindOptions, FindSummary, Hit, TextReplacement,
+    apply_edits, find_in_files, replace_in_files,
 };
 pub use fuzzy::{Batch, Match, rank, search};
 pub use index::{FileEntry, FileEvent, FileIndex, Snapshot, scan};

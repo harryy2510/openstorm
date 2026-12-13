@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs;
-use std::io;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,7 @@ use crate::index::Snapshot;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_PREVIEW_WIDTH: usize = 120;
 const DEFAULT_MAX_RESULTS: usize = 10_000;
+const MAX_REPLACEMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// What to look for and where.
 #[derive(Clone, Debug)]
@@ -58,6 +60,8 @@ pub enum FindError {
     Pattern(String),
     /// A glob in the file mask did not parse.
     Mask(String),
+    /// A preview would retain too much replacement text.
+    ReplacementTooLarge,
 }
 
 impl fmt::Display for FindError {
@@ -66,6 +70,10 @@ impl fmt::Display for FindError {
             FindError::EmptyQuery => write!(f, "the search text is empty"),
             FindError::Pattern(message) => write!(f, "invalid search pattern: {message}"),
             FindError::Mask(message) => write!(f, "invalid file mask: {message}"),
+            FindError::ReplacementTooLarge => write!(
+                f,
+                "Replacement text exceeds 32 MB. Narrow the search and preview again."
+            ),
         }
     }
 }
@@ -108,6 +116,80 @@ pub struct Edit {
 pub struct FileEdits {
     pub path: PathBuf,
     pub edits: Vec<Edit>,
+    source: u64,
+}
+
+/// A replacement range in character offsets, suitable for an editor buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextReplacement {
+    pub range: Range<usize>,
+    pub replacement: String,
+}
+
+impl FileEdits {
+    /// Resolve every edit against the same source the search saw. A changed
+    /// file or an invalid range rejects the whole file before it is edited.
+    pub fn into_text_replacements(self, source: &str) -> Option<Vec<TextReplacement>> {
+        if self.source != source_fingerprint(source) {
+            return None;
+        }
+        let mut edits = self.edits.into_iter().peekable();
+        let mut replacements = Vec::new();
+        let mut line_start = 0;
+        for (index, line) in source.split_inclusive('\n').enumerate() {
+            let number = index as u64 + 1;
+            let body = line_body(line);
+            let mut last_byte = 0;
+            let mut last_char = line_start;
+            while let Some(edit) = edits.next_if(|edit| edit.line <= number) {
+                if edit.line != number || edit.start < last_byte || edit.start > edit.end {
+                    return None;
+                }
+                let before = body.get(last_byte..edit.start)?;
+                let matched = body.get(edit.start..edit.end)?;
+                let start = last_char + before.chars().count();
+                let end = start + matched.chars().count();
+                last_byte = edit.end;
+                last_char = end;
+                if matched != edit.replacement {
+                    replacements.push(TextReplacement {
+                        range: start..end,
+                        replacement: edit.replacement,
+                    });
+                }
+            }
+            if edits.peek().is_none() {
+                break;
+            }
+            line_start = last_char + line[last_byte..].chars().count();
+        }
+        edits.peek().is_none().then_some(replacements)
+    }
+}
+
+fn source_fingerprint(source: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Read one bounded UTF-8 snapshot so the search and fingerprint use identical bytes.
+fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
+    let mut source = String::new();
+    file.read_to_string(&mut source)?;
+    if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
+        return Err(io::Error::other("replace source exceeds the size limit"));
+    }
+    if source.starts_with('\u{feff}') {
+        source.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(source)
+}
+
+fn line_body(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |body| body.strip_suffix('\r').unwrap_or(body))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,6 +254,7 @@ pub fn replace_in_files(
             on_file(FileEdits {
                 path: found.path,
                 edits: found.edits,
+                source: found.source,
             });
         },
     )
@@ -184,10 +267,7 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
     let mut edits = edits.iter().peekable();
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let number = index as u64 + 1;
-        let body_end = line.strip_suffix('\n').map_or(line.len(), |body| {
-            body.strip_suffix('\r').map_or(body.len(), str::len)
-        });
-        let (body, eol) = line.split_at(body_end);
+        let (body, eol) = line.split_at(line_body(line).len());
         let mut cursor = 0;
         while let Some(edit) = edits.next_if(|edit| edit.line <= number) {
             if edit.line != number
@@ -212,6 +292,7 @@ struct FileResult {
     path: PathBuf,
     hits: Vec<Hit>,
     edits: Vec<Edit>,
+    source: u64,
 }
 
 fn run(
@@ -240,6 +321,10 @@ fn run(
     let mut searcher = builder.build();
 
     let limit = options.max_results.max(1);
+    let mut remaining_replacement_bytes = MAX_REPLACEMENT_BYTES;
+    let capture_budget = replacement.filter(|_| options.regex).map_or(0, |text| {
+        text.as_bytes().iter().filter(|&&byte| byte == b'$').count()
+    });
     let mut summary = FindSummary::default();
     for entry in files.iter() {
         if cancel.is_cancelled() {
@@ -263,6 +348,9 @@ fn run(
             cancel,
             replacement,
             regex: options.regex,
+            capture_budget,
+            remaining_replacement_bytes,
+            replacement_too_large: false,
             preview_width: options.preview_width,
             cap: remaining,
             hits: Vec::new(),
@@ -270,7 +358,22 @@ fn run(
             binary: false,
             cancelled: false,
         };
-        if searcher.search_path(&matcher, &path, &mut sink).is_err() {
+        let mut source = 0;
+        let search = if replacement.is_some() {
+            read_replace_source(&path, options.max_file_bytes).and_then(|text| {
+                searcher.search_slice(&matcher, text.as_bytes(), &mut sink)?;
+                if !sink.edits.is_empty() {
+                    source = source_fingerprint(&text);
+                }
+                Ok(())
+            })
+        } else {
+            searcher.search_path(&matcher, &path, &mut sink)
+        };
+        if sink.replacement_too_large {
+            return Err(FindError::ReplacementTooLarge);
+        }
+        if search.is_err() {
             summary.files_skipped += 1;
             continue;
         }
@@ -287,11 +390,13 @@ fn run(
         if found == 0 {
             continue;
         }
+        remaining_replacement_bytes = sink.remaining_replacement_bytes;
         summary.total_results += found;
         on_file(FileResult {
             path,
             hits: sink.hits,
             edits: sink.edits,
+            source,
         });
         if summary.total_results >= limit {
             summary.truncated = true;
@@ -346,6 +451,9 @@ struct Collector<'a> {
     cancel: &'a Cancel,
     replacement: Option<&'a str>,
     regex: bool,
+    capture_budget: usize,
+    remaining_replacement_bytes: usize,
+    replacement_too_large: bool,
     preview_width: usize,
     cap: usize,
     hits: Vec<Hit>,
@@ -385,6 +493,8 @@ impl Collector<'_> {
         let cap = self.cap;
         let regex = self.regex;
         let edits = &mut self.edits;
+        let remaining = &mut self.remaining_replacement_bytes;
+        let too_large = &mut self.replacement_too_large;
         let mut captures = matcher
             .new_captures()
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -393,6 +503,16 @@ impl Collector<'_> {
                 let Some(found) = captures.get(0) else {
                     return true;
                 };
+                // Each capture lies within the complete match. Bound expansion
+                // before interpolation allocates its output.
+                let largest_expansion = replacement.len().saturating_add(
+                    self.capture_budget
+                        .saturating_mul(found.end() - found.start()),
+                );
+                if largest_expansion > *remaining {
+                    *too_large = true;
+                    return false;
+                }
                 let mut expanded = Vec::new();
                 if regex {
                     captures.interpolate(
@@ -404,16 +524,22 @@ impl Collector<'_> {
                 } else {
                     expanded.extend_from_slice(replacement.as_bytes());
                 }
+                let replacement = String::from_utf8_lossy(&expanded).into_owned();
+                let Some(bytes) = remaining.checked_sub(replacement.len()) else {
+                    *too_large = true;
+                    return false;
+                };
+                *remaining = bytes;
                 edits.push(Edit {
                     line,
                     start: found.start(),
                     end: found.end(),
-                    replacement: String::from_utf8_lossy(&expanded).into_owned(),
+                    replacement,
                 });
                 edits.len() < cap
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(self.edits.len() < cap)
+        Ok(!self.replacement_too_large && self.edits.len() < cap)
     }
 }
 
@@ -975,6 +1101,38 @@ mod tests {
     }
 
     #[test]
+    fn preview_rejects_a_changed_file_before_resolving_any_edits() {
+        let dir = TempDir::new("replace-stale");
+        dir.file("a.ts", "first foo\nsecond foo\n");
+        let mut edits = replace(&dir, &FindOptions::new("foo"), "bar");
+        let preview = edits.remove(0);
+
+        assert!(
+            preview
+                .into_text_replacements("first foo\nsecond FOO\n")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_resolves_bom_crlf_and_unicode_to_buffer_character_ranges() {
+        let dir = TempDir::new("replace-character-ranges");
+        let source = "éléphant x 😀 x\r\nnext x";
+        dir.file("a.ts", &format!("\u{feff}{source}"));
+        let mut edits = replace(&dir, &FindOptions::new("x"), "done");
+        let resolved = edits.remove(0).into_text_replacements(source).unwrap();
+
+        let mut output: Vec<_> = source.chars().collect();
+        for edit in resolved.into_iter().rev() {
+            output.splice(edit.range, edit.replacement.chars());
+        }
+        assert_eq!(
+            output.into_iter().collect::<String>(),
+            "éléphant done 😀 done\r\nnedonet done"
+        );
+    }
+
+    #[test]
     fn apply_edits_leaves_text_without_edits_unchanged() {
         assert_eq!(apply_edits("a\r\nb\n\nc", &[]), "a\r\nb\n\nc");
         assert_eq!(apply_edits("", &[]), "");
@@ -998,5 +1156,25 @@ mod tests {
 
         assert_eq!(preview, "z".repeat(20));
         assert_eq!(highlight, 0..20);
+    }
+
+    #[test]
+    fn regex_replacement_fails_before_expanding_a_large_capture() {
+        let dir = TempDir::new("replace-expanded-limit");
+        let content = "a".repeat(5 * 1024 * 1024);
+        std::fs::write(dir.path().join("found.txt"), content).unwrap();
+        let files = files_of(&dir);
+        let mut options = FindOptions::new("(a+)");
+        options.regex = true;
+        let error = replace_in_files(
+            dir.path(),
+            &files,
+            &options,
+            &"$1".repeat(7),
+            &Cancel::new(),
+            |_| panic!("the oversized replacement must be rejected before yielding an edit"),
+        )
+        .unwrap_err();
+        assert_eq!(error, FindError::ReplacementTooLarge);
     }
 }
