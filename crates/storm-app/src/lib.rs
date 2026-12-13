@@ -38,7 +38,9 @@ actions!(
         /// Activates the next editor tab, wrapping after the last.
         NextTab,
         /// Saves every tab with unsaved changes.
-        SaveAll
+        SaveAll,
+        /// Toggles formatting before saves in the focused window.
+        ToggleFormatOnSave
     ]
 );
 
@@ -83,7 +85,10 @@ fn key_bindings() -> Vec<KeyBinding> {
 pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu::new(APP_NAME).items([MenuItem::action("Quit OpenStorm", Quit)]),
-        Menu::new("File").items([MenuItem::action("Save All", SaveAll)]),
+        Menu::new("File").items([
+            MenuItem::action("Save All", SaveAll),
+            MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
+        ]),
         Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
     ]
 }
@@ -458,6 +463,7 @@ impl Theme {
 
 /// The root view of a main window.
 pub struct MainWindow {
+    format_on_save: bool,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -518,6 +524,7 @@ impl MainWindow {
             }
         });
         let mut this = Self {
+            format_on_save: false,
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -605,7 +612,11 @@ impl MainWindow {
 
     /// Adds a tab for a loaded buffer and makes it active.
     fn add_tab(&mut self, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
-        let editor = cx.new(|cx| Editor::new(buffer, Some(path.clone()), cx));
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(buffer, Some(path.clone()), cx);
+            editor.set_format_on_save(self.format_on_save);
+            editor
+        });
         self.watch_editor(path.clone(), &editor, cx);
         self.editors.insert(path.clone(), editor);
         self.tabs.open(path);
@@ -758,6 +769,21 @@ impl MainWindow {
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.next();
         self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_format_on_save(
+        &mut self,
+        _: &ToggleFormatOnSave,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.format_on_save = !self.format_on_save;
+        for editor in self.editors.values() {
+            editor.update(cx, |editor, _| {
+                editor.set_format_on_save(self.format_on_save)
+            });
+        }
         cx.notify();
     }
 
@@ -1057,6 +1083,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_modified(cx)))
+            .on_action(cx.listener(Self::toggle_format_on_save))
             .size_full()
             .flex()
             .flex_row()
@@ -1203,6 +1230,10 @@ mod tests {
             [
                 ("Quit OpenStorm".to_string(), Quit.name()),
                 ("Save All".to_string(), SaveAll.name()),
+                (
+                    "Toggle Format on Save".to_string(),
+                    ToggleFormatOnSave.name(),
+                ),
                 ("Close Window".to_string(), CloseWindow.name()),
             ]
         );

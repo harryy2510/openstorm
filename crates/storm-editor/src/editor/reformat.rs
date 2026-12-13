@@ -1,0 +1,316 @@
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::{Context, Task};
+use storm_buffer::Rope;
+use storm_format::Language;
+
+use super::Editor;
+
+pub(super) struct Formatting {
+    version: u64,
+    cancel: Arc<AtomicBool>,
+    save_to: Option<PathBuf>,
+    _task: Task<()>,
+}
+
+impl Drop for Formatting {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Edit {
+    range: Range<usize>,
+    text: String,
+    chars: usize,
+}
+
+struct Formatted {
+    edits: Vec<Edit>,
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+impl Editor {
+    pub fn format_on_save(&self) -> bool {
+        self.format_on_save
+    }
+
+    pub fn set_format_on_save(&mut self, enabled: bool) {
+        self.format_on_save = enabled;
+    }
+
+    pub(super) fn format_buffer(
+        &mut self,
+        save_to: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .formatting
+            .as_ref()
+            .is_some_and(|job| job.save_to.is_some())
+        {
+            return true;
+        }
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let Some(language) = Language::from_path(&path) else {
+            return false;
+        };
+        let selection = self.selection();
+        let selection = (save_to.is_none() && !selection.is_empty()).then_some(selection);
+        let rope = self.buffer.rope().clone();
+        let version = self.buffer.version();
+        let (anchor, head) = (self.anchor, self.head);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work_cancel = cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            format(
+                &rope,
+                selection,
+                &path,
+                language,
+                (anchor, head),
+                &work_cancel,
+            )
+        });
+        let done = cancel.clone();
+        self.format_error = None;
+        self.formatting = Some(Formatting {
+            version,
+            cancel,
+            save_to,
+            _task: cx.spawn(async move |entity, cx| {
+                let result = work.await;
+                entity
+                    .update(cx, |editor, cx| editor.finish_format(done, result, cx))
+                    .ok();
+            }),
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn cancel_edited_format(&mut self) {
+        if let Some(job) = &self.formatting
+            && job.version != self.buffer.version()
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish_format(
+        &mut self,
+        cancel: Arc<AtomicBool>,
+        result: Result<Formatted, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self
+            .formatting
+            .take_if(|job| Arc::ptr_eq(&job.cancel, &cancel))
+        else {
+            return;
+        };
+        let save_to = job.save_to.clone();
+        let current = job.version == self.buffer.version() && !cancel.load(Ordering::Relaxed);
+        if current {
+            match result {
+                Ok(result) => self.apply_format(result, cx),
+                Err(error) => self.format_error = Some(error),
+            }
+        }
+        if let Some(path) = save_to {
+            self.saving = false;
+            if current {
+                // A formatting error must not prevent an explicit save of the source.
+                self.start_save(path, cx);
+            } else if std::mem::take(&mut self.save_again) {
+                self.save(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_format(&mut self, result: Formatted, cx: &mut Context<Self>) {
+        if result.edits.is_empty() {
+            return;
+        }
+        let remap = |point, (from, to)| {
+            if point == from {
+                to
+            } else {
+                map_point(point, &result.edits, None)
+            }
+        };
+        let anchor = remap(self.anchor, result.anchor);
+        let head = remap(self.head, result.head);
+        self.buffer.start_group();
+        for edit in result.edits.into_iter().rev() {
+            self.edit_buffer(edit.range, &edit.text);
+        }
+        self.buffer.end_group();
+        self.anchor = anchor.min(self.buffer.len_chars());
+        self.head = head.min(self.buffer.len_chars());
+        self.after_change(cx);
+    }
+}
+
+fn map_point(point: usize, edits: &[Edit], source: Option<&Rope>) -> usize {
+    let mut shift = 0;
+    for edit in edits {
+        if point < edit.range.start {
+            break;
+        }
+        if point < edit.range.end {
+            let within = source.map_or_else(
+                || (point - edit.range.start).min(edit.chars),
+                |source| {
+                    let chars = source.slice(edit.range.start..point).chars();
+                    let tokens = chars.filter(|ch| !ch.is_whitespace()).count();
+                    edit.text
+                        .chars()
+                        .enumerate()
+                        .filter(|(_, ch)| !ch.is_whitespace())
+                        .nth(tokens)
+                        .map_or(edit.chars, |(column, _)| column)
+                },
+            );
+            return edit.range.start.saturating_add_signed(shift) + within;
+        }
+        shift += edit.chars as isize - edit.range.len() as isize;
+    }
+    point.saturating_add_signed(shift)
+}
+
+fn format(
+    rope: &Rope,
+    selection: Option<Range<usize>>,
+    path: &std::path::Path,
+    language: Language,
+    (anchor, head): (usize, usize),
+    cancel: &AtomicBool,
+) -> Result<Formatted, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(storm_format::FormatError::Cancelled.to_string());
+    }
+    let range = selection.clone().unwrap_or(0..rope.len_chars());
+    let source = rope.slice(range.clone());
+    if source.len_bytes() > storm_format::MAX_FORMAT_BYTES {
+        return Err(storm_format::FormatError::TooLarge {
+            len: source.len_bytes(),
+            max: storm_format::MAX_FORMAT_BYTES,
+        }
+        .to_string());
+    }
+    let options = path
+        .parent()
+        .and_then(storm_format::find_config)
+        .as_deref()
+        .map(storm_format::load_config)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    let source = source.to_string();
+    let formatted = storm_format::format_to_string(&source, language, &options, cancel)
+        .map_err(|error| error.to_string())?;
+    // Formatting a selected expression or statement must not insert a new line into the
+    // surrounding code only because the formatter adds a document-ending newline.
+    let formatted = if selection.is_some() && !source.ends_with('\n') {
+        formatted
+            .strip_suffix("\r\n")
+            .or_else(|| formatted.strip_suffix('\n'))
+            .unwrap_or(&formatted)
+    } else {
+        &formatted
+    };
+    let start = rope.char_to_byte(range.start);
+    let edits = storm_format::minimal_edits(&source, formatted)
+        .into_iter()
+        .map(|edit| Edit {
+            range: rope.byte_to_char(start + edit.start)..rope.byte_to_char(start + edit.end),
+            chars: edit.text.chars().count(),
+            text: edit.text,
+        })
+        .collect::<Vec<_>>();
+    Ok(Formatted {
+        anchor: (anchor, map_point(anchor, &edits, Some(rope))),
+        head: (head, map_point(head, &edits, Some(rope))),
+        edits,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use gpui_kit::TestAppContext;
+
+    use crate::editor::tests::open;
+
+    #[gpui_kit::test]
+    fn reformat_code_keeps_the_caret_on_its_token_and_undo_restores_the_document(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let source = "const foo={one:1,two:2};\nconst bar={three:3};\n";
+        let (editor, cx) = open(cx, source, Some("sample.ts".into()));
+        editor.update(cx, |editor, cx| {
+            editor.select_to(source.find("two").unwrap(), false, cx)
+        });
+        cx.simulate_keystrokes("alt-cmd-l");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            let formatted = editor.buffer.rope().to_string();
+            assert_eq!(
+                formatted,
+                "const foo = { one: 1, two: 2 };\nconst bar = { three: 3 };\n"
+            );
+            assert_eq!(editor.caret(), formatted.find("two").unwrap());
+        });
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            source
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_before_formatting_finishes_drops_the_outdated_edits(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "const x={a:1};\n", Some("sample.ts".into()));
+        editor.update(cx, |editor, cx| {
+            assert!(editor.format_buffer(None, cx));
+            editor.replace(0..0, "// keep\n", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            "// keep\nconst x={a:1};\n"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enabled_format_on_save_writes_the_formatted_document(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let dir =
+            std::env::temp_dir().join(format!("openstorm-format-on-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".prettierrc.json"), "{}").unwrap();
+        let path = dir.join("save.ts");
+        let (editor, cx) = open(cx, "const x={a:1};\n", Some(path.clone()));
+        editor.update(cx, |editor, cx| {
+            assert!(!editor.format_on_save());
+            editor.set_format_on_save(true);
+            editor.replace(6..7, "y", cx);
+        });
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(path).unwrap(), "const y = { a: 1 };\n");
+        assert!(!editor.read_with(cx, |editor, _| editor.buffer.is_modified()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

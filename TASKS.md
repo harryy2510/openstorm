@@ -196,7 +196,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: snapshot tests format each language; a file with a syntax error returns an error and no edits; config options change the output; edits applied to the input give the formatted text. A benchmark records formatting a 5,000-line file.
 
 ### T27 Reformat Code and format on save
-- status: todo
+- status: done
 - needs: T19, T26
 - crates: storm-editor, storm-app
 - scope: Opt+Cmd+L Reformat Code (the selection or the whole file) and an opt-in format on save, applying T26's edits as one undo group off the main thread, dropped if the buffer changed meanwhile.

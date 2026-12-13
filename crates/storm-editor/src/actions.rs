@@ -29,6 +29,7 @@ pub enum Command {
     GoToLine,
     OpenFind(bool),
     FindNext(bool),
+    Reformat,
     DismissGoToLine,
     Undo,
     Redo,
@@ -120,6 +121,7 @@ registry! {
     DismissGoToLine, "escape", Command::DismissGoToLine;
     Undo, "cmd-z", Command::Undo;
     Redo, "shift-cmd-z", Command::Redo;
+    ReformatCode, "alt-cmd-l", Command::Reformat;
     Save, "cmd-s", Command::Save;
 }
 

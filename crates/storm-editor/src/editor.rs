@@ -26,8 +26,10 @@ use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
 
 mod find_bar;
+mod reformat;
 
 use find_bar::FindBar;
+use reformat::Formatting;
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
@@ -147,6 +149,9 @@ pub struct Editor {
     save_again: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
+    format_on_save: bool,
+    formatting: Option<Formatting>,
+    format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
     /// The reparse that runs on the background executor, if any.
@@ -182,6 +187,9 @@ impl Editor {
             save_again: false,
             save_task: None,
             save_error: None,
+            format_on_save: false,
+            formatting: None,
+            format_error: None,
             highlighter,
             highlight_task: None,
             paint_probe: None,
@@ -214,6 +222,8 @@ impl Editor {
             return false;
         }
         self.buffer = buffer;
+        self.formatting = None;
+        self.format_error = None;
         self.head = self.head.min(self.buffer.len_chars());
         self.anchor = self.anchor.min(self.buffer.len_chars());
         if let Some(highlighter) = &mut self.highlighter {
@@ -367,6 +377,9 @@ impl Editor {
                 if let Some(range) = changed {
                     self.set_caret(range.end, cx);
                 }
+            }
+            Command::Reformat => {
+                self.format_buffer(None, cx);
             }
             Command::Save => self.save(cx),
         }
@@ -531,6 +544,7 @@ impl Editor {
         self.goal_column = None;
         self.reveal_caret();
         self.restart_find(cx);
+        self.cancel_edited_format();
         cx.notify();
     }
 
@@ -587,6 +601,10 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if self.format_on_save && self.format_buffer(Some(path.clone()), cx) {
+            self.saving = true;
+            return;
+        }
         self.start_save(path, cx);
     }
 
@@ -1085,6 +1103,20 @@ impl Render for Editor {
                 })
         });
         let find_bar = self.find_bar(colors, cx);
+        let format_status = self.format_error.as_ref().map(|error| {
+            div()
+                .absolute()
+                .bottom_2()
+                .right_2()
+                .rounded_md()
+                .border_1()
+                .border_color(colors.line_number)
+                .bg(colors.background)
+                .text_color(colors.text)
+                .px_3()
+                .py_2()
+                .child(SharedString::from(format!("Could not reformat: {error}")))
+        });
         let editor = div()
             .relative()
             .flex()
@@ -1126,6 +1158,7 @@ impl Render for Editor {
             .children(find_bar)
             .child(content)
             .children(go_to_prompt)
+            .children(format_status)
     }
 }
 
@@ -1336,7 +1369,15 @@ mod tests {
         let tested: Vec<&str> = CASES
             .iter()
             .flat_map(|case| case.keys.split(' '))
-            .chain(["cmd-s", "cmd-/", "cmd-f", "cmd-r", "cmd-g", "shift-cmd-g"])
+            .chain([
+                "cmd-s",
+                "cmd-/",
+                "cmd-f",
+                "cmd-r",
+                "cmd-g",
+                "shift-cmd-g",
+                "alt-cmd-l",
+            ])
             .collect();
         for entry in REGISTRY {
             assert!(

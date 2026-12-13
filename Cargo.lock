@@ -7191,6 +7191,7 @@ dependencies = [
  "gpui-kit",
  "regex",
  "storm-buffer",
+ "storm-format",
  "storm-syntax",
  "unicode-width",
 ]
