@@ -95,6 +95,10 @@ impl ProjectSearch {
 }
 
 impl MainWindow {
+    pub(super) fn project_find_inputs(&self) -> Option<(PathBuf, Snapshot)> {
+        Some((self.search.root.clone()?, self.search.index.snapshot()))
+    }
+
     pub(super) fn perf_search_inputs(&self) -> Option<(PathBuf, Snapshot)> {
         if self.search.indexing.is_some() {
             return None;
@@ -119,6 +123,7 @@ impl MainWindow {
                     }
                     view.update_project_index(cx);
                     view.refresh_search(cx);
+                    view.refresh_project_find(cx);
                 })
                 .ok();
         }));
@@ -172,6 +177,7 @@ impl MainWindow {
                     view.search.index = index;
                     view.update_project_index(cx);
                     view.refresh_search(cx);
+                    view.refresh_project_find(cx);
                 })
                 .ok();
         }));
@@ -211,6 +217,7 @@ impl MainWindow {
     }
 
     pub(super) fn open_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_find = None;
         let theme = storm_ui::Theme::from_appearance(window.appearance());
         let picker = cx.new(|cx| Picker::new(theme, cx));
         let subscription =
@@ -233,7 +240,7 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.popup = None;
         self.focus_active(window, cx);
         cx.notify();

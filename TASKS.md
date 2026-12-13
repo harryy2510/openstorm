@@ -218,7 +218,14 @@ M1 ends when every task below is done, every budget (including the two search bu
 
 ### T30 M1 gate
 - status: todo
-- needs: T16, T17, T19, T22, T24, T25, T27, T28, T29
+- needs: T16, T17, T19, T22, T24, T25, T27, T28, T29, T31
 - crates: docs
 - scope: every budget green on the reference MacBook, the M1 checklist in HANDOFF, and tightened budgets.
 - done when: a reference run of main's macOS binaries on the MacBook shows every metric under budget, and HANDOFF lists the manual pass the owner runs there.
+
+### T31 Find in Files panel
+- status: done
+- needs: T21, T22
+- crates: storm-app, storm-ui
+- scope: Shift+Cmd+F shows streamed project matches with case, whole word, regex and a file mask. Tab switches fields, Enter opens the selected match at its line and column, and Esc returns focus to the editor.
+- done when: the app test searches a project, filters by file mask and opens the match in the editor at the correct Unicode character offset.

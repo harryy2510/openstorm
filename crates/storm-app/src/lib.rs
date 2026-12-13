@@ -16,7 +16,7 @@ use gpui_kit::{
     TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowHandle,
     WindowOptions, actions, div, px, rgb, size, uniform_list,
 };
-use storm_buffer::Buffer;
+use storm_buffer::{Buffer, Point as BufferPoint};
 use storm_editor::Editor;
 use storm_ui::{Dock, Slot};
 use storm_workspace::{
@@ -25,10 +25,12 @@ use storm_workspace::{
 
 mod editor_panes;
 pub mod perf;
+mod project_find;
 mod search_picker;
 mod terminal_panel;
 
 use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
+use project_find::{FindInFiles, ProjectFind};
 use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
 use terminal_panel::{CloseTerminal, LeaveTerminal, NewTerminal, TerminalPanel, ToggleTerminal};
 
@@ -88,6 +90,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", CloseTab, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("alt-cmd-s", SaveAll, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("shift-cmd-f", FindInFiles, Some(MainWindow::KEY_CONTEXT)),
     ]
 }
 
@@ -115,6 +118,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
     cx.bind_keys(search_picker::key_bindings());
+    cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
@@ -483,6 +487,7 @@ impl Theme {
 pub struct MainWindow {
     format_on_save: bool,
     search: ProjectSearch,
+    project_find: Option<(Entity<ProjectFind>, Subscription)>,
     terminal: Option<(Entity<Dock>, Entity<TerminalPanel>)>,
     focus_handle: FocusHandle,
     theme: Theme,
@@ -547,6 +552,7 @@ impl MainWindow {
         let mut this = Self {
             format_on_save: false,
             search: ProjectSearch::default(),
+            project_find: None,
             terminal: None,
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
@@ -752,8 +758,13 @@ impl MainWindow {
     /// Opens `path` in a tab, or activates its tab when it is open. The file
     /// is read on a background thread.
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_file_at(path, None, cx);
+    }
+
+    fn open_file_at(&mut self, path: PathBuf, point: Option<BufferPoint>, cx: &mut Context<Self>) {
         let pane = self.panes.active();
         if self.reopen_document(pane, &path, cx) {
+            self.select_point(pane, point, cx);
             return;
         }
         let read_path = path.clone();
@@ -767,16 +778,27 @@ impl MainWindow {
                     return;
                 }
                 match result {
-                    Ok(buffer) if !this.reopen_document(pane, &path, cx) => {
-                        this.add_tab(pane, path, buffer, cx);
+                    Ok(buffer) => {
+                        if !this.reopen_document(pane, &path, cx) {
+                            this.add_tab(pane, path, buffer, cx);
+                        }
+                        this.select_point(pane, point, cx);
                     }
-                    Ok(_) => {}
                     Err(error) => eprintln!("openstorm: {}: {error}", path.display()),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn select_point(&self, pane: PaneId, point: Option<BufferPoint>, cx: &mut Context<Self>) {
+        if let (Some(editor), Some(point)) = (self.pane_editor(pane), point) {
+            editor.update(cx, |editor, cx| {
+                let offset = editor.buffer().point_to_offset(point);
+                editor.select_to(offset, false, cx);
+            });
+        }
     }
 
     /// Lists `dir` on a background thread and hands the entries to the tree.
@@ -1172,6 +1194,10 @@ impl MainWindow {
                 let theme = storm_ui::Theme::from_appearance(appearance);
                 picker.update(cx, |picker, cx| picker.set_theme(theme, cx));
             }
+            if let Some((find, _)) = &self.project_find {
+                let theme = storm_ui::Theme::from_appearance(appearance);
+                find.update(cx, |find, cx| find.set_theme(theme, cx));
+            }
             cx.notify();
         }
     }
@@ -1218,6 +1244,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &RecentFiles, window, cx| {
                 this.open_search(SearchMode::Recent, window, cx)
             }))
+            .on_action(cx.listener(Self::open_project_find))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -1248,6 +1275,16 @@ impl Render for MainWindow {
                     .flex()
                     .justify_center()
                     .child(picker)
+            }))
+            .children(self.project_find.as_ref().map(|(find, _)| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_8()
+                    .flex()
+                    .justify_center()
+                    .child(find.clone())
             }))
             .children(perf::paint_marker())
     }

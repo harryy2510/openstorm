@@ -112,6 +112,8 @@ pub fn highlight_segments(label: &str, matches: &[Range<usize>]) -> Vec<(Range<u
 /// the query and the rows it was given, and reports keys as events.
 pub struct Picker {
     theme: Theme,
+    placeholder: SharedString,
+    show_results: bool,
     query: String,
     items: Vec<PickerItem>,
     selected: usize,
@@ -128,6 +130,8 @@ impl Picker {
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
             theme,
+            placeholder: "Type to search".into(),
+            show_results: true,
             query: String::new(),
             items: Vec::new(),
             selected: 0,
@@ -136,6 +140,16 @@ impl Picker {
             #[cfg(test)]
             rows_built: 0,
         }
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn input_only(mut self) -> Self {
+        self.show_results = false;
+        self
     }
 
     pub fn query(&self) -> &str {
@@ -170,6 +184,12 @@ impl Picker {
         self.items = items;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Adds streamed rows without moving the current selection or scroll position.
+    pub fn append_items(&mut self, items: Vec<PickerItem>, cx: &mut Context<Self>) {
+        self.items.extend(items);
         cx.notify();
     }
 
@@ -293,10 +313,17 @@ impl Picker {
 }
 
 impl Render for Picker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme.colors();
+        let input_border = if self.focus_handle.is_focused(window) {
+            colors.match_highlight
+        } else {
+            colors.border
+        };
         let query = if self.query.is_empty() {
-            div().text_color(colors.muted).child("Type to search")
+            div()
+                .text_color(colors.muted)
+                .child(self.placeholder.clone())
         } else {
             div().child(SharedString::from(self.query.clone()))
         };
@@ -331,10 +358,14 @@ impl Render for Picker {
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(input_border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|picker, _, window, cx| picker.focus(window, cx)),
+                    )
                     .child(query),
             )
-            .child(list)
+            .children(self.show_results.then_some(list))
     }
 }
 
