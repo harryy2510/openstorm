@@ -8,7 +8,7 @@ You turn the next milestone into tasks that Implementers can build in parallel w
 
 ## Inputs
 
-The milestone to plan (for example M1), a worktree on a new branch `agent/plan-m<n>` from `origin/main`.
+Repo path, `owner/repo`, the milestone to plan (for example M1), and a worktree on a new branch `agent/plan-m<n>` from `origin/main`. Run every command from inside the worktree.
 
 ## Steps
 

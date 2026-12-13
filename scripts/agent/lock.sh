@@ -82,6 +82,8 @@ case $cmd in
     sha=$(remote_sha) || { echo "lock: cannot reach $remote" >&2; exit 1; }
     if [ -n "$sha" ]; then
       fetch_lock || { echo "lock: fetch failed" >&2; exit 1; }
+      # Lease on the commit whose age was judged, not on the earlier ls-remote.
+      sha=$(git rev-parse refs/agent-lock/remote)
       msg=$(git log -1 --format=%s refs/agent-lock/remote)
       age=$(( $(date +%s) - $(git log -1 --format=%ct refs/agent-lock/remote) ))
       if [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
@@ -90,7 +92,8 @@ case $cmd in
       fi
     fi
     new=$(new_commit "$(holder_note "$note")") || exit 1
-    if push_lease "$new" "$sha"; then
+    if push_lease "$new" "$sha" || [ "$(remote_sha)" = "$new" ]; then
+      # The second test covers a push that landed but reported an error.
       printf '%s\n' "$new" > "$state"
       echo "taken: $new"
     else
@@ -110,6 +113,12 @@ case $cmd in
       echo "beat: $new"
     else
       now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
+      if [ "$now" = "$new" ]; then
+        # The push landed but reported an error.
+        printf '%s\n' "$new" > "$state"
+        echo "beat: $new"
+        exit 0
+      fi
       if [ "$now" != "$mine" ]; then
         rm -f "$state"
         echo "lost: lock is now $now"
@@ -128,10 +137,11 @@ case $cmd in
       rm -f "$state"
       echo "released"
     else
-      now=$(remote_sha) || exit 1
-      rm -f "$state"
-      if [ "$now" != "$mine" ]; then echo "released: another run already holds it"; exit 0; fi
-      echo "lock: release push failed" >&2
+      # Keep the state file on a network error so release can be retried.
+      now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
+      if [ "$now" = "$new" ]; then rm -f "$state"; echo "released"; exit 0; fi
+      if [ "$now" != "$mine" ]; then rm -f "$state"; echo "released: another run already holds it"; exit 0; fi
+      echo "lock: release push failed, retry" >&2
       exit 1
     fi
     ;;

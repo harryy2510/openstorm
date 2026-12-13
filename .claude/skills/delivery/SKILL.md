@@ -11,18 +11,21 @@ CLAUDE.md says what the loop does. This skill says how, with commands verified a
 
 | Command | Does | Exit codes |
 | --- | --- | --- |
-| `scripts/agent/lock.sh take [note]` | takes the run lock if free | 0 taken, 3 busy, 1 error |
-| `scripts/agent/lock.sh beat` | refreshes it (every pass, at most 5 min apart) | 0, 4 lost: stop now, 1 network: retry |
-| `scripts/agent/lock.sh release` | frees it with a backdated `unlock` commit | 0 |
-| `scripts/agent/lock.sh status` | prints `free` or `busy`, age and holder | 0 |
-| `scripts/agent/gate.sh <pr>` | prints the gate state and `decision` | 0 |
-| `scripts/agent/gate.sh <pr> --merge` | squash-merges pinned to the head, only on `MERGE` | 0 merged, 5 not mergeable |
-| `scripts/agent/gate.sh <pr> --dump` | raw API input, for new test cases | 0 |
+| `scripts/agent/lock.sh take [note]` | takes the run lock if free | 0 taken, 3 busy, 1 network or git error: retry |
+| `scripts/agent/lock.sh beat [note]` | refreshes it (every pass, at most 5 min apart) | 0, 4 lost: stop now, 1 network: retry |
+| `scripts/agent/lock.sh release` | frees it with a backdated `unlock` commit | 0, 1 network: retry |
+| `scripts/agent/lock.sh status` | prints `free` or `busy`, age and holder | 0, 1 network |
+| `scripts/agent/gate.sh <pr>` | prints the gate state as `key=value` lines | 0, 1 a GitHub call failed, 2 usage |
+| `scripts/agent/gate.sh <pr> --json` | the same as one JSON object | as above |
+| `scripts/agent/gate.sh <pr> --merge` | squash-merges pinned to the head, only on `MERGE` | 0 merged, 5 refused, 1 call failed |
+| `scripts/agent/gate.sh <pr> --dump` | raw API input, for new test cases | 0, 1 |
 | `bash scripts/agent/test.sh` | offline tests for both scripts (CI job `agent-scripts`) | 0 pass |
 
-The lock is the branch `agent-lock`. Its tip commit's date is the heartbeat; it is stale after 10 minutes (`AGENT_LOCK_STALE`), and a tip whose message starts with `unlock` is free. Every write uses `--force-with-lease`, so two runs cannot both win. Locks written by older runs (message `lock`, no nonce) are read the same way.
+The lock is the branch `agent-lock`. Its tip commit's date is the heartbeat; it is stale after 10 minutes (`AGENT_LOCK_STALE`), and a tip whose message starts with `unlock` is free. Every write uses `--force-with-lease`, so two runs cannot both win, and a push that lands but reports an error still counts. The state file (`.git/agent-lock-sha`) records which lock commit is this run's. Locks written by older runs (message `lock`, no nonce) are read the same way.
 
-`gate.sh` decisions: `MERGE` (all keys present, mergeable), `FIX` (reasons: red checks by name, review changes, perf fail, merge conflict), `WAIT` (reasons: start reviewer, start perf guard, wait for ci, wait for mergeable, mark ready for review), `SKIP` (no `agent` label, or a fork), `CLOSED`. It counts only comments whose author is OWNER, MEMBER or COLLABORATOR, because the repo is public and anyone can comment. It keeps the latest run of each check name, so a re-run replaces an older failure.
+`gate.sh` output keys: `decision`, `reasons`, `todo` (what is still missing even when the decision is FIX), `crates` (what the PR edits, without shared docs; use it for the parallel-safety check), `ci`, `failing`, `rerun_job_ids`, `review`, `perf_required`, `perf`, `mergeable`, `attempts` (distinct heads handed back with `ATTEMPT`), `handed_off` (an `ATTEMPT` or `REBASE` exists for the current head).
+
+Decisions: `MERGE` (all keys present, mergeable), `FIX` (red checks by name, review changes, perf fail, merge conflict), `WAIT` (start reviewer, start perf guard, rerun ci for cancelled jobs, wait for ci, wait for mergeable), `SKIP` (no `agent` label, a fork, or a draft), `CLOSED`. Only OWNER comments count by default, because the repo is public and anyone can comment. Any `CHANGES` or `FAIL` verdict for the head blocks, even if an approval follows. The latest run of each check name counts, so a re-run replaces an older failure; `cancelled` and `stale` runs ask for a re-run, and `timed_out` is red.
 
 ## GitHub REST recipes
 
@@ -54,10 +57,18 @@ gh api repos/{owner}/{repo}/commits/$sha/check-runs \
   --jq '.check_runs[] | "\(.id) \(.name) \(.status) \(.conclusion)"'
 gh api repos/{owner}/{repo}/actions/jobs/$job_id/logs | tail -200
 
-# Workflow runs for a commit (CI, Nightly) and their artifacts
+# Re-run a cancelled job (orchestrator only; never for a failed one)
+gh api -X POST repos/{owner}/{repo}/actions/jobs/$job_id/rerun
+
+# Workflow runs for a commit or for main (CI, Nightly), and artifacts
 gh api "repos/{owner}/{repo}/actions/runs?head_sha=$sha" \
   --jq '.workflow_runs[] | "\(.id) \(.name) \(.status) \(.conclusion)"'
+gh api "repos/{owner}/{repo}/actions/runs?branch=main&per_page=10" \
+  --jq '.workflow_runs[] | "\(.created_at) \(.name) \(.head_sha[0:7]) \(.status) \(.conclusion)"'
 gh api repos/{owner}/{repo}/actions/runs/$run_id/artifacts
+
+# Tasks as main has them
+git fetch origin && git show origin/main:TASKS.md
 ```
 
 ## Git
@@ -69,8 +80,9 @@ gh api repos/{owner}/{repo}/actions/runs/$run_id/artifacts
 
 ## CI facts
 
-- Workflow `CI` (`.github/workflows/ci.yml`) has jobs `linux` (fmt, clippy, test, fixtures), `macos` (test, release build) and `agent-scripts`. A change that rebuilds GPUI takes about 13 to 19 minutes; other changes take 1 to 2 minutes with a warm cache.
-- `concurrency: cancel-in-progress` cancels the older run when a branch gets a new push. A cancelled run on an old head is not a failure; the gate only reads the head.
+- Workflow `CI` (`.github/workflows/ci.yml`) has jobs `linux` (fmt, clippy, test, fixtures), `macos` (test, release build) and `agent-scripts`; all three are required by the gate. A change that rebuilds GPUI takes about 13 to 19 minutes; other changes take 1 to 2 minutes with a warm cache.
+- `concurrency: cancel-in-progress` cancels the older run when a branch gets a new push. A cancelled run on an old head is not a failure; the gate only reads the head. A job cancelled at the head itself (by hand, or by a runner problem) shows up as `rerun ci`.
+- PR CI tests the head merged with main as it was when CI ran. If main has moved since, a green PR can still break main after merging; the check of main after each merge catches it.
 - Workflow `Nightly` runs on every push to main and replaces the `nightly` prerelease. Check it after each merge.
 - `main` has no branch protection. The rules in CLAUDE.md are the only protection, so follow them exactly.
 
@@ -78,7 +90,8 @@ gh api repos/{owner}/{repo}/actions/runs/$run_id/artifacts
 
 - Every agent uses its own directories, named by role and target: `/tmp/wt-<task>`, `/tmp/rv-<pr>-<sha7>`, `/tmp/pg-<pr>-<sha7>`, `/tmp/rv-<pr>-scratch`. Never write into a shared scratch folder; parallel agents have overwritten each other's files there.
 - `CARGO_TARGET_DIR=/tmp/storm-target` is shared so dependencies build once. Cargo holds a lock on it, so parallel builds queue; that is expected.
-- Two Implementers never touch the same crate at the same time (the `crates` field in TASKS.md). Docs files that every task edits (TASKS.md, a skill, DECISIONS.md) may conflict; merge main and keep both sides.
+- Two Implementers never touch the same crate at the same time (the `crates` field in TASKS.md, and gate.sh's `crates` for open PRs). Docs files that every task edits (TASKS.md, a skill, DECISIONS.md) may conflict; merge main and keep both sides.
+- Once `Cargo.lock` is committed (T10), every task that adds a crate or a dependency changes it, so two such tasks conflict there; the second merges main and lets cargo update the lock. Stage files by path, never `git add -A`, so nothing stray lands in a commit.
 
 ## Harness limits
 
@@ -86,7 +99,8 @@ gh api repos/{owner}/{repo}/actions/runs/$run_id/artifacts
 | --- | --- | --- |
 | No GraphQL: `gh pr create`, `gh pr view`, `gh repo view` fail | Claude Code cloud | REST recipes above |
 | Branch deletion refused (403 on `git push :ref` and on `DELETE git/refs`) | Claude Code cloud | release the lock with `lock.sh release`, never by deleting it |
-| Background processes die when a tool call ends or the session idles | Claude Code cloud | beat the lock inline in each pass, not from a background loop |
+| Background processes die when a tool call ends or the session idles | Claude Code cloud | run subagents in the background and beat the lock inline in each pass |
+| Subagents can only run in the foreground | some harnesses | beat from a background shell loop (CLAUDE.md step 1), or keep each foreground step under 8 minutes |
 | Rust 1.97 with no access to static.rust-lang.org; gpui-pre 0.3.16 needs a newer Rust (`str::trim_prefix`, `DropGuard`) | Claude Code cloud | build and test GPUI crates in CI only; non-GPUI crates build locally |
 | Scheduled tasks fire at most hourly | Claude Code scheduled tasks | run the orchestrator in a harness that can loop |
 | Network allowlist: package registries and GitHub only | Claude Code cloud | fixtures and crates download; other sites do not |

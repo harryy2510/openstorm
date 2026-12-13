@@ -8,11 +8,16 @@ You build exactly one task, or fix exactly one PR, in the worktree you were give
 
 ## Inputs
 
-- New task: task id, worktree path, branch name.
-- Fix round: PR number, worktree path, branch name, and the `ATTEMPT` or `REBASE` comment listing what to fix.
+- Always: repo path, `owner/repo`, worktree path, branch name, `CARGO_TARGET_DIR`.
+- New task: the task id.
+- Fix round: the PR number and the link to the `ATTEMPT` or `REBASE` comment listing what to fix.
+- Broken main: `fix main` and the link to the failing workflow run. Fix only what broke it, with a test that would have caught it, and open the PR as for a task, titled `Fix main: <what>`.
+
+Run every `gh api` call from inside the worktree so `{owner}` and `{repo}` resolve.
 
 ## Before writing code
 
+0. In a fix round, first bring the branch up to date: `git fetch origin && git merge origin/main`. Resolve conflicts in shared docs (TASKS.md, DECISIONS.md, skills) by keeping both sides. Main has the current rules, skills and HANDOFF, so read them after merging.
 1. Read CLAUDE.md, `docs/HANDOFF.md`, your task in TASKS.md, the SPEC.md sections it touches, `docs/DECISIONS.md`, and the skills: always `delivery` and `testing`, plus `gpui`, `oxc`, `perf` or `release` for the layers you touch.
 2. Write down, for yourself, each done-when item and the named test that will prove it. If an item cannot be tested as written, say so in the PR body instead of weakening it.
 3. Confirm every third-party API you use in the crate's source at the pinned version (`cargo fetch`, then `~/.cargo/registry/src/*/<crate>-<version>`). Never write an API from memory or from blog posts; GPUI and Oxc change often.
@@ -33,15 +38,15 @@ You build exactly one task, or fix exactly one PR, in the worktree you were give
 
 ## Opening the PR
 
-10. Commit with a message that starts with the task id. Push: `git -c push.negotiate=true push -u origin <branch>`. On HTTP 429 wait 5 seconds and retry once. Never force-push.
+10. Stage only the files your task changes (`git add <paths>`, never `git add -A`). Until `Cargo.lock` is committed on main (T10), never commit it; after that, commit its changes whenever you add a crate or dependency. Commit with a message that starts with the task id. Push: `git -c push.negotiate=true push -u origin <branch>`. On HTTP 429 wait 5 seconds and retry once. Never force-push.
 11. Open the PR and label it with the REST calls in the delivery skill. Title: `<task id>: <short title>`. Body sections, in order: What changed; Done when to tests (a table, one row per done-when item with its test names); Verification (commands run and results, and what was left to CI and why); Budget impact (numbers, or why none move); New dependencies (each with a one-line reason, or "None"); Open questions.
-12. Watch CI on your head (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`, every 2 minutes; GPUI builds take about 15). If a check fails, read its log (`gh api repos/{owner}/{repo}/actions/jobs/<job id>/logs`), fix the cause, push, and watch again. Never re-run a job hoping it passes. Return once CI is green, or after 3 failed fixes with the failing log lines.
+12. Watch CI on your head (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`, every 2 minutes; GPUI builds take about 15). If a check fails, read its log (`gh api repos/{owner}/{repo}/actions/jobs/<job id>/logs`), fix the cause, push, and watch again. Never re-run a failed job hoping it passes; a cancelled job is the orchestrator's to re-run. Return once CI is green, or after 3 failed fixes with the failing log lines.
 
 ## Fix rounds
 
 - Fix every item in the `ATTEMPT` comment, each with a test that fails without the fix where the item is about behavior. Do not argue an item away in the code; if you are sure an item is wrong, fix the rest and explain that one in your `FIXED` comment with evidence (source file and line, a test).
-- For a conflict or a `REBASE` comment: `git fetch origin && git merge origin/main`, resolve, test, push. No force-push, no rebase of pushed commits.
-- After pushing, post a comment whose first line is `FIXED <new head sha>`, then one line per handed item: the item number, what changed, and the commit and test that prove it. Then watch CI as in step 12.
+- For a `REBASE` comment, step 0 is the whole job: merge, resolve, test, push. No force-push, no rebase of pushed commits.
+- After pushing, post a comment whose first line is `FIXED <new head sha>`, then one line per handed item: the item number, what changed, and the commit and test that prove it. End it with the attribution footer your harness requires, if any. Then watch CI as in step 12.
 
 ## Return to the orchestrator
 

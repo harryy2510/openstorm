@@ -220,11 +220,11 @@ Every PR passes correctness tests on Linux and the perf gate on an Apple-silicon
 
 ## Delivery system
 
-The build runs unattended: an hourly cloud run fans independent tasks out to parallel subagents, and nothing merges without green CI and an independent reviewer's approval. The run loop lives in CLAUDE.md, the agent roles in `.claude/agents`, and verified know-how in `.claude/skills`.
+The build runs unattended: a continuous orchestrator fans independent tasks out to parallel subagents, and nothing merges without green CI and an independent reviewer's approval. The run loop lives in CLAUDE.md, the agent roles in `.claude/agents`, and verified know-how in `.claude/skills`.
 
 | Agent | Job |
 | --- | --- |
-| Orchestrator | the hourly run: lock, gate open PRs, pick up to 3 independent tasks, fan them out, merge |
+| Orchestrator | the continuous loop: lock, gate open PRs, keep up to 3 independent tasks building, merge |
 | Implementer | builds one task in its own worktree and opens its PR |
 | Reviewer | fresh-context review; posts `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
 | Perf guard | checks budget-sensitive PRs; posts `PERF OK <sha>` or `PERF FAIL <sha>` |
@@ -256,7 +256,7 @@ The biggest risk is refactoring depth: WebStorm-grade refactors go beyond what t
 - **GPUI is pre-1.0:** upstream API churn. Mitigation: pin one gpui-kit version and upgrade on purpose.
 - **tsrs is experimental:** TypeScript 7 stays the default until tsrs passes the fixture suite.
 - **Debugger needs Node:** vscode-js-debug is the only practical adapter.
-- **Agent churn:** a high volume of agent-written code is what made OpenIDEA hard to trust. Mitigation: one task per run, human review, perf gates.
+- **Agent churn:** a high volume of agent-written code is what made OpenIDEA hard to trust. Mitigation: small tasks, an independent review of every PR, perf gates, and the owner's daily-use gate.
 
 **Open questions**
 

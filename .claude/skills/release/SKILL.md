@@ -18,4 +18,4 @@ description: How OpenStorm builds and publishes the nightly macOS release and pa
 - Builds are unsigned until the owner adds his Apple developer certificate. The release notes must tell users to run `xattr -dr com.apple.quarantine /Applications/OpenStorm.app` (the current notes lack it; task T11 adds it).
 - The app must ignore launch arguments that start with `-`: macOS can pass `-psn_...` the first time a quarantined app opens.
 - A nightly built from a red main is still published today; after each merge the orchestrator checks both workflows and fixes main first if either fails.
-- Packaging changes are tested by the macOS CI job building the release binary; `plutil -lint` and an id check catch plist mistakes before publishing.
+- Packaging runs only in Nightly, after merge. The macOS CI job builds the release binary but does not package it, so a packaging mistake shows up as a failed Nightly run on main, which the orchestrator treats as a broken main. `plutil -lint` runs before publishing; T11 adds the bundle id and version checks.
