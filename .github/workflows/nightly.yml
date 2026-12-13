@@ -20,10 +20,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --bin openstorm
-      - name: Package
+      - name: Package OpenStorm.app (unsigned)
         run: |
-          mkdir -p dist
-          tar -C target/release -czf dist/openstorm-macos-arm64.tar.gz openstorm
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          APP=build/OpenStorm.app
+          mkdir -p "$APP/Contents/MacOS" dist
+          cp target/release/openstorm "$APP/Contents/MacOS/openstorm"
+          sed "s/@VERSION@/$VERSION/g" crates/storm-app/macos/Info.plist > "$APP/Contents/Info.plist"
+          plutil -lint "$APP/Contents/Info.plist"
+          ditto -c -k --keepParent "$APP" dist/OpenStorm-macos-arm64.zip
       - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}

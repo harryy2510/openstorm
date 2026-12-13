@@ -8,5 +8,11 @@ publish.workspace = true
 name = "openstorm"
 path = "src/main.rs"
 
+[dependencies]
+gpui-kit.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

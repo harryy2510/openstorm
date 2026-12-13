@@ -4,5 +4,17 @@ fn main() {
         println!("openstorm {version}");
         return;
     }
-    eprintln!("openstorm {version}: the native window arrives in task T1 (see TASKS.md)");
+
+    gpui_kit::application().run(|cx| {
+        storm_app::init(cx);
+        let window = storm_app::open_main_window(cx);
+        cx.spawn(async move |cx| {
+            if let Err(error) = window.await {
+                eprintln!("openstorm: could not open a window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
 }
