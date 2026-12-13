@@ -26,11 +26,12 @@ use storm_workspace::{
 mod editor_panes;
 pub mod perf;
 mod project_find;
+mod project_replace;
 mod search_picker;
 mod terminal_panel;
 
 use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
-use project_find::{FindInFiles, ProjectFind};
+use project_find::{FindInFiles, ProjectFind, ReplaceInFiles};
 use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
 use terminal_panel::{CloseTerminal, LeaveTerminal, NewTerminal, TerminalPanel, ToggleTerminal};
 
@@ -91,6 +92,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-tab", NextTab, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("alt-cmd-s", SaveAll, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("shift-cmd-f", FindInFiles, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("shift-cmd-r", ReplaceInFiles, Some(MainWindow::KEY_CONTEXT)),
     ]
 }
 
@@ -101,6 +103,10 @@ pub fn app_menus() -> Vec<Menu> {
         Menu::new("File").items([
             MenuItem::action("Save All", SaveAll),
             MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
+        ]),
+        Menu::new("Search").items([
+            MenuItem::action("Find in Files", FindInFiles),
+            MenuItem::action("Replace in Files", ReplaceInFiles),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Close Window", CloseWindow),
@@ -1007,6 +1013,9 @@ impl MainWindow {
     }
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        if let Some((find, _)) = &self.project_find {
+            find.update(cx, |find, cx| find.files_changed(changes, cx));
+        }
         self.update_index_for_changes(changes, cx);
         let mut refresh = HashSet::new();
         for change in changes {
@@ -1245,6 +1254,7 @@ impl Render for MainWindow {
                 this.open_search(SearchMode::Recent, window, cx)
             }))
             .on_action(cx.listener(Self::open_project_find))
+            .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -1400,7 +1410,7 @@ mod tests {
         let menus = cx.update(|cx| cx.get_menus()).expect("menus are set");
 
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, [APP_NAME, "File", "Window"]);
+        assert_eq!(names, [APP_NAME, "File", "Search", "Window"]);
 
         let actions: Vec<(String, &str)> = menus
             .iter()
@@ -1421,6 +1431,8 @@ mod tests {
                     "Toggle Format on Save".to_string(),
                     ToggleFormatOnSave.name(),
                 ),
+                ("Find in Files".to_string(), FindInFiles.name()),
+                ("Replace in Files".to_string(), ReplaceInFiles.name()),
                 ("Close Window".to_string(), CloseWindow.name()),
                 ("Split Right".to_string(), SplitVertically.name()),
                 ("Split Down".to_string(), SplitHorizontally.name()),
