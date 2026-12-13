@@ -1,11 +1,18 @@
 //! The OpenStorm application shell: the app menu, the main window and its
 //! light or dark theme, and the app-level key bindings.
 
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, Render, Styled as _, Subscription, Task, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
+    IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _, Render, Styled as _, Subscription,
+    Task, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, px, rgb, size,
 };
+use storm_buffer::Buffer;
+use storm_editor::Editor;
 
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
@@ -19,6 +26,32 @@ actions!(
         CloseWindow
     ]
 );
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Print the version and exit.
+    Version,
+    /// Open a window, with `path` in an editor when given.
+    Open { path: Option<PathBuf> },
+}
+
+/// Parses the arguments after the program name. Arguments are read as OS
+/// strings, so a path that is not UTF-8 still opens. Arguments that start
+/// with `-` are flags and never a path: macOS passes `-psn_...` when it
+/// launches an app bundle.
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Command {
+    let mut path = None;
+    for arg in args {
+        if arg == "--version" || arg == "-V" {
+            return Command::Version;
+        }
+        if path.is_none() && !arg.to_string_lossy().starts_with('-') {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    Command::Open { path }
+}
 
 /// Key bindings from the IntelliJ macOS keymap that the app shell owns.
 fn key_bindings() -> Vec<KeyBinding> {
@@ -39,24 +72,60 @@ pub fn app_menus() -> Vec<Menu> {
 /// Sets up the UI layers, key bindings, global actions and the menu bar.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    storm_editor::init(cx);
     cx.bind_keys(key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus(app_menus());
 }
 
-/// Opens the main window, centered on the primary display.
-pub fn open_main_window(cx: &mut App) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
+/// Opens a main window, with `path` in an editor when given. The file is
+/// read on a background thread.
+pub fn open(
+    path: Option<PathBuf>,
+    cx: &mut App,
+) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
+    let load = path.map(|path| {
+        cx.background_spawn(async move {
+            Buffer::load(&path)
+                .map(|buffer| (path.clone(), buffer))
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                })
+        })
+    });
+    cx.spawn(async move |cx| {
+        let file = match load {
+            Some(load) => Some(load.await?),
+            None => None,
+        };
+        cx.update(|cx| open_main_window(file, cx)).await
+    })
+}
+
+/// Opens a main window centered on the primary display, showing `file` in
+/// an editor when given.
+pub fn open_main_window(
+    file: Option<(PathBuf, Buffer)>,
+    cx: &mut App,
+) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
+    let title = file
+        .as_ref()
+        .and_then(|(path, _)| path.file_name())
+        .map_or_else(
+            || APP_NAME.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some(APP_NAME.into()),
+            title: Some(title.into()),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| MainWindow::new(window, cx))
+        cx.new(|cx| MainWindow::new(file, window, cx))
     })
 }
 
@@ -96,27 +165,38 @@ impl Theme {
 pub struct MainWindow {
     focus_handle: FocusHandle,
     theme: Theme,
+    editor: Option<Entity<Editor>>,
     _appearance: Subscription,
 }
 
 impl MainWindow {
     const KEY_CONTEXT: &'static str = "MainWindow";
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(file: Option<(PathBuf, Buffer)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        let editor = file.map(|(path, buffer)| cx.new(|cx| Editor::new(buffer, Some(path), cx)));
+        let focus = match &editor {
+            Some(editor) => editor.read(cx).focus_handle().clone(),
+            None => focus_handle.clone(),
+        };
+        window.focus(&focus, cx);
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_appearance(window.appearance(), cx);
         });
         Self {
             focus_handle,
             theme: Theme::from_appearance(window.appearance()),
+            editor,
             _appearance: appearance,
         }
     }
 
     pub fn theme(&self) -> Theme {
         self.theme
+    }
+
+    pub fn editor(&self) -> Option<&Entity<Editor>> {
+        self.editor.as_ref()
     }
 
     fn set_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
@@ -141,6 +221,7 @@ impl Render for MainWindow {
             .size_full()
             .bg(self.theme.background())
             .text_color(self.theme.foreground())
+            .children(self.editor.clone())
     }
 }
 
@@ -149,16 +230,56 @@ mod tests {
     use super::*;
     use gpui_kit::{Action as _, Keystroke, OwnedMenuItem, TestAppContext};
 
-    async fn open(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
+    async fn open_empty_window(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
         cx.update(init);
-        let task = cx.update(open_main_window);
+        let task = cx.update(|cx| open_main_window(None, cx));
         cx.run_until_parked();
         task.await.expect("main window opens")
     }
 
+    fn args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_the_command_line() {
+        let open = |path: Option<&str>| Command::Open {
+            path: path.map(PathBuf::from),
+        };
+        assert_eq!(parse_args(args(&[])), open(None));
+        assert_eq!(parse_args(args(&["a.ts"])), open(Some("a.ts")));
+        assert_eq!(parse_args(args(&["a.ts", "b.ts"])), open(Some("a.ts")));
+        assert_eq!(parse_args(args(&["--version"])), Command::Version);
+        assert_eq!(parse_args(args(&["a.ts", "-V"])), Command::Version);
+        // macOS adds a process serial number when it launches the bundle.
+        assert_eq!(parse_args(args(&["-psn_0_12345"])), open(None));
+        assert_eq!(
+            parse_args(args(&["-psn_0_12345", "a.ts"])),
+            open(Some("a.ts"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_kept_as_is() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = vec![b'f', 0xff, b'.', b't', b's'];
+        let arg = OsString::from_vec(bytes.clone());
+        assert!(arg.to_str().is_none());
+        assert_eq!(
+            parse_args([arg]),
+            Command::Open {
+                path: Some(PathBuf::from(OsString::from_vec(bytes))),
+            }
+        );
+        // A flag that is not UTF-8 is still a flag.
+        let flag = OsString::from_vec(vec![b'-', 0xff]);
+        assert_eq!(parse_args([flag]), Command::Open { path: None });
+    }
+
     #[gpui_kit::test]
     async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
         assert_eq!(cx.windows().len(), 1);
 
         cx.simulate_keystrokes(window.into(), "cmd-w");
@@ -169,7 +290,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn close_window_action_closes_the_window(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
 
         cx.dispatch_action(window.into(), CloseWindow);
         cx.run_until_parked();
@@ -221,7 +342,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn theme_follows_the_window_appearance(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
 
         window
             .update(cx, |view, window, cx| {
@@ -251,5 +372,43 @@ mod tests {
         );
         assert_ne!(Theme::Light.background(), Theme::Dark.background());
         assert_ne!(Theme::Light.foreground(), Theme::Dark.foreground());
+    }
+
+    #[gpui_kit::test]
+    async fn opens_a_file_in_an_editor(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("openstorm-open-{}.ts", std::process::id()));
+        std::fs::write(&path, "const a = 1;\r\n").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+        std::fs::remove_file(&path).unwrap();
+
+        let (text, editor_path) = window
+            .update(cx, |view, _, cx| {
+                let editor = view.editor().expect("editor is open").read(cx);
+                (
+                    editor.buffer().rope().to_string(),
+                    editor.path().map(PathBuf::from),
+                )
+            })
+            .unwrap();
+        assert_eq!(text, "const a = 1;\r\n");
+        assert_eq!(editor_path, Some(path));
+
+        cx.simulate_keystrokes(window.into(), "cmd-w");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn a_missing_file_is_an_error(cx: &mut TestAppContext) {
+        cx.update(init);
+        let path = std::env::temp_dir().join("openstorm-missing/none.ts");
+        let task = cx.update(|cx| open(Some(path), cx));
+        cx.run_until_parked();
+        let error = task.await.unwrap_err();
+        assert!(error.to_string().contains("none.ts"), "{error}");
+        assert!(cx.windows().is_empty());
     }
 }

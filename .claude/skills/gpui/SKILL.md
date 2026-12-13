@@ -33,6 +33,17 @@ Verified by T1 (green on Linux and macOS CI):
 - Query bindings: `cx.key_bindings().borrow().bindings_for_action(&Action)` (src/keymap.rs:95).
 - Test platform: `cx.get_menus()` returns what `set_menus` stored (src/platform/test/platform.rs:756); `quit()` does nothing; `test_window()` is crate-private, so OS appearance changes cannot be simulated from our tests.
 
+Verified by T3 (paths under `gpui-pre` 0.3.16 `src/`):
+
+- Custom painting without a new element type: `canvas(prepaint, paint)` (elements/canvas.rs:10). `prepaint(bounds, window, cx) -> T` runs first and may shape text; `paint(bounds, T, window, cx)` gets its result. Add `.size_full()` so it fills its parent.
+- Shape then paint a line: `window.text_system().shape_line(SharedString, font_size, &[TextRun], None)` (text_system.rs:685) returns a `ShapedLine`; `ShapedLine::paint(origin, line_height, TextAlign::Left, None, window, cx) -> Result<()>` draws it (text_system/line.rs:107). The text must not contain a newline (debug assert at text_system.rs:692). `TextRun.len` is in bytes.
+- `shape_line` calls `layout_line` (text_system.rs:865), whose cache key holds the whole text (text_system/line_layout.rs:874-890). Even a cache hit hashes the full string, and a miss shapes all of it, so cost per frame grows with line length. Clip a line to the visible columns before shaping.
+- Bundle a font: `cx.text_system().add_fonts(vec![Cow::Borrowed(bytes)])` (text_system.rs:304). It clears the font cache, so call it before windows open.
+- Measure a monospace cell: `text_system.resolve_font(&font(FAMILY))`, then `text_system.advance(font_id, font_size, 'm')` returns `Size<Pixels>` (text_system.rs:406). It fails when the glyph is missing, so keep a fallback width. Do it once, not on every render.
+- Scroll wheel: `.on_scroll(|&ScrollEvent, window, cx|)` (elements/div.rs:389); `on_scroll_wheel` is the deprecated old name (elements/div.rs:400). `event.delta.pixel_delta(line_height)` gives pixels (interactive.rs:635).
+- The mouse listeners `on_mouse_down`, `on_mouse_up` and `on_mouse_move` only fire while the element is hovered (`hitbox.is_hovered`, elements/div.rs:125-135, 209-222, 302-312). A drag that leaves the element stops receiving moves; `on_mouse_up_out` (elements/div.rs:282) is the release outside it.
+- Clip painting: `window.with_content_mask(Some(ContentMask { bounds }), |window| { ... })` (window.rs:4901; `ContentMask` at window.rs:2772). It intersects with the current mask. Use it so a partly scrolled line does not draw above the element.
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:

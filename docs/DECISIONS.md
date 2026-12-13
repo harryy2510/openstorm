@@ -16,6 +16,12 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 - Decision: the OpenStorm agent on agentes.chat is the only orchestrator and owns every agent PR, branch and worktree. It runs continuously, with passes driven by events (a subagent returning, CI finishing) and at least every 10 minutes. The lock script, its tests and the `agent-lock` branch are removed. Roles whose harness cannot run `gh` hand their PR body or comment back as a file, and the orchestrator posts it unchanged.
 - Consequences: never start a second orchestrator; the owner stops the old one before any handover. The two-key gate, the comment protocol and fix-round rules from D2 are unchanged. This supersedes the lock parts of D2's amendment.
 
+## D4 Editor layout on a monospace grid (2026-12-13)
+
+- Context: T3 needs caret placement and click hit-testing that headless tests can check without a real text system.
+- Decision: the editor lays text out on a grid of one cell per char, sized from the bundled JetBrains Mono advance; layout math lives in `storm-editor/src/layout.rs` with no GPUI types. A tab advances to the next 4-cell tab stop. Caret x, selection rects, hit-testing and the clip of long lines all map a char column to a display column through `display_column`, and the clipped text has its tabs expanded to spaces so the shaped width matches the grid. Only the first screen width of each line is scanned or shaped, so frame cost does not grow with line length.
+- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines.
+
 ## D3 GPUI through gpui-kit (2026-12-13)
 
 - Context: we need a native, GPU-rendered UI without a webview.

@@ -1,16 +1,20 @@
-fn main() {
-    let version = env!("CARGO_PKG_VERSION");
-    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
-        println!("openstorm {version}");
-        return;
-    }
+use storm_app::Command;
 
-    gpui_kit::application().run(|cx| {
+fn main() {
+    let path = match storm_app::parse_args(std::env::args_os().skip(1)) {
+        Command::Version => {
+            println!("openstorm {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Command::Open { path } => path,
+    };
+
+    gpui_kit::application().run(move |cx| {
         storm_app::init(cx);
-        let window = storm_app::open_main_window(cx);
+        let window = storm_app::open(path, cx);
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {
-                eprintln!("openstorm: could not open a window: {error:#}");
+                eprintln!("openstorm: {error:#}");
                 cx.update(|cx| cx.quit());
             }
         })
