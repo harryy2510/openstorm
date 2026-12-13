@@ -57,7 +57,7 @@ fn load_and_save_keep_bytes() {
         let path = dir.file(&format!("{index}.ts"), sample);
         let mut buffer = Buffer::load(&path).unwrap();
         assert!(!buffer.is_modified());
-        buffer.save(&path).unwrap();
+        buffer.snapshot().save(&path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), *sample, "sample {index}");
     }
 }
@@ -121,23 +121,150 @@ fn save_through_temp_file_and_symlink() {
     let real = dir.file("real.ts", b"old");
     let mut buffer = Buffer::load(&real).unwrap();
     buffer.edit(0..3, "new");
+    let snapshot = buffer.snapshot();
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
         let link = dir.0.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        buffer.save(&link).unwrap();
+        snapshot.save(&link).unwrap();
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
     #[cfg(not(unix))]
-    buffer.save(&real).unwrap();
+    snapshot.save(&real).unwrap();
+    buffer.mark_saved(snapshot.version());
     assert_eq!(fs::read(&real).unwrap(), b"new");
-    assert!(!temp_path(&real).exists());
+    assert_eq!(
+        fs::read_dir(&dir.0).unwrap().count(),
+        if cfg!(unix) { 2 } else { 1 }
+    );
     assert!(!buffer.is_modified());
+}
+
+#[test]
+fn snapshot_save_leaves_later_edits_modified_until_undone() {
+    let dir = TempDir::new();
+    let path = dir.file("file.ts", b"abc");
+    let mut buffer = Buffer::load(&path).unwrap();
+    buffer.start_group();
+    buffer.insert(3, "d");
+    let snapshot = buffer.snapshot();
+    buffer.insert(4, "e");
+    buffer.end_group();
+
+    snapshot.save(&path).unwrap();
+    buffer.mark_saved(snapshot.version());
+    assert_eq!(fs::read(&path).unwrap(), b"abcd");
+    assert_eq!(text(&buffer), "abcde");
+    assert!(buffer.is_modified());
+    assert_eq!(buffer.undo(), Some(4..4));
+    assert_eq!(text(&buffer), "abcd");
+    assert!(!buffer.is_modified());
+}
+
+#[test]
+fn snapshot_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Snapshot>();
+}
+
+#[cfg(unix)]
+#[test]
+fn save_does_not_follow_a_planted_old_temp_symlink() {
+    let dir = TempDir::new();
+    let path = dir.file("file.ts", b"old");
+    let other = dir.file("other.ts", b"untouched");
+    let planted = dir.0.join(".file.ts.openstorm-save");
+    std::os::unix::fs::symlink(&other, &planted).unwrap();
+
+    Buffer::new("new").snapshot().save(&path).unwrap();
+
+    assert_eq!(fs::read(&other).unwrap(), b"untouched");
+    assert_eq!(fs::read_link(&planted).unwrap(), other);
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[test]
+fn concurrent_saves_leave_one_complete_snapshot() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    let dir = TempDir::new();
+    let path = dir.file("file.ts", b"old");
+    let first = "a\r\n".repeat(128 * 1024);
+    let second = "b\u{1f600}".repeat(128 * 1024);
+    let snapshots = [
+        Buffer::new(&first).snapshot(),
+        Buffer::new(&second).snapshot(),
+    ];
+    let ready = Barrier::new(2);
+    thread::scope(|scope| {
+        for snapshot in snapshots {
+            let (ready, path) = (&ready, &path);
+            scope.spawn(move || {
+                ready.wait();
+                snapshot.save(path).unwrap();
+            });
+        }
+    });
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved == first || saved == second);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_refuses_read_only_target_before_creating_a_temp_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let path = dir.file("read-only.ts", b"untouched");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let error = Buffer::new("new").snapshot().save(&path).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&path).unwrap(), b"untouched");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_rename_removes_only_the_created_temp_file() {
+    let dir = TempDir::new();
+    let path = dir.0.join("existing-directory");
+    fs::create_dir(&path).unwrap();
+
+    assert!(Buffer::new("new").snapshot().save(&path).is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_accepts_a_non_utf8_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new();
+    let path = dir.0.join(OsStr::from_bytes(b"file-\xff.ts"));
+    Buffer::new("bytes").snapshot().save(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"bytes");
 }
 
 #[test]
@@ -250,7 +377,8 @@ fn modified_follows_history() {
     let mut buffer = Buffer::new("");
     buffer.insert(0, "a");
     assert!(buffer.is_modified());
-    buffer.mark_saved();
+    let saved = buffer.snapshot().version();
+    buffer.mark_saved(saved);
     assert!(!buffer.is_modified());
     buffer.undo();
     assert!(buffer.is_modified());
@@ -259,10 +387,90 @@ fn modified_follows_history() {
 
     buffer.start_group();
     buffer.insert(1, "b");
-    buffer.mark_saved();
+    let saved = buffer.snapshot().version();
+    buffer.mark_saved(saved);
     buffer.insert(2, "c");
     buffer.end_group();
     assert!(buffer.is_modified());
+}
+
+#[test]
+fn undo_keeps_only_the_latest_hundred_groups_and_stays_modified() {
+    let mut buffer = Buffer::new("");
+    for _ in 0..110 {
+        buffer.insert(buffer.len_chars(), "a");
+    }
+    for expected_len in (10..110).rev() {
+        assert!(buffer.undo().is_some());
+        assert_eq!(buffer.len_chars(), expected_len);
+    }
+    assert_eq!(buffer.undo(), None);
+    assert!(buffer.is_modified());
+}
+
+#[test]
+fn undo_byte_cap_evicts_oldest_groups() {
+    let mut buffer = Buffer::new("");
+    let text = "x".repeat(UNDO_BYTE_LIMIT / 2 + 1);
+    buffer.insert(0, &text);
+    buffer.insert(0, &text);
+
+    assert!(buffer.undo().is_some());
+    assert_eq!(buffer.len_chars(), text.len());
+    assert_eq!(buffer.undo(), None);
+    assert!(buffer.is_modified());
+}
+
+#[test]
+fn oversized_edit_discards_older_history_and_the_rest_of_its_group() {
+    let mut buffer = Buffer::new(&"x".repeat(UNDO_BYTE_LIMIT + 1));
+    buffer.insert(0, "a");
+    buffer.start_group();
+    buffer.delete(1..buffer.len_chars());
+    buffer.insert(1, "b");
+    buffer.end_group();
+
+    assert_eq!(text(&buffer), "ab");
+    assert_eq!(buffer.undo(), None);
+    assert!(buffer.is_modified());
+    buffer.insert(2, "c");
+    assert!(buffer.undo().is_some());
+    assert_eq!(text(&buffer), "ab");
+    assert!(buffer.is_modified());
+}
+
+#[test]
+fn saved_version_survives_eviction_and_is_distinct_from_a_new_branch() {
+    let mut buffer = Buffer::new("");
+    buffer.insert(0, "a");
+    let saved = buffer.snapshot().version();
+    buffer.mark_saved(saved);
+    for _ in 0..100 {
+        buffer.insert(1, "b");
+    }
+    while buffer.undo().is_some() {}
+    assert_eq!(text(&buffer), "a");
+    assert!(!buffer.is_modified());
+
+    buffer.insert(1, "x");
+    let saved_branch = buffer.snapshot().version();
+    buffer.undo();
+    buffer.insert(1, "y");
+    buffer.mark_saved(saved_branch);
+    assert!(buffer.is_modified());
+}
+
+#[test]
+fn undo_restores_a_multi_chunk_deletion_at_crlf_boundaries() {
+    let original = format!("start\r{}\nend", "\n\u{1f600}\r".repeat(4096));
+    let mut buffer = Buffer::new(&original);
+    buffer.edit(6..buffer.len_chars() - 4, "\n");
+    assert_eq!(text(&buffer), "start\r\n\nend");
+    buffer.undo();
+    assert_eq!(text(&buffer), original);
+    assert_eq!(buffer.line_count(), original.matches("\r\n").count() + 1);
+    buffer.redo();
+    assert_eq!(text(&buffer), "start\r\n\nend");
 }
 
 #[test]
