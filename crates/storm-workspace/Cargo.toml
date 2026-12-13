@@ -1,0 +1,11 @@
+[package]
+name = "storm-workspace"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ignore = "0.4.35"
+
+[lints]
+workspace = true

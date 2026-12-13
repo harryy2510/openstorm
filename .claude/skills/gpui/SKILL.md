@@ -53,6 +53,13 @@ Verified by T4 (paths under `gpui-pre` 0.3.16 `src/`; written without a compiler
 - Background work from a view: `cx.background_executor().spawn(future)` needs `Future + Send + 'static` (executor.rs:120); `cx.spawn(async move |this, cx| ...)` runs on the main thread with a `WeakEntity` (app/context.rs:225), and `this.update(cx, |view, cx| ...)` returns `Result` (app/entity_map.rs:886). `cx.background_executor().timer(duration)` inside it is a sleep (executor.rs:200). Keep the returned `Task` in a field: dropping it cancels the work.
 - Headless input: `cx.add_window_view(|window, cx| View)` returns the root entity and a `VisualTestContext` (app/test_context.rs:366). The window is the whole test display. Wrap the view in a host with padding to get a pointer position that is inside the window but outside the view. `cx.simulate_keystrokes("cmd-z shift-a")` is space separated and runs until parked (app/test_context.rs:651); a single char becomes typed text (platform/keystroke.rs:268). `simulate_input` on `VisualTestContext` splits the text on `""` and unwraps a parse of each piece, including the empty ones at both ends (app/test_context.rs:668-679), so use `simulate_keystrokes`. Pointer: `simulate_mouse_down/move/up(position, button, Modifiers::none())` (app/test_context.rs:967-1010). Timers only fire if the test advances the clock, so call a tick method directly.
 
+Verified by T6 (paths under `gpui-pre` 0.3.16 `src/`; written without a compiler, so CI is the first check):
+
+- A scrolling list needs an id: `div().id("name")` returns `Stateful<Div>` (elements/div.rs:802), and `overflow_y_scroll()` is on `StatefulInteractiveElement` (elements/div.rs:1352, 1581). `on_mouse_down` needs no id. `gpui_kit` re-exports all of `gpui` (gpui-kit 0.13.0 src/lib.rs:104), so `Stateful`, `Div`, `MouseButton` and the traits import from it.
+- `Context::spawn` hands the closure `(WeakEntity<T>, &mut AsyncApp)` (app/context.rs:225-233). Do not return `impl IntoElement` from a `&self, cx: &mut Context` helper that is called twice in one `render`: edition 2024 captures both borrows, so return `Div` or `Stateful<Div>`.
+- `flush_effects` redraws every dirty window (app.rs:2400-2455), so a keystroke after a `cx.notify()` sees the new element tree and focus path.
+- Only the active tab's editor is rendered. `window.focus(&handle, cx)` on a handle that is not in the tree yet is fine: the focus path is computed when the next keystroke dispatches, after the redraw.
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:

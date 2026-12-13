@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D10 Project tree listing and Cmd+W with tabs (2026-12-13)
+
+- Context: T6 adds the project tree and editor tabs. SPEC names the default exclusions but not how the tree lists or what Cmd+W does with tabs.
+- Decision: the tree lists one directory level per expand with the `ignore` crate (`.gitignore` of the directory and its parents, dot files shown, `.git` and the SPEC exclusions `node_modules`, `dist`, `build`, `.next`, `coverage`, `.turbo` hidden when they are directories). Listing runs on the background executor and the tree state takes the result. Collapsing drops the listing, so the next expand shows the disk again. Cmd+W closes the active tab; with one tab or none it closes the window. Ctrl+Tab goes to the next tab and wraps.
+- Consequences: no file watcher yet, so a listing is stale until the directory is collapsed and expanded. Closing a modified tab drops its edits without asking, as closing the window already does. Rows are not virtualized, so a directory with tens of thousands of entries renders slowly until a list element replaces the plain column.
+
 ## D9 Editor actions, undo groups and save queue (2026-12-13)
 
 - Context: T4 binds the core keymap to GPUI actions and adds Cmd+S. The T12 review (D12) left save ordering to T4: two saves finishing out of order could mark the buffer saved at an older version.
