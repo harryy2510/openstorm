@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+regex = "1"
 storm-buffer = { path = "../storm-buffer" }
 storm-syntax = { path = "../storm-syntax" }
 unicode-width.workspace = true
@@ -15,6 +16,10 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "highlight"
+harness = false
+
+[[bench]]
+name = "find"
 harness = false
 
 [lints]

@@ -140,7 +140,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: headless tests drive the picker with keys and check the selection and Enter result; the list renders only the visible rows of 50,000 items (counted with a test hook); the dock opens, resizes within limits and closes a panel.
 
 ### T19 Find and Replace in the editor
-- status: todo
+- status: done
 - needs: T16
 - crates: storm-editor
 - scope: Cmd+F find bar and Cmd+R replace inside the editor: plain, match case, whole word and regex (the `regex` crate), every match highlighted in the visible lines, Enter / Cmd+G next, Shift+Cmd+G previous, Replace and Replace All as one undo group. Matching runs on the background executor per buffer version and is cancelled by the next edit or query.

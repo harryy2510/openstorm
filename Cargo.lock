@@ -7189,6 +7189,7 @@ name = "storm-editor"
 version = "0.0.1"
 dependencies = [
  "gpui-kit",
+ "regex",
  "storm-buffer",
  "storm-syntax",
  "unicode-width",

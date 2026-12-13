@@ -27,6 +27,8 @@ pub enum Command {
     ExtendSelection,
     ShrinkSelection,
     GoToLine,
+    OpenFind(bool),
+    FindNext(bool),
     DismissGoToLine,
     Undo,
     Redo,
@@ -111,6 +113,10 @@ registry! {
     ExtendSelection, "alt-up", Command::ExtendSelection;
     ShrinkSelection, "alt-down", Command::ShrinkSelection;
     GoToLine, "cmd-l", Command::GoToLine;
+    Find, "cmd-f", Command::OpenFind(false);
+    Replace, "cmd-r", Command::OpenFind(true);
+    FindNext, "cmd-g", Command::FindNext(true);
+    FindPrevious, "shift-cmd-g", Command::FindNext(false);
     DismissGoToLine, "escape", Command::DismissGoToLine;
     Undo, "cmd-z", Command::Undo;
     Redo, "shift-cmd-z", Command::Redo;

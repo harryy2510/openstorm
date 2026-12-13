@@ -4,6 +4,7 @@
 pub mod actions;
 mod edit;
 mod editor;
+pub mod find;
 pub mod highlight;
 pub mod layout;
 pub mod motion;

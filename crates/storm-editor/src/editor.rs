@@ -25,6 +25,10 @@ use crate::highlight::{
 use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
 
+mod find_bar;
+
+use find_bar::FindBar;
+
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
 const FONT_SIZE: f32 = 13.;
@@ -125,6 +129,7 @@ pub struct Editor {
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
     go_to_input: Option<String>,
+    find: Option<FindBar>,
     selecting: bool,
     /// The last pointer position of a drag, in window coordinates.
     pointer: gpui_kit::Point<Pixels>,
@@ -161,6 +166,7 @@ impl Editor {
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
+            find: None,
             selecting: false,
             pointer: gpui_kit::Point::default(),
             autoscroll: None,
@@ -271,9 +277,12 @@ impl Editor {
     }
 
     /// Runs one editor action.
-    pub(crate) fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if self.go_to_input.is_some() {
             self.run_go_to_command(command, cx);
+            return;
+        }
+        if self.find_action(command, window, cx) {
             return;
         }
         match command {
@@ -340,7 +349,8 @@ impl Editor {
                 self.go_to_input = Some(String::new());
                 cx.notify();
             }
-            Command::DismissGoToLine => cx.propagate(),
+            Command::DismissGoToLine | Command::FindNext(_) => cx.propagate(),
+            Command::OpenFind(_) => unreachable!("handled by find_action"),
             Command::Undo | Command::Redo => {
                 let highlighter = &mut self.highlighter;
                 let record =
@@ -520,14 +530,19 @@ impl Editor {
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.restart_find(cx);
         cx.notify();
     }
 
     /// Typed text. Keys held with Cmd, Ctrl or Fn are shortcuts, not text,
     /// and keys that make control chars (Enter, Tab) have their own actions.
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if modifiers.platform && self.find_input_shortcut(&keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.platform || modifiers.control || modifiers.function {
             return;
         }
@@ -535,6 +550,10 @@ impl Editor {
             return;
         };
         if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        if self.type_find(text, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if let Some(input) = &mut self.go_to_input {
@@ -731,6 +750,7 @@ struct Frame {
     colors: EditorColors,
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
+    find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
@@ -784,6 +804,8 @@ impl Editor {
 
         let mut lines = Vec::new();
         let mut selection_rects = Vec::new();
+        let mut find_rects = Vec::new();
+        let mut hits = self.find_visible().peekable();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
@@ -814,6 +836,30 @@ impl Editor {
             );
             lines.push((line, shaped, number));
 
+            while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
+                if *hit_line != line {
+                    continue;
+                }
+                let span = if range.is_empty() {
+                    let column = range.start.saturating_sub(start);
+                    let x = layout.caret_x(line_chars(&self.buffer, line), column, max_cells);
+                    Some(x..x + CARET_WIDTH)
+                } else {
+                    layout.selection_span(
+                        line_chars(&self.buffer, line),
+                        start,
+                        len,
+                        range,
+                        max_cells,
+                    )
+                };
+                if let Some(span) = span {
+                    find_rects.push(Bounds::new(
+                        origin + point(px(span.start), px(layout.line_y(line))),
+                        size(px(span.end - span.start), line_height),
+                    ));
+                }
+            }
             if let Some(span) = layout.selection_span(
                 line_chars(&self.buffer, line),
                 start,
@@ -834,6 +880,7 @@ impl Editor {
             colors,
             lines,
             selection: selection_rects,
+            find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
                 let x = layout.caret_x(
                     line_chars(&self.buffer, caret.line),
@@ -883,6 +930,7 @@ fn paint(
         colors,
         lines,
         selection,
+        find_hits,
         caret,
         caret_row,
         probe,
@@ -894,6 +942,9 @@ fn paint(
         window.paint_quad(fill(bounds, colors.background));
         if let Some(row) = caret_row {
             window.paint_quad(fill(row, colors.caret_row));
+        }
+        for rect in find_hits {
+            window.paint_quad(fill(rect, rgb(0xcb9332).opacity(0.55)));
         }
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
@@ -1033,15 +1084,21 @@ impl Render for Editor {
                     SharedString::from(format!("Go to Line  {input}"))
                 })
         });
+        let find_bar = self.find_bar(colors, cx);
         let editor = div()
             .relative()
+            .flex()
+            .flex_col()
             .key_context(actions::KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_key_down(cx.listener(Self::key_down))
+            .on_key_down(cx.listener(Self::key_down));
+        let content = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_scroll(cx.listener(Self::scroll_wheel));
-        actions::listen(editor, cx)
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -1049,6 +1106,12 @@ impl Render for Editor {
                         entity.update(cx, |editor, cx| {
                             editor.bounds = bounds;
                             editor.sync_highlights(cx);
+                            let layout = editor.layout();
+                            editor.sync_find_viewport(
+                                layout,
+                                layout.cells_in(bounds.size.width.as_f32()),
+                                cx,
+                            );
                             let focused = editor.focus_handle.is_focused(window);
                             editor.frame(bounds.origin, colors, focused, window)
                         })
@@ -1058,7 +1121,10 @@ impl Render for Editor {
                     },
                 )
                 .size_full(),
-            )
+            );
+        actions::listen(editor, cx)
+            .children(find_bar)
+            .child(content)
             .children(go_to_prompt)
     }
 }
@@ -1142,7 +1208,7 @@ mod tests {
 
     /// Opens a focused editor. Call `cx.update(crate::init)` once first: it
     /// registers the key bindings.
-    fn open<'a>(
+    pub(super) fn open<'a>(
         cx: &'a mut TestAppContext,
         text: &str,
         path: Option<PathBuf>,
@@ -1270,7 +1336,7 @@ mod tests {
         let tested: Vec<&str> = CASES
             .iter()
             .flat_map(|case| case.keys.split(' '))
-            .chain(["cmd-s", "cmd-/"])
+            .chain(["cmd-s", "cmd-/", "cmd-f", "cmd-r", "cmd-g", "shift-cmd-g"])
             .collect();
         for entry in REGISTRY {
             assert!(
