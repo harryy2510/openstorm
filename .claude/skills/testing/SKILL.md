@@ -49,7 +49,9 @@ async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
 
 Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key_bindings().borrow().bindings_for_action(&Action)`, `cx.is_action_available(&Action)`, `cx.get_menus()`. The test platform's `quit()` does nothing and OS appearance changes cannot be simulated; see the gpui skill.
 
-Model-based property test (storm-buffer, `tests/props.rs`): generate a list of operations (`Edit`, `StartGroup`, `EndGroup`) over text drawn from `"a"`, `"\n"`, `"\r\n"`, `"\r"`, `"\u{e9}"`, `"\u{1f600}"`, apply them to the real type and to a plain `String` model, and compare after every step, including undo and redo.
+Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
+
+Concurrent save test (`crates/storm-buffer/src/tests.rs:200`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.
 
 Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that builds its own input, times several runs, and prints one JSON line (`{"bench":"buffer_load","median_ms":...}`) for the perf harness to collect. No benchmark framework dependency.
 

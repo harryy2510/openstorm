@@ -4,10 +4,12 @@
 //! are kept as they were on disk. Edits are grouped for undo and redo.
 //! Offsets and columns count chars (Unicode scalar values).
 
-use std::fs::{self, File};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use ropey::{Rope, RopeSlice};
 
@@ -15,6 +17,8 @@ pub use ropey::{Rope, RopeSlice};
 pub const STREAMING_THRESHOLD: u64 = 10 * 1024 * 1024;
 
 const BOM: &str = "\u{feff}";
+const UNDO_GROUP_LIMIT: usize = 100;
+const UNDO_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The line break a buffer uses for new lines: the first one in the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,14 +88,74 @@ impl Point {
 #[derive(Debug)]
 struct Edit {
     offset: usize,
-    deleted: String,
+    deleted: Option<Rope>,
     inserted: String,
+    inserted_chars: usize,
 }
 
 #[derive(Debug)]
 struct Group {
-    id: u64,
+    before: u64,
+    after: u64,
+    bytes: usize,
     edits: Vec<Edit>,
+}
+
+/// An immutable buffer version that can be saved on a background thread.
+#[derive(Debug)]
+pub struct Snapshot {
+    rope: Rope,
+    bom: bool,
+    version: u64,
+}
+
+impl Snapshot {
+    /// The captured version, for [`Buffer::mark_saved`] after a successful save.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Writes to a temporary file beside the target, syncs it, then renames it
+    /// over the target. Existing symlinks to files are saved through.
+    /// This performs blocking I/O and belongs on a background executor.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let target = match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(error) => return Err(error),
+        };
+        let permissions = match fs::metadata(&target) {
+            Ok(metadata) => {
+                let permissions = metadata.permissions();
+                if permissions.readonly() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "save target is read-only",
+                    ));
+                }
+                Some(permissions)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+
+        let (temp, file) = create_temp(&target)?;
+        let result = (|| {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            let mut writer = BufWriter::new(file);
+            write_rope(&self.rope, self.bom, &mut writer)?;
+            let file = writer.into_inner().map_err(|error| error.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &target)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
 }
 
 /// An editable text with undo history.
@@ -100,12 +164,14 @@ pub struct Buffer {
     rope: Rope,
     bom: bool,
     line_ending: LineEnding,
-    undo: Vec<Group>,
+    undo: VecDeque<Group>,
     redo: Vec<Group>,
+    undo_bytes: usize,
     group_depth: usize,
     start_new_group: bool,
-    next_group_id: u64,
-    saved_group: Option<u64>,
+    version: u64,
+    latest_version: u64,
+    saved_version: u64,
 }
 
 impl Buffer {
@@ -164,52 +230,31 @@ impl Buffer {
         Ok(Self::from_rope(rope, bom))
     }
 
-    /// Saves to `path` through a temporary file and a rename, so a failed
-    /// write never leaves a truncated file. Symlinks are saved through.
-    pub fn save(&mut self, path: &Path) -> io::Result<()> {
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let temp = temp_path(&target);
-        let result = self.write_file(&target, &temp);
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result?;
-        self.mark_saved();
-        Ok(())
-    }
-
-    fn write_file(&self, target: &Path, temp: &Path) -> io::Result<()> {
-        let file = File::create(temp)?;
-        if let Ok(metadata) = fs::metadata(target) {
-            file.set_permissions(metadata.permissions())?;
-        }
-        let mut writer = BufWriter::new(file);
-        self.write_to(&mut writer)?;
-        let file = writer.into_inner().map_err(|error| error.into_error())?;
-        file.sync_all()?;
-        fs::rename(temp, target)
-    }
-
     /// Writes the exact file contents, BOM included.
-    pub fn write_to(&self, mut writer: impl Write) -> io::Result<()> {
-        if self.bom {
-            writer.write_all(BOM.as_bytes())?;
-        }
-        for chunk in self.rope.chunks() {
-            writer.write_all(chunk.as_bytes())?;
-        }
-        Ok(())
+    pub fn write_to(&self, writer: impl Write) -> io::Result<()> {
+        write_rope(&self.rope, self.bom, writer)
     }
 
-    /// Marks the current state as the one on disk.
-    pub fn mark_saved(&mut self) {
-        self.saved_group = self.undo.last().map(|group| group.id);
+    /// Captures the current text and ends its undo group. A later edit starts
+    /// a new group even inside a still-nested `start_group`/`end_group` pair.
+    pub fn snapshot(&mut self) -> Snapshot {
         self.start_new_group = true;
+        Snapshot {
+            rope: self.rope.clone(),
+            bom: self.bom,
+            version: self.version,
+        }
     }
 
-    /// Whether the text differs from the last load or save, by undo history.
+    /// Marks the version written by a successful save from this buffer.
+    /// Callers saving the same buffer must report completions in write order.
+    pub fn mark_saved(&mut self, version: u64) {
+        self.saved_version = version;
+    }
+
+    /// Whether the current version differs from the last load or save.
     pub fn is_modified(&self) -> bool {
-        self.undo.last().map(|group| group.id) != self.saved_group
+        self.version != self.saved_version
     }
 
     pub fn rope(&self) -> &Rope {
@@ -278,16 +323,11 @@ impl Buffer {
         if range.is_empty() && text.is_empty() {
             return range;
         }
-        let deleted = self.rope.slice(range.clone()).to_string();
+        let inserted_chars = text.chars().count();
+        self.record(range.clone(), text, inserted_chars);
         self.rope.remove(range.clone());
         self.rope.insert(range.start, text);
-        let inserted = range.start..range.start + text.chars().count();
-        self.record(Edit {
-            offset: range.start,
-            deleted,
-            inserted: text.to_string(),
-        });
-        inserted
+        range.start..range.start + inserted_chars
     }
 
     /// Starts an undo group: edits until the matching [`Self::end_group`]
@@ -303,21 +343,50 @@ impl Buffer {
         self.group_depth = self.group_depth.saturating_sub(1);
     }
 
-    fn record(&mut self, edit: Edit) {
+    fn record(&mut self, range: Range<usize>, text: &str, inserted_chars: usize) {
         self.redo.clear();
-        if self.group_depth > 0
-            && !self.start_new_group
-            && let Some(group) = self.undo.last_mut()
-        {
-            group.edits.push(edit);
+        self.latest_version += 1;
+        let before = std::mem::replace(&mut self.version, self.latest_version);
+        let starts_group = self.group_depth == 0 || self.start_new_group;
+        self.start_new_group = false;
+
+        // An oversized open group was dropped in full. Keep discarding edits
+        // until the next group so an undo never restores only part of a group.
+        if !starts_group && self.undo.is_empty() {
             return;
         }
-        self.start_new_group = false;
-        self.next_group_id += 1;
-        self.undo.push(Group {
-            id: self.next_group_id,
-            edits: vec![edit],
-        });
+        let group = self.undo.back_mut().filter(|_| !starts_group);
+        let group_bytes = group.as_ref().map_or(0, |group| group.bytes);
+        let deleted = self.rope.slice(range.clone());
+        let bytes = deleted.len_bytes() + text.len() + size_of::<Edit>();
+        if bytes > UNDO_BYTE_LIMIT - group_bytes {
+            self.undo.clear();
+            self.undo_bytes = 0;
+            return;
+        }
+
+        let edit = Edit {
+            offset: range.start,
+            deleted: (!range.is_empty()).then(|| Rope::from(deleted)),
+            inserted: text.to_owned(),
+            inserted_chars,
+        };
+        if let Some(group) = group {
+            group.after = self.version;
+            group.bytes += bytes;
+            group.edits.push(edit);
+        } else {
+            self.undo.push_back(Group {
+                before,
+                after: self.version,
+                bytes,
+                edits: vec![edit],
+            });
+        }
+        self.undo_bytes += bytes;
+        while self.undo.len() > UNDO_GROUP_LIMIT || self.undo_bytes > UNDO_BYTE_LIMIT {
+            self.undo_bytes -= self.undo.pop_front().expect("history over limit").bytes;
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -331,11 +400,22 @@ impl Buffer {
     /// Reverts the last group. Returns the range of the restored text of
     /// its first edit, where the caret belongs.
     pub fn undo(&mut self) -> Option<Range<usize>> {
-        let group = self.undo.pop()?;
+        let group = self.undo.pop_back()?;
         let mut changed = None;
         for edit in group.edits.iter().rev() {
-            changed = Some(self.replace(edit.offset, &edit.inserted, &edit.deleted));
+            self.rope
+                .remove(edit.offset..edit.offset + edit.inserted_chars);
+            let mut end = edit.offset;
+            if let Some(deleted) = &edit.deleted {
+                let tail = self.rope.split_off(edit.offset);
+                self.rope.append(deleted.clone());
+                self.rope.append(tail);
+                end += deleted.len_chars();
+            }
+            changed = Some(edit.offset..end);
         }
+        self.version = group.before;
+        self.undo_bytes -= group.bytes;
         self.redo.push(group);
         self.start_new_group = true;
         changed
@@ -347,26 +427,49 @@ impl Buffer {
         let group = self.redo.pop()?;
         let mut changed = None;
         for edit in &group.edits {
-            changed = Some(self.replace(edit.offset, &edit.deleted, &edit.inserted));
+            let deleted_chars = edit.deleted.as_ref().map_or(0, Rope::len_chars);
+            self.rope.remove(edit.offset..edit.offset + deleted_chars);
+            self.rope.insert(edit.offset, &edit.inserted);
+            changed = Some(edit.offset..edit.offset + edit.inserted_chars);
         }
-        self.undo.push(group);
+        self.version = group.after;
+        self.undo_bytes += group.bytes;
+        self.undo.push_back(group);
         self.start_new_group = true;
         changed
     }
-
-    fn replace(&mut self, offset: usize, old: &str, new: &str) -> Range<usize> {
-        self.rope.remove(offset..offset + old.chars().count());
-        self.rope.insert(offset, new);
-        offset..offset + new.chars().count()
-    }
 }
 
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    target.with_file_name(format!(".{name}.openstorm-save"))
+fn write_rope(rope: &Rope, bom: bool, mut writer: impl Write) -> io::Result<()> {
+    if bom {
+        writer.write_all(BOM.as_bytes())?;
+    }
+    for chunk in rope.chunks() {
+        writer.write_all(chunk.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".openstorm-save-{pid}-{counter}");
+        if target.file_name().is_some_and(|target| {
+            target
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(name.as_bytes())
+        }) {
+            continue;
+        }
+        let temp = target.with_file_name(name);
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -28,3 +28,8 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 - **Allocating per keystroke or per frame** in hot paths, and caches without a bound or eviction.
 - **Background work that is not cancelled** when the cursor or file moves on.
 - **Timers or polling** that keep an idle window above 0.5% CPU.
+
+## Buffer snapshots and history
+
+- `Buffer::snapshot` (`crates/storm-buffer/src/lib.rs:240`) clones the rope root and captures a version before the background save. Ropey 1.6.1 documents constant-time, thread-safe cloning in `src/rope.rs:67-76`. Mark the captured version saved after the rename succeeds.
+- `Buffer::record` (`crates/storm-buffer/src/lib.rs:346`) checks the history cap before copying edit text and uses `Rope::from(slice)` to share retained deleted text. Ropey 1.6.1 implements that conversion in logarithmic time (`src/rope.rs:1849-1889`). Undo rebuilds the seams using logarithmic `split_off` and `append` (`src/rope.rs:551-564`).
