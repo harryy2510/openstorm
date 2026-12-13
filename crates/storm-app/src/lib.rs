@@ -203,7 +203,7 @@ mod tests {
     use super::*;
     use gpui_kit::{Action as _, Keystroke, OwnedMenuItem, TestAppContext};
 
-    async fn open(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
+    async fn open_empty_window(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
         cx.update(init);
         let task = cx.update(|cx| open_main_window(None, cx));
         cx.run_until_parked();
@@ -212,7 +212,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
         assert_eq!(cx.windows().len(), 1);
 
         cx.simulate_keystrokes(window.into(), "cmd-w");
@@ -223,7 +223,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn close_window_action_closes_the_window(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
 
         cx.dispatch_action(window.into(), CloseWindow);
         cx.run_until_parked();
@@ -275,7 +275,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn theme_follows_the_window_appearance(cx: &mut TestAppContext) {
-        let window = open(cx).await;
+        let window = open_empty_window(cx).await;
 
         window
             .update(cx, |view, window, cx| {
