@@ -182,7 +182,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: headless tests open the terminal with Opt+F12, type `echo hi` and see it in the grid, open a second tab, close it, and return focus to the editor with Esc.
 
 ### T25 Editor splits
-- status: todo
+- status: done
 - needs: T17
 - crates: storm-workspace
 - scope: a pane tree in `storm-workspace`: split right and split down (actions with IntelliJ's ids, no default keys, as IntelliJ), each pane with its own tabs; Ctrl+Tab stays within the pane, and "Goto next splitter" moves focus to the next pane. The same file open in two panes shares one buffer and one undo history. Closing the last tab of a pane removes the pane.

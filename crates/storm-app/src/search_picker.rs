@@ -14,7 +14,7 @@ use storm_search::{Cancel, FileEvent, FileIndex, Match, Snapshot};
 use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
-use super::MainWindow;
+use super::{MainWindow, editor_panes};
 
 actions!(openstorm, [GoToFile, FindAction, RecentFiles]);
 
@@ -244,9 +244,8 @@ impl MainWindow {
         match target {
             Target::File(path) => self.open_file(path, cx),
             Target::Action(name) => {
-                if let Some(action) = search_bindings()
+                if let Some(action) = search_actions()
                     .into_iter()
-                    .map(|binding| binding.action().boxed_clone())
                     .find(|action| action.name() == name)
                 {
                     window.dispatch_action(action, cx);
@@ -309,15 +308,23 @@ impl MainWindow {
     }
 }
 
-fn search_bindings() -> Vec<KeyBinding> {
+fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
     storm_editor::actions::key_bindings()
         .into_iter()
         .chain(super::key_bindings())
+        .map(|binding| binding.action().boxed_clone())
+        .chain(editor_panes::actions())
         .collect()
 }
 
 fn action_label(name: &str) -> String {
     let name = name.rsplit_once("::").map_or(name, |(_, name)| name);
+    match name {
+        "SplitVertically" => return "Split Right".into(),
+        "SplitHorizontally" => return "Split Down".into(),
+        "NextSplitter" => return "Go to Next Splitter".into(),
+        _ => {}
+    }
     let mut label = String::new();
     let mut previous_lowercase = false;
     for ch in name.chars() {
@@ -362,8 +369,8 @@ fn search_results(
     let mut actions = Vec::new();
     if mode != Mode::Files {
         let query = query.to_lowercase();
-        for binding in search_bindings() {
-            let name = binding.action().name();
+        for binding in search_actions() {
+            let name = binding.name();
             let label = action_label(name);
             if label.to_ascii_lowercase().contains(&query) {
                 actions.push((label, name));
@@ -444,7 +451,7 @@ mod tests {
         window
             .update(&mut cx, |view, _, _| {
                 assert_eq!(
-                    view.tabs.active_path(),
+                    view.tabs().active_path(),
                     Some(root.join("beta.ts").as_path())
                 );
             })

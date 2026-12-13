@@ -63,8 +63,8 @@ impl Editor {
         };
         let selection = self.selection();
         let selection = (save_to.is_none() && !selection.is_empty()).then_some(selection);
-        let rope = self.buffer.rope().clone();
-        let version = self.buffer.version();
+        let rope = self.buffer.borrow().rope().clone();
+        let version = self.buffer.borrow().version();
         let (anchor, head) = (self.anchor, self.head);
         let cancel = Arc::new(AtomicBool::new(false));
         let work_cancel = cancel.clone();
@@ -97,7 +97,7 @@ impl Editor {
 
     pub(super) fn cancel_edited_format(&mut self) {
         if let Some(job) = &self.formatting
-            && job.version != self.buffer.version()
+            && job.version != self.buffer.borrow().version()
         {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -116,7 +116,8 @@ impl Editor {
             return;
         };
         let save_to = job.save_to.clone();
-        let current = job.version == self.buffer.version() && !cancel.load(Ordering::Relaxed);
+        let current =
+            job.version == self.buffer.borrow().version() && !cancel.load(Ordering::Relaxed);
         if current {
             match result {
                 Ok(result) => self.apply_format(result, cx),
@@ -148,13 +149,13 @@ impl Editor {
         };
         let anchor = remap(self.anchor, result.anchor);
         let head = remap(self.head, result.head);
-        self.buffer.start_group();
+        self.buffer.borrow_mut().start_group();
         for edit in result.edits.into_iter().rev() {
-            self.edit_buffer(edit.range, &edit.text);
+            self.edit_buffer(edit.range, &edit.text, cx);
         }
-        self.buffer.end_group();
-        self.anchor = anchor.min(self.buffer.len_chars());
-        self.head = head.min(self.buffer.len_chars());
+        self.buffer.borrow_mut().end_group();
+        self.anchor = anchor.min(self.buffer.borrow().len_chars());
+        self.head = head.min(self.buffer.borrow().len_chars());
         self.after_change(cx);
     }
 }
@@ -264,7 +265,7 @@ mod tests {
         cx.simulate_keystrokes("alt-cmd-l");
         cx.run_until_parked();
         editor.read_with(cx, |editor, _| {
-            let formatted = editor.buffer.rope().to_string();
+            let formatted = editor.buffer().rope().to_string();
             assert_eq!(
                 formatted,
                 "const foo = { one: 1, two: 2 };\nconst bar = { three: 3 };\n"
@@ -273,7 +274,7 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(
-            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             source
         );
     }
@@ -288,7 +289,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             "// keep\nconst x={a:1};\n"
         );
     }
@@ -310,7 +311,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-s");
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(path).unwrap(), "const y = { a: 1 };\n");
-        assert!(!editor.read_with(cx, |editor, _| editor.buffer.is_modified()));
+        assert!(!editor.read_with(cx, |editor, _| editor.buffer().is_modified()));
         fs::remove_dir_all(dir).unwrap();
     }
 }

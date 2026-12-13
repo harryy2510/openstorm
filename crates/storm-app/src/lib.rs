@@ -19,12 +19,16 @@ use gpui_kit::{
 use storm_buffer::Buffer;
 use storm_editor::Editor;
 use storm_ui::{Dock, Slot};
-use storm_workspace::{ChangeKind, Entry, FileChange, FileWatcher, ProjectTree, Row, Tabs};
+use storm_workspace::{
+    ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
+};
 
+mod editor_panes;
 pub mod perf;
 mod search_picker;
 mod terminal_panel;
 
+use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
 use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
 use terminal_panel::{CloseTerminal, LeaveTerminal, NewTerminal, TerminalPanel, ToggleTerminal};
 
@@ -95,7 +99,12 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Save All", SaveAll),
             MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
         ]),
-        Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+        Menu::new("Window").items([
+            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action("Split Right", SplitVertically),
+            MenuItem::action("Split Down", SplitHorizontally),
+            MenuItem::action("Go to Next Splitter", NextSplitter),
+        ]),
     ]
 }
 
@@ -168,7 +177,7 @@ fn quit(cx: &mut App) {
     }
     let dirty_window = open_windows(cx).into_iter().find(|handle| {
         handle
-            .update(cx, |view, _, _| view.tabs.has_modified())
+            .update(cx, |view, _, _| view.panes.has_modified())
             .unwrap_or(false)
     });
     let Some(handle) = dirty_window else {
@@ -212,7 +221,7 @@ fn finish_quit(cx: &mut App) {
     let mut dirty = false;
     for handle in open_windows(cx) {
         let status = handle.update(cx, |view, _, cx| {
-            view.tabs
+            view.panes
                 .modified_paths()
                 .into_iter()
                 .fold((false, false), |(_, stopped), path| {
@@ -486,9 +495,10 @@ pub struct MainWindow {
     /// How many row elements `render_rows` has built (tests only).
     #[cfg(test)]
     rows_built: usize,
-    tabs: Tabs,
-    /// One editor per open tab, by path.
+    panes: Panes,
+    /// The original view owns document saves even if its own tab closes first.
     editors: HashMap<PathBuf, Entity<Editor>>,
+    pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
     observers: HashMap<PathBuf, Subscription>,
     /// Focus the active editor on the next render.
@@ -499,7 +509,7 @@ pub struct MainWindow {
     /// A save prompt is open, so another one is not stacked on it.
     prompt_open: bool,
     /// Tabs whose close waits for their save to finish.
-    closing_after_save: HashSet<PathBuf>,
+    closing_after_save: HashMap<PathBuf, PaneId>,
     /// Close this window once every modified tab has been saved.
     close_after_save: bool,
     /// Files being re-read after a change on disk. The value is whether
@@ -545,13 +555,14 @@ impl MainWindow {
             tree_scroll: UniformListScrollHandle::new(),
             #[cfg(test)]
             rows_built: 0,
-            tabs: Tabs::new(),
+            panes: Panes::default(),
             editors: HashMap::new(),
+            pane_editors: HashMap::new(),
             observers: HashMap::new(),
             focus_editor: false,
             close_requested: false,
             prompt_open: false,
-            closing_after_save: HashSet::new(),
+            closing_after_save: HashMap::new(),
             close_after_save: false,
             reloading: HashMap::new(),
             watched: Vec::new(),
@@ -559,14 +570,14 @@ impl MainWindow {
             _release: release,
         };
         if let Some((path, buffer)) = file {
-            this.add_tab(path, buffer, cx);
+            this.add_tab(this.panes.active(), path, buffer, cx);
         }
         if let Some(root) = root {
             this.watch(root.clone(), true, cx);
             this.start_project_index(root.clone(), cx);
             this.load_dir(root, cx);
         } else if let Some(dir) = this
-            .tabs
+            .tabs()
             .active_path()
             .and_then(Path::parent)
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -602,13 +613,11 @@ impl MainWindow {
 
     /// The editor of the active tab.
     pub fn editor(&self) -> Option<&Entity<Editor>> {
-        self.tabs
-            .active_path()
-            .and_then(|path| self.editors.get(path))
+        self.pane_editor(self.panes.active())
     }
 
     pub fn tabs(&self) -> &Tabs {
-        &self.tabs
+        self.panes.active_tabs()
     }
 
     pub fn tree(&self) -> Option<&ProjectTree> {
@@ -622,7 +631,7 @@ impl MainWindow {
                 .tree
                 .as_ref()
                 .map(ProjectTree::root)
-                .or_else(|| self.tabs.active_path().and_then(Path::parent))
+                .or_else(|| self.tabs().active_path().and_then(Path::parent))
                 .filter(|root| !root.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let panel = cx.new(|_| TerminalPanel::new(root));
@@ -675,17 +684,28 @@ impl MainWindow {
     }
 
     /// Adds a tab for a loaded buffer and makes it active.
-    fn add_tab(&mut self, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
+    fn add_tab(&mut self, pane: PaneId, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(buffer, Some(path.clone()), cx);
             editor.set_format_on_save(self.format_on_save);
             editor
         });
         self.watch_editor(path.clone(), &editor, cx);
-        self.editors.insert(path.clone(), editor);
+        self.editors.insert(path.clone(), editor.clone());
+        self.pane_editors
+            .entry(pane)
+            .or_default()
+            .insert(path.clone(), editor);
+        self.activate_file(pane, path, cx);
+    }
+
+    fn activate_file(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
+        self.panes
+            .tabs_mut(pane)
+            .expect("pane exists")
+            .open(path.clone());
         self.search.opened(&path);
-        self.tabs.open(path);
-        self.focus_editor = true;
+        self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
 
@@ -707,23 +727,19 @@ impl MainWindow {
             }
             None => return,
         };
-        let was_modified = self.tabs.is_modified(path);
-        self.tabs.set_modified(path, modified);
-        if was_modified != modified {
-            if !modified {
-                // Saved over what changed on disk: nothing left to resolve.
-                self.tabs.set_conflict(path, false);
-            }
+        if self.panes.set_modified(path, modified) {
             cx.notify();
         }
-        if !modified && self.closing_after_save.remove(path) {
-            self.close_path(path.to_path_buf(), cx);
+        if !modified {
+            if let Some(pane) = self.closing_after_save.remove(path) {
+                self.close_path(pane, path.to_path_buf(), cx);
+            }
         } else if failed {
             // The save failed: the tab stays open and so does the app.
             self.closing_after_save.remove(path);
             self.close_after_save = false;
         }
-        if self.close_after_save && !self.tabs.has_modified() {
+        if self.close_after_save && !self.panes.has_modified() {
             self.close_after_save = false;
             self.close_requested = true;
             cx.notify();
@@ -736,11 +752,8 @@ impl MainWindow {
     /// Opens `path` in a tab, or activates its tab when it is open. The file
     /// is read on a background thread.
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.tabs.contains(&path) {
-            self.search.opened(&path);
-            self.tabs.open(path);
-            self.focus_editor = true;
-            cx.notify();
+        let pane = self.panes.active();
+        if self.reopen_document(pane, &path, cx) {
             return;
         }
         let read_path = path.clone();
@@ -749,17 +762,17 @@ impl MainWindow {
             .spawn(async move { Buffer::load(&read_path) });
         cx.spawn(async move |this, cx| {
             let result = read.await;
-            this.update(cx, |this, cx| match result {
-                Ok(buffer) if this.tabs.contains(&path) => {
-                    // A second click finished first: keep that tab.
-                    drop(buffer);
-                    this.search.opened(&path);
-                    this.tabs.open(path);
-                    this.focus_editor = true;
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                if this.panes.tabs(pane).is_none() {
+                    return;
                 }
-                Ok(buffer) => this.add_tab(path, buffer, cx),
-                Err(error) => eprintln!("openstorm: {}: {error}", path.display()),
+                match result {
+                    Ok(buffer) if !this.reopen_document(pane, &path, cx) => {
+                        this.add_tab(pane, path, buffer, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("openstorm: {}: {error}", path.display()),
+                }
             })
             .ok();
         })
@@ -827,15 +840,20 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn activate_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.opened(&path);
-        self.tabs.open(path);
+    fn activate_tab(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panes.focus(pane);
+        self.activate_file(pane, path, cx);
         self.focus_active(window, cx);
-        cx.notify();
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.next();
+        self.panes.active_tabs_mut().next();
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -856,41 +874,57 @@ impl MainWindow {
     }
 
     fn save_modified(&mut self, cx: &mut Context<Self>) {
-        for path in self.tabs.modified_paths() {
+        for path in self.panes.modified_paths() {
             self.editors[path].update(cx, Editor::save);
         }
     }
 
-    fn close_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.tabs.close(&path) {
+    fn close_path(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.panes.close(pane, &path) {
+            return;
+        }
+        if let Some(editors) = self.pane_editors.get_mut(&pane) {
+            editors.remove(&path);
+            if editors.is_empty() {
+                self.pane_editors.remove(&pane);
+            }
+        }
+        if !self.panes.all_tabs().any(|tabs| tabs.contains(&path)) {
             self.observers.remove(&path);
             self.reloading.remove(&path);
             self.closing_after_save.remove(&path);
             self.editors.remove(&path);
-            self.close_requested = self.tabs.is_empty();
-            self.focus_editor = true;
-            cx.notify();
         }
+        self.close_requested = self.editors.is_empty();
+        self.focus_editor = true;
+        cx.notify();
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.tabs.active_path().map(Path::to_path_buf) else {
+        let Some(path) = self.tabs().active_path().map(Path::to_path_buf) else {
             window.remove_window();
             return;
         };
-        if self.tabs.is_modified(&path) {
-            self.prompt_save(Some(path), window, cx);
-        } else if self.tabs.len() == 1 {
+        let pane = self.panes.active();
+        let has_other_view = self
+            .panes
+            .all_tabs()
+            .filter(|tabs| tabs.contains(&path))
+            .count()
+            > 1;
+        if self.tabs().is_modified(&path) && !has_other_view {
+            self.prompt_save(Some((pane, path)), window, cx);
+        } else if self.editors.len() == 1 && !has_other_view {
             window.remove_window();
         } else {
-            self.close_path(path, cx);
+            self.close_path(pane, path, cx);
             self.focus_active(window, cx);
         }
     }
 
     /// Returns true if the close is waiting for a decision.
     fn confirm_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tabs.has_modified() {
+        if self.panes.has_modified() {
             self.prompt_save(None, window, cx);
             true
         } else {
@@ -898,13 +932,18 @@ impl MainWindow {
         }
     }
 
-    fn prompt_save(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_save(
+        &mut self,
+        path: Option<(PaneId, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.prompt_open {
             return;
         }
         self.prompt_open = true;
         let message = match &path {
-            Some(path) => format!("Save changes to {}?", path.display()),
+            Some((_, path)) => format!("Save changes to {}?", path.display()),
             None => "Save changes before closing the window?".into(),
         };
         let answer = window.prompt(
@@ -919,12 +958,17 @@ impl MainWindow {
             this.update(cx, |this, cx| {
                 this.prompt_open = false;
                 match (answer, path) {
-                    (Some(0), Some(path)) if this.tabs.is_modified(&path) => {
-                        this.closing_after_save.insert(path.clone());
+                    (Some(0), Some((pane, path)))
+                        if this
+                            .panes
+                            .tabs(pane)
+                            .is_some_and(|tabs| tabs.is_modified(&path)) =>
+                    {
+                        this.closing_after_save.insert(path.clone(), pane);
                         this.editors[&path].update(cx, Editor::save);
                     }
-                    (Some(0 | 1), Some(path)) => this.close_path(path, cx),
-                    (Some(0), None) if this.tabs.has_modified() => {
+                    (Some(0 | 1), Some((pane, path))) => this.close_path(pane, path, cx),
+                    (Some(0), None) if this.panes.has_modified() => {
                         this.close_after_save = true;
                         this.save_modified(cx);
                     }
@@ -968,7 +1012,7 @@ impl MainWindow {
             return;
         }
         if editor.read(cx).buffer().is_modified() {
-            self.tabs.set_conflict(path, true);
+            self.panes.set_conflict(path, true);
             cx.notify();
             return;
         }
@@ -982,6 +1026,7 @@ impl MainWindow {
         let read_path = path.clone();
         let current = editor.read(cx).buffer();
         let (version, rope, bom) = (current.version(), current.rope().clone(), current.has_bom());
+        drop(current);
         let read = cx.background_executor().spawn(async move {
             Buffer::load(&read_path)
                 .map(|buffer| (buffer.has_bom() != bom || buffer.rope() != &rope).then_some(buffer))
@@ -1010,7 +1055,7 @@ impl MainWindow {
                     Ok(None) => false,
                     Err(_) => true,
                 };
-                this.tabs.set_conflict(&path, conflict);
+                this.panes.set_conflict(&path, conflict);
                 cx.notify();
             })
             .ok();
@@ -1077,10 +1122,10 @@ impl MainWindow {
             .collect()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
-        let active = self.tabs.active_path();
-        let tabs: Vec<_> = self
-            .tabs
+    fn render_tabs(&self, pane: PaneId, cx: &mut Context<Self>) -> Div {
+        let strip = self.panes.tabs(pane).expect("pane exists");
+        let active = strip.active_path();
+        let tabs: Vec<_> = strip
             .paths()
             .iter()
             .map(|path| {
@@ -1088,7 +1133,7 @@ impl MainWindow {
                     || path.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                let name = match (self.tabs.is_modified(path), self.tabs.has_conflict(path)) {
+                let name = match (strip.is_modified(path), strip.has_conflict(path)) {
                     (true, true) => format!("{name} • (changed on disk)"),
                     (false, true) => format!("{name} (changed on disk)"),
                     (true, false) => format!("{name} •"),
@@ -1110,7 +1155,7 @@ impl MainWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            this.activate_tab(target.clone(), window, cx);
+                            this.activate_tab(pane, target.clone(), window, cx);
                         }),
                     )
                     .child(name)
@@ -1148,13 +1193,7 @@ impl Render for MainWindow {
             self.focus_active(window, cx);
         }
         let tree_panel = self.render_tree(cx);
-        let tab_bar = self.render_tabs(cx);
-        let editor_area = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(tab_bar)
-            .child(div().min_h_0().flex_1().children(self.editor().cloned()));
+        let editor_area = self.render_pane_layout(self.panes.layout(), cx);
         let body = if let Some((dock, _)) = self.terminal.as_ref() {
             let theme = storm_ui::Theme::from_appearance(window.appearance());
             dock.update(cx, |dock, cx| {
@@ -1182,6 +1221,9 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::next_splitter))
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_modified(cx)))
             .on_action(cx.listener(Self::toggle_format_on_save))
             .on_action(cx.listener(Self::toggle_terminal))
@@ -1343,6 +1385,9 @@ mod tests {
                     ToggleFormatOnSave.name(),
                 ),
                 ("Close Window".to_string(), CloseWindow.name()),
+                ("Split Right".to_string(), SplitVertically.name()),
+                ("Split Down".to_string(), SplitHorizontally.name()),
+                ("Go to Next Splitter".to_string(), NextSplitter.name()),
             ]
         );
     }
@@ -1666,7 +1711,7 @@ mod tests {
         cx.run_until_parked();
         assert!(
             window
-                .update(cx, |view, _, _| view.tabs.is_modified(&path))
+                .update(cx, |view, _, _| view.tabs().is_modified(&path))
                 .unwrap()
         );
         cx.simulate_keystrokes(window.into(), "cmd-w");
@@ -1699,7 +1744,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(b).unwrap(), "yb");
         assert!(
             !window
-                .update(cx, |view, _, _| view.tabs.has_modified())
+                .update(cx, |view, _, _| view.panes.has_modified())
                 .unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1722,7 +1767,7 @@ mod tests {
             window
                 .update(cx, |view, _, cx| {
                     let text = view.editor().unwrap().read(cx).buffer().rope().to_string();
-                    (text, view.tabs.has_conflict(&path))
+                    (text, view.tabs().has_conflict(&path))
                 })
                 .unwrap()
         };

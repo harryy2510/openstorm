@@ -1,0 +1,259 @@
+//! Editor views organized in a window's pane tree.
+
+use std::path::Path;
+
+use gpui_kit::{
+    Action, Context, Div, Entity, InteractiveElement as _, ParentElement as _, Styled as _, Window,
+    actions, div, px,
+};
+use storm_editor::Editor;
+use storm_workspace::{PaneId, PaneLayout, SplitDirection};
+
+use super::MainWindow;
+
+actions!(
+    openstorm,
+    [SplitVertically, SplitHorizontally, NextSplitter]
+);
+
+pub(super) fn actions() -> [Box<dyn Action>; 3] {
+    [
+        Box::new(SplitVertically),
+        Box::new(SplitHorizontally),
+        Box::new(NextSplitter),
+    ]
+}
+
+impl MainWindow {
+    pub(super) fn pane_editor(&self, pane: PaneId) -> Option<&Entity<Editor>> {
+        let path = self.panes.tabs(pane)?.active_path()?;
+        self.pane_editors.get(&pane)?.get(path)
+    }
+
+    pub(super) fn reopen_document(
+        &mut self,
+        pane: PaneId,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(owner) = self.editors.get(path) else {
+            return false;
+        };
+        let editors = self.pane_editors.entry(pane).or_default();
+        if !editors.contains_key(path) {
+            editors.insert(path.to_path_buf(), owner.update(cx, Editor::split));
+            let modified = owner.read(cx).buffer().is_modified();
+            let conflict = self.panes.all_tabs().any(|tabs| tabs.has_conflict(path));
+            let strip = self.panes.tabs_mut(pane).expect("pane exists");
+            strip.open(path.to_path_buf());
+            strip.set_modified(path, modified);
+            strip.set_conflict(path, conflict);
+        }
+        self.activate_file(pane, path.to_path_buf(), cx);
+        true
+    }
+
+    pub(super) fn split_right(
+        &mut self,
+        _: &SplitVertically,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(SplitDirection::Right, window, cx);
+    }
+
+    pub(super) fn split_down(
+        &mut self,
+        _: &SplitHorizontally,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(SplitDirection::Down, window, cx);
+    }
+
+    fn split_pane(
+        &mut self,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.editor().cloned() else {
+            return;
+        };
+        let path = self
+            .tabs()
+            .active_path()
+            .expect("editor has a tab")
+            .to_path_buf();
+        let new_pane = self.panes.split(direction).expect("pane has an active tab");
+        let new_editor = source.update(cx, Editor::split);
+        self.pane_editors
+            .entry(new_pane)
+            .or_default()
+            .insert(path, new_editor);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn next_splitter(
+        &mut self,
+        _: &NextSplitter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panes.focus_next() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_pane_layout(&self, layout: &PaneLayout, cx: &mut Context<Self>) -> Div {
+        match layout {
+            PaneLayout::Leaf(pane) => {
+                let pane = *pane;
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .capture_any_mouse_down(cx.listener(move |view, _, _, cx| {
+                        if view.panes.focus(pane) {
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.render_tabs(pane, cx))
+                    .child(
+                        div()
+                            .min_h_0()
+                            .flex_1()
+                            .children(self.pane_editor(pane).cloned()),
+                    )
+            }
+            PaneLayout::Split {
+                direction,
+                first,
+                second,
+            } => {
+                let axis = match direction {
+                    SplitDirection::Right => div().flex_row(),
+                    SplitDirection::Down => div().flex_col(),
+                };
+                axis.flex()
+                    .size_full()
+                    .gap(px(1.))
+                    .bg(self.theme.tab_active())
+                    .child(
+                        div()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex_1()
+                            .child(self.render_pane_layout(first, cx)),
+                    )
+                    .child(
+                        div()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex_1()
+                            .child(self.render_pane_layout(second, cx)),
+                    )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::{init, open, tests::temp_project};
+
+    #[gpui_kit::test]
+    async fn split_views_share_document_history_but_keep_their_own_focus_and_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let root = temp_project("split-editor");
+        let first = root.join("a.txt");
+        let other = root.join("b.txt");
+        std::fs::write(&first, "a").unwrap();
+        std::fs::write(&other, "b").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(first.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+        let original = window.update(cx, |view, _, _| view.panes.active()).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        cx.dispatch_action(SplitVertically);
+        cx.run_until_parked();
+        let second = window
+            .update(&mut cx, |view, window, cx| {
+                assert!(matches!(
+                    view.panes.layout(),
+                    PaneLayout::Split {
+                        direction: SplitDirection::Right,
+                        ..
+                    }
+                ));
+                let id = view.panes.active();
+                assert_ne!(id, original);
+                assert!(
+                    view.editor()
+                        .unwrap()
+                        .read(cx)
+                        .focus_handle()
+                        .is_focused(window)
+                );
+                view.open_file(other.clone(), cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-tab");
+        let (left, right) = window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(view.panes.active(), second);
+                assert_eq!(view.tabs().active_path(), Some(first.as_path()));
+                assert_eq!(view.panes.tabs(original).unwrap().len(), 1);
+                let left = view.pane_editor(original).unwrap().clone();
+                let right = view.editor().unwrap().clone();
+                assert_ne!(left, right);
+                right.update(cx, |editor, cx| editor.select_to(1, false, cx));
+                (left, right)
+            })
+            .unwrap();
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+        left.read_with(&cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "ax")
+        });
+        right.read_with(&cx, |editor, _| assert_eq!(editor.caret(), 2));
+        cx.dispatch_action(NextSplitter);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, window, cx| {
+                assert_eq!(view.panes.active(), original);
+                assert!(left.read(cx).focus_handle().is_focused(window));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        right.read_with(&cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "a")
+        });
+
+        // Closing the original view keeps the other view and its undo history alive.
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(matches!(view.panes.layout(), PaneLayout::Leaf(id) if *id == second));
+                assert_eq!(view.tabs().active_path(), Some(first.as_path()));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("shift-cmd-z");
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "ax");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

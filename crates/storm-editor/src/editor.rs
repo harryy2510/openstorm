@@ -1,3 +1,4 @@
+use std::cell::{Ref, RefCell};
 use std::future::Future;
 use std::io;
 use std::ops::Range;
@@ -8,14 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, DispatchPhase, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, LineLayout, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ShapedLine,
-    SharedString, Styled as _, Task, TextAlign, TextRun, Window, WindowAppearance, canvas, div,
-    fill, font, point, px, rgb, size,
+    App, AppContext as _, Bounds, ContentMask, Context, DispatchPhase, Entity, EntityId,
+    EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, ScrollEvent, ShapedLine, SharedString, Styled as _, Subscription, Task,
+    TextAlign, TextRun, WeakEntity, Window, WindowAppearance, canvas, div, fill, font, point, px,
+    rgb, size,
 };
 use storm_buffer::{Buffer, Point, Snapshot};
-use storm_syntax::{Appearance, Language, Theme, TokenKind};
+use storm_syntax::{Appearance, Language, TextEdit, Theme, TokenKind};
 
 use crate::actions::{self, Command};
 use crate::edit::{self, Change};
@@ -120,9 +122,45 @@ impl EditorColors {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DocumentEdit {
+    start: usize,
+    end: usize,
+    inserted: usize,
+    syntax: TextEdit,
+}
+
+impl DocumentEdit {
+    fn move_offset(self, offset: usize) -> usize {
+        if offset <= self.start {
+            offset
+        } else if offset < self.end {
+            self.start + (offset - self.start).min(self.inserted)
+        } else {
+            offset - (self.end - self.start) + self.inserted
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DocumentChange {
+    Edit(DocumentEdit),
+    Reload,
+    Save,
+}
+
+struct DocumentChanges;
+
+impl EventEmitter<(EntityId, DocumentChange)> for DocumentChanges {}
+
 /// A text editor over one buffer: caret, selection and vertical scrolling.
 pub struct Editor {
-    buffer: Buffer,
+    buffer: Rc<RefCell<Buffer>>,
+    /// A signal is only needed once there is a second view of this buffer.
+    document_changes: Option<Entity<DocumentChanges>>,
+    document_subscription: Option<Subscription>,
+    /// Saving is serialized by the window's original editor for this path.
+    save_owner: Option<WeakEntity<Editor>>,
     path: Option<PathBuf>,
     anchor: usize,
     head: usize,
@@ -161,9 +199,20 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        Self::with_document(Rc::new(RefCell::new(buffer)), path, cx)
+    }
+
+    fn with_document(
+        buffer: Rc<RefCell<Buffer>>,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let highlighter = path.as_deref().and_then(Highlighter::for_path);
         Self {
             buffer,
+            document_changes: None,
+            document_subscription: None,
+            save_owner: None,
             path,
             anchor: 0,
             head: 0,
@@ -196,6 +245,75 @@ impl Editor {
         }
     }
 
+    /// Creates a view with independent caret, selection and scroll state. The original editor
+    /// owns all saves and must stay alive as long as another view of the document is open.
+    pub fn split(&mut self, cx: &mut Context<Self>) -> Entity<Self> {
+        let changes = self.document_changes.clone().unwrap_or_else(|| {
+            let changes = cx.new(|_| DocumentChanges);
+            self.subscribe_document(&changes, cx);
+            changes
+        });
+        let owner = self.save_owner.clone().unwrap_or_else(|| cx.weak_entity());
+        cx.new(|cx| {
+            let mut view = Self::with_document(self.buffer.clone(), self.path.clone(), cx);
+            view.save_owner = Some(owner);
+            view.anchor = self.anchor;
+            view.head = self.head;
+            view.scroll_top = self.scroll_top;
+            view.subscribe_document(&changes, cx);
+            view
+        })
+    }
+
+    fn subscribe_document(&mut self, changes: &Entity<DocumentChanges>, cx: &mut Context<Self>) {
+        self.document_changes = Some(changes.clone());
+        self.document_subscription =
+            Some(cx.subscribe(changes, |editor, _, (source, change), cx| {
+                if *source != cx.entity_id() {
+                    editor.document_changed(*change, cx);
+                }
+            }));
+    }
+
+    fn publish_document(&self, change: DocumentChange, cx: &mut Context<Self>) {
+        if let Some(changes) = &self.document_changes {
+            let source = cx.entity_id();
+            changes.update(cx, |_, cx| cx.emit((source, change)));
+        }
+    }
+
+    fn document_changed(&mut self, change: DocumentChange, cx: &mut Context<Self>) {
+        match change {
+            DocumentChange::Edit(edit) => {
+                self.head = edit.move_offset(self.head);
+                self.anchor = edit.move_offset(self.anchor);
+                if let Some(highlighter) = &mut self.highlighter {
+                    highlighter.record_edit(edit.syntax);
+                }
+            }
+            DocumentChange::Reload => {
+                self.formatting = None;
+                self.format_error = None;
+                let length = self.buffer.borrow().len_chars();
+                self.head = self.head.min(length);
+                self.anchor = self.anchor.min(length);
+                if let Some(highlighter) = &mut self.highlighter {
+                    highlighter.reset();
+                }
+            }
+            DocumentChange::Save => {
+                cx.notify();
+                return;
+            }
+        }
+        self.scroll_top = self.layout().clamp_scroll(self.scroll_top);
+        self.selection_history.clear();
+        self.goal_column = None;
+        self.restart_find(cx);
+        self.cancel_edited_format();
+        cx.notify();
+    }
+
     /// Sets or clears the function called after each paint. Without one, painting does no
     /// extra work.
     pub fn set_paint_probe(&mut self, probe: Option<PaintProbe>) {
@@ -212,20 +330,21 @@ impl Editor {
         self.save_error.as_deref()
     }
 
-    pub fn buffer(&self) -> &Buffer {
-        &self.buffer
+    pub fn buffer(&self) -> Ref<'_, Buffer> {
+        self.buffer.borrow()
     }
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
     pub fn reload_from_disk(&mut self, buffer: Buffer, cx: &mut Context<Self>) -> bool {
-        if self.buffer.is_modified() || self.saving {
+        if self.buffer.borrow().is_modified() || self.saving {
             return false;
         }
-        self.buffer = buffer;
+        *self.buffer.borrow_mut() = buffer;
+        self.publish_document(DocumentChange::Reload, cx);
         self.formatting = None;
         self.format_error = None;
-        self.head = self.head.min(self.buffer.len_chars());
-        self.anchor = self.anchor.min(self.buffer.len_chars());
+        self.head = self.head.min(self.buffer.borrow().len_chars());
+        self.anchor = self.anchor.min(self.buffer.borrow().len_chars());
         if let Some(highlighter) = &mut self.highlighter {
             highlighter.reset();
         }
@@ -258,7 +377,7 @@ impl Editor {
     pub fn layout(&self) -> Layout {
         Layout::new(
             self.metrics,
-            self.buffer.line_count(),
+            self.buffer.borrow().line_count(),
             self.scroll_top,
             self.bounds.size.height.as_f32(),
         )
@@ -274,7 +393,7 @@ impl Editor {
     }
 
     fn set_head(&mut self, offset: usize, extend: bool) {
-        self.head = offset.min(self.buffer.len_chars());
+        self.head = offset.min(self.buffer.borrow().len_chars());
         if !extend {
             self.anchor = self.head;
         }
@@ -282,7 +401,7 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
-        let line = self.buffer.offset_to_point(self.head).line;
+        let line = self.buffer.borrow().offset_to_point(self.head).line;
         self.scroll_top = self.layout().scroll_to_reveal(line);
     }
 
@@ -300,35 +419,37 @@ impl Editor {
             Command::Backspace => self.delete_selection_or(motion::prev_char, cx),
             Command::DeleteForward => self.delete_selection_or(motion::next_char, cx),
             Command::DeleteLine => {
-                let (range, line) = motion::delete_lines(&self.buffer, &self.selection());
-                let column = self.buffer.offset_to_point(self.head).column;
-                self.edit_buffer(range, "");
-                let line = line.min(self.buffer.line_count() - 1);
-                self.set_caret(self.buffer.point_to_offset(Point::new(line, column)), cx);
+                let (range, line) = motion::delete_lines(&self.buffer.borrow(), &self.selection());
+                let column = self.buffer.borrow().offset_to_point(self.head).column;
+                self.edit_buffer(range, "", cx);
+                let line = line.min(self.buffer.borrow().line_count() - 1);
+                let caret = self
+                    .buffer
+                    .borrow()
+                    .point_to_offset(Point::new(line, column));
+                self.set_caret(caret, cx);
             }
             Command::DuplicateLine => {
-                let copy = motion::duplicate(&self.buffer, &self.selection(), self.head);
-                self.edit_buffer(copy.at..copy.at, &copy.text);
+                let copy = motion::duplicate(&self.buffer.borrow(), &self.selection(), self.head);
+                self.edit_buffer(copy.at..copy.at, &copy.text, cx);
                 self.anchor = copy.anchor;
                 self.head = copy.head;
                 self.after_change(cx);
             }
             Command::Newline => {
-                let unit = edit::indent_unit(&self.buffer);
-                self.apply_edit(
-                    edit::newline(&self.buffer, self.anchor, self.head, &unit),
-                    cx,
-                );
+                let unit = edit::indent_unit(&self.buffer.borrow());
+                let change = edit::newline(&self.buffer.borrow(), self.anchor, self.head, &unit);
+                self.apply_edit(change, cx);
             }
             Command::Tab | Command::Outdent => {
-                let unit = edit::indent_unit(&self.buffer);
+                let unit = edit::indent_unit(&self.buffer.borrow());
                 let change = if command == Command::Outdent {
-                    edit::outdent_lines(&self.buffer, self.anchor, self.head, &unit)
+                    edit::outdent_lines(&self.buffer.borrow(), self.anchor, self.head, &unit)
                 } else if self.anchor == self.head {
                     self.insert_text(&unit, cx);
                     return;
                 } else {
-                    edit::indent_lines(&self.buffer, self.anchor, self.head, &unit)
+                    edit::indent_lines(&self.buffer.borrow(), self.anchor, self.head, &unit)
                 };
                 if let Some(change) = change {
                     self.apply_edit(change, cx);
@@ -340,15 +461,16 @@ impl Editor {
                     .as_deref()
                     .and_then(Language::from_path)
                     .and_then(Language::comment_style);
-                if let Some(style) = style
-                    && let Some(change) =
-                        edit::toggle_comment(&self.buffer, self.anchor, self.head, style)
-                {
+                let change = style.and_then(|style| {
+                    edit::toggle_comment(&self.buffer.borrow(), self.anchor, self.head, style)
+                });
+                if let Some(change) = change {
                     self.apply_edit(change, cx);
                 }
             }
             Command::MoveLine(down) => {
-                if let Some(change) = edit::move_lines(&self.buffer, self.anchor, self.head, down) {
+                let change = edit::move_lines(&self.buffer.borrow(), self.anchor, self.head, down);
+                if let Some(change) = change {
                     self.apply_edit(change, cx);
                 }
             }
@@ -363,17 +485,34 @@ impl Editor {
             Command::OpenFind(_) => unreachable!("handled by find_action"),
             Command::Undo | Command::Redo => {
                 let highlighter = &mut self.highlighter;
-                let record =
-                    |rope: &storm_buffer::Rope, range, inserted: storm_buffer::RopeSlice<'_>| {
+                let shared = self.document_changes.is_some();
+                let mut edits = Vec::new();
+                let record = |rope: &storm_buffer::Rope,
+                              range: Range<usize>,
+                              inserted: storm_buffer::RopeSlice<'_>| {
+                    if highlighter.is_some() || shared {
+                        let syntax = history_text_edit(rope, range.clone(), inserted);
                         if let Some(highlighter) = highlighter {
-                            highlighter.record_edit(history_text_edit(rope, range, inserted));
+                            highlighter.record_edit(syntax);
                         }
-                    };
-                let changed = if command == Command::Undo {
-                    self.buffer.undo_with(record)
-                } else {
-                    self.buffer.redo_with(record)
+                        if shared {
+                            edits.push(DocumentEdit {
+                                start: range.start,
+                                end: range.end,
+                                inserted: inserted.len_chars(),
+                                syntax,
+                            });
+                        }
+                    }
                 };
+                let changed = if command == Command::Undo {
+                    self.buffer.borrow_mut().undo_with(record)
+                } else {
+                    self.buffer.borrow_mut().redo_with(record)
+                };
+                for edit in edits {
+                    self.publish_document(DocumentChange::Edit(edit), cx);
+                }
                 if let Some(range) = changed {
                     self.set_caret(range.end, cx);
                 }
@@ -386,7 +525,7 @@ impl Editor {
     }
 
     fn apply_edit(&mut self, change: Change, cx: &mut Context<Self>) {
-        self.edit_buffer(change.range, &change.text);
+        self.edit_buffer(change.range, &change.text, cx);
         self.anchor = change.anchor;
         self.head = change.head;
         self.after_change(cx);
@@ -394,7 +533,7 @@ impl Editor {
 
     fn resize_selection(&mut self, grow: bool, cx: &mut Context<Self>) {
         if grow {
-            let Some(range) = edit::next_selection(&self.buffer, &self.selection()) else {
+            let Some(range) = edit::next_selection(&self.buffer.borrow(), &self.selection()) else {
                 return;
             };
             self.selection_history.push((self.anchor, self.head));
@@ -428,7 +567,8 @@ impl Editor {
                     .and_then(edit::parse_line_column)
                 {
                     self.go_to_input = None;
-                    self.set_caret(edit::go_to(&self.buffer, line, column), cx);
+                    let caret = edit::go_to(&self.buffer.borrow(), line, column);
+                    self.set_caret(caret, cx);
                     return;
                 }
             }
@@ -441,12 +581,12 @@ impl Editor {
         let selection = self.selection();
         let goal = self
             .goal_column
-            .unwrap_or_else(|| self.buffer.offset_to_point(self.head).column);
+            .unwrap_or_else(|| self.buffer.borrow().offset_to_point(self.head).column);
         // Without Shift, left and right collapse a selection to its edge.
         let to = match motion {
             Motion::Left if !select && !selection.is_empty() => selection.start,
             Motion::Right if !select && !selection.is_empty() => selection.end,
-            _ => motion::target(&self.buffer, self.head, goal, motion),
+            _ => motion::target(&self.buffer.borrow(), self.head, goal, motion),
         };
         self.set_head(to, select);
         self.selection_history.clear();
@@ -459,7 +599,7 @@ impl Editor {
     fn delete_selection_or(&mut self, step: fn(&Buffer, usize) -> usize, cx: &mut Context<Self>) {
         let mut range = self.selection();
         if range.is_empty() {
-            let to = step(&self.buffer, self.head);
+            let to = step(&self.buffer.borrow(), self.head);
             range = to.min(self.head)..to.max(self.head);
         }
         self.replace(range, "", cx);
@@ -471,20 +611,39 @@ impl Editor {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let inserted = self.edit_buffer(range, text);
+        let inserted = self.edit_buffer(range, text, cx);
         self.set_caret(inserted.end, cx);
     }
 
     /// Replaces the chars `range` with `text` in the buffer and tells the highlighter. Every
     /// text change but undo and redo goes through here.
-    fn edit_buffer(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
-        if let Some(highlighter) = &mut self.highlighter
-            && !(range.is_empty() && text.is_empty())
-        {
-            // The edit is read from the rope as it is before the change.
-            highlighter.record_edit(text_edit(self.buffer.rope(), range.clone(), text));
+    fn edit_buffer(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Range<usize> {
+        let mut buffer = self.buffer.borrow_mut();
+        let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
+            && !(range.is_empty() && text.is_empty()))
+        .then(|| text_edit(buffer.rope(), range.clone(), text));
+        let inserted = buffer.edit(range.clone(), text);
+        drop(buffer);
+        if let Some(syntax) = syntax {
+            if let Some(highlighter) = &mut self.highlighter {
+                highlighter.record_edit(syntax);
+            }
+            self.publish_document(
+                DocumentChange::Edit(DocumentEdit {
+                    start: range.start,
+                    end: range.end,
+                    inserted: inserted.len(),
+                    syntax,
+                }),
+                cx,
+            );
         }
-        self.buffer.edit(range, text)
+        inserted
     }
 
     /// Starts the background reparse the buffer needs, if there is one and none is running:
@@ -495,7 +654,7 @@ impl Editor {
         let Some(highlighter) = &mut self.highlighter else {
             return;
         };
-        let Some(job) = highlighter.request(self.buffer.rope(), visible) else {
+        let Some(job) = highlighter.request(self.buffer.borrow().rope(), visible) else {
             return;
         };
         let work = cx.background_executor().spawn(async move { job.run() });
@@ -521,10 +680,12 @@ impl Editor {
 
     /// One line ready to shape, clipped to `max_cells`, with its syntax colors.
     fn styled_line(&self, line: usize, max_cells: usize) -> StyledLine {
-        let chars = line_chars(&self.buffer, line);
+        let buffer = self.buffer.borrow();
+        let chars = line_chars(&buffer, line);
         match &self.highlighter {
             Some(highlighter) => {
-                let rope = self.buffer.rope();
+                let buffer = self.buffer.borrow();
+                let rope = buffer.rope();
                 let start = rope.line_to_byte(line);
                 let spans = highlighter.spans_for(start..start + rope.line(line).len_bytes());
                 style_line(chars, start, spans, max_cells)
@@ -534,7 +695,7 @@ impl Editor {
     }
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
-        self.head = offset.min(self.buffer.len_chars());
+        self.head = offset.min(self.buffer.borrow().len_chars());
         self.anchor = self.head;
         self.after_change(cx);
     }
@@ -578,7 +739,8 @@ impl Editor {
             );
             cx.notify();
         } else if matches!(text, "(" | ")" | "[" | "]" | "{" | "}" | "\"" | "'" | "`") {
-            self.apply_edit(edit::typed(&self.buffer, self.anchor, self.head, text), cx);
+            let change = edit::typed(&self.buffer.borrow(), self.anchor, self.head, text);
+            self.apply_edit(change, cx);
         } else {
             self.insert_text(text, cx);
         }
@@ -591,11 +753,15 @@ impl Editor {
     /// arrive in write order and `mark_saved` never moves back to an older
     /// version. A buffer without a path, or without changes, is not written.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.save_owner.clone() {
+            owner.update(cx, Editor::save).ok();
+            return;
+        }
         if self.saving {
             self.save_again = true;
             return;
         }
-        if !self.buffer.is_modified() {
+        if !self.buffer.borrow().is_modified() {
             return;
         }
         let Some(path) = self.path.clone() else {
@@ -611,7 +777,7 @@ impl Editor {
     fn start_save(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.saving = true;
         self.save_again = false;
-        let snapshot = self.buffer.snapshot();
+        let snapshot = self.buffer.borrow_mut().snapshot();
         let version = snapshot.version();
         let write = cx.background_executor().spawn((self.saver)(snapshot, path));
         self.save_task = Some(cx.spawn(async move |this, cx| {
@@ -625,7 +791,7 @@ impl Editor {
         self.saving = false;
         match result {
             Ok(()) => {
-                self.buffer.mark_saved(version);
+                self.buffer.borrow_mut().mark_saved(version);
                 self.save_error = None;
             }
             Err(error) => {
@@ -636,6 +802,7 @@ impl Editor {
         if self.save_again {
             self.save(cx);
         }
+        self.publish_document(DocumentChange::Save, cx);
         cx.notify();
     }
 
@@ -655,7 +822,7 @@ impl Editor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
-        let offset = self.layout().hit_test(&self.buffer, x, y);
+        let offset = self.layout().hit_test(&self.buffer.borrow(), x, y);
         self.selecting = true;
         self.pointer = event.position;
         self.select_to(offset, event.modifiers.shift, cx);
@@ -693,7 +860,7 @@ impl Editor {
     /// above or below the editor: the line is clamped to the text.
     fn extend_to_pointer(&mut self, cx: &mut Context<Self>) {
         let (x, y) = self.local(self.pointer);
-        let offset = self.layout().hit_test(&self.buffer, x, y);
+        let offset = self.layout().hit_test(&self.buffer.borrow(), x, y);
         self.set_head(offset, true);
         self.goal_column = None;
         cx.notify();
@@ -811,9 +978,10 @@ impl Editor {
                 size(width, line_height),
             )
         };
-        let rope = self.buffer.rope();
+        let buffer = self.buffer.borrow();
+        let rope = buffer.rope();
         let selection = self.selection();
-        let caret = self.buffer.offset_to_point(self.head);
+        let caret = self.buffer.borrow().offset_to_point(self.head);
         // Only the cells that fit on screen are copied, shaped and measured,
         // so the cost of a frame does not grow with line length.
         let max_cells = layout.cells_in(width.as_f32());
@@ -826,7 +994,7 @@ impl Editor {
         let mut hits = self.find_visible().peekable();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
-            let len = self.buffer.line_len(line);
+            let len = self.buffer.borrow().line_len(line);
             let StyledLine { text, runs } = self.styled_line(line, max_cells);
             let line_colors = runs
                 .into_iter()
@@ -860,11 +1028,12 @@ impl Editor {
                 }
                 let span = if range.is_empty() {
                     let column = range.start.saturating_sub(start);
-                    let x = layout.caret_x(line_chars(&self.buffer, line), column, max_cells);
+                    let x =
+                        layout.caret_x(line_chars(&self.buffer.borrow(), line), column, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
                     layout.selection_span(
-                        line_chars(&self.buffer, line),
+                        line_chars(&self.buffer.borrow(), line),
                         start,
                         len,
                         range,
@@ -879,7 +1048,7 @@ impl Editor {
                 }
             }
             if let Some(span) = layout.selection_span(
-                line_chars(&self.buffer, line),
+                line_chars(&self.buffer.borrow(), line),
                 start,
                 len,
                 &selection,
@@ -901,7 +1070,7 @@ impl Editor {
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
                 let x = layout.caret_x(
-                    line_chars(&self.buffer, caret.line),
+                    line_chars(&self.buffer.borrow(), caret.line),
                     caret.column,
                     max_cells,
                 );
@@ -1186,7 +1355,7 @@ mod tests {
     use std::task::{Poll, Waker};
 
     use crate::actions::REGISTRY;
-    use gpui_kit::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
 
     #[gpui_kit::test]
     fn selection_extends_from_the_anchor(cx: &mut TestAppContext) {
@@ -1800,10 +1969,10 @@ mod tests {
         let seen = painted.clone();
         editor.update(cx, |editor, cx| {
             editor.set_paint_probe(Some(Rc::new(move |frame| seen.borrow_mut().push(frame))));
-            editor.buffer.start_group();
-            editor.edit_buffer(0..0, "let earlier = '🙂';\r\n");
-            editor.edit_buffer(4..11, "renamed");
-            editor.buffer.end_group();
+            editor.buffer.borrow_mut().start_group();
+            editor.edit_buffer(0..0, "let earlier = '🙂';\r\n", cx);
+            editor.edit_buffer(4..11, "renamed", cx);
+            editor.buffer.borrow_mut().end_group();
             cx.notify();
         });
         run_highlights(&editor, cx);

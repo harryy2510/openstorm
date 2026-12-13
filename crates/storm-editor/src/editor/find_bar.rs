@@ -75,7 +75,7 @@ impl Editor {
                 let bar = self.find.get_or_insert_with(|| {
                     let mut query = Query::default();
                     if (1..=256).contains(&selection.len()) {
-                        let selected = self.buffer.rope().slice(selection).to_string();
+                        let selected = self.buffer.borrow().rope().slice(selection).to_string();
                         if !selected.contains(['\n', '\r']) {
                             query.text = selected;
                         }
@@ -226,7 +226,7 @@ impl Editor {
             return;
         }
         let query = bar.query.clone();
-        let rope = self.buffer.rope().clone();
+        let rope = self.buffer.borrow().rope().clone();
         let search_cancel = cancel.clone();
         let work = cx.background_executor().spawn(async move {
             let Some(pattern) = query.compile().map_err(|error| error.to_string())? else {
@@ -285,7 +285,7 @@ impl Editor {
         {
             return;
         }
-        let rope = self.buffer.rope().clone();
+        let rope = self.buffer.borrow().rope().clone();
         let cancel = bar.cancel.clone();
         let view_cancel = cancel.clone();
         let work = cx
@@ -322,7 +322,8 @@ impl Editor {
         let Some(matches) = bar.matches.clone() else {
             return;
         };
-        let rope = self.buffer.rope();
+        let buffer = self.buffer.borrow();
+        let rope = buffer.rope();
         let bytes = rope.char_to_byte(selection.start)..rope.char_to_byte(selection.end);
         let rope = rope.clone();
         let cancel = bar.cancel.clone();
@@ -359,7 +360,8 @@ impl Editor {
         if matches.index.is_empty() {
             return;
         }
-        let rope = self.buffer.rope();
+        let buffer = self.buffer.borrow();
+        let rope = buffer.rope();
         let bytes = rope.char_to_byte(selection.start)..rope.char_to_byte(selection.end);
         let chars = rope.len_chars();
         let cancel = bar.cancel.clone();
@@ -392,7 +394,7 @@ impl Editor {
                     }
                     if let Some((range, text)) = edit {
                         let caret = editor.head;
-                        let inserted = editor.edit_buffer(range, &text);
+                        let inserted = editor.edit_buffer(range, &text, cx);
                         editor.set_caret(if all { caret } else { inserted.end }, cx);
                     } else if !all {
                         editor.navigate_find(true, cx);
@@ -614,7 +616,7 @@ mod tests {
         }
         cx.simulate_keystrokes("escape");
         assert!(editor.read_with(cx, |editor, _| editor.find.is_none()));
-        assert!(!editor.read_with(cx, |editor, _| editor.buffer.is_modified()));
+        assert!(!editor.read_with(cx, |editor, _| editor.buffer().is_modified()));
     }
 
     #[gpui_kit::test]
@@ -628,12 +630,12 @@ mod tests {
         cx.run_until_parked();
         assert!(old.load(Ordering::Relaxed));
         assert_eq!(
-            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             "z z z"
         );
         cx.simulate_keystrokes("escape cmd-z");
         assert_eq!(
-            editor.read_with(cx, |editor, _| editor.buffer.rope().to_string()),
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             "x X x"
         );
     }
