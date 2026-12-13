@@ -54,11 +54,10 @@ pub enum Kind {
     Value,
     /// A launch latency with adjacent samples available from a side-by-side run.
     Launch,
-    /// A frame-time percentile over the pooled sessions. The report's samples under the
-    /// metric's name hold the same percentile per session, and every session of the PR must
-    /// be worse than main's worst session by the 5% and the floor: on the CI VM the level
-    /// moves by about 15% from one session to the next.
-    Frames,
+    /// A latency measured over multiple sessions. Every session of the PR must be worse
+    /// than main's worst session by 5% and the floor: on the CI VM frame times can move by
+    /// about 15% from one session to the next.
+    Sessions,
     /// A count of events per session (dropped frames, missed keystrokes), as the mean per
     /// session. The report's samples hold the count per session, and the rise must exceed three
     /// standard deviations of Poisson counting noise.
@@ -89,14 +88,14 @@ pub const METRICS: &[Metric] = &[
         unit: "ms",
         budget: None,
         noise: 0.25,
-        kind: Kind::Frames,
+        kind: Kind::Sessions,
     },
     Metric {
         name: "keystroke_p99_ms",
         unit: "ms",
         budget: Some(8.),
         noise: 0.5,
-        kind: Kind::Frames,
+        kind: Kind::Sessions,
     },
     Metric {
         name: "keystroke_missed",
@@ -110,14 +109,14 @@ pub const METRICS: &[Metric] = &[
         unit: "ms",
         budget: None,
         noise: 0.25,
-        kind: Kind::Frames,
+        kind: Kind::Sessions,
     },
     Metric {
         name: "scroll_p99_ms",
         unit: "ms",
         budget: None,
         noise: 0.5,
-        kind: Kind::Frames,
+        kind: Kind::Sessions,
     },
     Metric {
         name: "scroll_frames_over_budget",
@@ -139,6 +138,27 @@ pub const METRICS: &[Metric] = &[
         budget: Some(150.),
         noise: 3.,
         kind: Kind::Value,
+    },
+    Metric {
+        name: "search_everywhere_p50_ms",
+        unit: "ms",
+        budget: None,
+        noise: 1.,
+        kind: Kind::Sessions,
+    },
+    Metric {
+        name: "search_everywhere_p99_ms",
+        unit: "ms",
+        budget: Some(30.),
+        noise: 1.,
+        kind: Kind::Sessions,
+    },
+    Metric {
+        name: "find_in_files_first_ms",
+        unit: "ms",
+        budget: Some(300.),
+        noise: 10.,
+        kind: Kind::Sessions,
     },
 ];
 
@@ -251,7 +271,7 @@ fn beyond_noise(
             paired_rise(slower, samples.len())
         }
         (Kind::Launch, _, _) => true,
-        (Kind::Frames, Some(base_sessions), Some(sessions)) => {
+        (Kind::Sessions, Some(base_sessions), Some(sessions)) => {
             let worst_main = base_sessions.iter().copied().fold(f64::MIN, f64::max);
             sessions
                 .iter()
@@ -385,6 +405,9 @@ mod tests {
             ("scroll_frames_over_budget", 0.),
             ("idle_cpu_percent", 0.2 * scale),
             ("empty_window_rss_mb", 100. * scale),
+            ("search_everywhere_p50_ms", 5. * scale),
+            ("search_everywhere_p99_ms", 10. * scale),
+            ("find_in_files_first_ms", 75. * scale),
         ])
     }
 

@@ -210,7 +210,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests: after undo the spans match a fresh parse with no frame painted without colors in between (paint probe); after a drag ends no frame is requested (frame counter stays still for 1 s of executor time).
 
 ### T29 Perf sessions for M1
-- status: todo
+- status: done
 - needs: T21, T22
 - crates: storm-perf, storm-app, .github/workflows
 - scope: two more harness sessions: 100 Search Everywhere queries on the 50,000-file fixture (time to first results, p50 and p99) and one Find in Files query on it (time to first results), with budget rows in `METRICS` and the fixture cached on the macOS runner. Main's app does not know the new sessions (it ignores an unknown `OPENSTORM_PERF` value), so the side-by-side run (D15) measures them on the PR alone until main has them.

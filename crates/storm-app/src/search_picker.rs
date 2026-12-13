@@ -95,6 +95,13 @@ impl ProjectSearch {
 }
 
 impl MainWindow {
+    pub(super) fn perf_search_inputs(&self) -> Option<(PathBuf, Snapshot)> {
+        if self.search.indexing.is_some() {
+            return None;
+        }
+        Some((self.search.root.clone()?, self.search.index.snapshot()))
+    }
+
     pub(super) fn start_project_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.search.root = Some(root.clone());
         let cancel = self.search.index_cancel.clone();
@@ -400,6 +407,35 @@ fn search_results(
             send(rows(&batch.matches));
         }
     });
+}
+
+pub(super) fn perf_first_file<T>(
+    root: &Path,
+    files: &Snapshot,
+    query: &str,
+    first_result: impl FnOnce() -> T,
+) -> Option<T> {
+    let cancel = Cancel::new();
+    let mut first = None;
+    let mut first_result = Some(first_result);
+    search_results(
+        Mode::Everywhere,
+        Some(root),
+        files,
+        None,
+        query,
+        &cancel,
+        |rows| {
+            if rows
+                .iter()
+                .any(|(_, target)| matches!(target, Target::File(_)))
+            {
+                first = first_result.take().map(|record| record());
+                cancel.cancel();
+            }
+        },
+    );
+    first
 }
 
 #[cfg(test)]

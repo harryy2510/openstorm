@@ -14,11 +14,15 @@ use storm_perf::{
     Budgets, FRAME_MS_120HZ, Report, compare, markdown, median, passed, percentile, process,
 };
 
+mod search_fixture;
+
 const USAGE: &str = "usage:
   storm-perf run --app <openstorm binary> [--out perf-report.json]
                  [--base <main's openstorm binary> --base-out perf-main.json]
                  [--app-env KEY=VALUE] [--work <dir>] [--runs 3] [--launches 3] [--idle-secs 60]
-  storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]";
+                 [--search-only] [--search-cache <dir>]
+  storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]
+                     [--search-only]";
 
 /// How long one session may take before the run fails.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -83,6 +87,9 @@ struct Samples {
     scroll_over: Vec<f64>,
     rss_mb: Option<f64>,
     idle_cpu: Option<f64>,
+    file_search: Vec<f64>,
+    file_search_sessions: Vec<Vec<f64>>,
+    text_search: Vec<f64>,
 }
 
 impl Target {
@@ -104,7 +111,11 @@ impl Target {
     }
 
     fn start(&self, session: &str, file: Option<&Path>) -> io::Result<Run> {
-        let log = self.work.join(format!("{session}.log"));
+        self.start_log(session, file, session)
+    }
+
+    fn start_log(&self, session: &str, file: Option<&Path>, label: &str) -> io::Result<Run> {
+        let log = self.work.join(format!("{label}.log"));
         Run::start_with(&self.app, &self.env, session, file, &log)
     }
 
@@ -180,10 +191,79 @@ impl Target {
         Ok(())
     }
 
-    fn report(&self, paired: bool) -> Report {
+    fn measure_search(&mut self, root: &Path, round: u64) -> io::Result<bool> {
+        let mut picker = self.start_log("search", Some(root), &format!("search-{round}"))?;
+        let handshake = if self.name == "main" {
+            Duration::from_secs(8)
+        } else {
+            SESSION_TIMEOUT
+        };
+        match picker.wait_for("search_supported", handshake) {
+            Ok(_) => {}
+            Err(error) if self.name == "main" && error.kind() == io::ErrorKind::TimedOut => {
+                eprintln!("storm-perf: main does not implement M1 search sessions");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+        let samples = picker
+            .wait_for("search_results", SESSION_TIMEOUT)?
+            .samples_ms();
+        if samples.len() != 100
+            || samples
+                .iter()
+                .any(|sample| !sample.is_finite() || *sample < 0.)
+        {
+            return Err(io::Error::other(
+                "Search Everywhere must produce 100 valid samples",
+            ));
+        }
+        self.samples.file_search.extend_from_slice(&samples);
+        self.samples.file_search_sessions.push(samples);
+        drop(picker);
+        let mut grep = self.start_log(
+            "find_in_files",
+            Some(root),
+            &format!("find-in-files-{round}"),
+        )?;
+        grep.wait_for("search_supported", SESSION_TIMEOUT)?;
+        let samples = grep
+            .wait_for("search_results", SESSION_TIMEOUT)?
+            .samples_ms();
+        if samples.len() != 1 || !samples[0].is_finite() || samples[0] < 0. {
+            return Err(io::Error::other(
+                "Find in Files must produce one valid sample",
+            ));
+        }
+        self.samples.text_search.extend(samples);
+        Ok(true)
+    }
+
+    fn report(&self, paired: bool, search_only: bool) -> Report {
         let s = &self.samples;
         let mut report = Report::new();
         eprintln!("storm-perf: {}", self.name);
+        for (samples, name, quantile) in [
+            (&s.file_search, "search_everywhere_p50_ms", 0.50),
+            (&s.file_search, "search_everywhere_p99_ms", 0.99),
+            (&s.text_search, "find_in_files_first_ms", 0.50),
+        ] {
+            if let Some(value) = percentile(samples, quantile) {
+                record(&mut report, name, value);
+                let session_percentiles = if name == "find_in_files_first_ms" {
+                    samples.clone()
+                } else {
+                    s.file_search_sessions
+                        .iter()
+                        .filter_map(|session| percentile(session, quantile))
+                        .collect()
+                };
+                report.samples.insert(name.into(), session_percentiles);
+            }
+        }
+        if search_only {
+            return report;
+        }
         let nan = f64::NAN;
         record(
             &mut report,
@@ -291,10 +371,46 @@ fn run(args: &[String]) -> io::Result<bool> {
     if let Some(base) = flag(args, "--base") {
         targets.push(Target::new("main", base, Vec::new(), &work)?);
     }
-    let small = session::write_source(&work, 5_000)?;
-    let large = session::write_source(&work, 10_000)?;
+    let search_only = args.iter().any(|arg| arg == "--search-only");
+    let search_fixture = match flag(args, "--search-cache") {
+        Some(path) => search_fixture::prepare(Path::new(path))?,
+        None => search_fixture::prepare(&work)?,
+    };
+    let paired = targets.len() == 2;
+    if !search_only {
+        measure_editor_session(&mut targets, &work, runs, launches, idle)?;
+    }
+    let mut baseline_has_search = paired;
+    for round in 0..runs {
+        if baseline_has_search && round % 2 == 1 {
+            baseline_has_search = targets[1].measure_search(&search_fixture, round)?;
+        }
+        targets[0].measure_search(&search_fixture, round)?;
+        if baseline_has_search && round.is_multiple_of(2) {
+            baseline_has_search = targets[1].measure_search(&search_fixture, round)?;
+        }
+    }
+    for target in &targets {
+        let path = if target.name == "pr" { &out } else { &base_out };
+        let json = serde_json::to_string_pretty(&target.report(paired, search_only))
+            .map_err(io::Error::other)?;
+        std::fs::write(path, json + "\n")?;
+        eprintln!("storm-perf: wrote {}", path.display());
+    }
+    Ok(true)
+}
 
-    for target in &mut targets {
+fn measure_editor_session(
+    targets: &mut [Target],
+    work: &Path,
+    runs: u64,
+    launches: u64,
+    idle: Duration,
+) -> io::Result<()> {
+    let small = session::write_source(work, 5_000)?;
+    let large = session::write_source(work, 10_000)?;
+
+    for target in targets.iter_mut() {
         target.warm_up()?;
     }
     // Pair each measured launch with the other binary immediately, and balance which runs
@@ -312,7 +428,7 @@ fn run(args: &[String]) -> io::Result<bool> {
         }
         for launch in 0..launches {
             let mut order = targets.iter_mut();
-            if paired && (round * launches + launch) % 2 == 0 {
+            if paired && (round * launches + launch).is_multiple_of(2) {
                 order
                     .next_back()
                     .expect("paired target")
@@ -338,18 +454,10 @@ fn run(args: &[String]) -> io::Result<bool> {
             target.measure_editor(&small, &large)?;
         }
     }
-    for target in &mut targets {
+    for target in targets {
         target.measure_idle(idle)?;
     }
-
-    for target in &targets {
-        let path = if target.name == "pr" { &out } else { &base_out };
-        let json =
-            serde_json::to_string_pretty(&target.report(paired)).map_err(io::Error::other)?;
-        std::fs::write(path, json + "\n")?;
-        eprintln!("storm-perf: wrote {}", path.display());
-    }
-    Ok(true)
+    Ok(())
 }
 
 fn mean(values: &[f64]) -> f64 {
@@ -398,7 +506,15 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
         "show" => Budgets::Show,
         _ => return Err(io::Error::other("--budgets is gate or show")),
     };
-    let rows = compare(baseline.as_ref(), &report, budgets);
+    let mut rows = compare(baseline.as_ref(), &report, budgets);
+    if args.iter().any(|arg| arg == "--search-only") {
+        rows.retain(|row| {
+            matches!(
+                row.metric.name,
+                "search_everywhere_p50_ms" | "search_everywhere_p99_ms" | "find_in_files_first_ms"
+            )
+        });
+    }
     let table = markdown(
         &rows,
         baseline.as_ref().map(|b| b.host.as_str()),
