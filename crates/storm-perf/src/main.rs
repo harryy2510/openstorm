@@ -65,9 +65,18 @@ fn run(args: &[String]) -> io::Result<bool> {
 
     // Cold start, then memory and idle CPU of the last empty window.
     let mut starts = Vec::new();
+    // When each startup phase was reached, per run: where cold start time goes. Not gated.
+    let mut phases: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
     for i in 0..runs {
         let mut app_run = Run::start(&app, "startup", None, &work.join("startup.log"))?;
-        let first = app_run.wait_for("first_frame", SESSION_TIMEOUT)?;
+        let first = app_run.wait_for_with("first_frame", SESSION_TIMEOUT, |event| {
+            if let Some(phase) = event.json["phase"].as_str() {
+                phases
+                    .entry(format!("startup_{phase}_ms"))
+                    .or_default()
+                    .push(ms(event.at));
+            }
+        })?;
         starts.push(ms(first.at));
         if i + 1 == runs {
             thread::sleep(SETTLE);
@@ -93,6 +102,10 @@ fn run(args: &[String]) -> io::Result<bool> {
         median(&starts).unwrap_or(f64::NAN),
     );
     report.samples.insert("cold_start_ms".into(), starts);
+    for (name, at) in phases {
+        eprintln!("storm-perf: {name} = {at:.1?}");
+        report.samples.insert(name, at);
+    }
 
     let small = session::write_source(&work, 5_000)?;
     let large = session::write_source(&work, 10_000)?;

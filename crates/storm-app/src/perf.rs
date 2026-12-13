@@ -87,12 +87,22 @@ fn emit(json: &str) {
     out.flush().ok();
 }
 
+/// In the startup session, reports that startup reached `phase`, so the harness can show where
+/// cold start time goes. Not gated: the phases are a breakdown of `cold_start_ms`.
+pub fn phase(phase: &str) {
+    if Session::from_env() == Some(Session::Startup) {
+        emit(&format!(r#"{{"event":"phase","phase":"{phase}"}}"#));
+    }
+}
+
 /// Called as a main window opens, before its first frame. In the startup session, reports the
 /// end of the first frame: the start of the second one, so it may be late by one refresh but
 /// never early.
 pub(crate) fn on_window_open(window: &mut Window) {
     if Session::from_env() == Some(Session::Startup) {
+        emit(r#"{"event":"phase","phase":"window"}"#);
         window.on_next_frame(|window, _| {
+            emit(r#"{"event":"phase","phase":"frame1"}"#);
             window.on_next_frame(|_, _| emit(r#"{"event":"first_frame"}"#));
         });
     }

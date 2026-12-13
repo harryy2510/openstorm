@@ -1,6 +1,7 @@
 use storm_app::Command;
 
 fn main() {
+    storm_app::perf::phase("main");
     let path = match storm_app::parse_args(std::env::args_os().skip(1)) {
         Command::Version => {
             println!("openstorm {}", env!("CARGO_PKG_VERSION"));
@@ -10,9 +11,12 @@ fn main() {
     };
 
     let app = gpui_kit::application();
+    storm_app::perf::phase("platform");
     app.on_reopen(storm_app::reopen);
     app.run(move |cx| {
+        storm_app::perf::phase("run");
         storm_app::init(cx);
+        storm_app::perf::phase("init");
         let window = storm_app::open(path, cx);
         let perf = storm_app::perf::Session::from_env();
         cx.spawn(async move |cx| match window.await {

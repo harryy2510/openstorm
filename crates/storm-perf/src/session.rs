@@ -94,6 +94,16 @@ impl Run {
     /// Waits for the perf event `name`, up to `timeout` from now. Other perf events are
     /// skipped, and so are lines without the mark. An `error` event fails.
     pub fn wait_for(&mut self, name: &str, timeout: Duration) -> io::Result<Event> {
+        self.wait_for_with(name, timeout, |_| {})
+    }
+
+    /// As [`Run::wait_for`], handing every other perf event to `seen` on the way.
+    pub fn wait_for_with(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+        mut seen: impl FnMut(&Event),
+    ) -> io::Result<Event> {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -127,6 +137,7 @@ impl Run {
             if event.name() == name {
                 return Ok(event);
             }
+            seen(&event);
         }
     }
 }
@@ -236,6 +247,15 @@ mod tests {
             .wait_for("end", Duration::from_secs(10))
             .expect("the end event arrives");
         assert_eq!(end.json["session"], "open");
+        drop(run);
+
+        let mut run = start(&app, "open", Some(Path::new("a.ts")), &dir.join("log"));
+        let mut seen = Vec::new();
+        run.wait_for_with("end", Duration::from_secs(10), |event| {
+            seen.push(event.name().to_string());
+        })
+        .expect("the end event arrives");
+        assert_eq!(seen, ["first_highlight"]);
         assert_eq!(end.json["file"], "a.ts");
         drop(run);
         std::fs::remove_dir_all(dir).ok();
