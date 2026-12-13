@@ -711,6 +711,14 @@ mod tests {
                 );
             })
             .unwrap();
+        cx.simulate_keystrokes(window.into(), "alt-cmd-s");
+        cx.run_until_parked();
+        let saved = if active == first { second } else { first };
+        assert_eq!(fs::read_to_string(&active).unwrap(), source);
+        assert_eq!(
+            fs::read_to_string(&saved).unwrap(),
+            "λ want this and want that\r\n"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
