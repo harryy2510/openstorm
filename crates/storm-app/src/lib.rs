@@ -3,9 +3,8 @@
 
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, ParentElement as _, Render, Styled as _, Subscription, Task,
-    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions,
-    div, px, rgb, size,
+    KeyBinding, Menu, MenuItem, Render, Styled as _, Subscription, Task, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
 };
 
 /// The name shown in the menu bar and the window title.
