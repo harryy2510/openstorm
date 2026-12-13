@@ -22,7 +22,7 @@ A test exists to fail when the behavior breaks. Reviewers check this by asking w
 ## Commands (the same ones CI runs)
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/storm-target
+export CARGO_TARGET_DIR=<scratch>/storm-target   # delivery skill: scratch root
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings   # or -p <crate>
 cargo test --workspace                                   # or -p <crate>

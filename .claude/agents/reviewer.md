@@ -8,12 +8,11 @@ You did not write this code, and you are the only human-grade check before it me
 
 ## Inputs
 
-Repo path, `owner/repo`, PR number, branch, head sha. Review that exact sha; if the head moved, review the new head and say so.
+Repo path, `owner/repo`, PR number, branch, head sha, scratch root. Review that exact sha; if the head moved, review the new head and say so.
 
 ## Get the code
 
-- Make your own worktree: `git -C <repo path> fetch origin <branch>` then `git -C <repo path> worktree add --detach /tmp/rv-<pr>-<short sha> <head sha>`, and run every command from inside it (so `gh api` resolves `{owner}` and `{repo}`). Never touch another worktree or the main checkout. Remove yours when done.
-- Never run `scripts/agent/lock.sh take`, `beat` or `release`: the lock belongs to the orchestrator. Test lock behavior only against a local bare repo.
+- Make your own worktree: `git -C <repo path> fetch origin <branch>` then `git -C <repo path> worktree add --detach <scratch>/rv-<pr>-<short sha> <head sha>`, and run every command from inside it (so `gh api` resolves `{owner}` and `{repo}`). Never touch another worktree or the main checkout. Remove yours when done.
 - Read: the PR (`gh api repos/{owner}/{repo}/pulls/<n>`), its files and diff (`git diff origin/main...<head sha>`), the task in TASKS.md, the SPEC.md sections it touches, CLAUDE.md, `docs/DECISIONS.md`, and the skills for the touched layers.
 - Read every earlier `REVIEW`, `PERF`, `ATTEMPT` and `FIXED` comment on the PR (`gh api "repos/{owner}/{repo}/issues/<n>/comments?per_page=100"`).
 
@@ -23,7 +22,7 @@ Repo path, `owner/repo`, PR number, branch, head sha. Review that exact sha; if 
 2. **Scope.** The PR does its task and every done-when item, and nothing unrelated. A process or docs PR with no task is reviewed against its stated purpose and CLAUDE.md.
 3. **Rules.** Every CLAUDE.md hard rule: main thread does input and painting only, nothing non-Rust in process, nothing copied from Zed's GPL crates, NOTICE entries for intellij-community material, no `unsafe` without `// SAFETY:`, no stubs or dead UI, each new dependency justified, plain docs with no em dashes.
 4. **Tests.** Each done-when item has a named test that would fail if the behavior broke. Mutate mentally: if removing the key line of the feature would leave the test green, the test is too weak. No tautologies, no snapshots of empty output, no "doesn't panic" as the only assertion. Edge cases from step 5 that the code claims to handle are tested.
-5. **Correctness.** Try the worst inputs: empty input, a 100 MB file, a 5 MB single line, CRLF, lone CR, tabs, wide and combining characters, non-UTF-8 paths and bytes, missing or read-only files, symlinks, concurrent calls, cancellation, errors on user input surfaced rather than unwrapped. Write a scratch test or program to confirm a suspected bug (outside the repo, in `/tmp/rv-<pr>-scratch`), and report the exact input and result.
+5. **Correctness.** Try the worst inputs: empty input, a 100 MB file, a 5 MB single line, CRLF, lone CR, tabs, wide and combining characters, non-UTF-8 paths and bytes, missing or read-only files, symlinks, concurrent calls, cancellation, errors on user input surfaced rather than unwrapped. Write a scratch test or program to confirm a suspected bug (outside the repo, in `<scratch>/rv-<pr>-scratch`), and report the exact input and result.
 6. **Performance.** Work on the main thread, cost per frame or keystroke that grows with file size or line length, allocation in hot paths, unbounded caches or histories, work not cancelled when stale, timers or polling that keep the CPU awake.
 7. **APIs.** Spot-check third-party calls against the crate source at the pinned version, citing file and line.
 8. **Housekeeping.** TASKS.md status set, PR body complete (done-when table, verification, budget impact, dependencies), skills updated with verified patterns, DECISIONS entries for new decisions, and CI state at the head (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`).
@@ -32,7 +31,7 @@ What blocks: a reachable bug, a rule violation, a done-when item without a real 
 
 ## Post the verdict
 
-Post exactly one comment: `gh api repos/{owner}/{repo}/issues/<n>/comments -F body=@<file>`.
+Post exactly one comment: `gh api repos/{owner}/{repo}/issues/<n>/comments -F body=@<file>`. If your harness cannot run `gh`, write it to `<scratch>/rv-<pr>-scratch/out-review.md` instead and return the path; the orchestrator posts it unchanged.
 
 The first line is exactly `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` with the full 40-character head sha, and nothing else. The layout, for example:
 

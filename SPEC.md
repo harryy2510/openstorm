@@ -224,7 +224,7 @@ The build runs unattended: a continuous orchestrator fans independent tasks out 
 
 | Agent | Job |
 | --- | --- |
-| Orchestrator | the continuous loop: lock, gate open PRs, keep up to 3 independent tasks building, merge |
+| Orchestrator | the continuous loop: gate open PRs, keep up to 3 independent tasks building, merge |
 | Implementer | builds one task in its own worktree and opens its PR |
 | Reviewer | fresh-context review; posts `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
 | Perf guard | checks budget-sensitive PRs; posts `PERF OK <sha>` or `PERF FAIL <sha>` |

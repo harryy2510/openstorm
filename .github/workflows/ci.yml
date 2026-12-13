@@ -17,9 +17,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # The tests must ignore these; bogus values prove it.
-      AGENT_LOCK_REMOTE: does-not-exist
-      AGENT_LOCK_STATE: /nonexistent/agent-lock-sha
-      AGENT_LOCK_STALE: "0"
       AGENT_REPO: nobody/nothing
     steps:
       - uses: actions/checkout@v4

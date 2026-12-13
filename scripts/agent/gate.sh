@@ -6,7 +6,7 @@
 #   --json     the result as one JSON object
 #   --dump     the filtered API input gate.jq reads (for testdata/ cases)
 #   --merge    squash-merge if and only if the decision is MERGE, pinned to the
-#              head sha so a late push cannot slip in. Beat the lock first.
+#              head sha so a late push cannot slip in.
 #
 # decision: MERGE (all keys present), FIX (hand back to an Implementer with
 # the reasons), WAIT (do the reasons, then check again), SKIP (no agent label,

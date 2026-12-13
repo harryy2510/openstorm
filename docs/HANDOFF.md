@@ -1,20 +1,19 @@
 # Handoff
 
-Written 2026-12-13 around 17:00 UTC, when delivery moved from hourly Claude Code cloud runs to a continuous harness. The orchestrator updates "State" when it changes materially: a milestone closes, a task is blocked, or main breaks.
+Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one continuous orchestrator, the OpenStorm agent on agentes.chat (D4). The orchestrator updates "State" when it changes materially: a milestone closes, a task is blocked, or main breaks.
 
 ## Start here
 
-0. **Is PR #5 merged?** It brings this file, the scripts, the delivery skill and tasks T10 to T14. If it is still open, finishing it is the first job. Gate it like any PR with the docs from its branch `agent/handoff-runbook`, and start no new task until it is on main.
+0. **Is PR #5 merged?** It brings this file, the gate script, the delivery skill and tasks T10 to T14. If it is still open, finishing it is the first job. Gate it like any PR with the docs from its branch `agent/handoff-runbook`, and start no new task until it is on main.
 1. **Tools.** `git`, bash 4.4 or newer, `jq`, and `gh` signed in as the owner account (harryy2510) with push access to harryy2510/openstorm: `gh api repos/harryy2510/openstorm --jq .permissions.push` prints `true`. To build GPUI crates locally you also need current stable Rust and the Linux packages listed in the gpui skill. Without them, GPUI crates are checked by CI only.
 2. **Read** CLAUDE.md (the loop, the rules, the comment protocol), this file, `.claude/skills/delivery/SKILL.md`, TASKS.md and SPEC.md.
 3. **Check the tools.** `bash scripts/agent/test.sh` should end with `0 failed`. `scripts/agent/gate.sh 4` should print `decision=FIX`.
-4. **Take the lock** from your own fresh clone: `scripts/agent/lock.sh take "<your harness name>"`. Run one orchestrator per clone. The handoff session releases the lock when it finishes. If it says busy, wait and retry every 5 minutes; a lock nobody refreshes is free after 10 minutes.
-5. **Run the loop** in CLAUDE.md. Role prompts are in `.claude/agents/`, and the packet each role needs is in CLAUDE.md "Roles".
+4. **Run the loop** in CLAUDE.md. Role prompts are in `.claude/agents/`, and the packet each role needs is in CLAUDE.md "Roles".
 
 ## State
 
 - **Main:** T0, T1, T2 and T7 are done, plus this handoff (PR #5). The nightly prerelease `OpenStorm-macos-arm64.zip` is published from main.
-- **No other orchestrator.** The hourly "OpenStorm agent" scheduled task was turned off at 16:35 UTC. Your harness is the only orchestrator.
+- **One orchestrator.** The hourly cloud task was turned off at 16:35 UTC and the handoff session was stopped by the owner. The OpenStorm agent on agentes.chat is the only orchestrator.
 - **Open PR #4, T3 editor view.**
     - Branch `agent/T3-editor-view`, head `37c961cef8fbae7846f3b2f63062dc3e6de347fc`. CI is green on its old checks.
     - `REVIEW CHANGES` and `PERF FAIL` are posted at the head; gate.sh reports `attempts=0, handed_off=false`. The commits after the first review did not address it, and were never a handed-off round.
@@ -39,11 +38,11 @@ Written 2026-12-13 around 17:00 UTC, when delivery moved from hourly Claude Code
 
 - **Gate history.** PRs #1, #2 and #3 (T2, T1, T7) merged before the review gate existed. Retro reviews posted afterwards found must-fix bugs in all three: save and undo in storm-buffer, the app shell and nightly packaging, and fixture sync that can damage the main repo. These became T10 to T13. Lesson: nothing merges without both keys, including the first PRs.
 - **PR #4.** The orchestrator wrote it itself while the delivery system landed mid-run. Its follow-up commits did not address the review, and the second review repeated every blocking item. Lesson: the orchestrator never writes product code, and fix rounds carry the exact items (`ATTEMPT`) and answer them item by item (`FIXED`).
-- **Lock.** The 14:14 run died holding the lock, and the 15:14 run skipped. Releasing failed because the cloud proxy refuses branch deletion. Lesson: the heartbeat lock in `scripts/agent/lock.sh`, released by a backdated `unlock` commit.
+- **Run lock.** Hourly cloud runs needed a lock so two runs never worked at once. It cost an hour each time a run died holding it, and every fix to it found a new race. Lesson: one long-lived orchestrator needs no lock (D4).
 - **Self-review.** The handoff PR's first version was reviewed like any PR. The review found six real bugs in its own scripts:
     - a network error could make gate.sh merge without a perf verdict;
-    - a lock push that landed but reported an error read as a lost lock;
-    - the tests could touch a live lock through inherited variables;
+    - a push that landed but reported an error read as a failure;
+    - the tests could reach a live repo through inherited variables;
     - the docs and the gate disagreed on who may post verdicts;
     - an approval could override earlier changes at the same head;
     - a cancelled CI job counted as a failure.
@@ -66,4 +65,4 @@ Retro reviews: [T2 on #1](https://github.com/harryy2510/openstorm/pull/1#issueco
 - SPEC "Repo layout" uses short crate names (`crates/editor`); the repo uses `storm-<layer>`.
 - SPEC "Testing" mentions cargo nextest; CI runs `cargo test`.
 - SPEC refers to numbered sections ("section 5"), but its headings have no numbers.
-- `rust-toolchain.toml` follows `stable`. Pinning an exact version would stop builds on machines that cannot download toolchains, such as the cloud image; revisit with T10.
+- `rust-toolchain.toml` follows `stable`. Pinning an exact version is safe now that every builder can download toolchains; revisit with T10.

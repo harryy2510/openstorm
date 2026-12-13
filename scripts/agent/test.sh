@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 # Offline tests for the agent scripts: the gate decision (gate.jq) on recorded
-# PR data, gate.sh end to end through a fake gh, and lock.sh against a local
-# bare repo. No network.
+# PR data, and gate.sh end to end through a fake gh. No network.
 # Run: bash scripts/agent/test.sh
 
 set -uo pipefail
 
-# Never inherit settings that could point the tests at a real lock or repo.
+# Never inherit settings that could point the tests at a real repo.
 for v in $(compgen -e | grep -E '^(AGENT_|GIT_)'); do unset "$v"; done
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-real_git=$(command -v git)
 fail=0
 pass=0
 
@@ -258,99 +256,6 @@ remote_repo() { # remote_repo <origin url> -> the owner/name gate.sh calls
 check "an https remote with a token names the repo" "o/r" "$(remote_repo token https://x-access-token:abc@github.com/o/r.git)"
 check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@github.com/o/r.git)"
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
-
-# ---------------------------------------------------------------- lock.sh
-
-git init -q --bare "$tmp/remote.git"
-for run in a b; do
-  git init -q "$tmp/$run"
-  git -C "$tmp/$run" remote add origin "$tmp/remote.git"
-done
-
-# A git that pushes, then reports an error anyway (a dropped connection).
-mkdir -p "$tmp/gitwrap"
-cat > "$tmp/gitwrap/git" <<EOF
-#!/usr/bin/env bash
-"$real_git" "\$@"
-code=\$?
-if [ "\${FAKE_PUSH_ERROR:-}" = 1 ] && [ "\$1" = push ]; then exit 128; fi
-exit \$code
-EOF
-chmod +x "$tmp/gitwrap/git"
-
-lock() { # lock <run> <args...> -> "exit:<code> <first word of output>"
-  local run=$1 out code
-  shift
-  out=$(cd "$tmp/$run" && PATH="$tmp/gitwrap:$PATH" "$here/lock.sh" "$@" 2>/dev/null)
-  code=$?
-  printf 'exit:%s %s' "$code" "${out%%[: ]*}"
-}
-
-raw_lock() { # raw_lock <message> [backdated]: a lock written by an older run
-  local tree sha
-  tree=$(git -C "$tmp/b" hash-object -t tree -w /dev/null)
-  if [ "${2:-}" = backdated ]; then
-    sha=$(cd "$tmp/b" && GIT_COMMITTER_DATE='2001-01-01T00:00:00Z' GIT_AUTHOR_DATE='2001-01-01T00:00:00Z' \
-      git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit-tree "$tree" -m "$1")
-  else
-    sha=$(cd "$tmp/b" && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit-tree "$tree" -m "$1")
-  fi
-  git -C "$tmp/b" push -q -f origin "$sha:refs/heads/agent-lock" 2>/dev/null
-}
-
-check "status with no lock is free" "exit:0 free" "$(lock a status)"
-check "a takes a free lock" "exit:0 taken" "$(lock a take)"
-check "b cannot take a fresh lock" "exit:3 busy" "$(lock b take)"
-check "status shows busy" "exit:0 busy" "$(lock b status)"
-check "a beats" "exit:0 beat" "$(lock a beat)"
-check "b takes over a stale lock" "exit:0 taken" "$(AGENT_LOCK_STALE=0 lock b take)"
-check "a learns it lost the lock" "exit:4 lost" "$(lock a beat)"
-check "a release after losing changes nothing" "exit:0 release" "$(lock a release)"
-check "b still holds the lock" "exit:3 busy" "$(lock a take)"
-check "b releases" "exit:0 released" "$(lock b release)"
-check "an unlock commit reads as free" "exit:0 free" "$(lock a status)"
-check "a takes after an unlock" "exit:0 taken" "$(lock a take)"
-check "a releases" "exit:0 released" "$(lock a release)"
-raw_lock lock
-check "a fresh lock from an older run is busy" "exit:3 busy" "$(lock a take)"
-raw_lock lock backdated
-check "an old lock from an older run is stale" "exit:0 taken" "$(lock a take)"
-check "beat without holding is lost" "exit:4 lost" "$(lock b beat)"
-check "a releases again" "exit:0 released" "$(lock a release)"
-check "take succeeds when the push lands but reports an error" "exit:0 taken" "$(FAKE_PUSH_ERROR=1 lock a take)"
-check "beat succeeds when the push lands but reports an error" "exit:0 beat" "$(FAKE_PUSH_ERROR=1 lock a beat)"
-check "the lock is really held after those errors" "exit:3 busy" "$(lock b take)"
-check "release succeeds when the push lands but reports an error" "exit:0 released" "$(FAKE_PUSH_ERROR=1 lock a release)"
-check "the lock is really free after that release" "exit:0 free" "$(lock b status)"
-
-lock a take >/dev/null
-check "a second take from the holder's own clone is busy" "exit:3 busy" "$(lock a take)"
-git -C "$tmp/a" commit -q --allow-empty -m base 2>/dev/null ||
-  git -C "$tmp/a" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m base
-git -C "$tmp/a" worktree add -q --detach "$tmp/a-wt" 2>/dev/null
-check "a take from a worktree of the holder's clone is busy" "exit:3 busy" "$(lock a-wt take)"
-check "the holder still beats" "exit:0 beat" "$(lock a beat)"
-
-parallel() { # parallel <run> <cmd1> <cmd2> -> "<exit1> <exit2>"
-  (cd "$tmp/$1" && "$here/lock.sh" "$2" >/dev/null 2>&1; echo $? > "$tmp/p1") &
-  (cd "$tmp/$1" && "$here/lock.sh" "$3" >/dev/null 2>&1; echo $? > "$tmp/p2") &
-  wait
-  echo "$(cat "$tmp/p1") $(cat "$tmp/p2")"
-}
-ok=0
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  r=$(parallel a beat beat)
-  remote=$(git -C "$tmp/a" ls-remote origin refs/heads/agent-lock | cut -f1)
-  [ "$r" = "0 0" ] && [ "$(cat "$tmp/a/.git/agent-lock-sha")" = "$remote" ] && ok=$((ok + 1))
-done
-check "parallel beats from one clone both succeed and agree with the remote" "10" "$ok"
-ok=0
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  lock a take >/dev/null
-  parallel a beat release >/dev/null
-  [ "$(lock b status)" = "exit:0 free" ] && ok=$((ok + 1))
-done
-check "a release racing a beat from one clone leaves the lock free" "10" "$ok"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

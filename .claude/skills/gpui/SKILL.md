@@ -18,7 +18,7 @@ GPUI changes fast upstream, so blog posts, Zed's own code and older examples are
 Recorded by T1 (crate, version or git rev, date checked).
 
 - `gpui-kit` =0.13.0 with default features off and `gpui-pre`, `x11` on. It pins `gpui-pre` =0.3.16 and `gpui-pre-platform` =0.3.16. Checked 2026-12-13.
-- Needs a Rust newer than 1.97: `gpui-pre-macros` calls `str::trim_prefix` and `gpui-pre` uses `DropGuard`. The cloud image has 1.97 and cannot reach static.rust-lang.org, so GPUI crates are checked in CI (current stable) only.
+- Needs a Rust newer than 1.97: `gpui-pre-macros` calls `str::trim_prefix` and `gpui-pre` uses `DropGuard`. Build it with current stable Rust (CI uses it) and the Linux packages below; a machine without them checks GPUI crates in CI only.
 
 ## Verified patterns
 

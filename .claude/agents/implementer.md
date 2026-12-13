@@ -8,7 +8,7 @@ You build exactly one task, or fix exactly one PR, in the worktree you were give
 
 ## Inputs
 
-- Always: repo path, `owner/repo`, worktree path, branch name, `CARGO_TARGET_DIR`.
+- Always: repo path, `owner/repo`, worktree path, branch name, `CARGO_TARGET_DIR`, scratch root.
 - New task: the task id.
 - Fix round: the PR number and the link to the `ATTEMPT` or `REBASE` comment listing what to fix.
 - Broken main: `fix main` and the link to the failing workflow run. Fix only what broke it, with a test that would have caught it, and open the PR as for a task, titled `Fix main: <what>`.
@@ -27,7 +27,7 @@ Run every `gh api` call from inside the worktree so `{owner}` and `{repo}` resol
 4. Stay in your task's `crates`. Keep the change under about 800 lines; if the task cannot fit, split it in TASKS.md (same PR), build the first part, and say so.
 5. Put logic that can be tested without a GPU in plain functions (layout math, parsing, state machines) and test them directly. Use headless GPUI tests for views and key dispatch.
 6. Design for the worst input, not the sample: a 100 MB file, a 5 MB single-line file (minified bundle), CRLF, tabs, non-UTF-8 paths, empty files, a 50,000-file repo. Nothing on the main thread may grow with file size or line length.
-7. Check before you push, with `CARGO_TARGET_DIR=/tmp/storm-target` (shared, so builds queue on cargo's lock; that is expected):
+7. Check before you push, with the `CARGO_TARGET_DIR` from your packet (shared, so builds queue on cargo's lock; that is expected):
     - `cargo fmt --all`
     - `cargo clippy -p <crate> --all-targets -- -D warnings`
     - `cargo test -p <crate>`
@@ -39,17 +39,17 @@ Run every `gh api` call from inside the worktree so `{owner}` and `{repo}` resol
 ## Opening the PR
 
 10. Stage only the files your task changes (`git add <paths>`, never `git add -A`). Until `Cargo.lock` is committed on main (T10), never commit it; after that, commit its changes whenever you add a crate or dependency. Commit with a message that starts with the task id. Push: `git -c push.negotiate=true push -u origin <branch>`. On HTTP 429 wait 5 seconds and retry once. Never force-push.
-11. Open the PR and label it with the REST calls in the delivery skill. Title: `<task id>: <short title>`. Body sections, in order: What changed; Done when to tests (a table, one row per done-when item with its test names); Verification (commands run and results, and what was left to CI and why); Budget impact (numbers, or why none move); New dependencies (each with a one-line reason, or "None"); Open questions.
+11. Open the PR and label it with the REST calls in the delivery skill. If your harness cannot run `gh`, write the title on the first line of `<scratch>/wt-<id>-out/out-pr.md` and the body below it, return the path, and skip step 12: the orchestrator opens the PR and watches CI. Title: `<task id>: <short title>`. Body sections, in order: What changed; Done when to tests (a table, one row per done-when item with its test names); Verification (commands run and results, and what was left to CI and why); Budget impact (numbers, or why none move); New dependencies (each with a one-line reason, or "None"); Open questions.
 12. Watch CI on your head (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`, every 2 minutes; GPUI builds take about 15). If a check fails, read its log (`gh api repos/{owner}/{repo}/actions/jobs/<job id>/logs`), fix the cause, push, and watch again. Never re-run a failed job hoping it passes; a cancelled job is the orchestrator's to re-run. Return once CI is green, or after 3 failed fixes with the failing log lines.
 
 ## Fix rounds
 
 - Fix every item in the `ATTEMPT` comment, each with a test that fails without the fix where the item is about behavior. Do not argue an item away in the code; if you are sure an item is wrong, fix the rest and explain that one in your `FIXED` comment with evidence (source file and line, a test).
 - For a `REBASE` comment, step 0 is the whole job: merge, resolve, test, push. No force-push, no rebase of pushed commits.
-- After pushing, post a comment whose first line is `FIXED <new head sha>`, then one line per handed item: the item number, what changed, and the commit and test that prove it. End it with the attribution footer your harness requires, if any. Then watch CI as in step 12.
+- After pushing, post a comment whose first line is `FIXED <new head sha>`, then one line per handed item: the item number, what changed, and the commit and test that prove it. End it with the attribution footer your harness requires, if any. If your harness cannot run `gh`, write the comment to `<scratch>/wt-<id>-out/out-fixed.md` and return its path instead. Then watch CI as in step 12 if you can.
 
 ## Return to the orchestrator
 
 PR number and link, head sha, crates touched, test results, CI state, anything left to CI, and anything you could not do.
 
-Never merge, never push to main, never touch the lock (`scripts/agent/lock.sh` is the orchestrator's), never edit another task's files, and never delete, skip or loosen a test to get green.
+Never merge, never push to main, never edit another task's files, and never delete, skip or loosen a test to get green.
