@@ -1,0 +1,100 @@
+{
+  "pr": {
+    "number": 4,
+    "state": "open",
+    "draft": false,
+    "mergeable": true,
+    "head": {
+      "sha": "37c961cef8fbae7846f3b2f63062dc3e6de347fc",
+      "ref": "agent/T3-editor-view",
+      "repo": {
+        "full_name": "harryy2510/openstorm"
+      }
+    },
+    "base": {
+      "repo": {
+        "full_name": "harryy2510/openstorm"
+      },
+      "ref": "main"
+    },
+    "labels": [
+      {
+        "name": "agent"
+      }
+    ]
+  },
+  "checks": [
+    {
+      "id": 151115161266,
+      "name": "linux",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 151115160803,
+      "name": "macos",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  ],
+  "comments": [
+    {
+      "author_association": "OWNER",
+      "created_at": "2026-12-13T14:53:16Z",
+      "body": "PERF FAIL f9193e38042b223b275d786be60aa9f39cb7e5ec\n\nNo harness yet (T8, T9), so this is a diff review only."
+    },
+    {
+      "author_association": "OWNER",
+      "created_at": "2026-12-13T14:56:34Z",
+      "body": "REVIEW CHANGES f9193e38042b223b275d786be60aa9f39cb7e5ec\n\n1. Clip long lines before shaping. `Editor::frame` copies and shapes every visible line in full, so a minified bundle or source map (one line of several MB) costs O(line length) per frame and keeps a glyph per char in the layout cache. There is no horizontal scroll, so slice each line to the columns that fit in `width - text_left` (plus one) before `to_string` and `shape_line`, and add a layout test for the clip. Perf guard found the same thing."
+    },
+    {
+      "author_association": "OWNER",
+      "created_at": "2026-12-13T16:17:47Z",
+      "body": "PERF FAIL 37c961cef8fbae7846f3b2f63062dc3e6de347fc\n\nNo harness yet (T8, T9), so this is a diff review only. CI is green, and the run has no perf artifact."
+    },
+    {
+      "author_association": "OWNER",
+      "created_at": "2026-12-13T16:19:44Z",
+      "body": "REVIEW CHANGES 37c961cef8fbae7846f3b2f63062dc3e6de347fc\n\nThe two commits since f9193e3 rename `ScrollWheelEvent`/`on_scroll_wheel` to `ScrollEvent`/`on_scroll`, which is right because the old names are deprecated aliases in gpui-pre 0.3.16 (`interactive.rs:542`, `elements/div.rs:1093`). They also rename a test helper. None of the three blocking points from the last review is fixed, and I found one more."
+    }
+  ],
+  "files": [
+    {
+      "filename": ".claude/skills/gpui/SKILL.md"
+    },
+    {
+      "filename": "TASKS.md"
+    },
+    {
+      "filename": "crates/storm-app/Cargo.toml"
+    },
+    {
+      "filename": "crates/storm-app/src/lib.rs"
+    },
+    {
+      "filename": "crates/storm-app/src/main.rs"
+    },
+    {
+      "filename": "crates/storm-editor/Cargo.toml"
+    },
+    {
+      "filename": "crates/storm-editor/assets/fonts/JetBrainsMono-Regular.ttf"
+    },
+    {
+      "filename": "crates/storm-editor/assets/fonts/OFL.txt"
+    },
+    {
+      "filename": "crates/storm-editor/src/editor.rs"
+    },
+    {
+      "filename": "crates/storm-editor/src/layout.rs"
+    },
+    {
+      "filename": "crates/storm-editor/src/lib.rs"
+    },
+    {
+      "filename": "docs/DECISIONS.md"
+    }
+  ]
+}
