@@ -1,14 +1,21 @@
 ---
 name: release
-description: How OpenStorm builds and publishes the nightly macOS release and packages OpenStorm.app. Read before touching .github/workflows/nightly.yml or app packaging.
+description: How OpenStorm builds and publishes the nightly macOS release and packages OpenStorm.app. Read before touching .github/workflows/nightly.yml, crates/storm-app/macos or app packaging.
 ---
 
 # Releasing OpenStorm
 
-- Every merge to main runs `.github/workflows/nightly.yml` on macos-latest and replaces the `nightly` prerelease on GitHub.
-- Until the app opens a window, the release holds the bare `openstorm` binary as a tarball.
-- Once it does, package `OpenStorm.app` instead:
-    - `OpenStorm.app/Contents/Info.plist` with bundle id `dev.openstorm.OpenStorm`, version from Cargo.
-    - `OpenStorm.app/Contents/MacOS/openstorm`, and `Resources/` for icons and fonts.
-    - Zip with `ditto -c -k --keepParent OpenStorm.app OpenStorm-macos-arm64.zip`.
-- Builds are unsigned until the owner adds his Apple developer certificate. Release notes tell users to run `xattr -dr com.apple.quarantine /Applications/OpenStorm.app`.
+## What runs today
+
+- Every push to main runs `.github/workflows/nightly.yml` on macos-latest (Apple silicon). It builds `cargo build --release --bin openstorm`, packages `OpenStorm.app`, zips it, deletes the old `nightly` prerelease and tag, and publishes a new one pointing at that commit.
+- Bundle layout: `OpenStorm.app/Contents/MacOS/openstorm` and `OpenStorm.app/Contents/Info.plist`, made from `crates/storm-app/macos/Info.plist` with `@VERSION@` replaced by the workspace version from `Cargo.toml`, then checked with `plutil -lint`. From T3 on, the editor font is embedded in the binary (`include_bytes!` in `storm-editor`), so `Resources/` is not needed yet.
+- Bundle id: `io.github.harryy2510.openstorm`, as in the Info.plist. It is a reverse-DNS name on a domain the owner controls; change it only with a DECISIONS.md entry.
+- Zip: `ditto -c -k --keepParent OpenStorm.app OpenStorm-macos-arm64.zip`.
+- The last published nightly can be checked with `gh api repos/{owner}/{repo}/releases/tags/nightly --jq '{published_at, target_commitish, assets: [.assets[].name]}'`.
+
+## Rules
+
+- Builds are unsigned until the owner adds his Apple developer certificate. The release notes must tell users to run `xattr -dr com.apple.quarantine /Applications/OpenStorm.app` (the current notes lack it; task T11 adds it).
+- The app must ignore launch arguments that start with `-`: macOS can pass `-psn_...` the first time a quarantined app opens.
+- A nightly built from a red main is still published today; after each merge the orchestrator checks both workflows and fixes main first if either fails.
+- Packaging changes are tested by the macOS CI job building the release binary; `plutil -lint` and an id check catch plist mistakes before publishing.

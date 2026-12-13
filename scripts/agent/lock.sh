@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# The run lock: one orchestrator at a time, across any harness.
+#
+# The lock is the branch `agent-lock` on the remote. Its tip commit's date is
+# the heartbeat. A lock is free when the branch is missing, its tip message
+# starts with "unlock", or its tip is older than AGENT_LOCK_STALE seconds.
+# Every write uses --force-with-lease, so two runs can never both win.
+# Releasing pushes a backdated "unlock" commit instead of deleting the branch,
+# because some proxies (Claude Code cloud) refuse branch deletion.
+#
+# Usage: scripts/agent/lock.sh take|beat|release|status [note]
+# Exit codes: 0 ok, 1 error (network or git), 3 busy, 4 lost (another run
+# took the lock: stop working at once).
+#
+# Env: AGENT_LOCK_REMOTE (default origin), AGENT_LOCK_STALE (default 600),
+# AGENT_LOCK_STATE (default <git dir>/agent-lock-sha).
+
+set -uo pipefail
+
+# Lock commits need an identity even on a CI runner with no git config.
+export GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-openstorm-agent} GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-agent@openstorm.invalid}
+export GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-openstorm-agent} GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-agent@openstorm.invalid}
+
+remote=${AGENT_LOCK_REMOTE:-origin}
+stale=${AGENT_LOCK_STALE:-600}
+ref=refs/heads/agent-lock
+git_dir=$(git rev-parse --git-common-dir 2>/dev/null) || { echo "lock: not in a git repo" >&2; exit 1; }
+state=${AGENT_LOCK_STATE:-$git_dir/agent-lock-sha}
+
+# Prints "<sha>" of the remote lock, or nothing when there is none.
+remote_sha() {
+  local out
+  out=$(git ls-remote "$remote" "$ref") || return 1
+  printf '%s' "${out%%[[:space:]]*}"
+}
+
+# Fetches the lock commit so its date and message can be read.
+fetch_lock() {
+  git fetch -q "$remote" "+$ref:refs/agent-lock/remote" 2>/dev/null
+}
+
+new_commit() {
+  local message=$1 tree
+  tree=$(git hash-object -t tree -w /dev/null) || return 1
+  if [ "${2:-}" = backdated ]; then
+    GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
+      git -c commit.gpgsign=false commit-tree "$tree" -m "$message"
+  else
+    git -c commit.gpgsign=false commit-tree "$tree" -m "$message"
+  fi
+}
+
+# push <new sha> <expected remote sha or empty>
+push_lease() {
+  git push -q "--force-with-lease=$ref:$2" "$remote" "$1:$ref" 2>/dev/null
+}
+
+# The nonce keeps two lock commits made in the same second distinct; without
+# it they hash the same and a run that lost the lock could still beat.
+holder_note() {
+  printf 'lock %s pid=%s nonce=%s%s %s' "$(hostname 2>/dev/null || echo host)" "$$" "$RANDOM" "$RANDOM" "${1:-}"
+}
+
+cmd=${1:-status}
+note=${2:-}
+
+case $cmd in
+  status)
+    sha=$(remote_sha) || { echo "lock: cannot reach $remote" >&2; exit 1; }
+    if [ -z "$sha" ]; then echo "free: no lock"; exit 0; fi
+    fetch_lock || { echo "lock: fetch failed" >&2; exit 1; }
+    msg=$(git log -1 --format=%s refs/agent-lock/remote)
+    age=$(( $(date +%s) - $(git log -1 --format=%ct refs/agent-lock/remote) ))
+    if [[ $msg == unlock* ]] || [ "$age" -ge "$stale" ]; then
+      echo "free: $sha age=${age}s msg=$msg"
+    else
+      echo "busy: $sha age=${age}s msg=$msg"
+    fi
+    ;;
+
+  take)
+    sha=$(remote_sha) || { echo "lock: cannot reach $remote" >&2; exit 1; }
+    if [ -n "$sha" ]; then
+      fetch_lock || { echo "lock: fetch failed" >&2; exit 1; }
+      msg=$(git log -1 --format=%s refs/agent-lock/remote)
+      age=$(( $(date +%s) - $(git log -1 --format=%ct refs/agent-lock/remote) ))
+      if [[ $msg != unlock* ]] && [ "$age" -lt "$stale" ]; then
+        echo "busy: age=${age}s msg=$msg"
+        exit 3
+      fi
+    fi
+    new=$(new_commit "$(holder_note "$note")") || exit 1
+    if push_lease "$new" "$sha"; then
+      printf '%s\n' "$new" > "$state"
+      echo "taken: $new"
+    else
+      now=$(remote_sha) || exit 1
+      if [ "$now" != "$sha" ]; then echo "busy: another run took the lock first"; exit 3; fi
+      echo "lock: push failed" >&2
+      exit 1
+    fi
+    ;;
+
+  beat)
+    [ -f "$state" ] || { echo "lost: this run does not hold the lock"; exit 4; }
+    mine=$(cat "$state")
+    new=$(new_commit "$(holder_note "$note")") || exit 1
+    if push_lease "$new" "$mine"; then
+      printf '%s\n' "$new" > "$state"
+      echo "beat: $new"
+    else
+      now=$(remote_sha) || { echo "lock: cannot reach $remote, retry" >&2; exit 1; }
+      if [ "$now" != "$mine" ]; then
+        rm -f "$state"
+        echo "lost: lock is now $now"
+        exit 4
+      fi
+      echo "lock: push failed, retry" >&2
+      exit 1
+    fi
+    ;;
+
+  release)
+    [ -f "$state" ] || { echo "release: this run does not hold the lock"; exit 0; }
+    mine=$(cat "$state")
+    new=$(new_commit unlock backdated) || exit 1
+    if push_lease "$new" "$mine"; then
+      rm -f "$state"
+      echo "released"
+    else
+      now=$(remote_sha) || exit 1
+      rm -f "$state"
+      if [ "$now" != "$mine" ]; then echo "released: another run already holds it"; exit 0; fi
+      echo "lock: release push failed" >&2
+      exit 1
+    fi
+    ;;
+
+  *)
+    echo "usage: $0 take|beat|release|status [note]" >&2
+    exit 2
+    ;;
+esac

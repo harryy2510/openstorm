@@ -1,28 +1,79 @@
 ---
 name: testing
-description: OpenStorm test layers, conventions and flaky-test policy. Read before writing or changing any test.
+description: OpenStorm test layers, conventions, worst-case inputs and flaky-test policy, with the patterns already used in the repo. Read before writing or changing any test.
 ---
 
 # Testing in OpenStorm
 
+A test exists to fail when the behavior breaks. Reviewers check this by asking whether the test would still pass with the feature's key line deleted; if it would, it is not a test.
+
+## Layers
+
 | Layer | Tool | Where | Runs on |
 | --- | --- | --- | --- |
-| Unit | cargo test | `mod tests` next to the code | Linux and macOS CI |
-| Property | proptest | buffer, offsets, ranges, edits | Linux and macOS CI |
-| Snapshot | insta | highlight spans, analysis output; files in `snapshots/` | Linux and macOS CI |
+| Unit | cargo test | `mod tests` next to the code, or `src/tests.rs` | Linux and macOS CI |
+| Property | proptest | `tests/props.rs` per crate: buffer, offsets, ranges, edits | Linux and macOS CI |
+| Snapshot | insta (add as a dev-dependency when first needed) | highlight spans, analysis output; files in `snapshots/` | Linux and macOS CI |
 | Headless UI | GPUI test context | views, actions, keymap dispatch | Linux and macOS CI |
 | Golden fixtures | `cargo xtask fixtures` repos | analysis, search, tree loading on real code | Linux CI |
 | Type server | pinned TypeScript 7 binary | LSP client and lifecycle | Linux CI |
-| Benchmarks | divan in `benches/`, storm-perf | budgets | macOS CI decides |
+| Benchmarks | `benches/` with `harness = false`, storm-perf | budgets | macOS CI decides |
+
+## Commands (the same ones CI runs)
+
+```sh
+export CARGO_TARGET_DIR=/tmp/storm-target
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings   # or -p <crate>
+cargo test --workspace                                   # or -p <crate>
+bash scripts/agent/test.sh                               # agent scripts
+```
+
+## Patterns in use
+
+Headless GPUI test (storm-app, `src/lib.rs`). The crate needs `gpui-kit = { workspace = true, features = ["test-support"] }` under `[dev-dependencies]`.
+
+```rust
+#[gpui_kit::test]
+async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
+    cx.update(init);
+    let task = cx.update(open_main_window);
+    cx.run_until_parked();
+    let window = task.await.expect("main window opens");
+
+    cx.simulate_keystrokes(window.into(), "cmd-w");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+```
+
+Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key_bindings().borrow().bindings_for_action(&Action)`, `cx.is_action_available(&Action)`, `cx.get_menus()`. The test platform's `quit()` does nothing and OS appearance changes cannot be simulated; see the gpui skill.
+
+Model-based property test (storm-buffer, `tests/props.rs`): generate a list of operations (`Edit`, `StartGroup`, `EndGroup`) over text drawn from `"a"`, `"\n"`, `"\r\n"`, `"\r"`, `"\u{e9}"`, `"\u{1f600}"`, apply them to the real type and to a plain `String` model, and compare after every step, including undo and redo.
+
+Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that builds its own input, times several runs, and prints one JSON line (`{"bench":"buffer_load","median_ms":...}`) for the perf harness to collect. No benchmark framework dependency.
+
+Logic that needs no GPU (layout math, hit-testing, selection geometry, argument parsing) goes in plain functions with plain unit tests, so it runs everywhere, including machines that cannot build GPUI.
+
+## Worst-case inputs
+
+Cover the ones your code claims to handle:
+
+- Empty file, file without a final newline, a 100 MB file, a 5 MB single line.
+- CRLF, lone CR, mixed line endings, a BOM.
+- Tabs (GPUI draws them to 4-cell stops), wide CJK and emoji, combining marks.
+- Non-UTF-8 bytes in a file, non-UTF-8 paths, missing, read-only and symlinked files.
+- Concurrent saves or edits, cancellation midway, a 50,000-file directory.
 
 ## Conventions
 
-- Every done-when item maps to a named test, listed in the PR body.
+- Every done-when item maps to a named test, listed in the PR body's table.
 - Test names say the behavior: `rename_updates_imports_in_other_files`, not `test_rename_2`.
-- A test must fail if the behavior breaks. No tautologies, no snapshots of empty output, no "doesn't panic" as the only assertion.
+- No tautologies, no snapshots of empty output, no "doesn't panic" as the only assertion.
+- Tests are independent of each other and of the machine: temp dirs per test, no network (except the fixture tests, which use pinned commits), no wall-clock assertions outside benchmarks.
 - Review snapshot changes with `cargo insta review` before committing them; never accept blindly.
 - Fixtures are downloaded at pinned commits, never vendored into the repo.
 
 ## Flaky tests
 
-A flaky test is fixed in the same run, or marked `#[ignore = "flaky: <issue link>"]` with an issue opened. Never re-run CI hoping it passes.
+A flaky test is fixed in the same PR, or marked `#[ignore = "flaky: <issue link>"]` with an issue opened and a task added. Never re-run CI hoping it passes, and never delete a test to get green.
