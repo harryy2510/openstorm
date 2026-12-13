@@ -1,0 +1,19 @@
+[package]
+name = "storm-syntax"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tree-sitter = "0.27"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-css = "0.25"
+
+[[bench]]
+name = "reparse"
+harness = false
+
+[lints]
+workspace = true

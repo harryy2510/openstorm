@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D8 Highlighting runs the query on our own incremental tree (2026-12-13)
+
+- Context: T5 needs a reparse per keystroke. `tree-sitter-highlight` parses the source from scratch on every call (`highlight.rs` 0.27.2, `HighlightIterLayer::new`, passes `None` as the old tree), so it cannot be incremental.
+- Decision: `storm-syntax` keeps a `tree_sitter::Tree` per document, applies `Tree::edit` and reparses with the old tree, and runs the grammars' bundled highlight queries over the visible byte window with `QueryCursor`. Capture precedence copies `tree-sitter-highlight`: a later pattern wins for the same range, and a nested capture wins over its parent. Output is flat, non-overlapping spans. Columns are bytes. JSON keys get one extra pattern appended so they win over the generic string pattern. Theme colors are our own palette (no intellij-community values), checked for 4.5:1 contrast.
+- Consequences: no locals query, so `(#is-not? local)` guards are ignored and a local named `console` is still `variable.builtin`. No injections (no HTML in template strings). `tree-sitter-highlight` is not a dependency.
+
 ## D7 Batch PRs (2026-12-13)
 
 - Context: most tasks are small, and every PR pays for a full CI build, a review and a gate pass. The owner's rule: do more work in fewer PRs, think of 5 or 6 PRs in one, build once, and run the work in parallel.
