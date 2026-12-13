@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "x11"] }
+unicode-width = { version = "0.2.3", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -108,7 +108,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: headless tests show that a TS buffer's visible lines get keyword and string colors after the parse settles; that after an edit the colors follow the new text; and that a parse result for an old version is dropped. A benchmark records the time from an edit to new spans on a 5,000-line file.
 
 ### T15 Wide glyphs and combining marks
-- status: todo
+- status: done
 - needs: T3
 - crates: storm-editor
 - scope: from the review of T3 (PR #4); D4 defers it. The editor lays text on a grid of one cell per char (tabs aside), so CJK and emoji, which take two cells, and combining marks, which take none, put the caret, selection and clicks out of line with the shaped text. Map char columns to display cells with char widths (two for wide chars, zero for combining marks) in `layout.rs`, and use the map for the caret, selection, hit-testing and the clip of long lines. Keep the cost bounded by the visible width.

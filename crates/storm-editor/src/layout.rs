@@ -2,13 +2,15 @@
 //! offset, with a line-number gutter on the left. Coordinates are pixels
 //! relative to the editor's top-left corner.
 //!
-//! A tab advances to the next multiple of `TAB_WIDTH` cells. Every function
+//! A tab advances to the next multiple of `TAB_WIDTH` cells, a wide char (CJK,
+//! emoji) takes two cells and a combining mark none. Every function
 //! that walks a line stops once it is past the visible width, so per-frame
 //! cost does not grow with line length.
 
 use std::ops::Range;
 
 use storm_buffer::{Buffer, Point};
+use unicode_width::UnicodeWidthChar as _;
 
 /// Fewest digits the gutter makes room for, so it does not jump while a
 /// small file grows.
@@ -28,12 +30,19 @@ pub fn line_chars(buffer: &Buffer, line: usize) -> impl Iterator<Item = char> + 
     buffer.rope().line(line).chars().take(buffer.line_len(line))
 }
 
-/// The display column after `ch` starts at display column `column`.
+/// Longest run of zero-width chars (combining marks) a walk follows past the
+/// visible width, so a line made only of marks still costs a bounded walk.
+const MAX_ZERO_WIDTH_RUN: usize = 32;
+
+/// The display column after `ch` starts at display column `column`: a tab
+/// goes to the next stop, wide chars (CJK, emoji) take two cells, combining
+/// marks none, and other chars one. Control chars, which have no width, take
+/// one.
 fn advance(column: usize, ch: char) -> usize {
     if ch == '\t' {
         (column / TAB_WIDTH + 1) * TAB_WIDTH
     } else {
-        column + 1
+        column + ch.width().unwrap_or(1)
     }
 }
 
@@ -41,24 +50,44 @@ fn advance(column: usize, ch: char) -> usize {
 /// column at or past `cap` if the walk reaches it earlier.
 pub fn display_column(chars: impl Iterator<Item = char>, column: usize, cap: usize) -> usize {
     let mut display = 0;
+    let mut zero_run = 0;
     for ch in chars.take(column) {
         if display >= cap {
             break;
         }
-        display = advance(display, ch);
+        let next = advance(display, ch);
+        if next == display {
+            zero_run += 1;
+            if zero_run > MAX_ZERO_WIDTH_RUN {
+                break;
+            }
+        } else {
+            zero_run = 0;
+        }
+        display = next;
     }
     display
 }
 
 /// The char column whose left edge is nearest to `cell`, a position in
-/// display cells: a click on the right half of a char lands after it.
+/// display cells: a click on the right half of a char lands after it. A
+/// click never lands between a char and the combining marks that follow it.
 pub fn char_column(chars: impl Iterator<Item = char>, cell: f32) -> usize {
     let mut display = 0;
     let mut column = 0;
+    let mut zero_run = 0;
     for ch in chars {
         let next = advance(display, ch);
-        if cell < (display + next) as f32 / 2. {
-            break;
+        if next == display {
+            zero_run += 1;
+            if zero_run > MAX_ZERO_WIDTH_RUN {
+                break;
+            }
+        } else {
+            zero_run = 0;
+            if cell < (display + next) as f32 / 2. {
+                break;
+            }
         }
         display = next;
         column += 1;
@@ -67,15 +96,26 @@ pub fn char_column(chars: impl Iterator<Item = char>, cell: f32) -> usize {
 }
 
 /// The first `max_cells` display cells of a line, with tabs expanded to
-/// spaces so the shaped text lines up with the grid.
+/// spaces so the shaped text lines up with the grid. A wide char that
+/// straddles the limit is kept whole, and so are the combining marks after
+/// the last char.
 pub fn clip_line(chars: impl Iterator<Item = char>, max_cells: usize) -> String {
     let mut text = String::new();
     let mut display = 0;
+    let mut zero_run = 0;
     for ch in chars {
-        if display >= max_cells {
-            break;
-        }
         let next = advance(display, ch);
+        if next == display {
+            zero_run += 1;
+            if zero_run > MAX_ZERO_WIDTH_RUN {
+                break;
+            }
+        } else {
+            zero_run = 0;
+            if display >= max_cells {
+                break;
+            }
+        }
         if ch == '\t' {
             text.extend(std::iter::repeat_n(' ', next - display));
         } else {
@@ -490,6 +530,111 @@ mod tests {
             layout.selection_span(line_chars(&buffer, 1), 4, 2, &(1..5), 100),
             Some(layout.column_x(0)..layout.column_x(1))
         );
+    }
+
+    /// "a", a wide CJK char, "e" with a combining acute, and an emoji:
+    /// char columns 0..=5, display cells a=0, 日=1..3, e=3, mark=4 (none),
+    /// 😀=4..6.
+    const WIDE: &str = "a日e\u{301}😀";
+
+    #[test]
+    fn caret_x_counts_wide_chars_and_marks() {
+        let buffer = Buffer::new(WIDE);
+        let layout = layout(&buffer);
+        let x = |cell: usize| layout.column_x(cell);
+        let caret = |column| layout.caret_x(line_chars(&buffer, 0), column, 100);
+        assert_eq!(caret(0), x(0));
+        assert_eq!(caret(1), x(1));
+        assert_eq!(caret(2), x(3));
+        // Before and after the mark: it takes no cell.
+        assert_eq!(caret(3), x(4));
+        assert_eq!(caret(4), x(4));
+        assert_eq!(caret(5), x(6));
+    }
+
+    #[test]
+    fn selection_span_counts_wide_chars_and_marks() {
+        let buffer = Buffer::new(WIDE);
+        let layout = layout(&buffer);
+        let x = |cell: usize| layout.column_x(cell);
+        let span = |selection: Range<usize>| {
+            layout.selection_span(line_chars(&buffer, 0), 0, 5, &selection, 100)
+        };
+        assert_eq!(span(1..2), Some(x(1)..x(3)));
+        assert_eq!(span(1..3), Some(x(1)..x(4)));
+        assert_eq!(span(0..2), Some(x(0)..x(3)));
+        assert_eq!(span(4..5), Some(x(4)..x(6)));
+        assert_eq!(span(0..5), Some(x(0)..x(6)));
+        // The mark alone covers no cell.
+        assert_eq!(span(3..4), None);
+    }
+
+    #[test]
+    fn click_on_either_half_of_a_wide_char() {
+        let buffer = Buffer::new(WIDE);
+        let layout = layout(&buffer);
+        let hit = |cell: f32| layout.hit_test(&buffer, layout.text_left() + cell * 10., 5.);
+        // 日 covers cells 1..3: the left half is before it, the right half after.
+        assert_eq!(hit(1.), 1);
+        assert_eq!(hit(1.9), 1);
+        assert_eq!(hit(2.1), 2);
+        assert_eq!(hit(2.9), 2);
+        // The emoji covers cells 4..6.
+        assert_eq!(hit(4.4), 4);
+        assert_eq!(hit(5.6), 5);
+        assert_eq!(hit(99.), 5);
+        assert_eq!(hit(-5.), 0);
+    }
+
+    #[test]
+    fn a_click_never_splits_a_char_from_its_mark() {
+        let buffer = Buffer::new(WIDE);
+        let layout = layout(&buffer);
+        let hit = |cell: f32| layout.hit_test(&buffer, layout.text_left() + cell * 10., 5.);
+        // `e` covers cell 3. Its left half is before it, its right half is
+        // after the mark that follows it, never between them.
+        assert_eq!(hit(3.2), 2);
+        assert_eq!(hit(3.6), 4);
+        assert_eq!(hit(4.), 4);
+    }
+
+    #[test]
+    fn clip_does_not_cut_a_wide_char() {
+        let clip = |max| clip_line(WIDE.chars(), max);
+        assert_eq!(clip(0), "");
+        assert_eq!(clip(1), "a");
+        // A wide char that starts before the limit is kept whole.
+        assert_eq!(clip(2), "a日");
+        assert_eq!(clip(3), "a日");
+        // The mark after the last kept char stays with it.
+        assert_eq!(clip(4), "a日e\u{301}");
+        assert_eq!(clip(5), WIDE);
+        assert_eq!(clip(100), WIDE);
+        assert_eq!(clip_line("日本語".chars(), 3), "日本");
+    }
+
+    #[test]
+    fn a_line_of_marks_costs_a_bounded_walk() {
+        let text = format!("e{}", "\u{301}".repeat(2_000_000));
+        let end = text.chars().count();
+        assert!(display_column(text.chars(), end, 75) <= 1);
+        let clipped = clip_line(text.chars(), 1);
+        assert_eq!(clipped.chars().count(), 1 + MAX_ZERO_WIDTH_RUN);
+        assert!(char_column(text.chars(), 50.) <= 1 + MAX_ZERO_WIDTH_RUN);
+    }
+
+    #[test]
+    fn a_five_megabyte_line_of_wide_chars_clips_to_the_viewport() {
+        let text = "日".repeat(1_800_000);
+        let buffer = Buffer::new(&text);
+        let layout = Layout::new(METRICS, buffer.line_count(), 0., 100.);
+        let max_cells = layout.cells_in(800.);
+        let clipped = clip_line(line_chars(&buffer, 0), max_cells);
+        // 75 cells: 38 wide chars reach the limit (the last one straddles it).
+        assert_eq!(clipped.chars().count(), 38);
+        let end = buffer.len_chars();
+        let caret = layout.caret_x(line_chars(&buffer, 0), end, max_cells);
+        assert!(caret >= layout.column_x(75) && caret <= layout.column_x(77));
     }
 
     #[test]
