@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, Entity, IntoElement, Keystroke, Modifiers, Styled as _, Window, WindowHandle, canvas,
@@ -26,6 +26,9 @@ use crate::MainWindow;
 pub const ENV: &str = "OPENSTORM_PERF";
 /// Every perf line on stdout starts with this.
 pub const MARK: &str = "openstorm-perf ";
+/// Microseconds of extra main-thread work added to every timed change. Only for proving that
+/// the perf gate catches a slowdown (D15); never set in a real run.
+pub const DELAY_ENV: &str = "OPENSTORM_PERF_DELAY_US";
 /// How many characters the typing session types.
 pub const KEYSTROKES: usize = 1_000;
 /// How far one scroll step moves, in lines.
@@ -64,6 +67,18 @@ impl Session {
         static SESSION: OnceLock<Option<Session>> = OnceLock::new();
         *SESSION.get_or_init(|| std::env::var(ENV).ok().as_deref().and_then(Self::parse))
     }
+}
+
+/// The injected delay [`DELAY_ENV`] asks for, read once. Zero when unset or not a number.
+fn injected_delay() -> Duration {
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let us = std::env::var(DELAY_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Duration::from_micros(us)
+    })
 }
 
 /// The characters the typing session types, in order.
@@ -257,10 +272,12 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
         Step::Wait => {}
         Step::Type(c) => {
             driver.borrow_mut().pending = Some(Instant::now());
+            std::thread::sleep(injected_delay());
             window.dispatch_keystroke(keystroke(c), cx);
         }
         Step::Scroll => {
             let start = Instant::now();
+            std::thread::sleep(injected_delay());
             let moved = editor.update(cx, |editor, cx| {
                 let before = editor.scroll_top();
                 let delta = f64::from(editor.layout().metrics.line_height) * SCROLL_LINES;

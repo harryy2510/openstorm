@@ -1,6 +1,7 @@
 //! The OpenStorm perf harness: runs the app's scripted perf sessions (`OPENSTORM_PERF`, see
 //! `storm_app::perf`), turns what they print and what the process costs into a report of named
-//! metrics, and compares a report with the SPEC budgets and with main's baseline.
+//! metrics, and compares a report with the SPEC budgets and with main measured on the same
+//! machine (D14, D15).
 
 pub mod process;
 pub mod session;
@@ -74,7 +75,7 @@ pub const METRICS: &[Metric] = &[
         name: "keystroke_missed",
         unit: "",
         budget: Some(0.),
-        noise: 0.,
+        noise: 1.,
     },
     Metric {
         name: "scroll_p50_ms",
@@ -92,7 +93,7 @@ pub const METRICS: &[Metric] = &[
         name: "scroll_frames_over_budget",
         unit: "",
         budget: Some(0.),
-        noise: 0.,
+        noise: 3.,
     },
     Metric {
         name: "idle_cpu_percent",
@@ -111,12 +112,24 @@ pub const METRICS: &[Metric] = &[
 /// The largest regression, as a fraction of the baseline, that passes.
 pub const MAX_REGRESSION: f64 = 0.05;
 
+/// Whether a breach of a SPEC budget fails the comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budgets {
+    /// On the reference MacBook, where SPEC sets the budgets.
+    Gate,
+    /// On a machine that is not the reference, like the CI VM: a breach is shown, and only a
+    /// regression against main fails (D15).
+    Show,
+}
+
 /// The verdict on one metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
     /// Over its SPEC budget.
     OverBudget,
+    /// Over its SPEC budget on a machine whose budgets are not gated ([`Budgets::Show`]).
+    OverBudgetShown,
     /// More than 5% and more than its noise worse than the baseline.
     Regressed,
     /// The report lacks it: the session that measures it broke.
@@ -133,21 +146,21 @@ pub struct Row {
 }
 
 /// Checks every metric of `report` against its budget, and against `baseline` when there is
-/// one. Lower is better for every metric.
-pub fn compare(baseline: Option<&Report>, report: &Report) -> Vec<Row> {
+/// one. Lower is better for every metric. A regression outranks a budget that is only shown.
+pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> Vec<Row> {
     METRICS
         .iter()
         .map(|&metric| {
             let value = report.metrics.get(metric.name).copied();
             let baseline = baseline.and_then(|b| b.metrics.get(metric.name).copied());
+            let over = |value: f64| metric.budget.is_some_and(|budget| value > budget);
             let verdict = match value {
                 None => Verdict::Missing,
-                Some(value) if metric.budget.is_some_and(|budget| value > budget) => {
-                    Verdict::OverBudget
-                }
+                Some(value) if budgets == Budgets::Gate && over(value) => Verdict::OverBudget,
                 Some(value) if baseline.is_some_and(|base| regressed(metric, base, value)) => {
                     Verdict::Regressed
                 }
+                Some(value) if over(value) => Verdict::OverBudgetShown,
                 Some(_) => Verdict::Pass,
             };
             Row {
@@ -165,16 +178,24 @@ fn regressed(metric: Metric, baseline: f64, value: f64) -> bool {
     worse > metric.noise && worse > baseline.abs() * MAX_REGRESSION
 }
 
-/// Whether every row passed.
+/// Whether every row passed. A budget breach that is only shown passes.
 pub fn passed(rows: &[Row]) -> bool {
-    rows.iter().all(|row| row.verdict == Verdict::Pass)
+    rows.iter()
+        .all(|row| matches!(row.verdict, Verdict::Pass | Verdict::OverBudgetShown))
 }
 
 /// The comparison as a Markdown table, for the CI job summary.
-pub fn markdown(rows: &[Row], baseline_host: Option<&str>, host: &str) -> String {
+pub fn markdown(rows: &[Row], baseline_host: Option<&str>, host: &str, budgets: Budgets) -> String {
     let mut out = String::new();
     let base = baseline_host.map_or_else(|| "none".to_string(), |h| format!("main, {h}"));
     writeln!(out, "Perf on {host}; baseline: {base}.\n").ok();
+    if budgets == Budgets::Show {
+        writeln!(
+            out,
+            "Budgets are shown, not gated: SPEC sets them on an M-series MacBook. Only a regression against main fails here (D15).\n"
+        )
+        .ok();
+    }
     writeln!(
         out,
         "| Metric | Budget | Baseline | Now | Change | Result |"
@@ -194,6 +215,7 @@ pub fn markdown(rows: &[Row], baseline_host: Option<&str>, host: &str) -> String
         let result = match row.verdict {
             Verdict::Pass => "ok",
             Verdict::OverBudget => "OVER BUDGET",
+            Verdict::OverBudgetShown => "over budget (not gated)",
             Verdict::Regressed => "REGRESSED",
             Verdict::Missing => "MISSING",
         };
@@ -280,15 +302,15 @@ mod tests {
 
     #[test]
     fn a_report_within_budget_and_like_main_passes() {
-        let rows = compare(Some(&full(1.)), &full(1.02));
+        let rows = compare(Some(&full(1.)), &full(1.02), Budgets::Gate);
         assert!(passed(&rows), "{rows:?}");
     }
 
     #[test]
     fn without_a_baseline_only_budgets_count() {
-        let rows = compare(None, &full(1.4));
+        let rows = compare(None, &full(1.4), Budgets::Gate);
         assert!(passed(&rows), "{rows:?}");
-        let rows = compare(None, &full(2.));
+        let rows = compare(None, &full(2.), Budgets::Gate);
         assert_eq!(verdict(&rows, "keystroke_p50_ms"), Verdict::Pass);
         assert_eq!(verdict(&rows, "empty_window_rss_mb"), Verdict::OverBudget);
         assert!(!passed(&rows));
@@ -296,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_regression_over_five_percent_fails() {
-        let rows = compare(Some(&full(1.)), &full(1.1));
+        let rows = compare(Some(&full(1.)), &full(1.1), Budgets::Gate);
         assert_eq!(verdict(&rows, "cold_start_ms"), Verdict::Regressed);
         assert_eq!(verdict(&rows, "empty_window_rss_mb"), Verdict::Regressed);
         assert!(!passed(&rows));
@@ -308,21 +330,24 @@ mod tests {
         let base = report(&[("keystroke_p50_ms", 1.)]);
         let now = report(&[("keystroke_p50_ms", 1.1)]);
         assert_eq!(
-            verdict(&compare(Some(&base), &now), "keystroke_p50_ms"),
+            verdict(
+                &compare(Some(&base), &now, Budgets::Gate),
+                "keystroke_p50_ms"
+            ),
             Verdict::Pass
         );
     }
 
     #[test]
     fn an_improvement_passes() {
-        assert!(passed(&compare(Some(&full(1.)), &full(0.5))));
+        assert!(passed(&compare(Some(&full(1.)), &full(0.5), Budgets::Gate)));
     }
 
     #[test]
     fn a_missing_metric_fails() {
         let mut now = full(1.);
         now.metrics.remove("scroll_p99_ms");
-        let rows = compare(Some(&full(1.)), &now);
+        let rows = compare(Some(&full(1.)), &now, Budgets::Gate);
         assert_eq!(verdict(&rows, "scroll_p99_ms"), Verdict::Missing);
         assert!(!passed(&rows));
     }
@@ -332,12 +357,31 @@ mod tests {
         let mut now = full(1.);
         now.metrics.insert("scroll_frames_over_budget".into(), 1.);
         now.metrics.insert("keystroke_missed".into(), 1.);
-        let rows = compare(None, &now);
+        let rows = compare(None, &now, Budgets::Gate);
         assert_eq!(
             verdict(&rows, "scroll_frames_over_budget"),
             Verdict::OverBudget
         );
         assert_eq!(verdict(&rows, "keystroke_missed"), Verdict::OverBudget);
+    }
+
+    #[test]
+    fn on_a_machine_that_is_not_the_reference_only_regressions_fail() {
+        // The CI VM: main and the PR are both over budget by the same amount.
+        let rows = compare(Some(&full(3.)), &full(3.), Budgets::Show);
+        assert_eq!(verdict(&rows, "cold_start_ms"), Verdict::OverBudgetShown);
+        assert!(passed(&rows), "{rows:?}");
+        // The PR is slower than main: a regression, whatever the budgets say.
+        let rows = compare(Some(&full(3.)), &full(3.3), Budgets::Show);
+        assert_eq!(verdict(&rows, "cold_start_ms"), Verdict::Regressed);
+        assert_eq!(verdict(&rows, "keystroke_p50_ms"), Verdict::Regressed);
+        assert!(!passed(&rows));
+        // A broken session still fails.
+        let mut now = full(1.);
+        now.metrics.remove("scroll_p99_ms");
+        assert!(!passed(&compare(Some(&full(1.)), &now, Budgets::Show)));
+        let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64", Budgets::Show);
+        assert!(table.contains("not gated"));
     }
 
     #[test]
@@ -364,8 +408,8 @@ mod tests {
 
     #[test]
     fn the_summary_names_every_failure() {
-        let rows = compare(Some(&full(1.)), &full(2.));
-        let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64");
+        let rows = compare(Some(&full(1.)), &full(2.), Budgets::Gate);
+        let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64", Budgets::Gate);
         assert!(table.contains(
             "| cold_start_ms | 300.00ms | 200.00ms | 400.00ms | +100.0% | OVER BUDGET |"
         ));

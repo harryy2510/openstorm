@@ -10,17 +10,18 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 ## Measuring
 
 - Micro: a `harness = false` benchmark in the crate's `benches/` that builds its own input, runs several times and prints one JSON line with a `bench` name and median, as `crates/storm-buffer/benches/load.rs` does. Run with `cargo bench -p <crate>`. No benchmark framework dependency.
-- Whole app: `storm-perf` (D14). Build both binaries, then run and compare:
+- Whole app: `storm-perf` (D14, D15). Build both binaries, then run and compare:
   ```
   cargo build --locked --release --bin openstorm --bin storm-perf
-  target/release/storm-perf run --app target/release/openstorm [--runs 3] [--idle-secs 60] [--work target/perf] [--out perf-report.json]
-  target/release/storm-perf compare --report perf-report.json [--baseline perf/baseline.json] [--summary summary.md]
+  target/release/storm-perf run --app target/release/openstorm [--base <main's openstorm> --base-out perf-main.json] [--app-env KEY=VALUE] [--runs 3] [--launches 3] [--idle-secs 60] [--work target/perf] [--out perf-report.json]
+  target/release/storm-perf compare --report perf-report.json [--baseline perf-main.json] [--budgets gate|show] [--summary summary.md]
   ```
-  `compare` exits 1 on a budget breach or a regression, 2 on a usage or file error. The app's stderr for each session is in `<work>/<session>.log`. On a Linux server with no display, wrap `run` in `xvfb-run -a`; the numbers then come from software rendering.
+  With `--base`, both apps are measured in the same run, in rounds that alternate which goes first, after one warm-up launch each that is thrown away (the first launch on a fresh VM pays for a cold disk cache, about 2 s). Each round has `--launches` cold starts and opens, one typing and one scroll session; frame samples are pooled over the rounds and counts are the mean per session. `--budgets show` (the CI VM) shows budget breaches without failing on them; `gate` (the default, for the reference MacBook) fails on them. `compare` exits 1 on a failure, 2 on a usage or file error.
+- Injected slowdown: `--app-env OPENSTORM_PERF_DELAY_US=3000` adds 3 ms of main-thread work to every timed frame of `--app` only. CI's self-check uses it to prove the gate fails a slowdown when there is no main to compare against.
+- Reference run on the MacBook (milestones, and PRs that could move a budget): download the head's `macos-binaries` artifact, `chmod +x` both, then `storm-perf run --app ./openstorm --out ref.json` and `storm-perf compare --report ref.json` (budgets gated). M4 Max numbers, 5751a9a, 2026-12-14: cold start 177 ms, open 173 ms, keystroke p99 5.2 ms, no dropped scroll frames, 78 MB. The app's stderr for each session is in `<work>/<session>.log`. On a Linux server with no display, wrap `run` in `xvfb-run -a`; the numbers then come from software rendering.
 - Metrics, budgets and noise floors live in `METRICS` in `crates/storm-perf/src/lib.rs`, one row per SPEC budget the harness measures. A new SPEC budget gets a row there and a session in `crates/storm-app/src/perf.rs`.
 - The app side: `OPENSTORM_PERF=startup|open|type|scroll` runs one session and prints `openstorm-perf {json}` lines on stdout. The editor's paint probe (`Editor::set_paint_probe`) reports every painted frame and whether it had syntax colors; it costs nothing when unset.
-- CI: the macOS job runs the gate after the release build and uploads `perf-report` (the JSON and the session logs). The table is in the job summary.
-- Baseline: `perf/baseline.json` on main, copied from a macOS CI `perf-report.json`. Update it only in a PR that explains why the numbers moved.
+- CI (D15): on a PR, the macOS job downloads `macos-binaries` from main's last successful CI push run (kept 30 days), runs both side by side (`--runs 3 --launches 5 --idle-secs 30`, about 5 minutes) and gates with `--budgets show`. With no such artifact it compares the PR with itself and runs the injected-slowdown self-check, which must fail. It uploads `perf-report` (`perf-*.json` and the session logs) and `macos-binaries`. The table is in the job summary. The free runner is an M1 VM with no GPU acceleration, about 3.5 times slower to start than an M4 Max, and run-to-run spread is large (cold start 199 to 653 ms between runs on the same commit), so a stored baseline from another run is not comparable; there is no `perf/baseline.json`.
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 

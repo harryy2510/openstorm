@@ -47,6 +47,9 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -57,29 +60,58 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release --bin openstorm --bin storm-perf
-      # T9: the perf gate. Budgets from SPEC, and main's baseline when it was measured on the
-      # same kind of machine. See .claude/skills/perf/SKILL.md.
+      # T9: the perf gate (D15). This VM is not the reference MacBook, so SPEC budgets are only
+      # shown here; the gate fails when the PR is slower than main measured side by side on this
+      # same VM, from main's last macos-binaries artifact. See .claude/skills/perf/SKILL.md.
+      - name: Main's binaries
+        id: main
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run_id" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name macos-binaries --dir perf-main && [ -f perf-main/storm-perf ]; then
+            chmod +x perf-main/openstorm perf-main/storm-perf
+            echo "app=perf-main/openstorm" >> "$GITHUB_OUTPUT"
+            echo "Main's binaries: CI run $run_id"
+          else
+            echo "::warning::No perf-capable main binaries: comparing the PR with itself, plus the gate self-check"
+            echo "app=target/release/openstorm" >> "$GITHUB_OUTPUT"
+            echo "self_check=1" >> "$GITHUB_OUTPUT"
+          fi
       - name: Perf run
-        run: target/release/storm-perf run --app target/release/openstorm --out perf-report.json --work target/perf
+        run: |
+          base=()
+          if [ -n "${{ steps.main.outputs.app }}" ]; then base=(--base "${{ steps.main.outputs.app }}" --base-out perf-main.json); fi
+          target/release/storm-perf run --app target/release/openstorm "${base[@]}" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf
       - name: Perf gate
         run: |
-          git fetch --quiet --depth=1 origin main
           baseline=()
-          if git show FETCH_HEAD:perf/baseline.json > perf-baseline.json 2>/dev/null; then
-            baseline=(--baseline perf-baseline.json)
-          else
-            echo "main has no perf/baseline.json yet: budgets only"
+          if [ -f perf-main.json ]; then baseline=(--baseline perf-main.json); fi
+          target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --budgets show --summary "$GITHUB_STEP_SUMMARY"
+      # With no main to compare against, prove the gate still catches a slowdown: the same app
+      # with 3 ms of injected main-thread work per frame must fail.
+      - name: Perf gate self-check
+        if: steps.main.outputs.self_check == '1'
+        run: |
+          target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_DELAY_US=3000 --base target/release/openstorm --base-out perf-self-main.json --runs 1 --launches 3 --idle-secs 5 --out perf-self.json --work target/perf-self
+          status=0
+          target/release/storm-perf compare --report perf-self.json --baseline perf-self-main.json --budgets show --summary self-check.md || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::the gate should fail a 3 ms injected slowdown with exit 1, got $status"; exit 1
           fi
-          target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+          { echo "### Gate self-check: a 3 ms injected slowdown fails"; cat self-check.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: perf-report
           path: |
-            perf-report.json
-            target/perf/*.log
+            perf-*.json
+            target/perf/**/*.log
+            target/perf-self/**/*.log
           if-no-files-found: ignore
-      # The same binaries, to rerun the sessions on a reference MacBook (perf skill).
+      # The same binaries: main's are what the next PRs are compared with, and any of them can be
+      # rerun on the reference MacBook (perf skill).
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -87,5 +119,5 @@ jobs:
           path: |
             target/release/openstorm
             target/release/storm-perf
-          retention-days: 3
+          retention-days: ${{ github.event_name == 'push' && 30 || 3 }}
           if-no-files-found: ignore

@@ -6,7 +6,7 @@ The orchestrator bundles 5 or 6 ready tasks into one batch branch `agent/batch-<
 
 ## M0 Foundations
 
-M0 ends when every task below is done and every budget is green on the macOS runner.
+M0 ends when every task below is done and every budget is green on the reference MacBook (D15).
 
 ### T0 Workspace and CI
 - status: done
@@ -69,7 +69,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - status: done
 - needs: T8
 - crates: .github/workflows, perf
-- scope: a CI job on macos-latest runs the harness, compares it with `perf/baseline.json` from main, and fails on a budget breach or a regression over 5%. It uploads the report as an artifact.
+- scope: a CI job on macos-latest runs the harness on the PR and on main's last binaries side by side, and fails on a regression over 5%; SPEC budgets are shown there and gated on the reference MacBook (D15). It uploads the reports as an artifact.
 - done when: the PR shows the gate failing on a deliberately injected regression and passing without it.
 
 ### T10 Reproducible builds
@@ -116,7 +116,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 
 ## M1 Daily editor
 
-M1 ends when every task below is done, every budget (including the two search budgets) is green on the macOS runner, and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
+M1 ends when every task below is done, every budget (including the two search budgets) is green on the reference MacBook (D15), and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
 
 ### T16 Editor keymap, IntelliJ editing subset
 - status: todo
@@ -220,5 +220,5 @@ M1 ends when every task below is done, every budget (including the two search bu
 - status: todo
 - needs: T16, T17, T19, T22, T24, T25, T27, T28, T29
 - crates: docs
-- scope: every budget green on the macOS runner, the M1 checklist in HANDOFF, and a tightened baseline.
-- done when: main's macOS CI shows every metric under budget, and HANDOFF lists the manual pass the owner runs on the MacBook.
+- scope: every budget green on the reference MacBook, the M1 checklist in HANDOFF, and tightened budgets.
+- done when: a reference run of main's macOS binaries on the MacBook shows every metric under budget, and HANDOFF lists the manual pass the owner runs there.

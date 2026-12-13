@@ -12,7 +12,7 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 ## State
 
 - **Main:** M0 tasks T0 to T7 and T10 to T15 are merged (PRs #1 to #9). The nightly prerelease `OpenStorm-macos-arm64.zip` is published from main.
-- **PR #10, M0 gate batch:** T8 perf harness and T9 macOS perf gate (D14), plus the M1 plan (T16 to T30) in TASKS.md. Once it merges, `perf/baseline.json` comes from its macOS CI report and M0 closes when every budget is green there.
+- **PR #10, M0 gate batch:** T8 perf harness and T9 macOS perf gate (D14, D15), plus the M1 plan (T16 to T30) in TASKS.md. CI gates regressions against main on the same macOS VM; budgets are gated on the reference MacBook, where the 5751a9a binaries already pass all of them. M0 closes once it merges and a reference run of main passes.
 - **Next:** M1 in batches of 5 or 6 tasks with no shared crates; TASKS.md "M1 Daily editor" names the first batch.
 - **Follow-ups found in review** are now tasks: the modified-tab prompt and file watcher (T17), colors through undo and the autoscroll tick (T28).
 

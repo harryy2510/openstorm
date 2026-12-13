@@ -56,8 +56,20 @@ impl Run {
     /// Starts `app` with `session` and the optional file to open. The app's stderr goes to
     /// `log`, so a failed session can be read afterwards.
     pub fn start(app: &Path, session: &str, file: Option<&Path>, log: &Path) -> io::Result<Self> {
+        Self::start_with(app, &[], session, file, log)
+    }
+
+    /// As [`Run::start`], with more environment variables for the app.
+    pub fn start_with(
+        app: &Path,
+        env: &[(String, String)],
+        session: &str,
+        file: Option<&Path>,
+        log: &Path,
+    ) -> io::Result<Self> {
         let mut command = Command::new(app);
         command
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .env(ENV, session)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

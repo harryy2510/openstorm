@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D15 Where perf is judged (2026-12-14)
+
+- Context: SPEC sets the budgets on an M-series MacBook. On the owner's M4 Max every budget passes (cold start 177 ms, open to highlight 173 ms, keystroke p99 5.2 ms, no dropped scroll frames, 78 MB). The same binaries on GitHub's free macOS runner, an M1 VM with no GPU acceleration, start about 3.5 times slower (630 ms) and drop scroll frames now and then. Between runs on the same commit that runner's cold start ranged from 199 to 653 ms, so a baseline stored from one run says little about the next.
+- Decision (owner): keep the free runner and gate only regressions there. Each PR is measured side by side with main's last `macos-binaries` artifact on the same VM, in alternating rounds, and fails on a metric more than 5% and more than its noise floor worse than main. Budgets are shown on the VM, not gated (`storm-perf compare --budgets show`). They are gated on the reference MacBook (`--budgets gate`), which every milestone needs green, and which the perf check uses when a PR could move a budget the VM cannot settle. With no main artifact, CI compares the PR with itself and proves the gate fails a 3 ms injected slowdown (`OPENSTORM_PERF_DELAY_US`).
+- Consequences: no `perf/baseline.json`. The macOS job runs about 5 minutes longer. A PR that changes the perf session protocol cannot be measured against an older main; it says so in its PR, and the perf check runs it on the MacBook. Count metrics (dropped frames, missed keystrokes) are the mean per session, with noise floors of 3 frames and 1 keystroke on the VM.
+
 ## D14 How the perf harness measures (2026-12-14)
 
 - Context: T8 and T9 need numbers that a 5% gate can rely on, from a CI runner that is a shared VM, without hooks in GPUI itself.
@@ -12,7 +18,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
     - Cold start runs from spawn to the start of the second frame, so it may be late by one refresh but never early. Open-to-highlight runs from spawn to the first painted frame with syntax colors, so it includes startup.
     - Medians over `--runs` (default 3) for cold start and open; p50 and p99 over 1,000 keystrokes and every scroll step of a 10,000-line file. The files are generated TypeScript, not the downloaded fixtures, so the run needs no network.
     - A regression fails only when it is over 5% and also over the metric's noise floor (`crates/storm-perf/src/lib.rs`, `METRICS`), so a 0.3 ms p50 cannot fail on 0.02 ms of jitter. Budgets themselves have no tolerance.
-    - A baseline from another `<os>-<arch>` host is ignored and the run is checked against budgets only. `perf/baseline.json` on main comes from the macOS CI runner.
+    - A baseline from another `<os>-<arch>` host is ignored and the run is checked against budgets only. Where the baseline comes from is D15.
 - Consequences: frame times do not show GPU-bound regressions; those need a GPU timer later. Idle CPU and RSS are read with `/proc` on Linux and `ps` on macOS, so no unsafe code is needed. Numbers from Linux under Xvfb use software rendering and are only a hint.
 
 ## D13 The OpenStorm agent does the work itself (2026-12-14)

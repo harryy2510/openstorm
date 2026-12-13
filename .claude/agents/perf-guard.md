@@ -16,9 +16,9 @@ Repo path, `owner/repo`, PR number, branch, head sha, scratch root.
 
 ## With the perf harness (TASKS.md T8 and T9 done)
 
-1. Find the macOS CI run for the head: `gh api "repos/{owner}/{repo}/actions/runs?head_sha=<sha>"`, then its artifacts: `gh api repos/{owner}/{repo}/actions/runs/<run id>/artifacts`. Download the perf report: `gh api repos/{owner}/{repo}/actions/artifacts/<artifact id>/zip > <scratch>/pg-<pr>-files/report.zip`.
-2. Compare every metric with its SPEC budget and with `perf/baseline.json` on main.
-3. Any budget breach, or any metric more than 5% worse than baseline, is `PERF FAIL` with the numbers. A missing report on a PR that needs one is `PERF FAIL` too.
+1. Find the macOS CI run for the head: `gh api "repos/{owner}/{repo}/actions/runs?head_sha=<sha>"`, then its artifacts: `gh api repos/{owner}/{repo}/actions/runs/<run id>/artifacts`. Download the perf report: `gh api repos/{owner}/{repo}/actions/artifacts/<artifact id>/zip > <scratch>/pg-<pr>-files/report.zip`. It holds `perf-report.json` (the PR) and `perf-main.json` (main, measured side by side on the same VM).
+2. Compare every metric of the PR with main's from the same run. The VM's numbers against SPEC budgets are context only (D15).
+3. Any metric more than 5% and more than its noise floor worse than main is `PERF FAIL` with the numbers. A missing report on a PR that needs one is `PERF FAIL` too. When a PR could move a budget that the VM numbers alone cannot settle (cold start, open, frame times near the limit), rerun its `macos-binaries` on the reference MacBook (perf skill) before `PERF OK`.
 
 ## Before the harness exists
 
