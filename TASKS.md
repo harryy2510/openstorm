@@ -23,7 +23,7 @@ M0 ends when T1 to T9 are done and every budget is green on the macOS runner.
 - done when: unit and property tests pass, and a benchmark records the load time of a 100 MB file.
 
 ### T3 Editor view
-- status: todo
+- status: done
 - needs: T1, T2
 - scope: `storm-editor`: paint a buffer in JetBrains Mono (bundled, OFL licence) with caret, selection, vertical scrolling and a line-number gutter. `openstorm <file>` opens the file.
 - done when: headless tests cover layout math (line to y, hit-testing a click to an offset).
