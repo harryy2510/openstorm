@@ -113,3 +113,112 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - crates: storm-editor
 - scope: from the review of T3 (PR #4); D4 defers it. The editor lays text on a grid of one cell per char (tabs aside), so CJK and emoji, which take two cells, and combining marks, which take none, put the caret, selection and clicks out of line with the shaped text. Map char columns to display cells with char widths (two for wide chars, zero for combining marks) in `layout.rs`, and use the map for the caret, selection, hit-testing and the clip of long lines. Keep the cost bounded by the visible width.
 - done when: layout tests cover a line with CJK, an emoji and a combining mark: caret x, selection span, a click on either half of a wide char, and a clip that does not cut a wide char in half; the 5 MB single-line test still passes.
+
+## M1 Daily editor
+
+M1 ends when every task below is done, every budget (including the two search budgets) is green on the macOS runner, and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
+
+### T16 Editor keymap, IntelliJ editing subset
+- status: todo
+- needs: T4
+- crates: storm-editor
+- scope: the IntelliJ macOS editing actions the daily loop needs, as new action ids with bindings: Cmd+/ line comment (per-language comment token from storm-syntax's language table, read only), Shift+Cmd+Up/Down move line, Tab/Shift+Tab indent and outdent the selected lines, Enter keeps the line's indent and adds one level after `{`, `(` or `[`, typed `(`, `[`, `{`, quotes and backticks auto-close and skip over their closer, Opt+Up/Down extend and shrink selection by word, line and file, Cmd+L go to line:column.
+- done when: a dispatch test per binding; tests for comment toggle on a mixed block (some lines already commented), move line at the first and last line, indent of a selection ending at column 0, auto-close skipping inside a string, and go to a line past the end.
+
+### T17 Dirty tabs, save all and the file watcher
+- status: todo
+- needs: T6
+- crates: storm-workspace
+- scope: tabs track modified state; closing a modified tab or quitting asks Save, Don't Save or Cancel (the prompt is a GPUI `window.prompt`); Cmd+S saves, Opt+Cmd+S saves all. A shared `notify` watcher (one per app, SPEC "Shared once") reloads unmodified open buffers on an external change and marks modified ones as changed on disk, and refreshes the project tree. Default exclusions apply to watch events.
+- done when: headless tests: a modified tab's close shows the prompt and Cancel keeps it open; Don't Save closes without writing; an external write reloads an unmodified buffer within one event batch; an external write to a modified buffer leaves its text and flags the conflict; events under `node_modules` are dropped.
+
+### T18 `storm-ui` components
+- status: todo
+- needs: T6
+- crates: storm-ui
+- scope: new crate `storm-ui` on gpui-kit: theme tokens shared by the app (light and dark, no hard-coded colors outside it), a popup picker (text input, virtual list, Up/Down/Enter/Esc, match highlight ranges per item) and a dock with left and bottom tool-window slots that remember their size. No app wiring.
+- done when: headless tests drive the picker with keys and check the selection and Enter result; the list renders only the visible rows of 50,000 items (counted with a test hook); the dock opens, resizes within limits and closes a panel.
+
+### T19 Find and Replace in the editor
+- status: todo
+- needs: T16
+- crates: storm-editor
+- scope: Cmd+F find bar and Cmd+R replace inside the editor: plain, match case, whole word and regex (the `regex` crate), every match highlighted in the visible lines, Enter / Cmd+G next, Shift+Cmd+G previous, Replace and Replace All as one undo group. Matching runs on the background executor per buffer version and is cancelled by the next edit or query.
+- done when: tests for each mode, an invalid regex showing an error and no matches, wrap-around at the file end, Replace All as one undo, and a stale search result for an old version being dropped. A benchmark records find-all on a 10,000-line file.
+
+### T20 `storm-search` file index and fuzzy match
+- status: todo
+- needs: T6, T7
+- crates: storm-search
+- scope: new crate `storm-search`: a file list of the project built with `ignore` (gitignore plus SPEC default exclusions) on the background executor, kept current from watch events, and `nucleo-matcher` ranking for Go to File with path-segment and camel-hump matches. Results stream in batches so the first ones show before the whole list is scored.
+- done when: tests for exclusions, ranking (`edcomp` finds `editor/component.ts` first, an exact file name beats a path match), and an update after a create and a delete event. A benchmark runs 100 queries on the 50,000-file fixture and records time to first results against the 30 ms budget.
+
+### T21 Find in Files engine
+- status: todo
+- needs: T20
+- crates: storm-search
+- scope: Find in Files on `grep-searcher` and `grep-regex` over the T20 file list: plain, case, whole word, regex and a file mask; results stream per file with line, column and a preview clipped to the visible width; a new query cancels the old one. Replace in Files returns per-file edits that the app applies as one undo per file.
+- done when: tests for each mode, a binary file and a file over 10 MB skipped, cancellation stopping the walk, and replace edits that match a reference result. A benchmark on the 50,000-file fixture records time to first results against the 300 ms budget.
+
+### T22 Search Everywhere, Go to File and Recent Files
+- status: todo
+- needs: T18, T20
+- crates: storm-app
+- scope: double Shift opens Search Everywhere on the T18 picker with files (T20) and actions (the action registry's names); Shift+Cmd+O Go to File, Shift+Cmd+A Find Action, Cmd+E Recent Files (the last 50 opened files, per project). Enter opens the file in a tab or runs the action.
+- done when: headless tests: double Shift opens the popup, a typed query lists the matching file first, Enter opens it in a tab, Esc closes with focus back in the editor, Find Action runs Save, and Recent Files lists the files in reverse open order.
+
+### T23 `storm-terminal`
+- status: todo
+- needs: T18
+- crates: storm-terminal
+- scope: new crate `storm-terminal` on `alacritty_terminal` 0.26: a PTY running the user's login shell in the project root, its reader on one thread (SPEC "Threads"), and a GPUI view that paints the grid in JetBrains Mono with ANSI colors from the theme, cursor, scrollback, selection and copy, and paste. Keys go to the PTY except the IDE's own bindings.
+- done when: tests run `printf` through a real PTY and check the grid cells and colors; resize changes the PTY size; scrollback holds 10,000 lines and no more; the reader thread ends when the view is dropped.
+
+### T24 Terminal tool window
+- status: todo
+- needs: T22, T23
+- crates: storm-app
+- scope: Opt+F12 toggles a Terminal tool window in the bottom dock with tabs of terminals (Cmd+T new, Cmd+W closes the focused one); focus moves between the editor and the terminal with Esc and Opt+F12.
+- done when: headless tests open the terminal with Opt+F12, type `echo hi` and see it in the grid, open a second tab, close it, and return focus to the editor with Esc.
+
+### T25 Editor splits
+- status: todo
+- needs: T17
+- crates: storm-workspace
+- scope: a pane tree in `storm-workspace`: split right and split down (actions with IntelliJ's ids, no default keys, as IntelliJ), each pane with its own tabs; Ctrl+Tab stays within the pane, and "Goto next splitter" moves focus to the next pane. The same file open in two panes shares one buffer and one undo history. Closing the last tab of a pane removes the pane.
+- done when: tests: split right, open a file in both panes, an edit in one shows in the other, undo in either undoes it once; closing the last tab collapses the split; focus moves between panes.
+
+### T26 Format with Oxfmt
+- status: todo
+- needs: T6
+- crates: storm-format
+- scope: new crate `storm-format`: format TS, TSX, JS and JSON in process with Oxc's formatter. `oxc_formatter` is not on crates.io (only a 2023 placeholder; it is `publish = false` in the oxc repo), so depend on the oxc git repo at a pinned rev for it, and record the rev in DECISIONS so M2 takes every oxc crate from the same rev. Read `.oxfmtrc.json` / `.prettierrc` options the formatter supports. Formatting returns minimal edits, not a whole-text replace, so the caret and undo stay sane.
+- done when: snapshot tests format each language; a file with a syntax error returns an error and no edits; config options change the output; edits applied to the input give the formatted text. A benchmark records formatting a 5,000-line file.
+
+### T27 Reformat Code and format on save
+- status: todo
+- needs: T19, T26
+- crates: storm-editor, storm-app
+- scope: Opt+Cmd+L Reformat Code (the selection or the whole file) and an opt-in format on save, applying T26's edits as one undo group off the main thread, dropped if the buffer changed meanwhile.
+- done when: tests: Reformat Code produces the T26 output with one undo restoring the original; the caret stays on the same token; an edit while formatting drops the result; format on save writes the formatted text.
+
+### T28 Highlighting through undo and the autoscroll tick
+- status: todo
+- needs: T14
+- crates: storm-editor
+- scope: from the M0 review. Undo and redo re-run the incremental parse with the edit they apply, so colors never flash off; the drag autoscroll timer stops as soon as the pointer is back inside the editor or the button is up, so an idle window schedules no frames.
+- done when: tests: after undo the spans match a fresh parse with no frame painted without colors in between (paint probe); after a drag ends no frame is requested (frame counter stays still for 1 s of executor time).
+
+### T29 Perf sessions for M1
+- status: todo
+- needs: T21, T22
+- crates: storm-perf, storm-app, .github/workflows
+- scope: two more harness sessions: 100 Search Everywhere queries on the 50,000-file fixture (time to first results, p50 and p99) and one Find in Files query on it (time to first results), with budget rows in `METRICS` and the fixture cached on the macOS runner.
+- done when: the macOS CI job reports both metrics in the gate table, and a deliberately slowed matcher fails the gate.
+
+### T30 M1 gate
+- status: todo
+- needs: T16, T17, T19, T22, T24, T25, T27, T28, T29
+- crates: docs
+- scope: every budget green on the macOS runner, the M1 checklist in HANDOFF, and a tightened baseline.
+- done when: main's macOS CI shows every metric under budget, and HANDOFF lists the manual pass the owner runs on the MacBook.

@@ -10,8 +10,17 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 ## Measuring
 
 - Micro: a `harness = false` benchmark in the crate's `benches/` that builds its own input, runs several times and prints one JSON line with a `bench` name and median, as `crates/storm-buffer/benches/load.rs` does. Run with `cargo bench -p <crate>`. No benchmark framework dependency.
-- Whole app: `storm-perf` scripted sessions (from T8 on) write RSS, CPU and frame times as JSON.
-- Baseline: `perf/baseline.json` on main (from T9 on). Update it only in a PR that explains why the numbers moved.
+- Whole app: `storm-perf` (D14). Build both binaries, then run and compare:
+  ```
+  cargo build --locked --release --bin openstorm --bin storm-perf
+  target/release/storm-perf run --app target/release/openstorm [--runs 3] [--idle-secs 60] [--work target/perf] [--out perf-report.json]
+  target/release/storm-perf compare --report perf-report.json [--baseline perf/baseline.json] [--summary summary.md]
+  ```
+  `compare` exits 1 on a budget breach or a regression, 2 on a usage or file error. The app's stderr for each session is in `<work>/<session>.log`. On a Linux server with no display, wrap `run` in `xvfb-run -a`; the numbers then come from software rendering.
+- Metrics, budgets and noise floors live in `METRICS` in `crates/storm-perf/src/lib.rs`, one row per SPEC budget the harness measures. A new SPEC budget gets a row there and a session in `crates/storm-app/src/perf.rs`.
+- The app side: `OPENSTORM_PERF=startup|open|type|scroll` runs one session and prints `openstorm-perf {json}` lines on stdout. The editor's paint probe (`Editor::set_paint_probe`) reports every painted frame and whether it had syntax colors; it costs nothing when unset.
+- CI: the macOS job runs the gate after the release build and uploads `perf-report` (the JSON and the session logs). The table is in the job summary.
+- Baseline: `perf/baseline.json` on main, copied from a macOS CI `perf-report.json`. Update it only in a PR that explains why the numbers moved.
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 

@@ -4,6 +4,17 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D14 How the perf harness measures (2026-12-14)
+
+- Context: T8 and T9 need numbers that a 5% gate can rely on, from a CI runner that is a shared VM, without hooks in GPUI itself.
+- Decision: the app has a perf mode (`OPENSTORM_PERF=<session>`, `crates/storm-app/src/perf.rs`) that runs one scripted session and prints JSON lines; `storm-perf` starts it once per session and times, samples and compares from outside.
+    - Frame time is the main-thread work a change costs: a change is dispatched in an `on_next_frame` callback, which GPUI runs at the start of a frame before it draws, and the editor's paint probe stops the clock at the end of its paint in that same frame. Waiting for the display refresh and the GPU present are not counted. A change that paints no frame before the next is dispatched counts as missed, and a missed scroll step counts as a dropped frame.
+    - Cold start runs from spawn to the start of the second frame, so it may be late by one refresh but never early. Open-to-highlight runs from spawn to the first painted frame with syntax colors, so it includes startup.
+    - Medians over `--runs` (default 3) for cold start and open; p50 and p99 over 1,000 keystrokes and every scroll step of a 10,000-line file. The files are generated TypeScript, not the downloaded fixtures, so the run needs no network.
+    - A regression fails only when it is over 5% and also over the metric's noise floor (`crates/storm-perf/src/lib.rs`, `METRICS`), so a 0.3 ms p50 cannot fail on 0.02 ms of jitter. Budgets themselves have no tolerance.
+    - A baseline from another `<os>-<arch>` host is ignored and the run is checked against budgets only. `perf/baseline.json` on main comes from the macOS CI runner.
+- Consequences: frame times do not show GPU-bound regressions; those need a GPU timer later. Idle CPU and RSS are read with `/proc` on Linux and `ps` on macOS, so no unsafe code is needed. Numbers from Linux under Xvfb use software rendering and are only a hint.
+
 ## D13 The OpenStorm agent does the work itself (2026-12-14)
 
 - Context: the owner wants the OpenStorm agent to do the work, not hand tasks to Claude Code sessions and subagents and relay their output ("you do the job and update claude md"). Hand-offs cost a round trip per step, the sessions could not run cargo or gh, and the agent could not answer for the code.
