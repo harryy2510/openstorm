@@ -40,9 +40,24 @@ pub struct Metric {
     pub budget: Option<f64>,
     /// A change smaller than this is measurement noise, not a regression (D14).
     pub noise: f64,
-    /// A count of events per session (dropped frames, missed keystrokes), compared as a rate:
-    /// a rise must also stand out from counting noise (D15).
-    pub count: bool,
+    /// How a rise is told from noise beyond the 5% and the noise floor (D15).
+    pub kind: Kind,
+}
+
+/// What a metric's value is made of, which decides how a rise is told from noise (D15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// One figure from many launches (a median) or one sample: the 5% and the floor decide.
+    Value,
+    /// A frame-time percentile over the pooled sessions. The report's samples under the
+    /// metric's name hold the same percentile per session, and every session of the PR must
+    /// be worse than main's worst session by the 5% and the floor: on the CI VM the level
+    /// moves by about 15% from one session to the next.
+    Frames,
+    /// A count of events per session (dropped frames, missed keystrokes), as the mean per
+    /// session. The report's samples hold the count per session, and the rise must exceed three
+    /// standard deviations of Poisson counting noise.
+    Count,
 }
 
 /// One frame at 120 Hz, in milliseconds.
@@ -55,70 +70,70 @@ pub const METRICS: &[Metric] = &[
         unit: "ms",
         budget: Some(300.),
         noise: 15.,
-        count: false,
+        kind: Kind::Value,
     },
     Metric {
         name: "open_to_highlight_ms",
         unit: "ms",
         budget: Some(500.),
         noise: 15.,
-        count: false,
+        kind: Kind::Value,
     },
     Metric {
         name: "keystroke_p50_ms",
         unit: "ms",
         budget: None,
         noise: 0.25,
-        count: false,
+        kind: Kind::Frames,
     },
     Metric {
         name: "keystroke_p99_ms",
         unit: "ms",
         budget: Some(8.),
         noise: 0.5,
-        count: false,
+        kind: Kind::Frames,
     },
     Metric {
         name: "keystroke_missed",
         unit: "",
         budget: Some(0.),
         noise: 1.,
-        count: true,
+        kind: Kind::Count,
     },
     Metric {
         name: "scroll_p50_ms",
         unit: "ms",
         budget: None,
         noise: 0.25,
-        count: false,
+        kind: Kind::Frames,
     },
     Metric {
         name: "scroll_p99_ms",
         unit: "ms",
         budget: None,
         noise: 0.5,
-        count: false,
+        kind: Kind::Frames,
     },
     Metric {
         name: "scroll_frames_over_budget",
         unit: "",
         budget: Some(0.),
         noise: 3.,
-        count: true,
+        kind: Kind::Count,
     },
     Metric {
         name: "idle_cpu_percent",
         unit: "%",
         budget: Some(0.5),
         noise: 0.15,
-        count: false,
+        kind: Kind::Value,
     },
     Metric {
         name: "empty_window_rss_mb",
         unit: "MB",
         budget: Some(150.),
         noise: 3.,
-        count: false,
+        kind: Kind::Value,
     },
 ];
 
@@ -174,13 +189,7 @@ pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> 
                 Some(value)
                     if baseline.is_some_and(|base| {
                         regressed(metric, base, value)
-                            && (!metric.count
-                                || counted_rise(
-                                    base,
-                                    sessions(baseline_report, metric),
-                                    value,
-                                    sessions(Some(report), metric),
-                                ))
+                            && beyond_noise(metric, base, baseline_report, value, report)
                     }) =>
                 {
                     Verdict::Regressed
@@ -203,11 +212,39 @@ fn regressed(metric: Metric, baseline: f64, value: f64) -> bool {
     worse > metric.noise && worse > baseline.abs() * MAX_REGRESSION
 }
 
-/// How many sessions a count metric is the mean of: its per-session samples, else one.
-fn sessions(report: Option<&Report>, metric: Metric) -> f64 {
-    report
-        .and_then(|r| r.samples.get(metric.name))
-        .map_or(1., |samples| samples.len().max(1) as f64)
+/// Whether a rise that passed the 5% and the floor also stands out from the noise its
+/// [`Kind`] has. Reports without per-session samples rely on the 5% and the floor alone.
+fn beyond_noise(
+    metric: Metric,
+    base: f64,
+    baseline: Option<&Report>,
+    value: f64,
+    report: &Report,
+) -> bool {
+    fn per_session<'a>(report: Option<&'a Report>, name: &str) -> Option<&'a Vec<f64>> {
+        report
+            .and_then(|r| r.samples.get(name))
+            .filter(|samples| !samples.is_empty())
+    }
+    match (
+        metric.kind,
+        per_session(baseline, metric.name),
+        per_session(Some(report), metric.name),
+    ) {
+        (Kind::Value, _, _) | (_, None, _) | (_, _, None) => true,
+        (Kind::Frames, Some(base_sessions), Some(sessions)) => {
+            let worst_main = base_sessions.iter().copied().fold(f64::MIN, f64::max);
+            sessions
+                .iter()
+                .all(|&session| regressed(metric, worst_main, session))
+        }
+        (Kind::Count, Some(base_sessions), Some(sessions)) => counted_rise(
+            base,
+            base_sessions.len() as f64,
+            value,
+            sessions.len() as f64,
+        ),
+    }
 }
 
 /// Whether a count's mean per session rose by more than three standard deviations of counting
@@ -451,6 +488,33 @@ mod tests {
             verdict(&rows, "scroll_frames_over_budget"),
             Verdict::Regressed
         );
+    }
+
+    #[test]
+    fn a_frame_time_must_be_worse_in_every_session() {
+        let with = |p50: f64, sessions: &[f64]| {
+            let mut r = full(1.);
+            r.metrics.insert("scroll_p50_ms".into(), p50);
+            r.samples.insert("scroll_p50_ms".into(), sessions.to_vec());
+            r
+        };
+        // The same commit on the CI VM, twice: 4.98 then 5.34 ms pooled, sessions overlapping.
+        let rows = compare(
+            Some(&with(4.98, &[4.6, 5.0, 5.4])),
+            &with(5.34, &[5.0, 5.3, 5.7]),
+            Budgets::Show,
+        );
+        assert_eq!(verdict(&rows, "scroll_p50_ms"), Verdict::Pass);
+        // The injected 3 ms slowdown: every session far worse.
+        let rows = compare(
+            Some(&with(4.83, &[4.7, 4.8, 5.0])),
+            &with(30.1, &[29.5, 30.1, 31.0]),
+            Budgets::Show,
+        );
+        assert_eq!(verdict(&rows, "scroll_p50_ms"), Verdict::Regressed);
+        // Without per-session samples the 5% and the floor decide alone.
+        let rows = compare(Some(&full(1.)), &full(1.5), Budgets::Show);
+        assert_eq!(verdict(&rows, "scroll_p50_ms"), Verdict::Regressed);
     }
 
     #[test]

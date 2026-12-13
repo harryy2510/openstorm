@@ -75,8 +75,11 @@ struct Samples {
     phases: BTreeMap<String, Vec<f64>>,
     opens: Vec<f64>,
     keystrokes: Vec<f64>,
+    /// The keystroke samples of each session, for the per-session percentiles.
+    keystroke_sessions: Vec<Vec<f64>>,
     keystrokes_missed: Vec<f64>,
     scroll: Vec<f64>,
+    scroll_sessions: Vec<Vec<f64>>,
     scroll_over: Vec<f64>,
     rss_mb: Option<f64>,
     idle_cpu: Option<f64>,
@@ -162,7 +165,9 @@ impl Target {
         let mut run = self.start("type", Some(small))?;
         let typed = run.wait_for("keystrokes", SESSION_TIMEOUT)?;
         drop(run);
-        self.samples.keystrokes.extend(typed.samples_ms());
+        let samples = typed.samples_ms();
+        self.samples.keystrokes.extend(&samples);
+        self.samples.keystroke_sessions.push(samples);
         self.samples.keystrokes_missed.push(typed.missed());
 
         let mut run = self.start("scroll", Some(large))?;
@@ -173,7 +178,8 @@ impl Target {
         self.samples
             .scroll_over
             .push(over as f64 + scrolled.missed());
-        self.samples.scroll.extend(samples);
+        self.samples.scroll.extend(&samples);
+        self.samples.scroll_sessions.push(samples);
         Ok(())
     }
 
@@ -237,6 +243,24 @@ impl Target {
         report
             .samples
             .insert("scroll_frames_over_budget".into(), s.scroll_over.clone());
+        report
+            .samples
+            .insert("keystroke_missed".into(), s.keystrokes_missed.clone());
+        // The same percentiles per session, which the gate compares session by session (D15).
+        for (name, sessions) in [
+            ("keystroke", &s.keystroke_sessions),
+            ("scroll", &s.scroll_sessions),
+        ] {
+            for (suffix, q) in [("p50", 0.5), ("p99", 0.99)] {
+                let per_session = sessions
+                    .iter()
+                    .filter_map(|samples| percentile(samples, q))
+                    .collect();
+                report
+                    .samples
+                    .insert(format!("{name}_{suffix}_ms"), per_session);
+            }
+        }
         for (name, at) in &s.phases {
             eprintln!("storm-perf: {name} = {at:.1?}");
             report.samples.insert(name.clone(), at.clone());
