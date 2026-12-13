@@ -100,6 +100,6 @@ The orchestrator is the OpenStorm agent on agentes.chat (D5), on the "Harryy.Co 
 | Background agent sessions cannot run `gh` (refused) | the role writes its PR body or comment to an `out-*.md` file and returns the path; the orchestrator posts it unchanged (CLAUDE.md "Posting for roles") |
 | `/tmp` holds about 19 GB | keep worktrees, `CARGO_TARGET_DIR` and scratch under `<scratch>` |
 | No C toolchain or GPUI system packages until the owner installs the apt list in the gpui skill | GPUI crates are checked in CI only; non-GPUI crates build locally |
-| Other agents share the machine's CPUs and memory | check free capacity before a heavy build; at most 3 Implementers |
+| Other agents share the machine's CPUs and memory | check free capacity before a heavy build; at most 3 Implementer sessions; the orchestrator builds and fixes what they return (D13) |
 
 On a machine with current stable Rust and the Linux packages from the gpui skill, everything builds locally and only macOS rendering and perf need CI.

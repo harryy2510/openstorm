@@ -13,6 +13,8 @@
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use storm_buffer::Rope;
 use storm_syntax::{
@@ -122,6 +124,8 @@ pub struct Job {
     text: RopeText,
     version: u64,
     window: Range<usize>,
+    /// Set by the highlighter when the text changes or it is dropped.
+    cancel: Arc<AtomicBool>,
 }
 
 /// What a [`Job`] found, to hand to [`Highlighter::finish`].
@@ -144,7 +148,10 @@ impl Job {
             text,
             version,
             window,
+            cancel,
         } = self;
+        // A full parse starts from a new tree, so that it can be cancelled like a reparse.
+        let tree = if full { None } else { tree };
         let mut tree = match tree {
             Some(tree) => tree,
             None => match SyntaxTree::new(language) {
@@ -159,15 +166,15 @@ impl Job {
                 }
             },
         };
-        let parsed = if full || !tree.has_tree() {
-            tree.parse(&text)
+        let parsed = if !tree.has_tree() {
+            tree.reparse_cancellable(&text, &cancel).map(|_| ())
         } else if edits.is_empty() {
             Ok(())
         } else {
             for edit in &edits {
                 tree.edit(edit);
             }
-            tree.reparse(&text).map(|_| ())
+            tree.reparse_cancellable(&text, &cancel).map(|_| ())
         };
         let result = parsed.map(|()| tree.highlights(&text, window.clone()));
         JobOutput {
@@ -199,6 +206,18 @@ pub struct Highlighter {
     covered: Range<usize>,
     /// Results thrown away because the text changed while they were computed.
     dropped: usize,
+    /// Parses stopped early through the cancel flag (they count in `dropped` too).
+    cancelled: usize,
+    /// The flag of the job that is out. Each job gets its own, so a stale cancel never stops
+    /// the next job.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Highlighter {
+    /// Closing the buffer stops the parse that is still running for it.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Highlighter {
@@ -214,6 +233,8 @@ impl Highlighter {
             spans: Vec::new(),
             covered: 0..0,
             dropped: 0,
+            cancelled: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -234,6 +255,11 @@ impl Highlighter {
     /// How many job results were thrown away because they were for an older version.
     pub fn dropped(&self) -> usize {
         self.dropped
+    }
+
+    /// How many parses were stopped early because the text changed under them.
+    pub fn cancelled(&self) -> usize {
+        self.cancelled
     }
 
     /// Whether a job is out and has not been finished.
@@ -263,6 +289,8 @@ impl Highlighter {
     /// next reparse.
     pub fn record_edit(&mut self, edit: TextEdit) {
         self.version += 1;
+        // The job that is out is stale now: stop it.
+        self.cancel.store(true, Ordering::Relaxed);
         shift_spans(&mut self.spans, &edit);
         self.covered = shift_window(self.covered.clone(), &edit);
         if self.full {
@@ -279,6 +307,7 @@ impl Highlighter {
     /// Notes a change that has no edit list (undo and redo). The next job parses from scratch.
     pub fn reset(&mut self) {
         self.version += 1;
+        self.cancel.store(true, Ordering::Relaxed);
         self.invalidate();
     }
 
@@ -297,6 +326,9 @@ impl Highlighter {
         }
         if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
             self.invalidate();
+            // The tree is several times the text: do not keep it for a buffer that is not
+            // highlighted.
+            self.tree = None;
             return None;
         }
         let (need, window) = wanted(rope, visible);
@@ -305,6 +337,7 @@ impl Highlighter {
             return None;
         }
         self.running = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
         Some(Job {
             language: self.language,
             tree: self.tree.take(),
@@ -313,6 +346,7 @@ impl Highlighter {
             text: RopeText(rope.clone()),
             version: self.version,
             window,
+            cancel: Arc::clone(&self.cancel),
         })
     }
 
@@ -330,6 +364,13 @@ impl Highlighter {
             }
             Ok(_) => {
                 self.dropped += 1;
+                false
+            }
+            Err(SyntaxError::Cancelled) => {
+                // The text changed: the tree kept its edits, and the queued ones go in the
+                // next job.
+                self.dropped += 1;
+                self.cancelled += 1;
                 false
             }
             Err(error) => {
@@ -708,6 +749,100 @@ mod tests {
         let mut highlighter = Highlighter::new(Language::JavaScript);
         assert!(highlighter.request(&rope, 0..10).is_none());
         assert!(!highlighter.is_running());
+    }
+
+    #[test]
+    fn a_buffer_growing_past_the_limit_drops_its_tree() {
+        let mut rope = Rope::from_str("let a = 1;\n");
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..2);
+        assert!(highlighter.tree.is_some(), "the first job leaves a tree");
+
+        rope.insert(0, &"a;\n".repeat(MAX_HIGHLIGHT_BYTES / 3 + 10));
+        assert!(highlighter.request(&rope, 0..10).is_none());
+
+        assert!(highlighter.tree.is_none());
+        assert!(highlighter.spans().is_empty());
+    }
+
+    /// 5,000 lines: a parse that is long enough to see the cancel flag.
+    fn big_source() -> String {
+        (0..5000).map(|n| format!("const v{n} = {n};\n")).collect()
+    }
+
+    #[test]
+    fn a_stale_job_is_cancelled_and_the_next_one_still_runs() {
+        let mut rope = Rope::from_str(&big_source());
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        settle(&mut highlighter, &rope, 0..30);
+        assert_eq!(highlighter.cancelled(), 0);
+
+        // One edit starts a job, a second edit makes it stale before it runs.
+        highlighter.record_edit(text_edit(&rope, 0..0, "x"));
+        rope.insert(0, "x");
+        let job = highlighter.request(&rope, 0..30).expect("a reparse");
+        highlighter.record_edit(text_edit(&rope, 0..0, "y"));
+        rope.insert(0, "y");
+        let output = job.run();
+
+        // An incremental reparse may be done before it looks at the flag. Either way the
+        // result is stale, the tree comes back and it has a parse.
+        let stopped = output.result == Err(SyntaxError::Cancelled);
+        assert!(output.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+        assert!(!highlighter.finish(output));
+        assert_eq!(highlighter.cancelled(), usize::from(stopped));
+        assert_eq!(highlighter.dropped(), 1);
+        assert!(!highlighter.is_running());
+
+        // The old tree is kept, so the follow-up is still a reparse of the queued edit.
+        let job = highlighter.request(&rope, 0..30).expect("a follow-up job");
+        assert!(!job.full);
+        assert_eq!(job.edits.len(), 1);
+        assert!(highlighter.finish(job.run()));
+        assert_eq!(highlighter.cancelled(), usize::from(stopped));
+        let line = line_at(&highlighter, &rope, 1);
+        assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+        assert_eq!(line_at(&highlighter, &rope, 0).text, "yxconst v0 = 0;");
+    }
+
+    #[test]
+    fn a_cancelled_first_parse_is_started_again() {
+        let mut rope = Rope::from_str(&big_source());
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        let job = highlighter.request(&rope, 0..30).expect("a first job");
+        highlighter.record_edit(text_edit(&rope, 0..0, "x"));
+        rope.insert(0, "x");
+
+        let output = job.run();
+        assert_eq!(output.result, Err(SyntaxError::Cancelled));
+        assert!(!highlighter.finish(output));
+
+        let job = highlighter.request(&rope, 0..30).expect("a follow-up job");
+        assert!(highlighter.finish(job.run()));
+        let line = line_at(&highlighter, &rope, 1);
+        assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+    }
+
+    #[test]
+    fn closing_the_buffer_cancels_the_running_job() {
+        let rope = Rope::from_str(&big_source());
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        let job = highlighter.request(&rope, 0..30).expect("a first job");
+
+        drop(highlighter);
+
+        assert_eq!(job.run().result, Err(SyntaxError::Cancelled));
+    }
+
+    #[test]
+    fn a_job_without_a_stale_edit_is_not_cancelled() {
+        let rope = Rope::from_str(&big_source());
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        // A cancel from before this job must not stop it.
+        highlighter.reset();
+        let job = highlighter.request(&rope, 0..30).expect("a job");
+        assert!(highlighter.finish(job.run()));
+        assert_eq!(highlighter.cancelled(), 0);
     }
 
     #[test]

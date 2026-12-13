@@ -37,7 +37,7 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 ## What happened today, and the lesson from each
 
 - **Gate history.** PRs #1, #2 and #3 (T2, T1, T7) merged before the review gate existed. Retro reviews posted afterwards found must-fix bugs in all three: save and undo in storm-buffer, the app shell and nightly packaging, and fixture sync that can damage the main repo. These became T10 to T13. Lesson: nothing merges without both keys, including the first PRs.
-- **PR #4.** The orchestrator wrote it itself while the delivery system landed mid-run. Its follow-up commits did not address the review, and the second review repeated every blocking item. Lesson: the orchestrator never writes product code, and fix rounds carry the exact items (`ATTEMPT`) and answer them item by item (`FIXED`).
+- **PR #4.** The orchestrator wrote it itself while the delivery system landed mid-run. Its follow-up commits did not address the review, and the second review repeated every blocking item. (D13 since has the orchestrator write and fix code itself.) Lesson: fix rounds carry the exact items (`ATTEMPT`) and answer them item by item (`FIXED`).
 - **Run lock.** Hourly cloud runs needed a lock so two runs never worked at once. It cost an hour each time a run died holding it, and every fix to it found a new race. Lesson: one long-lived orchestrator needs no lock (D5).
 - **Self-review.** The handoff PR's first version was reviewed like any PR. The review found six real bugs in its own scripts:
     - a network error could make gate.sh merge without a perf verdict;

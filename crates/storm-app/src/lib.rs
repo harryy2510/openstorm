@@ -4,18 +4,19 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, ParentElement as _,
-    Render, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions,
-    div, px, rgb, size,
+    Render, Styled as _, Subscription, Task, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
+    uniform_list,
 };
 use storm_buffer::Buffer;
 use storm_editor::Editor;
-use storm_workspace::{Entry, ProjectTree, Tabs};
+use storm_workspace::{Entry, ProjectTree, Row, Tabs};
 
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
@@ -227,6 +228,13 @@ pub struct MainWindow {
     theme: Theme,
     /// The project tree, when a folder was opened.
     tree: Option<ProjectTree>,
+    /// The visible rows of `tree`, flattened. Rebuilt only when the tree changes
+    /// (`refresh_rows`), never in `render`.
+    rows: Vec<Row>,
+    tree_scroll: UniformListScrollHandle,
+    /// How many row elements `render_rows` has built (tests only).
+    #[cfg(test)]
+    rows_built: usize,
     tabs: Tabs,
     /// One editor per open tab, by path.
     editors: HashMap<PathBuf, Entity<Editor>>,
@@ -254,6 +262,10 @@ impl MainWindow {
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
+            rows: Vec::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            #[cfg(test)]
+            rows_built: 0,
             tabs: Tabs::new(),
             editors: HashMap::new(),
             focus_editor: false,
@@ -367,7 +379,18 @@ impl MainWindow {
                 }
             }
         }
+        self.refresh_rows();
         cx.notify();
+    }
+
+    /// Flattens the tree into `rows`. Call it after every change of the tree.
+    /// A row shares its entry with the tree, so this copies no path.
+    fn refresh_rows(&mut self) {
+        self.rows = self
+            .tree
+            .as_ref()
+            .map(ProjectTree::rows)
+            .unwrap_or_default();
     }
 
     /// Opens or closes a directory row. Opening lists it when needed.
@@ -383,6 +406,7 @@ impl MainWindow {
         if needs_listing {
             self.load_dir(dir, cx);
         }
+        self.refresh_rows();
         cx.notify();
     }
 
@@ -411,11 +435,38 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn render_tree(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let tree = self.tree.as_ref()?;
-        let rows: Vec<_> = tree
-            .rows()
-            .into_iter()
+    /// The tree panel. Its rows are a `uniform_list`: GPUI asks `render_rows`
+    /// for the rows in the viewport only (gpui-pre-0.3.16
+    /// elements/uniform_list.rs 474-493), so a frame costs the same for 50,000
+    /// rows as for 50.
+    fn render_tree(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.tree.as_ref()?;
+        let list = uniform_list(
+            "project-tree",
+            self.rows.len(),
+            cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
+        )
+        .track_scroll(&self.tree_scroll)
+        .size_full();
+        Some(
+            div()
+                .w(px(Self::TREE_WIDTH))
+                .h_full()
+                .flex_none()
+                .child(list),
+        )
+    }
+
+    /// The row elements for `range` of `rows`, clamped to the rows there are.
+    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
+        let end = range.end.min(self.rows.len());
+        let start = range.start.min(end);
+        #[cfg(test)]
+        {
+            self.rows_built += end - start;
+        }
+        self.rows[start..end]
+            .iter()
             .map(|row| {
                 let path = row.entry.path.clone();
                 let is_dir = row.entry.is_dir;
@@ -440,18 +491,7 @@ impl MainWindow {
                     )
                     .child(label)
             })
-            .collect();
-        Some(
-            div()
-                .id("project-tree")
-                .w(px(Self::TREE_WIDTH))
-                .h_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .children(rows),
-        )
+            .collect()
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -537,7 +577,7 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Action as _, Keystroke, OwnedMenuItem, TestAppContext};
+    use gpui_kit::{Action as _, Keystroke, OwnedMenuItem, ScrollStrategy, TestAppContext};
 
     async fn open_empty_window(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
         cx.update(init);
@@ -826,6 +866,112 @@ mod tests {
             .unwrap();
         let names = window.update(cx, |view, _, _| tree_names(view)).unwrap();
         assert_eq!(names, ["src", "package.json"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn the_cached_rows_follow_expand_and_collapse(cx: &mut TestAppContext) {
+        let root = temp_project("cached-rows");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "let a;\n").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+        cx.run_until_parked();
+        let rows = |cx: &mut TestAppContext| window.update(cx, |view, _, _| view.rows.len());
+
+        assert_eq!(rows(cx).unwrap(), 1);
+        window
+            .update(cx, |view, _, cx| view.toggle_dir(root.join("src"), cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(rows(cx).unwrap(), 2);
+        window
+            .update(cx, |view, _, cx| view.toggle_dir(root.join("src"), cx))
+            .unwrap();
+        assert_eq!(rows(cx).unwrap(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn a_listing_that_arrives_after_a_collapse_is_ignored(cx: &mut TestAppContext) {
+        let root = temp_project("late-listing");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "let a;\n").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+        cx.run_until_parked();
+
+        // Open and close src before its listing comes back.
+        window
+            .update(cx, |view, _, cx| {
+                view.toggle_dir(root.join("src"), cx);
+                view.toggle_dir(root.join("src"), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (loaded, rows) = window
+            .update(cx, |view, _, _| {
+                (view.tree().unwrap().loaded_count(), view.rows.len())
+            })
+            .unwrap();
+        assert_eq!(loaded, 1, "only the root is listed");
+        assert_eq!(rows, 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn a_50000_entry_listing_builds_only_the_visible_rows(cx: &mut TestAppContext) {
+        let root = temp_project("huge");
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("window opens");
+        cx.run_until_parked();
+
+        let entries: Vec<Entry> = (0..50_000)
+            .map(|n| Entry {
+                name: OsString::from(format!("file{n:05}.ts")),
+                is_dir: false,
+                path: root.join(format!("file{n:05}.ts")),
+            })
+            .collect();
+        window
+            .update(cx, |view, _, cx| {
+                view.rows_built = 0;
+                view.finish_load_dir(root.clone(), Ok(entries), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (rows, built) = window
+            .update(cx, |view, _, _| (view.rows.len(), view.rows_built))
+            .unwrap();
+        assert_eq!(rows, 50_000);
+        assert!(
+            (10..=500).contains(&built),
+            "built {built} row elements for 50,000 rows"
+        );
+
+        // At the bottom of the list the work is the same, not the whole list.
+        window
+            .update(cx, |view, _, cx| {
+                view.rows_built = 0;
+                view.tree_scroll
+                    .scroll_to_item(49_999, ScrollStrategy::Bottom);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let built = window.update(cx, |view, _, _| view.rows_built).unwrap();
+        assert!(
+            (1..=500).contains(&built),
+            "built {built} row elements at the bottom"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

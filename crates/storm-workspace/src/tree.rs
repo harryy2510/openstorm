@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ignore::WalkBuilder;
 
@@ -85,7 +86,8 @@ fn is_dir_entry(entry: &ignore::DirEntry) -> bool {
 /// One visible line of the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    pub entry: Entry,
+    /// Shared with the listing, so building a row copies no path.
+    pub entry: Arc<Entry>,
     pub depth: usize,
     /// For a directory: whether it is open.
     pub expanded: bool,
@@ -97,7 +99,7 @@ pub struct Row {
 #[derive(Clone, Debug)]
 pub struct ProjectTree {
     root: PathBuf,
-    listings: HashMap<PathBuf, Vec<Entry>>,
+    listings: HashMap<PathBuf, Vec<Arc<Entry>>>,
     expanded: HashSet<PathBuf>,
 }
 
@@ -136,14 +138,21 @@ impl ProjectTree {
         !self.is_loaded(dir)
     }
 
-    /// Closes `dir` and drops its listing, so the next expand lists it
-    /// again and shows what changed on disk.
+    /// Closes `dir` and drops its listing and those of everything below it
+    /// (their expanded state too, so a later expand lists them again and
+    /// shows what changed on disk).
     pub fn collapse(&mut self, dir: &Path) {
-        self.expanded.remove(dir);
-        self.listings.remove(dir);
+        self.expanded.retain(|path| !path.starts_with(dir));
+        self.listings.retain(|path, _| !path.starts_with(dir));
     }
 
+    /// Stores the listing of `dir`. A listing for a directory that is not
+    /// expanded (it was closed while the read ran) is dropped.
     pub fn set_children(&mut self, dir: PathBuf, entries: Vec<Entry>) {
+        if !self.expanded.contains(&dir) {
+            return;
+        }
+        let entries = entries.into_iter().map(Arc::new).collect();
         self.listings.insert(dir, entries);
     }
 
@@ -162,7 +171,7 @@ impl ProjectTree {
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
             rows.push(Row {
-                entry: entry.clone(),
+                entry: Arc::clone(entry),
                 depth,
                 expanded,
             });
@@ -404,5 +413,61 @@ mod tests {
         assert!(tree.expand(&src));
         tree.set_children(src.clone(), read_dir(&src).unwrap());
         assert_eq!(tree.rows().len(), 3);
+    }
+
+    #[test]
+    fn collapsing_drops_the_listings_of_expanded_descendants() {
+        let dir = TempDir::new("collapse-deep");
+        dir.file("src/deep/b.ts", "");
+        let src = dir.path().join("src");
+        let deep = src.join("deep");
+        let mut tree = ProjectTree::new(dir.path().to_path_buf());
+        tree.set_children(dir.path().to_path_buf(), read_dir(dir.path()).unwrap());
+        tree.expand(&src);
+        tree.set_children(src.clone(), read_dir(&src).unwrap());
+        tree.expand(&deep);
+        tree.set_children(deep.clone(), read_dir(&deep).unwrap());
+        assert_eq!(tree.loaded_count(), 3);
+
+        tree.collapse(&src);
+
+        assert_eq!(tree.loaded_count(), 1);
+        assert!(!tree.is_loaded(&deep));
+        assert!(!tree.is_expanded(&deep));
+        // Opening src again must list deep again, not show it half open.
+        assert!(tree.expand(&src));
+        tree.set_children(src.clone(), read_dir(&src).unwrap());
+        let rows = tree.rows();
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[1].expanded);
+    }
+
+    #[test]
+    fn a_listing_for_a_directory_that_is_no_longer_expanded_is_ignored() {
+        let dir = TempDir::new("late-listing");
+        dir.file("src/a.ts", "");
+        let src = dir.path().join("src");
+        let mut tree = ProjectTree::new(dir.path().to_path_buf());
+        tree.set_children(dir.path().to_path_buf(), read_dir(dir.path()).unwrap());
+        assert!(tree.expand(&src));
+        tree.collapse(&src);
+
+        tree.set_children(src.clone(), read_dir(&src).unwrap());
+
+        assert!(!tree.is_loaded(&src));
+        assert_eq!(tree.loaded_count(), 1);
+    }
+
+    #[test]
+    fn rows_share_the_listing_entries() {
+        let dir = TempDir::new("shared-rows");
+        dir.file("a.ts", "");
+        let mut tree = ProjectTree::new(dir.path().to_path_buf());
+        tree.set_children(dir.path().to_path_buf(), read_dir(dir.path()).unwrap());
+
+        let first = tree.rows();
+        let second = tree.rows();
+
+        assert!(Arc::ptr_eq(&first[0].entry, &second[0].entry));
     }
 }

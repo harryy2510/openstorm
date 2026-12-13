@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D13 The orchestrator writes and fixes code itself (2026-12-14)
+
+- Context: the owner wants the OpenStorm agent to do the work, not only hand tasks to Implementer sessions and relay their output. Hand-offs cost a round trip per fix and left the agent unable to answer for the code.
+- Decision: the orchestrator writes product code, runs every fix round itself and posts `FIXED`. Implementer sessions are optional extra hands for parallel tasks; the orchestrator builds, tests and fixes whatever they return. Reviewer and Perf guard stay separate fresh sessions, so no code is approved by its author, and the gate is unchanged.
+- Consequences: CLAUDE.md "Roles", "The loop", "Fix rounds" and the comment protocol table changed to match. The PR #4 lesson in HANDOFF now concerns fix rounds carrying exact items, not who writes code.
+
 ## D11 Editor highlighting runs one coalesced job at a time (2026-12-13)
 
 - Context: T14 wires `storm-syntax` (D8) into the editor. A reparse of a 5,000-line file takes about 15 ms, over the 8 ms keystroke budget, so it cannot run on the main thread.
