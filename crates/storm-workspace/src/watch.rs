@@ -425,9 +425,12 @@ mod tests {
             seen.extend(batch);
         }
 
+        // FSEvents may replay creation of the directory itself when the watch starts.
+        // Its parent listing should be refreshed, while events below it are excluded.
+        let excluded = dir.0.join("node_modules");
         assert!(
             seen.iter()
-                .all(|change| !change.path.starts_with(dir.0.join("node_modules"))),
+                .all(|change| change.path == excluded || !change.path.starts_with(&excluded)),
             "{seen:?}"
         );
         assert!(
