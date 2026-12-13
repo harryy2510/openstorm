@@ -6803,6 +6803,7 @@ version = "0.0.1"
 dependencies = [
  "gpui-kit",
  "storm-buffer",
+ "storm-syntax",
  "unicode-width",
 ]
 

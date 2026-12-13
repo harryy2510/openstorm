@@ -32,8 +32,22 @@ Pinned: tree-sitter 0.27.2, tree-sitter-typescript 0.23.2, tree-sitter-javascrip
 - Edit the old tree before every reparse, in order, with row and byte-column points. A missing or wrong edit gives a wrong tree, not an error.
 - Nested captures (a string and its escape sequence) must be flattened into non-overlapping spans before painting; see `flatten` in `storm-syntax/src/highlight.rs`.
 - Highlight only the visible byte window. A node that spans the window (a huge template string) is still returned, so clip to the window.
-- Rows break on `\n` only, so CRLF keeps `\r` at the end of the row.
+- Rows break on `\n` only, so CRLF keeps `\r` at the end of the row. ropey with `cr_lines` also breaks on a lone `\r`, so rows taken from a rope differ from the parser's in files with lone CR breaks.
+
+## In the editor (storm-editor, T14, D11)
+
+The state lives in `storm-editor/src/highlight.rs` (no GPUI types, so plain tests and the benchmark use it). The pattern:
+
+- The text goes to the parser as a rope clone (`Rope` clone is O(1)) wrapped in `RopeText`, whose `TextSource::chunk(byte)` is `Rope::chunk_at_byte(byte)` (ropey 1.6.1 `rope.rs` 850) sliced from the chunk start. It panics past the end, so check `len_bytes()` first.
+- Build the `TextEdit` from the rope before the change: `char_to_byte` (670), `char_to_line` (689), `line_to_byte` (745), then `TextEdit::new`. Costs a few rope lookups per edit.
+- One job at a time holds the `SyntaxTree`, the queued edits and the rope clone, and runs on `cx.background_executor().spawn`. The main thread keeps only the spans. Edits that arrive meanwhile queue and go in one follow-up job. A result for an older text version is dropped, but its tree is kept, so the follow-up stays incremental.
+- Move the spans held with every edit (`shift_spans`), so colors stay on their words until the result arrives.
+- Create the `SyntaxTree` inside the first job: `SyntaxTree::new` compiles the query on first use, which is too slow for the main thread.
+- Spans are bytes, the editor grid is cells. `style_line` walks the same chars as `layout::clip_line`, tracks the byte offset with `len_utf8`, and emits runs whose lengths are the bytes of the clipped, tab-expanded text, which is what `TextRun::len` counts (gpui-pre `text_system.rs` 1087).
+- Ask for spans of the visible lines plus a margin, capped in bytes, and look them up by binary search per line. A scroll outside the covered range starts a job that skips the reparse.
 
 ## Measuring
 
 `cargo bench -p storm-syntax` prints one JSON line: `syntax_reparse` with `median_reparse_us` for one keystroke in a 5,000-line file, `full_parse_ms` and `median_highlight_60_lines_us`.
+
+`cargo bench -p storm-editor` prints `editor_highlight`: `median_main_thread_us` (edit record and job request, on the main thread) and `median_edit_to_spans_us` (the whole path through reparse and the spans of 60 lines, on the background executor).

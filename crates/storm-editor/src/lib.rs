@@ -3,6 +3,7 @@
 
 pub mod actions;
 mod editor;
+pub mod highlight;
 pub mod layout;
 pub mod motion;
 

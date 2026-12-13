@@ -14,9 +14,11 @@ use gpui_kit::{
     fill, font, point, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point, Snapshot};
+use storm_syntax::{Appearance, Theme, TokenKind};
 
 use crate::actions::{self, Command};
-use crate::layout::{Layout, Metrics, clip_line, line_chars};
+use crate::highlight::{Highlighter, JobOutput, StyledLine, style_line, text_edit};
+use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
@@ -48,6 +50,19 @@ type Saver = Rc<dyn Fn(Snapshot, PathBuf) -> SaveFuture>;
 
 fn write_snapshot(snapshot: Snapshot, path: PathBuf) -> SaveFuture {
     Box::pin(async move { snapshot.save(&path) })
+}
+
+/// The token palette that goes with a window appearance.
+fn syntax_theme(appearance: WindowAppearance) -> Theme {
+    Theme::for_appearance(match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+    })
+}
+
+fn token_color(theme: &Theme, kind: TokenKind) -> Hsla {
+    let color = theme.color(kind);
+    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
 
 /// Editor colors of the JetBrains light and dark themes.
@@ -111,10 +126,15 @@ pub struct Editor {
     save_again: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
+    /// Syntax colors, for a path with a known language.
+    highlighter: Option<Highlighter>,
+    /// The reparse that runs on the background executor, if any.
+    highlight_task: Option<Task<()>>,
 }
 
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let highlighter = path.as_deref().and_then(Highlighter::for_path);
         Self {
             buffer,
             path,
@@ -138,6 +158,8 @@ impl Editor {
             save_again: false,
             save_task: None,
             save_error: None,
+            highlighter,
+            highlight_task: None,
         }
     }
 
@@ -216,13 +238,13 @@ impl Editor {
             Command::DeleteLine => {
                 let (range, line) = motion::delete_lines(&self.buffer, &self.selection());
                 let column = self.buffer.offset_to_point(self.head).column;
-                self.buffer.delete(range);
+                self.edit_buffer(range, "");
                 let line = line.min(self.buffer.line_count() - 1);
                 self.set_caret(self.buffer.point_to_offset(Point::new(line, column)), cx);
             }
             Command::DuplicateLine => {
                 let copy = motion::duplicate(&self.buffer, &self.selection(), self.head);
-                self.buffer.insert(copy.at, &copy.text);
+                self.edit_buffer(copy.at..copy.at, &copy.text);
                 self.anchor = copy.anchor;
                 self.head = copy.head;
                 self.after_change(cx);
@@ -234,11 +256,13 @@ impl Editor {
             Command::Tab => self.insert_text("\t", cx),
             Command::Undo => {
                 if let Some(range) = self.buffer.undo() {
+                    self.reset_highlights();
                     self.set_caret(range.end, cx);
                 }
             }
             Command::Redo => {
                 if let Some(range) = self.buffer.redo() {
+                    self.reset_highlights();
                     self.set_caret(range.end, cx);
                 }
             }
@@ -279,8 +303,73 @@ impl Editor {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let inserted = self.buffer.edit(range, text);
+        let inserted = self.edit_buffer(range, text);
         self.set_caret(inserted.end, cx);
+    }
+
+    /// Replaces the chars `range` with `text` in the buffer and tells the highlighter. Every
+    /// text change but undo and redo goes through here.
+    fn edit_buffer(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+        if let Some(highlighter) = &mut self.highlighter
+            && !(range.is_empty() && text.is_empty())
+        {
+            // The edit is read from the rope as it is before the change.
+            highlighter.record_edit(text_edit(self.buffer.rope(), range.clone(), text));
+        }
+        self.buffer.edit(range, text)
+    }
+
+    /// Undo and redo give no edit list: the next reparse starts from scratch.
+    fn reset_highlights(&mut self) {
+        if let Some(highlighter) = &mut self.highlighter {
+            highlighter.reset();
+        }
+    }
+
+    /// Starts the background reparse the buffer needs, if there is one and none is running:
+    /// after an edit, or when the visible lines have no colors yet. Cheap when there is
+    /// nothing to do, so the paint step calls it on every frame.
+    fn sync_highlights(&mut self, cx: &mut Context<Self>) {
+        let visible = self.layout().visible_lines();
+        let Some(highlighter) = &mut self.highlighter else {
+            return;
+        };
+        let Some(job) = highlighter.request(self.buffer.rope(), visible) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { job.run() });
+        self.highlight_task = Some(cx.spawn(async move |this, cx| {
+            let output = work.await;
+            this.update(cx, |editor, cx| editor.finish_highlight(output, cx))
+                .ok();
+        }));
+    }
+
+    /// A job came back. It is dropped if the text changed since it started, and then the
+    /// edits that came in meanwhile start the next one.
+    fn finish_highlight(&mut self, output: JobOutput, cx: &mut Context<Self>) {
+        let changed = self
+            .highlighter
+            .as_mut()
+            .is_some_and(|highlighter| highlighter.finish(output));
+        self.sync_highlights(cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// One line ready to shape, clipped to `max_cells`, with its syntax colors.
+    fn styled_line(&self, line: usize, max_cells: usize) -> StyledLine {
+        let chars = line_chars(&self.buffer, line);
+        match &self.highlighter {
+            Some(highlighter) => {
+                let rope = self.buffer.rope();
+                let start = rope.line_to_byte(line);
+                let spans = highlighter.spans_for(start..start + rope.line(line).len_bytes());
+                style_line(chars, start, spans, max_cells)
+            }
+            None => style_line(chars, 0, &[], max_cells),
+        }
     }
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -525,17 +614,28 @@ impl Editor {
         // so the cost of a frame does not grow with line length.
         let max_cells = layout.cells_in(width.as_f32());
 
+        let theme = syntax_theme(window.appearance());
+
         let mut lines = Vec::new();
         let mut selection_rects = Vec::new();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
-            let text = clip_line(line_chars(&self.buffer, line), max_cells);
-            let text_len = text.len();
+            let StyledLine { text, runs } = self.styled_line(line, max_cells);
+            let mut runs: Vec<TextRun> = runs
+                .into_iter()
+                .map(|(bytes, kind)| {
+                    let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
+                    run(bytes, color)
+                })
+                .collect();
+            if runs.is_empty() {
+                runs.push(run(0, colors.text));
+            }
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
                 px(FONT_SIZE),
-                &[run(text_len, colors.text)],
+                &runs,
                 None,
             );
             let number = (line + 1).to_string();
@@ -674,8 +774,9 @@ impl Render for Editor {
             canvas(
                 move |bounds, window, cx| {
                     let colors = EditorColors::for_appearance(window.appearance());
-                    entity.update(cx, |editor, _| {
+                    entity.update(cx, |editor, cx| {
                         editor.bounds = bounds;
+                        editor.sync_highlights(cx);
                         let focused = editor.focus_handle.is_focused(window);
                         editor.frame(bounds.origin, colors, focused, window)
                     })
@@ -1076,6 +1177,162 @@ mod tests {
             (editor.buffer().is_modified(), editor.save_error().is_some())
         });
         assert!(!modified && !error);
+    }
+
+    fn open_ts<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        open(cx, text, Some(PathBuf::from("main.ts")))
+    }
+
+    /// Starts the reparse the buffer needs, as a frame does, and lets it finish.
+    fn run_highlights(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+        editor.update(cx, |editor, cx| editor.sync_highlights(cx));
+        cx.run_until_parked();
+    }
+
+    /// The color kind of the first `needle` on `line`, as the paint step sees it.
+    fn kind_in(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        line: usize,
+        needle: &str,
+    ) -> Option<TokenKind> {
+        editor.read_with(cx, |editor, _| {
+            let styled = editor.styled_line(line, 200);
+            let at = styled.text.find(needle).expect("the text is on the line");
+            styled.kind_at(at)
+        })
+    }
+
+    fn dropped_results(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+        editor.read_with(cx, |editor, _| {
+            editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn visible_lines_get_keyword_and_string_colors(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "const a = 'x';\nlet b = \"y\";\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 0, "'x'"), Some(TokenKind::String));
+        assert_eq!(kind_in(&editor, cx, 1, "let"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 1, "\"y\""), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn colors_follow_the_text_after_an_edit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "1"), Some(TokenKind::Number));
+
+        editor.update(cx, |editor, cx| editor.replace(8..9, "'s'", cx));
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "let a = 's';\n");
+        assert_eq!(kind_in(&editor, cx, 0, "'s'"), Some(TokenKind::String));
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn a_parse_for_an_old_version_is_dropped(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        let before = dropped_results(&editor, cx);
+
+        // A reparse starts for the first edit, and a second edit comes in while it runs: nothing
+        // on the executors moves until the update ends.
+        editor.update(cx, |editor, cx| {
+            editor.replace(8..9, "2", cx);
+            editor.sync_highlights(cx);
+            editor.replace(8..9, "'t'", cx);
+            assert!(
+                editor
+                    .highlighter
+                    .as_ref()
+                    .is_some_and(Highlighter::is_running)
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(dropped_results(&editor, cx), before + 1);
+        let running = editor.read_with(cx, |editor, _| {
+            editor
+                .highlighter
+                .as_ref()
+                .is_some_and(Highlighter::is_running)
+        });
+        assert!(!running, "the follow-up reparse for the latest text ended");
+        assert_eq!(state(&editor, cx).0, "let a = 't';\n");
+        assert_eq!(kind_in(&editor, cx, 0, "'t'"), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn undo_and_redo_recolor_the_text(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        // `xlet` is one identifier.
+        cx.simulate_keystrokes("x");
+        run_highlights(&editor, cx);
+        assert_ne!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        cx.simulate_keystrokes("cmd-z");
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "let a = 1;\n");
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        cx.simulate_keystrokes("shift-cmd-z");
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "xlet a = 1;\n");
+        assert_ne!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_to_new_lines_colors_them(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text: String = (0..500).map(|n| format!("const v{n} = {n};\n")).collect();
+        let (editor, cx) = open_ts(cx, &text);
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 400, "const"), None);
+
+        editor.update(cx, |editor, cx| editor.scroll_by(400. * 15.6, cx));
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 400, "const"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn buffers_without_a_known_language_stay_plain(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (text, window) = open(cx, "const a = 1;", Some(PathBuf::from("notes.txt")));
+        run_highlights(&text, window);
+        text.read_with(window, |editor, _| {
+            assert!(editor.highlighter.is_none());
+            assert_eq!(editor.styled_line(0, 200).runs, vec![(12, None)]);
+        });
+        let (unsaved, window) = open(cx, "const a = 1;", None);
+        run_highlights(&unsaved, window);
+        unsaved.read_with(window, |editor, _| {
+            assert!(editor.highlighter.is_none());
+        });
+    }
+
+    #[test]
+    fn token_colors_come_from_the_syntax_theme() {
+        let light: Hsla = rgb(0x8250df).into();
+        let dark: Hsla = rgb(0xc678dd).into();
+        let keyword = |appearance| token_color(&syntax_theme(appearance), TokenKind::Keyword);
+        assert_eq!(keyword(WindowAppearance::Light), light);
+        assert_eq!(keyword(WindowAppearance::VibrantLight), light);
+        assert_eq!(keyword(WindowAppearance::Dark), dark);
+        assert_eq!(keyword(WindowAppearance::VibrantDark), dark);
     }
 
     #[test]

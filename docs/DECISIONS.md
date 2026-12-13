@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D11 Editor highlighting runs one coalesced job at a time (2026-12-13)
+
+- Context: T14 wires `storm-syntax` (D8) into the editor. A reparse of a 5,000-line file takes about 15 ms, over the 8 ms keystroke budget, so it cannot run on the main thread.
+- Decision: `storm-editor/src/highlight.rs` holds the state. The editor records each edit as a tree edit (byte offsets and rows from the rope, before the change) and bumps its own text version. One job at a time owns the tree, the queued edits and a rope clone, and runs on the background executor. Edits that arrive meanwhile queue (at most 1,024, then the next job parses from scratch) and go into one follow-up job. A result is kept only if its version is the current one; otherwise it is dropped, but the tree it returns is kept, so the follow-up stays incremental. Until the result arrives, the spans held are moved with each edit, so colors stay on their words. Undo and redo carry no edit list, so they reparse from scratch. The version is the editor's own counter, because `Buffer` has no public version and `snapshot()` needs `&mut` and ends the undo group. A job highlights the visible lines plus a margin (at least 20 lines each side, at most 256 KiB of text); scrolling past it starts a job with no reparse. The paint step looks up spans by binary search and converts bytes to cells while it clips each line. Buffers over 8 MiB are not highlighted. The tree is built in the first job, so the query compile is off the main thread.
+- Consequences: the first frame of a file paints plain text and colors arrive when the first job ends. Lines past the 256 KiB cap of one job stay plain. A file with lone CR line breaks has rows that differ from the parser's (`\n` only), which can make an incremental reparse less exact. Colors come from the `storm-syntax` theme and the text, background and caret colors stay the editor's.
+
 ## D9 Editor actions, undo groups and save queue (2026-12-13)
 
 - Context: T4 binds the core keymap to GPUI actions and adds Cmd+S. The T12 review (D12) left save ordering to T4: two saves finishing out of order could mark the buffer saved at an older version.

@@ -32,13 +32,13 @@ pub fn line_chars(buffer: &Buffer, line: usize) -> impl Iterator<Item = char> + 
 
 /// Longest run of zero-width chars (combining marks) a walk follows past the
 /// visible width, so a line made only of marks still costs a bounded walk.
-const MAX_ZERO_WIDTH_RUN: usize = 32;
+pub(crate) const MAX_ZERO_WIDTH_RUN: usize = 32;
 
 /// The display column after `ch` starts at display column `column`: a tab
 /// goes to the next stop, wide chars (CJK, emoji) take two cells, combining
 /// marks none, and other chars one. Control chars, which have no width, take
 /// one.
-fn advance(column: usize, ch: char) -> usize {
+pub(crate) fn advance(column: usize, ch: char) -> usize {
     if ch == '\t' {
         (column / TAB_WIDTH + 1) * TAB_WIDTH
     } else {
