@@ -67,13 +67,13 @@ Only comments from the owner account count (gate.sh checks `author_association`;
 
 ## Finish line
 
-When every task in M0 to M4 is done, the macOS perf gate is green and the nightly build is published, start the final report with `OPENSTORM 99% DONE` and list what is left for the owner (the two-week daily-use gate, code signing).
+When every task in M0 to M4 is done, the macOS perf gate is green, every budget is green on the reference MacBook and the nightly build is published, start the final report with `OPENSTORM 99% DONE` and list what is left for the owner (the two-week daily-use gate, code signing).
 
 Never push to main directly, force-push main or a branch you did not create, merge without both keys, skip or weaken CI, delete or ignore tests to get a green run, re-run a failed (not cancelled) job hoping it passes, or loosen a budget in SPEC.md without a measured reason in the PR.
 
 ## Environment
 
-- Rendering and performance are judged on the macOS CI runner. Linux builds and runs unit and headless GPUI tests.
+- Rendering and perf regressions are judged on the macOS CI runner, against main on the same runner; SPEC budgets are judged on the reference MacBook (D15). Linux builds and runs unit and headless GPUI tests.
 - GPUI on Linux needs system packages. Install them with apt if missing and keep the list in the CI workflow and the gpui skill in sync.
 - Every merge to main publishes the `nightly` prerelease through `.github/workflows/nightly.yml` as `OpenStorm-macos-arm64.zip` (unsigned `OpenStorm.app`).
 - Limits of the environment (a small `/tmp`, missing GPUI system packages) are in the delivery skill.
