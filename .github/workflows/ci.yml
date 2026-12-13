@@ -92,7 +92,7 @@ jobs:
       # With no main to compare against, prove the gate still catches a slowdown: the same app
       # with 3 ms of injected main-thread work per frame must fail.
       - name: Perf gate self-check
-        if: steps.main.outputs.self_check == '1'
+        if: always() && steps.main.outputs.self_check == '1'
         run: |
           target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_DELAY_US=3000 --base target/release/openstorm --base-out perf-self-main.json --runs 1 --launches 3 --idle-secs 5 --out perf-self.json --work target/perf-self
           status=0

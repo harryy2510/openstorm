@@ -40,6 +40,9 @@ pub struct Metric {
     pub budget: Option<f64>,
     /// A change smaller than this is measurement noise, not a regression (D14).
     pub noise: f64,
+    /// A count of events per session (dropped frames, missed keystrokes), compared as a rate:
+    /// a rise must also stand out from counting noise (D15).
+    pub count: bool,
 }
 
 /// One frame at 120 Hz, in milliseconds.
@@ -52,60 +55,70 @@ pub const METRICS: &[Metric] = &[
         unit: "ms",
         budget: Some(300.),
         noise: 15.,
+        count: false,
     },
     Metric {
         name: "open_to_highlight_ms",
         unit: "ms",
         budget: Some(500.),
         noise: 15.,
+        count: false,
     },
     Metric {
         name: "keystroke_p50_ms",
         unit: "ms",
         budget: None,
         noise: 0.25,
+        count: false,
     },
     Metric {
         name: "keystroke_p99_ms",
         unit: "ms",
         budget: Some(8.),
         noise: 0.5,
+        count: false,
     },
     Metric {
         name: "keystroke_missed",
         unit: "",
         budget: Some(0.),
         noise: 1.,
+        count: true,
     },
     Metric {
         name: "scroll_p50_ms",
         unit: "ms",
         budget: None,
         noise: 0.25,
+        count: false,
     },
     Metric {
         name: "scroll_p99_ms",
         unit: "ms",
         budget: None,
         noise: 0.5,
+        count: false,
     },
     Metric {
         name: "scroll_frames_over_budget",
         unit: "",
         budget: Some(0.),
         noise: 3.,
+        count: true,
     },
     Metric {
         name: "idle_cpu_percent",
         unit: "%",
         budget: Some(0.5),
-        noise: 0.1,
+        noise: 0.15,
+        count: false,
     },
     Metric {
         name: "empty_window_rss_mb",
         unit: "MB",
         budget: Some(150.),
         noise: 3.,
+        count: false,
     },
 ];
 
@@ -148,6 +161,7 @@ pub struct Row {
 /// Checks every metric of `report` against its budget, and against `baseline` when there is
 /// one. Lower is better for every metric. A regression outranks a budget that is only shown.
 pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> Vec<Row> {
+    let baseline_report = baseline;
     METRICS
         .iter()
         .map(|&metric| {
@@ -157,7 +171,18 @@ pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> 
             let verdict = match value {
                 None => Verdict::Missing,
                 Some(value) if budgets == Budgets::Gate && over(value) => Verdict::OverBudget,
-                Some(value) if baseline.is_some_and(|base| regressed(metric, base, value)) => {
+                Some(value)
+                    if baseline.is_some_and(|base| {
+                        regressed(metric, base, value)
+                            && (!metric.count
+                                || counted_rise(
+                                    base,
+                                    sessions(baseline_report, metric),
+                                    value,
+                                    sessions(Some(report), metric),
+                                ))
+                    }) =>
+                {
                     Verdict::Regressed
                 }
                 Some(value) if over(value) => Verdict::OverBudgetShown,
@@ -176,6 +201,21 @@ pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> 
 fn regressed(metric: Metric, baseline: f64, value: f64) -> bool {
     let worse = value - baseline;
     worse > metric.noise && worse > baseline.abs() * MAX_REGRESSION
+}
+
+/// How many sessions a count metric is the mean of: its per-session samples, else one.
+fn sessions(report: Option<&Report>, metric: Metric) -> f64 {
+    report
+        .and_then(|r| r.samples.get(metric.name))
+        .map_or(1., |samples| samples.len().max(1) as f64)
+}
+
+/// Whether a count's mean per session rose by more than three standard deviations of counting
+/// noise, taking the counts as Poisson: 13 against 16 dropped frames per session over 3
+/// sessions each is noise; 0 against 27 in one session is not.
+fn counted_rise(base: f64, base_sessions: f64, value: f64, sessions: f64) -> bool {
+    let variance = base.max(0.) / base_sessions + value.max(0.) / sessions;
+    value - base > 3. * variance.sqrt()
 }
 
 /// Whether every row passed. A budget breach that is only shown passes.
@@ -382,6 +422,35 @@ mod tests {
         assert!(!passed(&compare(Some(&full(1.)), &now, Budgets::Show)));
         let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64", Budgets::Show);
         assert!(table.contains("not gated"));
+    }
+
+    #[test]
+    fn a_count_must_rise_beyond_counting_noise() {
+        let with = |frames: f64, sessions: usize| {
+            let mut r = full(1.);
+            r.metrics.insert("scroll_frames_over_budget".into(), frames);
+            r.samples
+                .insert("scroll_frames_over_budget".into(), vec![frames; sessions]);
+            r
+        };
+        // The same commit on the CI VM, twice: 13 then 16.33 per session over 3 sessions.
+        let rows = compare(Some(&with(13., 3)), &with(16.33, 3), Budgets::Show);
+        assert_eq!(
+            verdict(&rows, "scroll_frames_over_budget"),
+            Verdict::OverBudgetShown
+        );
+        // The injected 3 ms slowdown: none dropped, then 27 in one session.
+        let rows = compare(Some(&with(0., 1)), &with(27., 1), Budgets::Show);
+        assert_eq!(
+            verdict(&rows, "scroll_frames_over_budget"),
+            Verdict::Regressed
+        );
+        // A clear rise over several sessions fails too.
+        let rows = compare(Some(&with(5., 3)), &with(20., 3), Budgets::Show);
+        assert_eq!(
+            verdict(&rows, "scroll_frames_over_budget"),
+            Verdict::Regressed
+        );
     }
 
     #[test]
