@@ -54,7 +54,8 @@ pub enum Outcome {
 
 /// Brings every fixture in `dir` to its pinned commit.
 pub fn sync_all(dir: &Path) -> io::Result<()> {
-    if dir.exists() && !dir.is_dir() {
+    // `symlink_metadata` does not follow links, so a dangling symlink counts.
+    if dir.symlink_metadata().is_ok() && !dir.is_dir() {
         return Err(io::Error::other(format!(
             "{} exists but is not a directory",
             dir.display()
@@ -83,12 +84,13 @@ pub fn sync_all(dir: &Path) -> io::Result<()> {
 /// Every git call names `--git-dir` and `--work-tree`, so a broken
 /// `dest/.git` can never make git walk up to an enclosing repo.
 pub fn sync(dest: &Path, url: &str, commit: &str) -> io::Result<Outcome> {
+    ensure_git_runs()?;
     if head(dest).as_deref() == Some(commit) {
         if is_clean(dest) {
             return Ok(Outcome::UpToDate);
         }
         git(dest, ["reset", "--quiet", "--hard"])?;
-        git(dest, ["clean", "--quiet", "-fdx"])?;
+        git(dest, ["clean", "--quiet", "-ffdx"])?;
         return Ok(Outcome::Repaired);
     }
     if !is_valid_repo(dest) {
@@ -115,7 +117,7 @@ pub fn sync(dest: &Path, url: &str, commit: &str) -> io::Result<Outcome> {
             commit,
         ],
     )?;
-    git(dest, ["clean", "--quiet", "-fdx"])?;
+    git(dest, ["clean", "--quiet", "-ffdx"])?;
     match head(dest) {
         Some(head) if head == commit => Ok(Outcome::Fetched),
         head => Err(io::Error::other(format!(
@@ -123,6 +125,29 @@ pub fn sync(dest: &Path, url: &str, commit: &str) -> io::Result<Outcome> {
             dest.display()
         ))),
     }
+}
+
+/// Git variables that point git at a repo other than `dest`. A git hook sets
+/// some of them, and `GIT_INDEX_FILE` would still apply with `--git-dir`.
+const REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+/// Fails with a clear error when the `git` binary cannot be started, so a
+/// missing git is never mistaken for a rejected `.git` and a good fixture is
+/// never deleted because of it.
+fn ensure_git_runs() -> io::Result<()> {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|_| ())
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot run git: {error}")))
 }
 
 /// A git command for `dest` with the repo and work tree named explicitly.
@@ -136,6 +161,9 @@ fn command(dest: &Path) -> Command {
         .arg(git_dir)
         .arg(work_tree)
         .env("GIT_TERMINAL_PROMPT", "0");
+    for name in REPO_ENV {
+        command.env_remove(name);
+    }
     command
 }
 
@@ -330,6 +358,39 @@ mod tests {
         assert!(!dest.join("untracked.ts").exists());
         assert!(!dest.join("ignored.log").exists());
         assert_eq!(sync(&dest, &url, &pin).unwrap(), Outcome::UpToDate);
+    }
+
+    #[test]
+    fn nested_repo_in_a_fixture_is_removed_and_the_next_run_is_up_to_date() {
+        let temp =
+            TempDir(std::env::temp_dir().join(format!("xtask-nested-{}", std::process::id())));
+        let source = temp.0.join("source");
+        let dest = temp.0.join("fixtures").join("app");
+        let url = source_repo(&source);
+        let pin = commit_file(&source, "export const a = 1;\n");
+
+        assert_eq!(sync(&dest, &url, &pin).unwrap(), Outcome::Fetched);
+        let nested = dest.join("node_modules").join("pkg");
+        fs::create_dir_all(&nested).unwrap();
+        git(&nested, ["init", "--quiet"]).unwrap();
+        fs::write(nested.join("index.js"), "").unwrap();
+
+        assert_eq!(sync(&dest, &url, &pin).unwrap(), Outcome::Repaired);
+        assert!(!dest.join("node_modules").exists());
+        assert_eq!(sync(&dest, &url, &pin).unwrap(), Outcome::UpToDate);
+    }
+
+    #[test]
+    fn git_commands_clear_the_repo_locating_variables() {
+        let command = command(Path::new("/nonexistent"));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == OsStr::new(name) && value.is_none()),
+                "{name} is not cleared"
+            );
+        }
     }
 
     #[test]

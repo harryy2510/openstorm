@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D6 xtask finds the workspace root at run time (2026-12-13)
+
+- Context: `env!("CARGO_MANIFEST_DIR")` bakes the build-time path into the binary. Worktrees share one `CARGO_TARGET_DIR`, so one worktree's xtask binary can run from another worktree and would write fixtures into the wrong checkout.
+- Decision: xtask reads the root when it runs. The search starts at the current directory, because that is the checkout the caller is working in, and walks up to the nearest directory holding `Cargo.toml` and `xtask/Cargo.toml`. `OPENSTORM_ROOT` overrides the search and must name an existing directory. If neither gives a root, xtask exits non-zero with "cannot find the workspace root".
+- Consequences: tests run the real binary (`CARGO_BIN_EXE_xtask`) with `OPENSTORM_ROOT` set to a temp dir. xtask also clears `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` for its git calls, so running from a git hook cannot touch the enclosing repo.
+
 ## D5 One orchestrator, no run lock (2026-12-13)
 
 - Context: the run lock (`scripts/agent/lock.sh`) existed because hourly cloud runs could overlap. Each review of it found a new race, and the harness it was built for is gone.
