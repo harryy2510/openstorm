@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D6 Highlighting runs the query on our own incremental tree (2026-12-13)
+
+- Context: T5 needs a reparse per keystroke. `tree-sitter-highlight` parses the source from scratch on every call (`highlight.rs` 0.27.2, `HighlightIterLayer::new`, passes `None` as the old tree), so it cannot be incremental.
+- Decision: `storm-syntax` keeps a `tree_sitter::Tree` per document, applies `Tree::edit` and reparses with the old tree, and runs the grammars' bundled highlight queries over the visible byte window with `QueryCursor`. Capture precedence copies `tree-sitter-highlight`: a later pattern wins for the same range, and a nested capture wins over its parent. Output is flat, non-overlapping spans. Columns are bytes. JSON keys get one extra pattern appended so they win over the generic string pattern. Theme colors are our own palette (no intellij-community values), checked for 4.5:1 contrast.
+- Consequences: no locals query, so `(#is-not? local)` guards are ignored and a local named `console` is still `variable.builtin`. No injections (no HTML in template strings). `tree-sitter-highlight` is not a dependency.
+
 ## D5 One orchestrator, no run lock (2026-12-13)
 
 - Context: the run lock (`scripts/agent/lock.sh`) existed because hourly cloud runs could overlap. Each review of it found a new race, and the harness it was built for is gone.

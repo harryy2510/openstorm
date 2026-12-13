@@ -39,7 +39,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - note (from the review of T3, PR #4): drag selection stops when the pointer leaves the editor, because GPUI mouse listeners only fire while hovered (`gpui-pre` elements/div.rs:302-312). Keep extending the selection after the pointer leaves the editor's bounds (`on_mouse_up_out` for the release, or a window-level listener for the moves), and autoscroll while the pointer is above or below the editor.
 
 ### T5 Syntax highlighting
-- status: todo
+- status: done
 - needs: T3
 - crates: storm-syntax
 - scope: `storm-syntax`: tree-sitter grammars for TS, TSX, JS, JSON and CSS, highlight queries, incremental reparse on each edit, light and dark theme tokens.
