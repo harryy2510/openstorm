@@ -17,7 +17,7 @@ M0 ends when T1 to T9 are done and every budget is green on the macOS runner.
 - done when: a headless GPUI test opens and closes a window, and the macOS CI job builds the release binary.
 
 ### T2 Text buffer
-- status: todo
+- status: done
 - needs: T0
 - scope: `storm-buffer` on ropey: load and save UTF-8 with line endings preserved, insert and delete, undo and redo groups, line/column to offset and back, streaming load for files over 10 MB.
 - done when: unit and property tests pass, and a benchmark records the load time of a 100 MB file.
