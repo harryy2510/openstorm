@@ -34,14 +34,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Lock file is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - uses: actions/cache@v4
         with:
           path: fixtures
           key: fixtures-${{ hashFiles('xtask/src/fixtures.rs') }}
-      - run: cargo xtask fixtures
+      - run: cargo run --locked --quiet --package xtask -- fixtures
 
   macos:
     runs-on: macos-latest
@@ -51,5 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-test
-      - run: cargo test --workspace
-      - run: cargo build --release --bin openstorm
+      - name: Lock file is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --bin openstorm

@@ -1,0 +1,93 @@
+//! The languages this crate can parse and highlight.
+
+use std::path::Path;
+
+/// A language with a bundled grammar and highlight query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Language {
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Json,
+    Css,
+}
+
+impl Language {
+    /// Every supported language.
+    pub const ALL: [Language; 5] = [
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Json,
+        Language::Css,
+    ];
+
+    /// A short lowercase name, stable enough for logs and settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::JavaScript => "javascript",
+            Language::Json => "json",
+            Language::Css => "css",
+        }
+    }
+
+    /// The language for a file extension without the dot, ignoring case.
+    /// `.jsx` uses the JavaScript grammar, which includes JSX.
+    pub fn from_extension(extension: &str) -> Option<Language> {
+        match extension.to_ascii_lowercase().as_str() {
+            "ts" | "mts" | "cts" => Some(Language::TypeScript),
+            "tsx" => Some(Language::Tsx),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
+            "json" => Some(Language::Json),
+            "css" => Some(Language::Css),
+            _ => None,
+        }
+    }
+
+    /// The language for a path, from its extension. Non-UTF-8 extensions have no language.
+    pub fn from_path(path: &Path) -> Option<Language> {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(Language::from_extension)
+    }
+
+    /// The tree-sitter grammar.
+    pub(crate) fn grammar(self) -> tree_sitter::Language {
+        match self {
+            Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Language::Json => tree_sitter_json::LANGUAGE.into(),
+            Language::Css => tree_sitter_css::LANGUAGE.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_map_to_languages_ignoring_case() {
+        assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
+        assert_eq!(Language::from_extension("TSX"), Some(Language::Tsx));
+        assert_eq!(Language::from_extension("mjs"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("jsx"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("json"), Some(Language::Json));
+        assert_eq!(Language::from_extension("css"), Some(Language::Css));
+        assert_eq!(Language::from_extension("rs"), None);
+        assert_eq!(Language::from_extension(""), None);
+    }
+
+    #[test]
+    fn paths_map_by_extension_only() {
+        assert_eq!(
+            Language::from_path(Path::new("/a/b/index.d.ts")),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(Language::from_path(Path::new("Makefile")), None);
+        assert_eq!(Language::from_path(Path::new("dir.ts/readme")), None);
+    }
+}

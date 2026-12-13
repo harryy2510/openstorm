@@ -4,6 +4,42 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D13 The OpenStorm agent does the work itself (2026-12-14)
+
+- Context: the owner wants the OpenStorm agent to do the work, not hand tasks to Claude Code sessions and subagents and relay their output ("you do the job and update claude md"). Hand-offs cost a round trip per step, the sessions could not run cargo or gh, and the agent could not answer for the code.
+- Decision: the agent writes the code, builds, tests, reviews, perf-checks and merges in its own session. The role files in `.claude/agents/` become checklists it reads before each step. It posts `REVIEW` and `PERF` keys itself after going through `reviewer.md` and `perf-guard.md` at that head and running the benches that cover it. gate.sh and the merge rule are unchanged: CI green on linux, macos and agent-scripts, both keys for the head, mergeable.
+- Consequences: CLAUDE.md "Who does what", "The loop", "Fix rounds" and the comment protocol table changed to match. The PR #4 lesson in HANDOFF now concerns fix rounds carrying exact items.
+
+## D11 Editor highlighting runs one coalesced job at a time (2026-12-13)
+
+- Context: T14 wires `storm-syntax` (D8) into the editor. A reparse of a 5,000-line file takes about 15 ms, over the 8 ms keystroke budget, so it cannot run on the main thread.
+- Decision: `storm-editor/src/highlight.rs` holds the state. The editor records each edit as a tree edit (byte offsets and rows from the rope, before the change) and bumps its own text version. One job at a time owns the tree, the queued edits and a rope clone, and runs on the background executor. Edits that arrive meanwhile queue (at most 1,024, then the next job parses from scratch) and go into one follow-up job. A result is kept only if its version is the current one; otherwise it is dropped, but the tree it returns is kept, so the follow-up stays incremental. Until the result arrives, the spans held are moved with each edit, so colors stay on their words. Undo and redo carry no edit list, so they reparse from scratch. The version is the editor's own counter, because `Buffer` has no public version and `snapshot()` needs `&mut` and ends the undo group. A job highlights the visible lines plus a margin (at least 20 lines each side, at most 256 KiB of text); scrolling past it starts a job with no reparse. The paint step looks up spans by binary search and converts bytes to cells while it clips each line. Buffers over 8 MiB are not highlighted. The tree is built in the first job, so the query compile is off the main thread.
+- Consequences: the first frame of a file paints plain text and colors arrive when the first job ends. Lines past the 256 KiB cap of one job stay plain. A file with lone CR line breaks has rows that differ from the parser's (`\n` only), which can make an incremental reparse less exact. Colors come from the `storm-syntax` theme and the text, background and caret colors stay the editor's.
+
+## D10 Project tree listing and Cmd+W with tabs (2026-12-13)
+
+- Context: T6 adds the project tree and editor tabs. SPEC names the default exclusions but not how the tree lists or what Cmd+W does with tabs.
+- Decision: the tree lists one directory level per expand with the `ignore` crate (`.gitignore` of the directory and its parents, dot files shown, `.git` and the SPEC exclusions `node_modules`, `dist`, `build`, `.next`, `coverage`, `.turbo` hidden when they are directories). Listing runs on the background executor and the tree state takes the result. Collapsing drops the listing, so the next expand shows the disk again. Cmd+W closes the active tab; with one tab or none it closes the window. Ctrl+Tab goes to the next tab and wraps.
+- Consequences: no file watcher yet, so a listing is stale until the directory is collapsed and expanded. Closing a modified tab drops its edits without asking, as closing the window already does. Rows are not virtualized, so a directory with tens of thousands of entries renders slowly until a list element replaces the plain column.
+
+## D9 Editor actions, undo groups and save queue (2026-12-13)
+
+- Context: T4 binds the core keymap to GPUI actions and adds Cmd+S. The T12 review (D12) left save ordering to T4: two saves finishing out of order could mark the buffer saved at an older version.
+- Decision: action ids are `editor::<Name>` and never change meaning once shipped. Each typed char or key is its own undo group for now. No IME composition or dead keys yet, since no platform input handler is registered. A Cmd+S during a running write is queued, not dropped: one fresh save starts when the write ends if the buffer is still modified, so saves of one buffer never overlap. Drag autoscroll uses a 16 ms timer that runs only while a drag is outside the viewport.
+- Consequences: coalescing typed runs into one undo step, IME and dead keys are later work. The headless drag test calls the autoscroll tick directly, because the test clock does not advance on its own.
+
+## D8 Highlighting runs the query on our own incremental tree (2026-12-13)
+
+- Context: T5 needs a reparse per keystroke. `tree-sitter-highlight` parses the source from scratch on every call (`highlight.rs` 0.27.2, `HighlightIterLayer::new`, passes `None` as the old tree), so it cannot be incremental.
+- Decision: `storm-syntax` keeps a `tree_sitter::Tree` per document, applies `Tree::edit` and reparses with the old tree, and runs the grammars' bundled highlight queries over the visible byte window with `QueryCursor`. Capture precedence copies `tree-sitter-highlight`: a later pattern wins for the same range, and a nested capture wins over its parent. Output is flat, non-overlapping spans. Columns are bytes. JSON keys get one extra pattern appended so they win over the generic string pattern. Theme colors are our own palette (no intellij-community values), checked for 4.5:1 contrast.
+- Consequences: no locals query, so `(#is-not? local)` guards are ignored and a local named `console` is still `variable.builtin`. No injections (no HTML in template strings). `tree-sitter-highlight` is not a dependency.
+
+## D7 Batch PRs (2026-12-13)
+
+- Context: most tasks are small, and every PR pays for a full CI build, a review and a gate pass. The owner's rule: do more work in fewer PRs, think of 5 or 6 PRs in one, build once, and run the work in parallel.
+- Decision: the orchestrator bundles 5 or 6 ready tasks (same pick rules as before) into one batch branch `agent/batch-<name>`. Their Implementers run in parallel in separate worktrees, with no fixed cap, sized to the server. The orchestrator merges their branches into the batch branch, builds and tests once, and opens one PR. That PR goes through one Reviewer, one Perf guard if any crate in it needs one, and the gate. It sets every bundled task to `done`. Fix rounds name the task id of each item. The two-key gate, comment protocol and hard rules are unchanged.
+- Consequences: one CI run covers the whole batch, but one failing item holds the batch, so tasks with overlapping crates or a needs link stay in separate batches. A blocked item is removed from the batch and returned to `todo` rather than blocking the rest.
+
 ## D12 Buffer save and undo history (2026-12-13)
 
 - Context: T12 makes saves independent of the live buffer and bounds the history kept per document.
@@ -26,7 +62,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 
 - Context: T3 needs caret placement and click hit-testing that headless tests can check without a real text system.
 - Decision: the editor lays text out on a grid of one cell per char, sized from the bundled JetBrains Mono advance; layout math lives in `storm-editor/src/layout.rs` with no GPUI types. A tab advances to the next 4-cell tab stop. Caret x, selection rects, hit-testing and the clip of long lines all map a char column to a display column through `display_column`, and the clipped text has its tabs expanded to spaces so the shaped width matches the grid. Only the first screen width of each line is scanned or shaped, so frame cost does not grow with line length.
-- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines.
+- Consequences: wide glyphs from fallback fonts (CJK, emoji) and combining marks still drift from the caret (a task in TASKS.md covers them). Vertical layout uses f64 so line positions stay exact at millions of lines. T15 maps wide chars to two cells and combining marks to none with `unicode-width` per char; ZWJ emoji sequences and variation selectors still count per char, not per cluster.
 
 ## D3 GPUI through gpui-kit (2026-12-13)
 

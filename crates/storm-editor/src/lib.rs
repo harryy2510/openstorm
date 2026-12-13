@@ -1,8 +1,11 @@
 //! The code editor view: paints a buffer in JetBrains Mono with a caret,
 //! a selection, vertical scrolling and a line-number gutter.
 
+pub mod actions;
 mod editor;
+pub mod highlight;
 pub mod layout;
+pub mod motion;
 
 use std::borrow::Cow;
 
@@ -13,8 +16,9 @@ pub use editor::{Editor, EditorColors, FONT_FAMILY};
 /// JetBrains Mono Regular, SIL Open Font License 1.1 (see assets/fonts/OFL.txt).
 static JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
-/// Registers the bundled editor font.
+/// Registers the bundled editor font and the editor's key bindings.
 pub fn init(cx: &mut App) {
+    cx.bind_keys(actions::key_bindings());
     if let Err(error) = cx
         .text_system()
         .add_fonts(vec![Cow::Borrowed(JETBRAINS_MONO)])

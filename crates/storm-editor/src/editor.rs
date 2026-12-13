@@ -1,21 +1,69 @@
+use std::future::Future;
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollEvent, ShapedLine, SharedString, Styled as _, TextAlign, TextRun, Window,
-    WindowAppearance, canvas, div, fill, font, point, px, rgb, size,
+    App, Bounds, ContentMask, Context, DispatchPhase, Entity, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ShapedLine,
+    SharedString, Styled as _, Task, TextAlign, TextRun, Window, WindowAppearance, canvas, div,
+    fill, font, point, px, rgb, size,
 };
-use storm_buffer::Buffer;
+use storm_buffer::{Buffer, Point, Snapshot};
+use storm_syntax::{Appearance, Theme, TokenKind};
 
-use crate::layout::{Layout, Metrics, clip_line, line_chars};
+use crate::actions::{self, Command};
+use crate::highlight::{Highlighter, JobOutput, StyledLine, style_line, text_edit};
+use crate::layout::{Layout, Metrics, line_chars};
+use crate::motion::{self, Motion};
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
 const FONT_SIZE: f32 = 13.;
 const LINE_SPACING: f32 = 1.2;
 const CARET_WIDTH: f32 = 2.;
+/// How often a drag outside the editor scrolls it and extends the selection.
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// The scroll step per autoscroll tick for a pointer `y` pixels from the top
+/// of an editor `height` pixels tall, or 0 while it is inside. The step grows
+/// with the distance, between a quarter and four lines.
+fn autoscroll_delta(y: f32, height: f32, line_height: f32) -> f64 {
+    let over = if y < 0. {
+        y
+    } else if y > height {
+        y - height
+    } else {
+        return 0.;
+    };
+    let step = (over.abs() * 0.25).clamp(line_height * 0.25, line_height * 4.);
+    f64::from(step.copysign(over))
+}
+
+type SaveFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+/// Writes a snapshot to a path. It runs on the background executor.
+type Saver = Rc<dyn Fn(Snapshot, PathBuf) -> SaveFuture>;
+
+fn write_snapshot(snapshot: Snapshot, path: PathBuf) -> SaveFuture {
+    Box::pin(async move { snapshot.save(&path) })
+}
+
+/// The token palette that goes with a window appearance.
+fn syntax_theme(appearance: WindowAppearance) -> Theme {
+    Theme::for_appearance(match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+    })
+}
+
+fn token_color(theme: &Theme, kind: TokenKind) -> Hsla {
+    let color = theme.color(kind);
+    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
+}
 
 /// Editor colors of the JetBrains light and dark themes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,23 +106,46 @@ pub struct Editor {
     anchor: usize,
     head: usize,
     scroll_top: f64,
+    /// The char column that up and down aim for, kept across a run of them.
+    goal_column: Option<usize>,
     selecting: bool,
+    /// The last pointer position of a drag, in window coordinates.
+    pointer: gpui_kit::Point<Pixels>,
+    autoscrolling: bool,
+    autoscroll: Option<Task<()>>,
     bounds: Bounds<Pixels>,
     metrics: Metrics,
     /// Set once the bundled font has been measured.
     measured: bool,
     focus_handle: FocusHandle,
+    saver: Saver,
+    /// A save is writing. Saves of one buffer never overlap, so the saved
+    /// version follows the order of the writes on disk.
+    saving: bool,
+    /// Cmd+S was pressed while a save was writing: save again when it ends.
+    save_again: bool,
+    save_task: Option<Task<()>>,
+    save_error: Option<String>,
+    /// Syntax colors, for a path with a known language.
+    highlighter: Option<Highlighter>,
+    /// The reparse that runs on the background executor, if any.
+    highlight_task: Option<Task<()>>,
 }
 
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let highlighter = path.as_deref().and_then(Highlighter::for_path);
         Self {
             buffer,
             path,
             anchor: 0,
             head: 0,
             scroll_top: 0.,
+            goal_column: None,
             selecting: false,
+            pointer: gpui_kit::Point::default(),
+            autoscrolling: false,
+            autoscroll: None,
             bounds: Bounds::default(),
             metrics: Metrics {
                 line_height: FONT_SIZE * LINE_SPACING,
@@ -82,7 +153,24 @@ impl Editor {
             },
             measured: false,
             focus_handle: cx.focus_handle(),
+            saver: Rc::new(write_snapshot),
+            saving: false,
+            save_again: false,
+            save_task: None,
+            save_error: None,
+            highlighter,
+            highlight_task: None,
         }
+    }
+
+    /// Whether a save is writing.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// Why the last save failed, until a save succeeds.
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
     pub fn buffer(&self) -> &Buffer {
@@ -122,13 +210,245 @@ impl Editor {
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
-        let offset = offset.min(self.buffer.len_chars());
-        self.head = offset;
+        self.set_head(offset, extend);
+        self.goal_column = None;
+        self.reveal_caret();
+        cx.notify();
+    }
+
+    fn set_head(&mut self, offset: usize, extend: bool) {
+        self.head = offset.min(self.buffer.len_chars());
         if !extend {
-            self.anchor = offset;
+            self.anchor = self.head;
         }
-        let line = self.buffer.offset_to_point(offset).line;
+    }
+
+    /// Scrolls the least that shows the caret's line.
+    fn reveal_caret(&mut self) {
+        let line = self.buffer.offset_to_point(self.head).line;
         self.scroll_top = self.layout().scroll_to_reveal(line);
+    }
+
+    /// Runs one editor action.
+    pub(crate) fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Move(motion, select) => self.move_caret(motion, select, cx),
+            Command::Backspace => self.delete_selection_or(motion::prev_char, cx),
+            Command::DeleteForward => self.delete_selection_or(motion::next_char, cx),
+            Command::DeleteLine => {
+                let (range, line) = motion::delete_lines(&self.buffer, &self.selection());
+                let column = self.buffer.offset_to_point(self.head).column;
+                self.edit_buffer(range, "");
+                let line = line.min(self.buffer.line_count() - 1);
+                self.set_caret(self.buffer.point_to_offset(Point::new(line, column)), cx);
+            }
+            Command::DuplicateLine => {
+                let copy = motion::duplicate(&self.buffer, &self.selection(), self.head);
+                self.edit_buffer(copy.at..copy.at, &copy.text);
+                self.anchor = copy.anchor;
+                self.head = copy.head;
+                self.after_change(cx);
+            }
+            Command::Newline => {
+                let ending = self.buffer.line_ending().as_str();
+                self.insert_text(ending, cx);
+            }
+            Command::Tab => self.insert_text("\t", cx),
+            Command::Undo => {
+                if let Some(range) = self.buffer.undo() {
+                    self.reset_highlights();
+                    self.set_caret(range.end, cx);
+                }
+            }
+            Command::Redo => {
+                if let Some(range) = self.buffer.redo() {
+                    self.reset_highlights();
+                    self.set_caret(range.end, cx);
+                }
+            }
+            Command::Save => self.save(cx),
+        }
+    }
+
+    fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
+        let selection = self.selection();
+        let goal = self
+            .goal_column
+            .unwrap_or_else(|| self.buffer.offset_to_point(self.head).column);
+        // Without Shift, left and right collapse a selection to its edge.
+        let to = match motion {
+            Motion::Left if !select && !selection.is_empty() => selection.start,
+            Motion::Right if !select && !selection.is_empty() => selection.end,
+            _ => motion::target(&self.buffer, self.head, goal, motion),
+        };
+        self.set_head(to, select);
+        self.reveal_caret();
+        self.goal_column = matches!(motion, Motion::Up | Motion::Down).then_some(goal);
+        cx.notify();
+    }
+
+    /// Deletes the selection, or the span from the caret to `step` of it.
+    fn delete_selection_or(&mut self, step: fn(&Buffer, usize) -> usize, cx: &mut Context<Self>) {
+        let mut range = self.selection();
+        if range.is_empty() {
+            let to = step(&self.buffer, self.head);
+            range = to.min(self.head)..to.max(self.head);
+        }
+        self.replace(range, "", cx);
+    }
+
+    /// Types `text` over the selection.
+    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(self.selection(), text, cx);
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let inserted = self.edit_buffer(range, text);
+        self.set_caret(inserted.end, cx);
+    }
+
+    /// Replaces the chars `range` with `text` in the buffer and tells the highlighter. Every
+    /// text change but undo and redo goes through here.
+    fn edit_buffer(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+        if let Some(highlighter) = &mut self.highlighter
+            && !(range.is_empty() && text.is_empty())
+        {
+            // The edit is read from the rope as it is before the change.
+            highlighter.record_edit(text_edit(self.buffer.rope(), range.clone(), text));
+        }
+        self.buffer.edit(range, text)
+    }
+
+    /// Undo and redo give no edit list: the next reparse starts from scratch.
+    fn reset_highlights(&mut self) {
+        if let Some(highlighter) = &mut self.highlighter {
+            highlighter.reset();
+        }
+    }
+
+    /// Starts the background reparse the buffer needs, if there is one and none is running:
+    /// after an edit, or when the visible lines have no colors yet. Cheap when there is
+    /// nothing to do, so the paint step calls it on every frame.
+    fn sync_highlights(&mut self, cx: &mut Context<Self>) {
+        let visible = self.layout().visible_lines();
+        let Some(highlighter) = &mut self.highlighter else {
+            return;
+        };
+        let Some(job) = highlighter.request(self.buffer.rope(), visible) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { job.run() });
+        self.highlight_task = Some(cx.spawn(async move |this, cx| {
+            let output = work.await;
+            this.update(cx, |editor, cx| editor.finish_highlight(output, cx))
+                .ok();
+        }));
+    }
+
+    /// A job came back. It is dropped if the text changed since it started, and then the
+    /// edits that came in meanwhile start the next one.
+    fn finish_highlight(&mut self, output: JobOutput, cx: &mut Context<Self>) {
+        let changed = self
+            .highlighter
+            .as_mut()
+            .is_some_and(|highlighter| highlighter.finish(output));
+        self.sync_highlights(cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// One line ready to shape, clipped to `max_cells`, with its syntax colors.
+    fn styled_line(&self, line: usize, max_cells: usize) -> StyledLine {
+        let chars = line_chars(&self.buffer, line);
+        match &self.highlighter {
+            Some(highlighter) => {
+                let rope = self.buffer.rope();
+                let start = rope.line_to_byte(line);
+                let spans = highlighter.spans_for(start..start + rope.line(line).len_bytes());
+                style_line(chars, start, spans, max_cells)
+            }
+            None => style_line(chars, 0, &[], max_cells),
+        }
+    }
+
+    fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.head = offset.min(self.buffer.len_chars());
+        self.anchor = self.head;
+        self.after_change(cx);
+    }
+
+    fn after_change(&mut self, cx: &mut Context<Self>) {
+        self.goal_column = None;
+        self.reveal_caret();
+        cx.notify();
+    }
+
+    /// Typed text. Keys held with Cmd, Ctrl or Fn are shortcuts, not text,
+    /// and keys that make control chars (Enter, Tab) have their own actions.
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.function {
+            return;
+        }
+        let Some(text) = keystroke.key_char.as_deref() else {
+            return;
+        };
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        self.insert_text(text, cx);
+        cx.stop_propagation();
+    }
+
+    /// Saves the buffer to its path on the background executor. Saves of one
+    /// buffer are serialized: while one is writing, Cmd+S only asks for
+    /// another when it ends, with the text as it is then. Completions then
+    /// arrive in write order and `mark_saved` never moves back to an older
+    /// version. A buffer without a path, or without changes, is not written.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            self.save_again = true;
+            return;
+        }
+        if !self.buffer.is_modified() {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.start_save(path, cx);
+    }
+
+    fn start_save(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.saving = true;
+        self.save_again = false;
+        let snapshot = self.buffer.snapshot();
+        let version = snapshot.version();
+        let write = cx.background_executor().spawn((self.saver)(snapshot, path));
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |editor, cx| editor.finish_save(version, result, cx))
+                .ok();
+        }));
+    }
+
+    fn finish_save(&mut self, version: u64, result: io::Result<()>, cx: &mut Context<Self>) {
+        self.saving = false;
+        match result {
+            Ok(()) => {
+                self.buffer.mark_saved(version);
+                self.save_error = None;
+            }
+            Err(error) => {
+                eprintln!("openstorm: could not save: {error}");
+                self.save_error = Some(error.to_string());
+            }
+        }
+        if self.save_again {
+            self.save(cx);
+        }
         cx.notify();
     }
 
@@ -150,20 +470,81 @@ impl Editor {
         let (x, y) = self.local(event.position);
         let offset = self.layout().hit_test(&self.buffer, x, y);
         self.selecting = true;
+        self.pointer = event.position;
         self.select_to(offset, event.modifiers.shift, cx);
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+    /// A pointer move anywhere in the window. GPUI element listeners only
+    /// fire while the pointer is over the element, so a drag is followed
+    /// with a window-level listener (see `paint`).
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        let (x, y) = self.local(event.position);
-        let offset = self.layout().hit_test(&self.buffer, x, y);
-        self.select_to(offset, true, cx);
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        self.pointer = event.position;
+        self.extend_to_pointer(cx);
+        if self.autoscroll_step() != 0. {
+            self.start_autoscroll(cx);
+        }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
+    fn pointer_released(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.selecting = false;
+        }
+    }
+
+    /// Extends the selection to the char under the pointer, which may be
+    /// above or below the editor: the line is clamped to the text.
+    fn extend_to_pointer(&mut self, cx: &mut Context<Self>) {
+        let (x, y) = self.local(self.pointer);
+        let offset = self.layout().hit_test(&self.buffer, x, y);
+        self.set_head(offset, true);
+        self.goal_column = None;
+        cx.notify();
+    }
+
+    fn autoscroll_step(&self) -> f64 {
+        let (_, y) = self.local(self.pointer);
+        autoscroll_delta(
+            y,
+            self.bounds.size.height.as_f32(),
+            self.metrics.line_height,
+        )
+    }
+
+    /// While the pointer stays above or below the editor, no move events
+    /// arrive, so a timer keeps scrolling and extending the selection.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscrolling {
+            return;
+        }
+        self.autoscrolling = true;
+        self.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
+                match this.update(cx, |editor, cx| editor.autoscroll_tick(cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }));
+    }
+
+    /// One autoscroll step. Returns whether to keep going.
+    fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let delta = self.autoscroll_step();
+        if !self.selecting || delta == 0. {
+            self.autoscrolling = false;
+            return false;
+        }
+        self.scroll_by(delta, cx);
+        self.extend_to_pointer(cx);
+        true
     }
 
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -233,17 +614,28 @@ impl Editor {
         // so the cost of a frame does not grow with line length.
         let max_cells = layout.cells_in(width.as_f32());
 
+        let theme = syntax_theme(window.appearance());
+
         let mut lines = Vec::new();
         let mut selection_rects = Vec::new();
         for line in layout.visible_lines() {
             let start = rope.line_to_char(line);
             let len = self.buffer.line_len(line);
-            let text = clip_line(line_chars(&self.buffer, line), max_cells);
-            let text_len = text.len();
+            let StyledLine { text, runs } = self.styled_line(line, max_cells);
+            let mut runs: Vec<TextRun> = runs
+                .into_iter()
+                .map(|(bytes, kind)| {
+                    let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
+                    run(bytes, color)
+                })
+                .collect();
+            if runs.is_empty() {
+                runs.push(run(0, colors.text));
+            }
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
                 px(FONT_SIZE),
-                &[run(text_len, colors.text)],
+                &runs,
                 None,
             );
             let number = (line + 1).to_string();
@@ -292,7 +684,27 @@ impl Editor {
     }
 }
 
-fn paint(bounds: Bounds<Pixels>, frame: Frame, window: &mut Window, cx: &mut App) {
+fn paint(
+    bounds: Bounds<Pixels>,
+    frame: Frame,
+    entity: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // Window-level listeners, so a drag goes on after the pointer leaves the
+    // editor. The capture phase runs wherever the pointer is.
+    let editor = entity.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            editor.update(cx, |editor, cx| editor.pointer_moved(event, cx));
+        }
+    });
+    let editor = entity.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            editor.update(cx, |editor, _| editor.pointer_released(event));
+        }
+    });
     let Frame {
         layout,
         colors,
@@ -350,35 +762,40 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure(window);
         let entity = cx.entity();
-        div()
-            .key_context("Editor")
+        let paint_entity = entity.clone();
+        let editor = div()
+            .key_context(actions::KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
+            .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_scroll(cx.listener(Self::scroll_wheel))
-            .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let colors = EditorColors::for_appearance(window.appearance());
-                        entity.update(cx, |editor, _| {
-                            editor.bounds = bounds;
-                            let focused = editor.focus_handle.is_focused(window);
-                            editor.frame(bounds.origin, colors, focused, window)
-                        })
-                    },
-                    paint,
-                )
-                .size_full(),
+            .on_scroll(cx.listener(Self::scroll_wheel));
+        actions::listen(editor, cx).child(
+            canvas(
+                move |bounds, window, cx| {
+                    let colors = EditorColors::for_appearance(window.appearance());
+                    entity.update(cx, |editor, cx| {
+                        editor.bounds = bounds;
+                        editor.sync_highlights(cx);
+                        let focused = editor.focus_handle.is_focused(window);
+                        editor.frame(bounds.origin, colors, focused, window)
+                    })
+                },
+                move |bounds, frame, window, cx| paint(bounds, frame, &paint_entity, window, cx),
             )
+            .size_full(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use crate::actions::REGISTRY;
+    use gpui_kit::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
 
     #[gpui_kit::test]
     fn selection_extends_from_the_anchor(cx: &mut TestAppContext) {
@@ -419,5 +836,582 @@ mod tests {
             light,
             EditorColors::for_appearance(WindowAppearance::VibrantLight)
         );
+    }
+
+    /// A window whose only content is the editor, below a 200 px strip that
+    /// is outside it.
+    struct Host(Entity<Editor>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().pt(px(200.)).child(self.0.clone())
+        }
+    }
+
+    /// Opens a focused editor. Call `cx.update(crate::init)` once first: it
+    /// registers the key bindings.
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+        path: Option<PathBuf>,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let text = text.to_owned();
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let editor = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
+            let handle = editor.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+            Host(editor)
+        });
+        let editor = host.read_with(cx, |host, _| host.0.clone());
+        (editor, cx)
+    }
+
+    /// The text, anchor and head.
+    fn state(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> (String, usize, usize) {
+        editor.read_with(cx, |editor, _| {
+            (
+                editor.buffer().rope().to_string(),
+                editor.anchor,
+                editor.head,
+            )
+        })
+    }
+
+    fn select(editor: &Entity<Editor>, anchor: usize, head: usize, cx: &mut VisualTestContext) {
+        editor.update(cx, |editor, _| {
+            editor.anchor = anchor;
+            editor.head = head;
+        });
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("openstorm-editor-{}-{name}", std::process::id()))
+    }
+
+    struct Case {
+        /// Keys to press. The last one is the binding under test; the
+        /// earlier ones set it up.
+        keys: &'static str,
+        from: (usize, usize),
+        want_text: &'static str,
+        want: (usize, usize),
+    }
+
+    const TEXT: &str = "one two\nthree four\nfive";
+
+    const fn case(
+        keys: &'static str,
+        from: (usize, usize),
+        want_text: &'static str,
+        want: (usize, usize),
+    ) -> Case {
+        Case {
+            keys,
+            from,
+            want_text,
+            want,
+        }
+    }
+
+    /// One case per binding in `REGISTRY`, except Cmd+S (see the save tests).
+    /// `TEXT` has lines at 0..7, 8..18 and 19..23.
+    const CASES: &[Case] = &[
+        case("left", (3, 3), TEXT, (2, 2)),
+        case("right", (3, 3), TEXT, (4, 4)),
+        case("up", (10, 10), TEXT, (2, 2)),
+        case("down", (2, 2), TEXT, (10, 10)),
+        case("alt-left", (7, 7), TEXT, (4, 4)),
+        case("alt-right", (0, 0), TEXT, (3, 3)),
+        case("cmd-left", (12, 12), TEXT, (8, 8)),
+        case("cmd-right", (9, 9), TEXT, (18, 18)),
+        case("cmd-up", (12, 12), TEXT, (0, 0)),
+        case("cmd-down", (12, 12), TEXT, (23, 23)),
+        case("shift-left", (3, 3), TEXT, (3, 2)),
+        case("shift-right", (3, 3), TEXT, (3, 4)),
+        case("shift-up", (10, 10), TEXT, (10, 2)),
+        case("shift-down", (2, 2), TEXT, (2, 10)),
+        case("shift-alt-left", (7, 7), TEXT, (7, 4)),
+        case("shift-alt-right", (0, 0), TEXT, (0, 3)),
+        case("shift-cmd-left", (12, 12), TEXT, (12, 8)),
+        case("shift-cmd-right", (9, 9), TEXT, (9, 18)),
+        case("shift-cmd-up", (12, 12), TEXT, (12, 0)),
+        case("shift-cmd-down", (12, 12), TEXT, (12, 23)),
+        case("backspace", (3, 3), "on two\nthree four\nfive", (2, 2)),
+        case("delete", (3, 3), "onetwo\nthree four\nfive", (3, 3)),
+        case("cmd-backspace", (10, 10), "one two\nfive", (10, 10)),
+        case(
+            "cmd-d",
+            (10, 10),
+            "one two\nthree four\nthree four\nfive",
+            (21, 21),
+        ),
+        case("enter", (3, 3), "one\n two\nthree four\nfive", (4, 4)),
+        case("tab", (3, 3), "one\t two\nthree four\nfive", (4, 4)),
+        case("x cmd-z", (3, 3), TEXT, (3, 3)),
+        case(
+            "x cmd-z shift-cmd-z",
+            (3, 3),
+            "onex two\nthree four\nfive",
+            (4, 4),
+        ),
+    ];
+
+    #[test]
+    fn every_binding_has_a_dispatch_case() {
+        let tested: Vec<&str> = CASES
+            .iter()
+            .map(|case| case.keys.rsplit(' ').next().unwrap())
+            .chain(["cmd-s"])
+            .collect();
+        for entry in REGISTRY {
+            assert!(
+                tested.contains(&entry.keystroke),
+                "{} ({}) has no dispatch case",
+                entry.id,
+                entry.keystroke
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn every_binding_dispatches(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for case in CASES {
+            let (editor, cx) = open(cx, TEXT, None);
+            select(&editor, case.from.0, case.from.1, cx);
+            cx.simulate_keystrokes(case.keys);
+            assert_eq!(
+                state(&editor, cx),
+                (case.want_text.to_owned(), case.want.0, case.want.1),
+                "after {}",
+                case.keys
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typing_replaces_the_selection(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "abc", None);
+        select(&editor, 1, 2, cx);
+        cx.simulate_keystrokes("x shift-y space");
+        assert_eq!(state(&editor, cx), ("axY c".to_owned(), 4, 4));
+        // Shortcuts are not text.
+        cx.simulate_keystrokes("cmd-x ctrl-x");
+        assert_eq!(state(&editor, cx), ("axY c".to_owned(), 4, 4));
+    }
+
+    #[gpui_kit::test]
+    fn enter_uses_the_line_ending_of_the_file(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "a\r\nb", None);
+        select(&editor, 1, 1, cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(&editor, cx), ("a\r\n\r\nb".to_owned(), 3, 3));
+        // Backspace removes the whole CRLF pair.
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&editor, cx), ("a\r\nb".to_owned(), 1, 1));
+    }
+
+    #[gpui_kit::test]
+    fn left_and_right_collapse_a_selection(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, TEXT, None);
+        select(&editor, 5, 2, cx);
+        cx.simulate_keystrokes("left");
+        assert_eq!(state(&editor, cx), (TEXT.to_owned(), 2, 2));
+        select(&editor, 5, 2, cx);
+        cx.simulate_keystrokes("right");
+        assert_eq!(state(&editor, cx), (TEXT.to_owned(), 5, 5));
+    }
+
+    #[gpui_kit::test]
+    fn up_and_down_keep_the_goal_column(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "abcdef\nab\nabcdef", None);
+        select(&editor, 5, 5, cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(state(&editor, cx).2, 9);
+        cx.simulate_keystrokes("down");
+        assert_eq!(state(&editor, cx).2, 15);
+        cx.simulate_keystrokes("up");
+        assert_eq!(state(&editor, cx).2, 9);
+        // Any other key forgets the goal.
+        cx.simulate_keystrokes("left up");
+        assert_eq!(state(&editor, cx).2, 1);
+    }
+
+    #[gpui_kit::test]
+    fn cmd_s_writes_the_file(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let path = temp_path("save.ts");
+        std::fs::write(&path, "x").unwrap();
+        let (editor, cx) = open(cx, "x", Some(path.clone()));
+        cx.simulate_keystrokes("a cmd-s");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ax");
+        let (modified, saving) = editor.read_with(cx, |editor, _| {
+            (editor.buffer().is_modified(), editor.is_saving())
+        });
+        assert!(!modified && !saving);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn cmd_s_without_a_path_or_changes_writes_nothing(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, window) = open(cx, "x", None);
+        window.simulate_keystrokes("a cmd-s");
+        assert!(!editor.read_with(window, |editor, _| editor.is_saving()));
+        assert!(editor.read_with(window, |editor, _| editor.buffer().is_modified()));
+        let path = temp_path("clean.ts");
+        let (editor, window) = open(cx, "x", Some(path.clone()));
+        window.simulate_keystrokes("cmd-s");
+        assert!(!editor.read_with(window, |editor, _| editor.is_saving()));
+        assert!(!path.exists());
+    }
+
+    /// A save that finishes when the test opens its gate.
+    #[derive(Default)]
+    struct Gate {
+        open: bool,
+        waker: Option<Waker>,
+    }
+
+    type Gates = Arc<Mutex<Vec<Arc<Mutex<Gate>>>>>;
+
+    /// A saver that records the version it is given and waits for a gate.
+    fn gated_saver(versions: Arc<Mutex<Vec<u64>>>, gates: Gates) -> Saver {
+        Rc::new(move |snapshot: Snapshot, _: PathBuf| -> SaveFuture {
+            versions.lock().unwrap().push(snapshot.version());
+            let gate = Arc::new(Mutex::new(Gate::default()));
+            gates.lock().unwrap().push(gate.clone());
+            Box::pin(std::future::poll_fn(move |task| {
+                let mut gate = gate.lock().unwrap();
+                if gate.open {
+                    Poll::Ready(Ok::<(), io::Error>(()))
+                } else {
+                    gate.waker = Some(task.waker().clone());
+                    Poll::Pending
+                }
+            }))
+        })
+    }
+
+    fn open_gate(gates: &Gates, index: usize) {
+        let gate = gates.lock().unwrap()[index].clone();
+        let mut gate = gate.lock().unwrap();
+        gate.open = true;
+        if let Some(waker) = gate.waker.take() {
+            waker.wake();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn saves_of_one_buffer_never_overlap(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let versions = Arc::new(Mutex::new(Vec::new()));
+        let gates = Gates::default();
+        let (editor, cx) = open(cx, "", Some(temp_path("ordered.ts")));
+        editor.update(cx, |editor, _| {
+            editor.saver = gated_saver(versions.clone(), gates.clone());
+        });
+
+        cx.simulate_keystrokes("a cmd-s");
+        assert_eq!(*versions.lock().unwrap(), [1]);
+        assert!(editor.read_with(cx, |editor, _| editor.is_saving()));
+
+        // Two more edits and two more Cmd+S while the first save is writing:
+        // none of them starts a second write.
+        cx.simulate_keystrokes("b cmd-s c cmd-s");
+        assert_eq!(*versions.lock().unwrap(), [1]);
+
+        // The first save ends. It marks only its own version, and the queued
+        // save starts at once with the text as it is now.
+        open_gate(&gates, 0);
+        cx.run_until_parked();
+        assert_eq!(*versions.lock().unwrap(), [1, 3]);
+        assert!(editor.read_with(cx, |editor, _| editor.buffer().is_modified()));
+        assert!(editor.read_with(cx, |editor, _| editor.is_saving()));
+
+        // The second save ends last, so the saved version moves forward only.
+        open_gate(&gates, 1);
+        cx.run_until_parked();
+        assert_eq!(*versions.lock().unwrap(), [1, 3]);
+        let (modified, saving) = editor.read_with(cx, |editor, _| {
+            (editor.buffer().is_modified(), editor.is_saving())
+        });
+        assert!(!modified && !saving);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_save_leaves_the_buffer_modified_and_cmd_s_retries(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "", Some(temp_path("failing.ts")));
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        editor.update(cx, |editor, _| {
+            editor.saver = Rc::new(move |_: Snapshot, _: PathBuf| -> SaveFuture {
+                counter.set(counter.get() + 1);
+                let result: io::Result<()> = if counter.get() == 1 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "nope"))
+                } else {
+                    Ok(())
+                };
+                Box::pin(async move { result })
+            });
+        });
+
+        cx.simulate_keystrokes("a cmd-s");
+        let (modified, error) = editor.read_with(cx, |editor, _| {
+            (
+                editor.buffer().is_modified(),
+                editor.save_error().map(str::to_owned),
+            )
+        });
+        assert!(modified);
+        assert_eq!(error.as_deref(), Some("nope"));
+
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(calls.get(), 2);
+        let (modified, error) = editor.read_with(cx, |editor, _| {
+            (editor.buffer().is_modified(), editor.save_error().is_some())
+        });
+        assert!(!modified && !error);
+    }
+
+    fn open_ts<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        open(cx, text, Some(PathBuf::from("main.ts")))
+    }
+
+    /// Starts the reparse the buffer needs, as a frame does, and lets it finish.
+    fn run_highlights(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+        editor.update(cx, |editor, cx| editor.sync_highlights(cx));
+        cx.run_until_parked();
+    }
+
+    /// The color kind of the first `needle` on `line`, as the paint step sees it.
+    fn kind_in(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        line: usize,
+        needle: &str,
+    ) -> Option<TokenKind> {
+        editor.read_with(cx, |editor, _| {
+            let styled = editor.styled_line(line, 200);
+            let at = styled.text.find(needle).expect("the text is on the line");
+            styled.kind_at(at)
+        })
+    }
+
+    fn dropped_results(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+        editor.read_with(cx, |editor, _| {
+            editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn visible_lines_get_keyword_and_string_colors(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "const a = 'x';\nlet b = \"y\";\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 0, "'x'"), Some(TokenKind::String));
+        assert_eq!(kind_in(&editor, cx, 1, "let"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 1, "\"y\""), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn colors_follow_the_text_after_an_edit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "1"), Some(TokenKind::Number));
+
+        editor.update(cx, |editor, cx| editor.replace(8..9, "'s'", cx));
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "let a = 's';\n");
+        assert_eq!(kind_in(&editor, cx, 0, "'s'"), Some(TokenKind::String));
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn a_parse_for_an_old_version_is_dropped(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        let before = dropped_results(&editor, cx);
+
+        // A reparse starts for the first edit, and a second edit comes in while it runs: nothing
+        // on the executors moves until the update ends.
+        editor.update(cx, |editor, cx| {
+            editor.replace(8..9, "2", cx);
+            editor.sync_highlights(cx);
+            editor.replace(8..9, "'t'", cx);
+            assert!(
+                editor
+                    .highlighter
+                    .as_ref()
+                    .is_some_and(Highlighter::is_running)
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(dropped_results(&editor, cx), before + 1);
+        let running = editor.read_with(cx, |editor, _| {
+            editor
+                .highlighter
+                .as_ref()
+                .is_some_and(Highlighter::is_running)
+        });
+        assert!(!running, "the follow-up reparse for the latest text ended");
+        assert_eq!(state(&editor, cx).0, "let a = 't';\n");
+        assert_eq!(kind_in(&editor, cx, 0, "'t'"), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn undo_and_redo_recolor_the_text(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "let a = 1;\n");
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        // `xlet` is one identifier.
+        cx.simulate_keystrokes("x");
+        run_highlights(&editor, cx);
+        assert_ne!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        cx.simulate_keystrokes("cmd-z");
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "let a = 1;\n");
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        cx.simulate_keystrokes("shift-cmd-z");
+        run_highlights(&editor, cx);
+        assert_eq!(state(&editor, cx).0, "xlet a = 1;\n");
+        assert_ne!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_to_new_lines_colors_them(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text: String = (0..500).map(|n| format!("const v{n} = {n};\n")).collect();
+        let (editor, cx) = open_ts(cx, &text);
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&editor, cx, 400, "const"), None);
+
+        editor.update(cx, |editor, cx| editor.scroll_by(400. * 15.6, cx));
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 400, "const"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn buffers_without_a_known_language_stay_plain(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (text, window) = open(cx, "const a = 1;", Some(PathBuf::from("notes.txt")));
+        run_highlights(&text, window);
+        text.read_with(window, |editor, _| {
+            assert!(editor.highlighter.is_none());
+            assert_eq!(editor.styled_line(0, 200).runs, vec![(12, None)]);
+        });
+        let (unsaved, window) = open(cx, "const a = 1;", None);
+        run_highlights(&unsaved, window);
+        unsaved.read_with(window, |editor, _| {
+            assert!(editor.highlighter.is_none());
+        });
+    }
+
+    #[test]
+    fn token_colors_come_from_the_syntax_theme() {
+        let light: Hsla = rgb(0x8250df).into();
+        let dark: Hsla = rgb(0xc678dd).into();
+        let keyword = |appearance| token_color(&syntax_theme(appearance), TokenKind::Keyword);
+        assert_eq!(keyword(WindowAppearance::Light), light);
+        assert_eq!(keyword(WindowAppearance::VibrantLight), light);
+        assert_eq!(keyword(WindowAppearance::Dark), dark);
+        assert_eq!(keyword(WindowAppearance::VibrantDark), dark);
+    }
+
+    #[test]
+    fn autoscroll_speeds_up_with_the_distance() {
+        assert_eq!(autoscroll_delta(0., 100., 20.), 0.);
+        assert_eq!(autoscroll_delta(100., 100., 20.), 0.);
+        assert_eq!(autoscroll_delta(-4., 100., 20.), -5.);
+        assert_eq!(autoscroll_delta(-100., 100., 20.), -25.);
+        assert_eq!(autoscroll_delta(104., 100., 20.), 5.);
+        assert_eq!(autoscroll_delta(1000., 100., 20.), 80.);
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_goes_on_after_the_pointer_leaves_the_editor(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text: String = (0..100).map(|n| format!("line {n}\n")).collect();
+        let (editor, cx) = open(cx, &text, None);
+        editor.update(cx, |editor, cx| editor.scroll_by(500., cx));
+        cx.run_until_parked();
+        let (origin, height, layout) = editor.read_with(cx, |editor, _| {
+            (
+                editor.bounds.origin,
+                editor.bounds.size.height,
+                editor.layout(),
+            )
+        });
+        assert!(height > px(0.), "the editor was not laid out");
+        let line_height = layout.metrics.line_height;
+        let at = |line: usize, column: usize| {
+            point(
+                origin.x + px(layout.column_x(column) + 1.),
+                origin.y + px(layout.line_y(line) + line_height / 2.),
+            )
+        };
+        let offset = |editor: &Entity<Editor>, cx: &mut VisualTestContext, line, column| {
+            editor.read_with(cx, |editor, _| {
+                editor.buffer().point_to_offset(Point::new(line, column))
+            })
+        };
+        let first = layout.visible_lines().start + 3;
+        let left = Modifiers::none();
+
+        cx.simulate_mouse_down(at(first, 2), MouseButton::Left, left);
+        let anchor = offset(&editor, cx, first, 2);
+        assert_eq!(state(&editor, cx).1, anchor);
+
+        cx.simulate_mouse_move(at(first + 2, 3), MouseButton::Left, left);
+        assert_eq!(state(&editor, cx).2, offset(&editor, cx, first + 2, 3));
+
+        // 150 px above the editor, left of its text.
+        let above = point(origin.x + px(5.), origin.y - px(150.));
+        cx.simulate_mouse_move(above, MouseButton::Left, left);
+        let line = layout.line_at_y(-150.);
+        assert!(line < first);
+        assert_eq!(state(&editor, cx).1, anchor);
+        assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
+        assert!(editor.read_with(cx, |editor, _| editor.autoscrolling));
+
+        // The timer scrolls up and the selection follows.
+        let top = editor.read_with(cx, |editor, _| editor.scroll_top());
+        assert!(editor.update(cx, |editor, cx| editor.autoscroll_tick(cx)));
+        let (scrolled, head) =
+            editor.read_with(cx, |editor, _| (editor.scroll_top(), editor.caret()));
+        assert!(scrolled < top);
+        assert!(head < offset(&editor, cx, line, 0));
+
+        // Below the editor, the selection runs to the pointer's line.
+        let below = point(origin.x + px(5.), origin.y + height + px(50.));
+        cx.simulate_mouse_move(below, MouseButton::Left, left);
+        let layout = editor.read_with(cx, |editor, _| editor.layout());
+        let line = layout.line_at_y(height.as_f32() + 50.);
+        assert!(line > first);
+        assert_eq!(state(&editor, cx).2, offset(&editor, cx, line, 0));
+
+        // Letting go outside the editor ends the drag.
+        cx.simulate_mouse_up(below, MouseButton::Left, left);
+        let head = state(&editor, cx).2;
+        cx.simulate_mouse_move(above, MouseButton::Left, left);
+        assert_eq!(state(&editor, cx).2, head);
+        assert!(!editor.update(cx, |editor, cx| editor.autoscroll_tick(cx)));
     }
 }

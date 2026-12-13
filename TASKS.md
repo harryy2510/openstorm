@@ -2,7 +2,7 @@
 
 Statuses: `todo`, `done`, `blocked`. Each task lists `needs` (tasks that must be `done` on main first) and `crates` (every crate, workflow or top-level directory it edits).
 
-The orchestrator keeps up to 3 Implementers busy. It picks `todo` tasks whose `needs` are all `done`, that have no open agent PR, no needs between them, and `crates` that overlap neither each other nor any running task or open agent PR. For a task that already has an open PR, the PR's `crates` come from `scripts/agent/gate.sh`. Needs and statuses are read from main (`git show origin/main:TASKS.md`). It prefers the task with the most tasks downstream of it. A task's own PR sets it to `done`, and it merges only through the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
+The orchestrator bundles 5 or 6 ready tasks into one batch branch `agent/batch-<name>` and one PR (D7), and runs their Implementers in parallel; there is no fixed cap, it sizes the number to the server. It picks `todo` tasks whose `needs` are all `done`, that have no open agent PR, no needs between them, and `crates` that overlap neither each other nor any running task or open agent PR. For a task that already has an open PR, the PR's `crates` come from `scripts/agent/gate.sh`. Needs and statuses are read from main (`git show origin/main:TASKS.md`). It prefers the task with the most tasks downstream of it. A batch PR sets every bundled task to `done`, and it merges only through the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
 
 ## M0 Foundations
 
@@ -31,7 +31,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: headless tests cover layout math (line to y, hit-testing a click to an offset).
 
 ### T4 Actions and core keymap
-- status: todo
+- status: done
 - needs: T3, T12
 - crates: storm-app, storm-editor
 - scope: action registry with stable ids. IntelliJ macOS keymap subset: typing, Backspace, Delete, arrows, Opt+arrows by word, Cmd+arrows to line and file ends, Shift to select, Cmd+Z, Shift+Cmd+Z, Cmd+D duplicate line, Cmd+Backspace delete line, Cmd+S save.
@@ -39,14 +39,14 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - note (from the review of T3, PR #4): drag selection stops when the pointer leaves the editor, because GPUI mouse listeners only fire while hovered (`gpui-pre` elements/div.rs:302-312). Keep extending the selection after the pointer leaves the editor's bounds (`on_mouse_up_out` for the release, or a window-level listener for the moves), and autoscroll while the pointer is above or below the editor.
 
 ### T5 Syntax highlighting
-- status: todo
+- status: done
 - needs: T3
 - crates: storm-syntax
 - scope: `storm-syntax`: tree-sitter grammars for TS, TSX, JS, JSON and CSS, highlight queries, incremental reparse on each edit, light and dark theme tokens.
 - done when: snapshot tests cover highlight spans, and a benchmark records reparse time on a 5,000-line file after one keystroke.
 
 ### T6 Project tree and tabs
-- status: todo
+- status: done
 - needs: T4
 - crates: storm-workspace, storm-app
 - scope: `storm-workspace`: `openstorm <dir>` opens a folder; a lazy project tree that respects .gitignore and the SPEC default exclusions; files open in editor tabs; Ctrl+Tab switches and Cmd+W closes a tab.
@@ -73,14 +73,14 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: the PR shows the gate failing on a deliberately injected regression and passing without it.
 
 ### T10 Reproducible builds
-- status: todo
+- status: done
 - needs: T3
 - crates: Cargo.toml, Cargo.lock, .github/workflows
 - scope: commit `Cargo.lock` and pass `--locked` to every cargo command in `ci.yml` and `nightly.yml`. Today about 850 crates resolve fresh on every run, so a semver-compatible upstream release can turn main red with no code change, and no nightly can be rebuilt from its sha. Generate the lock with the stable Rust that CI uses, because the resolver is MSRV-aware and an older toolchain picks older versions. If your toolchain is older than CI's, push a temporary commit whose linux job runs `cargo generate-lockfile` and uploads `Cargo.lock` as an artifact, download it, commit it, and drop the temporary step. It needs T3 so the lock includes storm-editor and PR #4 is not caught by `--locked`. Found by the retro review of T1 (PR #2).
 - done when: CI is green on Linux and macOS with `--locked`, and a CI step fails if `cargo metadata --locked --format-version 1` would change the lock.
 
 ### T11 App shell follow-ups
-- status: todo
+- status: done
 - needs: T3, T10
 - crates: storm-app, .github/workflows
 - scope: from the retro review of T1 (PR #2). (1) macOS keeps the app running after its last window closes, but clicking the Dock icon does nothing: add a `storm_app` function that opens the main window when none is open and register it with the app's reopen callback. (2) Nightly release notes gain the `xattr -dr com.apple.quarantine /Applications/OpenStorm.app` step. (3) Packaging fails if the version read from `Cargo.toml` is empty, and checks the packaged `CFBundleIdentifier` against the release skill.
@@ -101,14 +101,14 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: a test creates an empty `fixtures/app/.git` inside a temp parent repo with a committed file, an uncommitted edit and no `.git/shallow`, and after sync the fixture is at its pin while the parent's HEAD, edit and non-shallow state are unchanged; a test syncs, edits a tracked file, adds an untracked and an ignored file, syncs the same pin, and finds the tracked file restored and both extras gone, then one more sync returns `UpToDate`; an integration test runs the xtask binary with a root whose `fixtures` is a regular file and it exits non-zero naming that path, with no network call.
 
 ### T14 Highlighting in the editor
-- status: todo
+- status: done
 - needs: T4, T5, T12
 - crates: storm-editor
 - scope: wire `storm-syntax` into `storm-editor`. Each edit sends the change and the buffer version (from T12's snapshot API) to an incremental reparse on the background executor; the editor paints the visible lines with the latest highlight spans in theme colors, and drops results for a buffer version that is no longer current. SPEC's "open project to first highlighted file" budget depends on this, so T8 needs it.
 - done when: headless tests show that a TS buffer's visible lines get keyword and string colors after the parse settles; that after an edit the colors follow the new text; and that a parse result for an old version is dropped. A benchmark records the time from an edit to new spans on a 5,000-line file.
 
 ### T15 Wide glyphs and combining marks
-- status: todo
+- status: done
 - needs: T3
 - crates: storm-editor
 - scope: from the review of T3 (PR #4); D4 defers it. The editor lays text on a grid of one cell per char (tabs aside), so CJK and emoji, which take two cells, and combining marks, which take none, put the caret, selection and clicks out of line with the shaped text. Map char columns to display cells with char widths (two for wide chars, zero for combining marks) in `layout.rs`, and use the map for the caret, selection, hit-testing and the clip of long lines. Keep the cost bounded by the visible width.

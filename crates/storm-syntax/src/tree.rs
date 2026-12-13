@@ -1,0 +1,392 @@
+//! The incrementally parsed syntax tree of one document.
+
+use std::fmt;
+use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tree_sitter::{InputEdit, ParseOptions, ParseState, Parser, Tree};
+
+use crate::highlight::{HighlightSpan, Highlights};
+use crate::language::Language;
+
+/// Why a parse or a query could not run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyntaxError {
+    /// The grammar could not be loaded into a parser.
+    Language(String),
+    /// The bundled highlight query did not compile against the grammar.
+    Query(String),
+    /// The parse was stopped through its cancel flag. The tree is unchanged.
+    Cancelled,
+    /// The parser gave no tree.
+    ParseFailed,
+}
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyntaxError::Language(message) => write!(f, "cannot load grammar: {message}"),
+            SyntaxError::Query(message) => write!(f, "cannot compile highlight query: {message}"),
+            SyntaxError::Cancelled => write!(f, "parse cancelled"),
+            SyntaxError::ParseFailed => write!(f, "parser returned no tree"),
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
+/// Text the parser reads in chunks, so a rope can be parsed without copying it into one string.
+pub trait TextSource {
+    /// A slice of the text that starts at `byte`. It may stop early at a chunk boundary and is
+    /// empty when `byte` is at or past the end. Chunk boundaries may fall inside a character.
+    fn chunk(&self, byte: usize) -> &[u8];
+}
+
+impl TextSource for [u8] {
+    fn chunk(&self, byte: usize) -> &[u8] {
+        self.get(byte..).unwrap_or_default()
+    }
+}
+
+impl TextSource for str {
+    fn chunk(&self, byte: usize) -> &[u8] {
+        self.as_bytes().chunk(byte)
+    }
+}
+
+impl TextSource for String {
+    fn chunk(&self, byte: usize) -> &[u8] {
+        self.as_bytes().chunk(byte)
+    }
+}
+
+/// A position as a zero-based row and a column counted in bytes from the start of the row.
+/// Rows break on `\n` only, so a CRLF file has the `\r` at the end of each row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Point {
+    pub row: usize,
+    pub column: usize,
+}
+
+impl Point {
+    pub const fn new(row: usize, column: usize) -> Point {
+        Point { row, column }
+    }
+
+    /// The position after `text` is written at this one. Costs the length of `text`.
+    pub fn advance(self, text: &str) -> Point {
+        match text.rfind('\n') {
+            None => Point::new(self.row, self.column + text.len()),
+            Some(last) => Point::new(
+                self.row + text.bytes().filter(|&byte| byte == b'\n').count(),
+                text.len() - last - 1,
+            ),
+        }
+    }
+}
+
+/// One replacement in the document: the bytes `start_byte..old_end_byte` of the old text became
+/// `new_end_byte - start_byte` new bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start: Point,
+    pub old_end: Point,
+    pub new_end: Point,
+}
+
+impl TextEdit {
+    /// An edit from the old text's start and end positions and the inserted text. The new end
+    /// is worked out from `new_text`, so the caller needs no scan of the document, only the
+    /// two old positions (a rope gives them in logarithmic time).
+    pub fn new(
+        start_byte: usize,
+        old_end_byte: usize,
+        start: Point,
+        old_end: Point,
+        new_text: &str,
+    ) -> TextEdit {
+        TextEdit {
+            start_byte,
+            old_end_byte,
+            new_end_byte: start_byte + new_text.len(),
+            start,
+            old_end,
+            new_end: start.advance(new_text),
+        }
+    }
+
+    fn to_input_edit(self) -> InputEdit {
+        let point = |point: Point| tree_sitter::Point::new(point.row, point.column);
+        InputEdit {
+            start_byte: self.start_byte,
+            old_end_byte: self.old_end_byte,
+            new_end_byte: self.new_end_byte,
+            start_position: point(self.start),
+            old_end_position: point(self.old_end),
+            new_end_position: point(self.new_end),
+        }
+    }
+}
+
+/// The syntax tree of one document, kept in step with its edits.
+///
+/// Per edit, call [`SyntaxTree::edit`] for each change in order, then [`SyntaxTree::reparse`]
+/// once with the new text. The parser reuses every subtree the edits did not touch, so the
+/// work follows the size of the change, not of the file.
+///
+/// Nothing here runs on the UI thread. A `SyntaxTree` is `Send`: parse and query it on a
+/// background executor, and hand the spans for the visible lines back to the UI.
+pub struct SyntaxTree {
+    language: Language,
+    parser: Parser,
+    tree: Option<Tree>,
+    /// New-text byte ranges of the edits applied since the last parse.
+    edited: Vec<Range<usize>>,
+    highlights: &'static Highlights,
+}
+
+/// Moves earlier edited ranges to where `edit` leaves them in the new text.
+fn shift_ranges(ranges: &mut [Range<usize>], edit: &TextEdit) {
+    let map = |byte: usize, inside: usize| {
+        if byte <= edit.start_byte {
+            byte
+        } else if byte >= edit.old_end_byte {
+            byte - edit.old_end_byte + edit.new_end_byte
+        } else {
+            inside
+        }
+    };
+    for range in ranges {
+        let start = map(range.start, edit.start_byte);
+        let end = map(range.end, edit.new_end_byte);
+        *range = start..end;
+    }
+}
+
+/// Sorts ranges and joins those that overlap or touch.
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+impl SyntaxTree {
+    /// An empty tree for a language. The first [`reparse`](SyntaxTree::reparse) or
+    /// [`parse`](SyntaxTree::parse) fills it.
+    pub fn new(language: Language) -> Result<SyntaxTree, SyntaxError> {
+        let highlights = Highlights::get(language)?;
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language.grammar())
+            .map_err(|error| SyntaxError::Language(error.to_string()))?;
+        Ok(SyntaxTree {
+            language,
+            parser,
+            tree: None,
+            edited: Vec::new(),
+            highlights,
+        })
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Whether a parse has completed.
+    pub fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    /// Whether the tree has a syntax error somewhere. Highlighting still works.
+    pub fn has_errors(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.root_node().has_error())
+    }
+
+    /// Parses `text` from scratch and drops the old tree.
+    pub fn parse<S: TextSource + ?Sized>(&mut self, text: &S) -> Result<(), SyntaxError> {
+        self.tree = None;
+        self.edited.clear();
+        self.reparse(text).map(|_| ())
+    }
+
+    /// Records an edit in the tree. Call it for every change, in order, before the next
+    /// reparse. It does not read the text. Without a tree it does nothing.
+    pub fn edit(&mut self, edit: &TextEdit) {
+        if let Some(tree) = &mut self.tree {
+            tree.edit(&edit.to_input_edit());
+            shift_ranges(&mut self.edited, edit);
+            self.edited.push(edit.start_byte..edit.new_end_byte);
+        }
+    }
+
+    /// Parses the new text, reusing the old tree as edited. Returns the byte ranges (in the new
+    /// text) whose syntax changed, which is the whole text after the first parse.
+    pub fn reparse<S: TextSource + ?Sized>(
+        &mut self,
+        text: &S,
+    ) -> Result<Vec<Range<usize>>, SyntaxError> {
+        self.run(text, None)
+    }
+
+    /// Like [`reparse`](SyntaxTree::reparse), but stops with [`SyntaxError::Cancelled`] soon
+    /// after `cancel` is set. The tree keeps its edits, so a later reparse with the current
+    /// text is still incremental.
+    pub fn reparse_cancellable<S: TextSource + ?Sized>(
+        &mut self,
+        text: &S,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Range<usize>>, SyntaxError> {
+        self.run(text, Some(cancel))
+    }
+
+    fn run<S: TextSource + ?Sized>(
+        &mut self,
+        text: &S,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Range<usize>>, SyntaxError> {
+        let mut read = move |byte: usize, _: tree_sitter::Point| text.chunk(byte);
+        let parsed = match cancel {
+            Some(flag) => {
+                let mut check = |_: &ParseState| {
+                    if flag.load(Ordering::Relaxed) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
+                self.parser.parse_with_options(
+                    &mut read,
+                    self.tree.as_ref(),
+                    Some(ParseOptions::new().progress_callback(&mut check)),
+                )
+            }
+            None => self
+                .parser
+                .parse_with_options(&mut read, self.tree.as_ref(), None),
+        };
+        let Some(new_tree) = parsed else {
+            // A stopped parse would otherwise resume where it left off on the next call.
+            self.parser.reset();
+            return Err(match cancel {
+                Some(flag) if flag.load(Ordering::Relaxed) => SyntaxError::Cancelled,
+                _ => SyntaxError::ParseFailed,
+            });
+        };
+        let end = new_tree.root_node().end_byte();
+        let changed = match &self.tree {
+            Some(old) => {
+                // `changed_ranges` reports structural changes only, so a keystroke inside a
+                // token reports nothing. The edited ranges are added so the line is redrawn.
+                let mut ranges: Vec<Range<usize>> = old
+                    .changed_ranges(&new_tree)
+                    .map(|range| range.start_byte..range.end_byte)
+                    .collect();
+                ranges.extend(
+                    self.edited
+                        .iter()
+                        .map(|range| range.start.min(end)..range.end.min(end)),
+                );
+                merge_ranges(ranges)
+            }
+            None => std::iter::once(0..end).collect(),
+        };
+        self.edited.clear();
+        self.tree = Some(new_tree);
+        Ok(changed)
+    }
+
+    /// The highlight spans that intersect the byte range `window`, in order, without overlap and
+    /// clipped to the window. `text` must be the text the tree was last parsed from.
+    /// Returns nothing before the first parse.
+    pub fn highlights<S: TextSource + ?Sized>(
+        &self,
+        text: &S,
+        window: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        match &self.tree {
+            Some(tree) => self.highlights.spans(tree, text, window),
+            None => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_counts_rows_and_byte_columns() {
+        let start = Point::new(3, 4);
+        assert_eq!(start.advance(""), start);
+        assert_eq!(start.advance("abc"), Point::new(3, 7));
+        assert_eq!(start.advance("\u{e9}"), Point::new(3, 6));
+        assert_eq!(start.advance("a\nbc"), Point::new(4, 2));
+        assert_eq!(start.advance("\n\r\n"), Point::new(5, 0));
+        assert_eq!(start.advance("x\r\n"), Point::new(4, 0));
+    }
+
+    #[test]
+    fn text_edit_works_out_its_new_end() {
+        let edit = TextEdit::new(10, 14, Point::new(1, 2), Point::new(1, 6), "a\nbc");
+        assert_eq!(edit.new_end_byte, 14);
+        assert_eq!(edit.new_end, Point::new(2, 2));
+    }
+
+    #[test]
+    fn chunks_past_the_end_are_empty() {
+        let text = "ab";
+        assert_eq!(text.chunk(0), b"ab");
+        assert_eq!(text.chunk(2), b"");
+        assert_eq!(text.chunk(99), b"");
+    }
+
+    #[test]
+    fn in_token_edit_reports_its_own_range() {
+        let mut tree = SyntaxTree::new(Language::TypeScript).unwrap();
+        tree.parse("let abc = 1;\nlet d = 2;\n").unwrap();
+        // Insert "x" inside the identifier `abc`: no structural change.
+        let edit = TextEdit::new(6, 6, Point::new(0, 6), Point::new(0, 6), "x");
+        tree.edit(&edit);
+        let changed = tree.reparse("let abxc = 1;\nlet d = 2;\n").unwrap();
+        assert!(
+            changed.iter().any(|r| r.start <= 6 && r.end >= 7),
+            "{changed:?}"
+        );
+        // A second reparse with no edits reports nothing.
+        assert!(
+            tree.reparse("let abxc = 1;\nlet d = 2;\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn merge_ranges_sorts_and_joins() {
+        assert_eq!(merge_ranges(vec![8..9, 0..2, 2..3, 1..2]), vec![0..3, 8..9]);
+    }
+
+    #[test]
+    fn shift_moves_earlier_ranges_past_a_later_edit() {
+        let mut ranges = vec![10..12, 2..3];
+        let edit = TextEdit::new(0, 0, Point::new(0, 0), Point::new(0, 0), "abc");
+        shift_ranges(&mut ranges, &edit);
+        assert_eq!(ranges, vec![13..15, 5..6]);
+    }
+
+    #[test]
+    fn syntax_tree_can_move_to_a_background_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<SyntaxTree>();
+    }
+}
