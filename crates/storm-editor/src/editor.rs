@@ -15,9 +15,10 @@ use gpui_kit::{
     fill, font, point, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point, Snapshot};
-use storm_syntax::{Appearance, Theme, TokenKind};
+use storm_syntax::{Appearance, Language, Theme, TokenKind};
 
 use crate::actions::{self, Command};
+use crate::edit::{self, Change};
 use crate::highlight::{
     Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
 };
@@ -122,6 +123,8 @@ pub struct Editor {
     scroll_top: f64,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
+    selection_history: Vec<(usize, usize)>,
+    go_to_input: Option<String>,
     selecting: bool,
     /// The last pointer position of a drag, in window coordinates.
     pointer: gpui_kit::Point<Pixels>,
@@ -156,6 +159,8 @@ impl Editor {
             head: 0,
             scroll_top: 0.,
             goal_column: None,
+            selection_history: Vec::new(),
+            go_to_input: None,
             selecting: false,
             pointer: gpui_kit::Point::default(),
             autoscroll: None,
@@ -246,6 +251,7 @@ impl Editor {
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
         self.set_head(offset, extend);
+        self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
         cx.notify();
@@ -266,6 +272,10 @@ impl Editor {
 
     /// Runs one editor action.
     pub(crate) fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
+        if self.go_to_input.is_some() {
+            self.run_go_to_command(command, cx);
+            return;
+        }
         match command {
             Command::Move(motion, select) => self.move_caret(motion, select, cx),
             Command::Backspace => self.delete_selection_or(motion::prev_char, cx),
@@ -285,10 +295,52 @@ impl Editor {
                 self.after_change(cx);
             }
             Command::Newline => {
-                let ending = self.buffer.line_ending().as_str();
-                self.insert_text(ending, cx);
+                let unit = edit::indent_unit(&self.buffer);
+                self.apply_edit(
+                    edit::newline(&self.buffer, self.anchor, self.head, &unit),
+                    cx,
+                );
             }
-            Command::Tab => self.insert_text("\t", cx),
+            Command::Tab | Command::Outdent => {
+                let unit = edit::indent_unit(&self.buffer);
+                let change = if command == Command::Outdent {
+                    edit::outdent_lines(&self.buffer, self.anchor, self.head, &unit)
+                } else if self.anchor == self.head {
+                    self.insert_text(&unit, cx);
+                    return;
+                } else {
+                    edit::indent_lines(&self.buffer, self.anchor, self.head, &unit)
+                };
+                if let Some(change) = change {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::ToggleLineComment => {
+                let style = self
+                    .path
+                    .as_deref()
+                    .and_then(Language::from_path)
+                    .and_then(Language::comment_style);
+                if let Some(style) = style
+                    && let Some(change) =
+                        edit::toggle_comment(&self.buffer, self.anchor, self.head, style)
+                {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::MoveLine(down) => {
+                if let Some(change) = edit::move_lines(&self.buffer, self.anchor, self.head, down) {
+                    self.apply_edit(change, cx);
+                }
+            }
+            Command::ExtendSelection | Command::ShrinkSelection => {
+                self.resize_selection(command == Command::ExtendSelection, cx);
+            }
+            Command::GoToLine => {
+                self.go_to_input = Some(String::new());
+                cx.notify();
+            }
+            Command::DismissGoToLine => cx.propagate(),
             Command::Undo | Command::Redo => {
                 let highlighter = &mut self.highlighter;
                 let record =
@@ -310,6 +362,58 @@ impl Editor {
         }
     }
 
+    fn apply_edit(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.edit_buffer(change.range, &change.text);
+        self.anchor = change.anchor;
+        self.head = change.head;
+        self.after_change(cx);
+    }
+
+    fn resize_selection(&mut self, grow: bool, cx: &mut Context<Self>) {
+        if grow {
+            let Some(range) = edit::next_selection(&self.buffer, &self.selection()) else {
+                return;
+            };
+            self.selection_history.push((self.anchor, self.head));
+            (self.anchor, self.head) = if self.anchor <= self.head {
+                (range.start, range.end)
+            } else {
+                (range.end, range.start)
+            };
+        } else if let Some(selection) = self.selection_history.pop() {
+            (self.anchor, self.head) = selection;
+        } else {
+            return;
+        }
+        self.goal_column = None;
+        self.reveal_caret();
+        cx.notify();
+    }
+
+    fn run_go_to_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::DismissGoToLine => self.go_to_input = None,
+            Command::Backspace => {
+                if let Some(input) = &mut self.go_to_input {
+                    input.pop();
+                }
+            }
+            Command::Newline => {
+                if let Some((line, column)) = self
+                    .go_to_input
+                    .as_deref()
+                    .and_then(edit::parse_line_column)
+                {
+                    self.go_to_input = None;
+                    self.set_caret(edit::go_to(&self.buffer, line, column), cx);
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
         let selection = self.selection();
         let goal = self
@@ -322,6 +426,7 @@ impl Editor {
             _ => motion::target(&self.buffer, self.head, goal, motion),
         };
         self.set_head(to, select);
+        self.selection_history.clear();
         self.reveal_caret();
         self.goal_column = matches!(motion, Motion::Up | Motion::Down).then_some(goal);
         cx.notify();
@@ -412,6 +517,7 @@ impl Editor {
     }
 
     fn after_change(&mut self, cx: &mut Context<Self>) {
+        self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
         cx.notify();
@@ -431,7 +537,18 @@ impl Editor {
         if text.is_empty() || text.chars().any(char::is_control) {
             return;
         }
-        self.insert_text(text, cx);
+        if let Some(input) = &mut self.go_to_input {
+            input.extend(
+                text.chars()
+                    .filter(|ch| ch.is_ascii_digit() || *ch == ':')
+                    .take(48usize.saturating_sub(input.len())),
+            );
+            cx.notify();
+        } else if matches!(text, "(" | ")" | "[" | "]" | "{" | "}" | "\"" | "'" | "`") {
+            self.apply_edit(edit::typed(&self.buffer, self.anchor, self.head, text), cx);
+        } else {
+            self.insert_text(text, cx);
+        }
         cx.stop_propagation();
     }
 
@@ -897,28 +1014,52 @@ impl Render for Editor {
         self.measure(window);
         let entity = cx.entity();
         let paint_entity = entity.clone();
+        let colors = EditorColors::for_appearance(window.appearance());
+        let go_to_prompt = self.go_to_input.as_ref().map(|input| {
+            div()
+                .absolute()
+                .top_2()
+                .right_2()
+                .rounded_md()
+                .border_1()
+                .border_color(colors.line_number)
+                .bg(colors.background)
+                .text_color(colors.text)
+                .px_3()
+                .py_2()
+                .child(if input.is_empty() {
+                    "Go to Line (line:column)".into()
+                } else {
+                    SharedString::from(format!("Go to Line  {input}"))
+                })
+        });
         let editor = div()
+            .relative()
             .key_context(actions::KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_scroll(cx.listener(Self::scroll_wheel));
-        actions::listen(editor, cx).child(
-            canvas(
-                move |bounds, window, cx| {
-                    let colors = EditorColors::for_appearance(window.appearance());
-                    entity.update(cx, |editor, cx| {
-                        editor.bounds = bounds;
-                        editor.sync_highlights(cx);
-                        let focused = editor.focus_handle.is_focused(window);
-                        editor.frame(bounds.origin, colors, focused, window)
-                    })
-                },
-                move |bounds, frame, window, cx| paint(bounds, frame, &paint_entity, window, cx),
+        actions::listen(editor, cx)
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let colors = EditorColors::for_appearance(window.appearance());
+                        entity.update(cx, |editor, cx| {
+                            editor.bounds = bounds;
+                            editor.sync_highlights(cx);
+                            let focused = editor.focus_handle.is_focused(window);
+                            editor.frame(bounds.origin, colors, focused, window)
+                        })
+                    },
+                    move |bounds, frame, window, cx| {
+                        paint(bounds, frame, &paint_entity, window, cx)
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .children(go_to_prompt)
     }
 }
 
@@ -1085,8 +1226,25 @@ mod tests {
         case("shift-alt-right", (0, 0), TEXT, (0, 3)),
         case("shift-cmd-left", (12, 12), TEXT, (12, 8)),
         case("shift-cmd-right", (9, 9), TEXT, (9, 18)),
-        case("shift-cmd-up", (12, 12), TEXT, (12, 0)),
-        case("shift-cmd-down", (12, 12), TEXT, (12, 23)),
+        case("shift-cmd-home", (12, 12), TEXT, (12, 0)),
+        case("shift-cmd-end", (12, 12), TEXT, (12, 23)),
+        case(
+            "shift-cmd-up",
+            (12, 12),
+            "three four\none two\nfive",
+            (4, 4),
+        ),
+        case(
+            "shift-cmd-down",
+            (12, 12),
+            "one two\nfive\nthree four",
+            (17, 17),
+        ),
+        case("alt-up", (2, 2), TEXT, (0, 3)),
+        case("alt-up alt-down", (2, 2), TEXT, (2, 2)),
+        case("cmd-l 9 enter", (2, 2), TEXT, (19, 19)),
+        case("cmd-l 9 escape", (2, 2), TEXT, (2, 2)),
+        case("shift-tab", (1, 1), TEXT, (1, 1)),
         case("backspace", (3, 3), "on two\nthree four\nfive", (2, 2)),
         case("delete", (3, 3), "onetwo\nthree four\nfive", (3, 3)),
         case("cmd-backspace", (10, 10), "one two\nfive", (10, 10)),
@@ -1111,8 +1269,8 @@ mod tests {
     fn every_binding_has_a_dispatch_case() {
         let tested: Vec<&str> = CASES
             .iter()
-            .map(|case| case.keys.rsplit(' ').next().unwrap())
-            .chain(["cmd-s"])
+            .flat_map(|case| case.keys.split(' '))
+            .chain(["cmd-s", "cmd-/"])
             .collect();
         for entry in REGISTRY {
             assert!(
@@ -1138,6 +1296,37 @@ mod tests {
                 case.keys
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn line_comment_binding_dispatches_with_the_language_comment_style(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "a();\n// b();");
+        select(&editor, 0, 12, cx);
+        cx.simulate_keystrokes("cmd-/");
+        assert_eq!(state(&editor, cx).0, "// a();\n// // b();");
+        cx.simulate_keystrokes("cmd-/");
+        assert_eq!(state(&editor, cx).0, "a();\n// b();");
+    }
+
+    #[gpui_kit::test]
+    fn indentation_and_pairing_dispatch_through_the_editor(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "a\nb\nc");
+        select(&editor, 0, 4, cx);
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state(&editor, cx).0, "\ta\n\tb\nc");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(state(&editor, cx).0, "a\nb\nc");
+
+        let (editor, cx) = open_ts(&mut cx.cx, "");
+        cx.simulate_input("(");
+        assert_eq!(state(&editor, cx), ("()".into(), 1, 1));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(&editor, cx), ("(\n\t\n)".into(), 3, 3));
+        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_input(")");
+        assert_eq!(state(&editor, cx), ("()".into(), 2, 2));
     }
 
     #[gpui_kit::test]

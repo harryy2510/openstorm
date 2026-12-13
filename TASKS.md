@@ -119,7 +119,7 @@ M0 ends when every task below is done and every budget is green on the reference
 M1 ends when every task below is done, every budget (including the two search budgets) is green on the reference MacBook (D15), and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
 
 ### T16 Editor keymap, IntelliJ editing subset
-- status: todo
+- status: done
 - needs: T4
 - crates: storm-editor
 - scope: the IntelliJ macOS editing actions the daily loop needs, as new action ids with bindings: Cmd+/ line comment (per-language comment token from storm-syntax's language table, read only), Shift+Cmd+Up/Down move line, Tab/Shift+Tab indent and outdent the selected lines, Enter keeps the line's indent and adds one level after `{`, `(` or `[`, typed `(`, `[`, `{`, quotes and backticks auto-close and skip over their closer, Opt+Up/Down extend and shrink selection by word, line and file, Cmd+L go to line:column.

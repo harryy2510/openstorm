@@ -2,6 +2,7 @@
 //! a selection, vertical scrolling and a line-number gutter.
 
 pub mod actions;
+mod edit;
 mod editor;
 pub mod highlight;
 pub mod layout;
