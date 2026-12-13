@@ -9,7 +9,9 @@ fn main() {
         Command::Open { path } => path,
     };
 
-    gpui_kit::application().run(move |cx| {
+    let app = gpui_kit::application();
+    app.on_reopen(storm_app::reopen);
+    app.run(move |cx| {
         storm_app::init(cx);
         let window = storm_app::open(path, cx);
         cx.spawn(async move |cx| {

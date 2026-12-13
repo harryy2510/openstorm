@@ -102,6 +102,22 @@ pub fn open(
     })
 }
 
+/// Called when the Dock icon is clicked while the app runs (macOS keeps it
+/// running after the last window closes). Opens an empty main window when
+/// none is open, and does nothing otherwise.
+pub fn reopen(cx: &mut App) {
+    if !cx.windows().is_empty() {
+        return;
+    }
+    let window = open_main_window(None, cx);
+    cx.spawn(async move |_| {
+        if let Err(error) = window.await {
+            eprintln!("openstorm: {error:#}");
+        }
+    })
+    .detach();
+}
+
 /// Opens a main window centered on the primary display, showing `file` in
 /// an editor when given.
 pub fn open_main_window(
@@ -286,6 +302,22 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.windows().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn reopen_opens_one_window_only_when_none_is_open(cx: &mut TestAppContext) {
+        let window = open_empty_window(cx).await;
+        cx.simulate_keystrokes(window.into(), "cmd-w");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        cx.update(reopen);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+
+        cx.update(reopen);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui_kit::test]

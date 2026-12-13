@@ -80,7 +80,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: CI is green on Linux and macOS with `--locked`, and a CI step fails if `cargo metadata --locked --format-version 1` would change the lock.
 
 ### T11 App shell follow-ups
-- status: todo
+- status: done
 - needs: T3, T10
 - crates: storm-app, .github/workflows
 - scope: from the retro review of T1 (PR #2). (1) macOS keeps the app running after its last window closes, but clicking the Dock icon does nothing: add a `storm_app` function that opens the main window when none is open and register it with the app's reopen callback. (2) Nightly release notes gain the `xattr -dr com.apple.quarantine /Applications/OpenStorm.app` step. (3) Packaging fails if the version read from `Cargo.toml` is empty, and checks the packaged `CFBundleIdentifier` against the release skill.
