@@ -161,7 +161,7 @@ M1 ends when every task below is done, every budget (including the two search bu
 - done when: tests for each mode, a binary file and a file over 10 MB skipped, cancellation stopping the walk, and replace edits that match a reference result. A benchmark on the 50,000-file fixture records time to first results against the 300 ms budget.
 
 ### T22 Search Everywhere, Go to File and Recent Files
-- status: todo
+- status: done
 - needs: T18, T20
 - crates: storm-app
 - scope: double Shift opens Search Everywhere on the T18 picker with files (T20) and actions (the action registry's names); Shift+Cmd+O Go to File, Shift+Cmd+A Find Action, Cmd+E Recent Files (the last 50 opened files, per project). Enter opens the file in a tab or runs the action.

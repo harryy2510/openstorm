@@ -7173,6 +7173,8 @@ dependencies = [
  "gpui-kit",
  "storm-buffer",
  "storm-editor",
+ "storm-search",
+ "storm-ui",
  "storm-workspace",
 ]
 
