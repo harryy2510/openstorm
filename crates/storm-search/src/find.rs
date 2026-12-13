@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs;
-use std::io;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,80 @@ pub struct Edit {
 pub struct FileEdits {
     pub path: PathBuf,
     pub edits: Vec<Edit>,
+    source: u64,
+}
+
+/// A replacement range in character offsets, suitable for an editor buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextReplacement {
+    pub range: Range<usize>,
+    pub replacement: String,
+}
+
+impl FileEdits {
+    /// Resolve every edit against the same source the search saw. A changed
+    /// file or an invalid range rejects the whole file before it is edited.
+    pub fn into_text_replacements(self, source: &str) -> Option<Vec<TextReplacement>> {
+        if self.source != source_fingerprint(source) {
+            return None;
+        }
+        let mut edits = self.edits.into_iter().peekable();
+        let mut replacements = Vec::new();
+        let mut line_start = 0;
+        for (index, line) in source.split_inclusive('\n').enumerate() {
+            let number = index as u64 + 1;
+            let body = line_body(line);
+            let mut last_byte = 0;
+            let mut last_char = line_start;
+            while let Some(edit) = edits.next_if(|edit| edit.line <= number) {
+                if edit.line != number || edit.start < last_byte || edit.start > edit.end {
+                    return None;
+                }
+                let before = body.get(last_byte..edit.start)?;
+                let matched = body.get(edit.start..edit.end)?;
+                let start = last_char + before.chars().count();
+                let end = start + matched.chars().count();
+                last_byte = edit.end;
+                last_char = end;
+                if matched != edit.replacement {
+                    replacements.push(TextReplacement {
+                        range: start..end,
+                        replacement: edit.replacement,
+                    });
+                }
+            }
+            if edits.peek().is_none() {
+                break;
+            }
+            line_start = last_char + line[last_byte..].chars().count();
+        }
+        edits.peek().is_none().then_some(replacements)
+    }
+}
+
+fn source_fingerprint(source: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Read one bounded UTF-8 snapshot so the search and fingerprint use identical bytes.
+fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
+    let mut source = String::new();
+    file.read_to_string(&mut source)?;
+    if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
+        return Err(io::Error::other("replace source exceeds the size limit"));
+    }
+    if source.starts_with('\u{feff}') {
+        source.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(source)
+}
+
+fn line_body(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |body| body.strip_suffix('\r').unwrap_or(body))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,6 +247,7 @@ pub fn replace_in_files(
             on_file(FileEdits {
                 path: found.path,
                 edits: found.edits,
+                source: found.source,
             });
         },
     )
@@ -184,10 +260,7 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
     let mut edits = edits.iter().peekable();
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let number = index as u64 + 1;
-        let body_end = line.strip_suffix('\n').map_or(line.len(), |body| {
-            body.strip_suffix('\r').map_or(body.len(), str::len)
-        });
-        let (body, eol) = line.split_at(body_end);
+        let (body, eol) = line.split_at(line_body(line).len());
         let mut cursor = 0;
         while let Some(edit) = edits.next_if(|edit| edit.line <= number) {
             if edit.line != number
@@ -212,6 +285,7 @@ struct FileResult {
     path: PathBuf,
     hits: Vec<Hit>,
     edits: Vec<Edit>,
+    source: u64,
 }
 
 fn run(
@@ -270,7 +344,19 @@ fn run(
             binary: false,
             cancelled: false,
         };
-        if searcher.search_path(&matcher, &path, &mut sink).is_err() {
+        let mut source = 0;
+        let search = if replacement.is_some() {
+            read_replace_source(&path, options.max_file_bytes).and_then(|text| {
+                searcher.search_slice(&matcher, text.as_bytes(), &mut sink)?;
+                if !sink.edits.is_empty() {
+                    source = source_fingerprint(&text);
+                }
+                Ok(())
+            })
+        } else {
+            searcher.search_path(&matcher, &path, &mut sink)
+        };
+        if search.is_err() {
             summary.files_skipped += 1;
             continue;
         }
@@ -292,6 +378,7 @@ fn run(
             path,
             hits: sink.hits,
             edits: sink.edits,
+            source,
         });
         if summary.total_results >= limit {
             summary.truncated = true;
@@ -972,6 +1059,38 @@ mod tests {
 
         let paths: Vec<_> = edits.iter().map(|file| file.path.clone()).collect();
         assert_eq!(paths, [dir.path().join("a.ts")]);
+    }
+
+    #[test]
+    fn preview_rejects_a_changed_file_before_resolving_any_edits() {
+        let dir = TempDir::new("replace-stale");
+        dir.file("a.ts", "first foo\nsecond foo\n");
+        let mut edits = replace(&dir, &FindOptions::new("foo"), "bar");
+        let preview = edits.remove(0);
+
+        assert!(
+            preview
+                .into_text_replacements("first foo\nsecond FOO\n")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_resolves_bom_crlf_and_unicode_to_buffer_character_ranges() {
+        let dir = TempDir::new("replace-character-ranges");
+        let source = "éléphant x 😀 x\r\nnext x";
+        dir.file("a.ts", &format!("\u{feff}{source}"));
+        let mut edits = replace(&dir, &FindOptions::new("x"), "done");
+        let resolved = edits.remove(0).into_text_replacements(source).unwrap();
+
+        let mut output: Vec<_> = source.chars().collect();
+        for edit in resolved.into_iter().rev() {
+            output.splice(edit.range, edit.replacement.chars());
+        }
+        assert_eq!(
+            output.into_iter().collect::<String>(),
+            "éléphant done 😀 done\r\nnedonet done"
+        );
     }
 
     #[test]
