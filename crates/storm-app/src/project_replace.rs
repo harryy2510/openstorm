@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{Context, Entity};
 use storm_buffer::{Buffer, Rope};
-use storm_search::FileEdits;
+use storm_search::{Cancel, FileEdits};
 
 use crate::{MainWindow, project_find::ProjectFind};
 
@@ -23,10 +23,14 @@ struct Prepared {
 fn prepare(
     plans: Vec<FileEdits>,
     mut open_files: HashMap<PathBuf, (Rope, bool)>,
+    cancel: &Cancel,
 ) -> Result<Vec<Prepared>, String> {
     let mut remaining = MAX_PREPARED_BYTES;
     let mut prepared = Vec::new();
     for plan in plans {
+        if cancel.is_cancelled() {
+            return Err("Replacement preparation cancelled".into());
+        }
         let path = plan.path.clone();
         let file = File::open(&path)
             .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
@@ -80,6 +84,7 @@ impl MainWindow {
         panel: Entity<ProjectFind>,
         preview: u64,
         plans: Vec<FileEdits>,
+        cancel: Cancel,
         cx: &mut Context<Self>,
     ) {
         let pane = self.panes.active();
@@ -92,7 +97,7 @@ impl MainWindow {
             .collect();
         let work = cx
             .background_executor()
-            .spawn(async move { prepare(plans, open_files) });
+            .spawn(async move { prepare(plans, open_files, &cancel) });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
             entity
@@ -162,7 +167,7 @@ impl MainWindow {
 mod tests {
     use std::fs;
 
-    use storm_search::{Cancel, FindOptions, replace_in_files, scan};
+    use storm_search::{FindOptions, replace_in_files, scan};
 
     use super::*;
 
@@ -193,12 +198,13 @@ mod tests {
         assert!(
             prepare(
                 plans.clone(),
-                HashMap::from([(second.clone(), (dirty, false))])
+                HashMap::from([(second.clone(), (dirty, false))]),
+                &cancel,
             )
             .is_err()
         );
         fs::write(&second, "updated need\n").unwrap();
-        let Err(error) = prepare(plans, HashMap::new()) else {
+        let Err(error) = prepare(plans, HashMap::new(), &cancel) else {
             panic!("a disk change must invalidate the replacement");
         };
         assert!(error.contains("b.md changed"));

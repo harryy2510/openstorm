@@ -45,6 +45,7 @@ pub(super) enum FindEvent {
     Replace {
         generation: u64,
         plans: Vec<FileEdits>,
+        cancel: Cancel,
     },
     Dismiss,
 }
@@ -409,6 +410,7 @@ impl ProjectFind {
         cx.emit(FindEvent::Replace {
             generation: replace.generation,
             plans,
+            cancel: replace.cancel.clone(),
         });
         cx.notify();
     }
@@ -574,8 +576,18 @@ impl MainWindow {
             &find,
             window,
             |view, panel, event, window, cx| match event {
-                FindEvent::Replace { generation, plans } => {
-                    view.stage_project_replacements(panel.clone(), *generation, plans.clone(), cx);
+                FindEvent::Replace {
+                    generation,
+                    plans,
+                    cancel,
+                } => {
+                    view.stage_project_replacements(
+                        panel.clone(),
+                        *generation,
+                        plans.clone(),
+                        cancel.clone(),
+                        cx,
+                    );
                 }
                 FindEvent::Open(..) | FindEvent::Dismiss => {
                     view.project_find = None;
