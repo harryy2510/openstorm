@@ -7,6 +7,9 @@ version = "0.0.1"
 edition = "2024"
 publish = false
 
+[workspace.dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "x11"] }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

@@ -11,7 +11,7 @@ M0 ends when T1 to T9 are done and every budget is green on the macOS runner.
 - scope: Cargo workspace, `openstorm` binary, Linux and macOS CI.
 
 ### T1 Native window
-- status: todo
+- status: done
 - needs: T0
 - scope: add gpui-kit at a pinned version. `openstorm` opens one window with an app menu; Cmd+Q quits and Cmd+W closes the window; light or dark follows the OS. Add the Linux system packages GPUI needs to CI.
 - done when: a headless GPUI test opens and closes a window, and the macOS CI job builds the release binary.
