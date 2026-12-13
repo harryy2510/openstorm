@@ -1,0 +1,375 @@
+//! The OpenStorm perf harness: runs the app's scripted perf sessions (`OPENSTORM_PERF`, see
+//! `storm_app::perf`), turns what they print and what the process costs into a report of named
+//! metrics, and compares a report with the SPEC budgets and with main's baseline.
+
+pub mod process;
+pub mod session;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+/// One harness run: the metrics, the machine they were measured on and the raw samples.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// `<os>-<arch>`, for example `macos-aarch64`.
+    pub host: String,
+    pub metrics: BTreeMap<String, f64>,
+    /// Raw samples behind the metrics, for reading a failure; never compared.
+    #[serde(default)]
+    pub samples: BTreeMap<String, Vec<f64>>,
+}
+
+impl Report {
+    pub fn new() -> Self {
+        Self {
+            host: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            ..Self::default()
+        }
+    }
+}
+
+/// A metric the harness reports, with its SPEC budget if it has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metric {
+    pub name: &'static str,
+    pub unit: &'static str,
+    /// The highest value SPEC "Performance budgets" allows, if it sets one.
+    pub budget: Option<f64>,
+    /// A change smaller than this is measurement noise, not a regression (D14).
+    pub noise: f64,
+}
+
+/// One frame at 120 Hz, in milliseconds.
+pub const FRAME_MS_120HZ: f64 = 1000. / 120.;
+
+/// Every metric a full run reports, in report order.
+pub const METRICS: &[Metric] = &[
+    Metric {
+        name: "cold_start_ms",
+        unit: "ms",
+        budget: Some(300.),
+        noise: 15.,
+    },
+    Metric {
+        name: "open_to_highlight_ms",
+        unit: "ms",
+        budget: Some(500.),
+        noise: 15.,
+    },
+    Metric {
+        name: "keystroke_p50_ms",
+        unit: "ms",
+        budget: None,
+        noise: 0.25,
+    },
+    Metric {
+        name: "keystroke_p99_ms",
+        unit: "ms",
+        budget: Some(8.),
+        noise: 0.5,
+    },
+    Metric {
+        name: "keystroke_missed",
+        unit: "",
+        budget: Some(0.),
+        noise: 0.,
+    },
+    Metric {
+        name: "scroll_p50_ms",
+        unit: "ms",
+        budget: None,
+        noise: 0.25,
+    },
+    Metric {
+        name: "scroll_p99_ms",
+        unit: "ms",
+        budget: None,
+        noise: 0.5,
+    },
+    Metric {
+        name: "scroll_frames_over_budget",
+        unit: "",
+        budget: Some(0.),
+        noise: 0.,
+    },
+    Metric {
+        name: "idle_cpu_percent",
+        unit: "%",
+        budget: Some(0.5),
+        noise: 0.1,
+    },
+    Metric {
+        name: "empty_window_rss_mb",
+        unit: "MB",
+        budget: Some(150.),
+        noise: 3.,
+    },
+];
+
+/// The largest regression, as a fraction of the baseline, that passes.
+pub const MAX_REGRESSION: f64 = 0.05;
+
+/// The verdict on one metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    /// Over its SPEC budget.
+    OverBudget,
+    /// More than 5% and more than its noise worse than the baseline.
+    Regressed,
+    /// The report lacks it: the session that measures it broke.
+    Missing,
+}
+
+/// One row of a comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub metric: Metric,
+    pub baseline: Option<f64>,
+    pub value: Option<f64>,
+    pub verdict: Verdict,
+}
+
+/// Checks every metric of `report` against its budget, and against `baseline` when there is
+/// one. Lower is better for every metric.
+pub fn compare(baseline: Option<&Report>, report: &Report) -> Vec<Row> {
+    METRICS
+        .iter()
+        .map(|&metric| {
+            let value = report.metrics.get(metric.name).copied();
+            let baseline = baseline.and_then(|b| b.metrics.get(metric.name).copied());
+            let verdict = match value {
+                None => Verdict::Missing,
+                Some(value) if metric.budget.is_some_and(|budget| value > budget) => {
+                    Verdict::OverBudget
+                }
+                Some(value) if baseline.is_some_and(|base| regressed(metric, base, value)) => {
+                    Verdict::Regressed
+                }
+                Some(_) => Verdict::Pass,
+            };
+            Row {
+                metric,
+                baseline,
+                value,
+                verdict,
+            }
+        })
+        .collect()
+}
+
+fn regressed(metric: Metric, baseline: f64, value: f64) -> bool {
+    let worse = value - baseline;
+    worse > metric.noise && worse > baseline.abs() * MAX_REGRESSION
+}
+
+/// Whether every row passed.
+pub fn passed(rows: &[Row]) -> bool {
+    rows.iter().all(|row| row.verdict == Verdict::Pass)
+}
+
+/// The comparison as a Markdown table, for the CI job summary.
+pub fn markdown(rows: &[Row], baseline_host: Option<&str>, host: &str) -> String {
+    let mut out = String::new();
+    let base = baseline_host.map_or_else(|| "none".to_string(), |h| format!("main, {h}"));
+    writeln!(out, "Perf on {host}; baseline: {base}.\n").ok();
+    writeln!(
+        out,
+        "| Metric | Budget | Baseline | Now | Change | Result |"
+    )
+    .ok();
+    writeln!(out, "| --- | --- | --- | --- | --- | --- |").ok();
+    for row in rows {
+        let unit = row.metric.unit;
+        let show = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.2}{unit}"));
+        let change = match (row.baseline, row.value) {
+            (Some(base), Some(value)) if base != 0. => {
+                format!("{:+.1}%", (value - base) / base * 100.)
+            }
+            (Some(base), Some(value)) => format!("{:+.2}", value - base),
+            _ => "-".to_string(),
+        };
+        let result = match row.verdict {
+            Verdict::Pass => "ok",
+            Verdict::OverBudget => "OVER BUDGET",
+            Verdict::Regressed => "REGRESSED",
+            Verdict::Missing => "MISSING",
+        };
+        writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} |",
+            row.metric.name,
+            show(row.metric.budget),
+            show(row.baseline),
+            show(row.value),
+            change,
+            result
+        )
+        .ok();
+    }
+    out
+}
+
+/// The value at quantile `q` (0 to 1) of `samples`, by nearest rank. None when empty.
+pub fn percentile(samples: &[f64], q: f64) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = (q * sorted.len() as f64).ceil() as usize;
+    Some(sorted[rank.clamp(1, sorted.len()) - 1])
+}
+
+/// The median of `samples`, by nearest rank. None when empty.
+pub fn median(samples: &[f64]) -> Option<f64> {
+    percentile(samples, 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(pairs: &[(&str, f64)]) -> Report {
+        Report {
+            host: "test".into(),
+            metrics: pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect(),
+            samples: BTreeMap::new(),
+        }
+    }
+
+    fn full(scale: f64) -> Report {
+        report(&[
+            ("cold_start_ms", 200. * scale),
+            ("open_to_highlight_ms", 250. * scale),
+            ("keystroke_p50_ms", 1. * scale),
+            ("keystroke_p99_ms", 3. * scale),
+            ("keystroke_missed", 0.),
+            ("scroll_p50_ms", 1. * scale),
+            ("scroll_p99_ms", 2. * scale),
+            ("scroll_frames_over_budget", 0.),
+            ("idle_cpu_percent", 0.2 * scale),
+            ("empty_window_rss_mb", 100. * scale),
+        ])
+    }
+
+    fn verdict(rows: &[Row], name: &str) -> Verdict {
+        rows.iter()
+            .find(|row| row.metric.name == name)
+            .expect("every metric has a row")
+            .verdict
+    }
+
+    #[test]
+    fn every_spec_budget_has_a_metric() {
+        let budget = |name: &str| {
+            METRICS
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.budget)
+        };
+        assert_eq!(budget("cold_start_ms"), Some(300.));
+        assert_eq!(budget("open_to_highlight_ms"), Some(500.));
+        assert_eq!(budget("keystroke_p99_ms"), Some(8.));
+        assert_eq!(budget("scroll_frames_over_budget"), Some(0.));
+        assert_eq!(budget("idle_cpu_percent"), Some(0.5));
+        assert_eq!(budget("empty_window_rss_mb"), Some(150.));
+    }
+
+    #[test]
+    fn a_report_within_budget_and_like_main_passes() {
+        let rows = compare(Some(&full(1.)), &full(1.02));
+        assert!(passed(&rows), "{rows:?}");
+    }
+
+    #[test]
+    fn without_a_baseline_only_budgets_count() {
+        let rows = compare(None, &full(1.4));
+        assert!(passed(&rows), "{rows:?}");
+        let rows = compare(None, &full(2.));
+        assert_eq!(verdict(&rows, "keystroke_p50_ms"), Verdict::Pass);
+        assert_eq!(verdict(&rows, "empty_window_rss_mb"), Verdict::OverBudget);
+        assert!(!passed(&rows));
+    }
+
+    #[test]
+    fn a_regression_over_five_percent_fails() {
+        let rows = compare(Some(&full(1.)), &full(1.1));
+        assert_eq!(verdict(&rows, "cold_start_ms"), Verdict::Regressed);
+        assert_eq!(verdict(&rows, "empty_window_rss_mb"), Verdict::Regressed);
+        assert!(!passed(&rows));
+    }
+
+    #[test]
+    fn a_change_inside_the_noise_is_not_a_regression() {
+        // 10% worse, but 0.1 ms is under the keystroke p50 noise of 0.25 ms.
+        let base = report(&[("keystroke_p50_ms", 1.)]);
+        let now = report(&[("keystroke_p50_ms", 1.1)]);
+        assert_eq!(
+            verdict(&compare(Some(&base), &now), "keystroke_p50_ms"),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn an_improvement_passes() {
+        assert!(passed(&compare(Some(&full(1.)), &full(0.5))));
+    }
+
+    #[test]
+    fn a_missing_metric_fails() {
+        let mut now = full(1.);
+        now.metrics.remove("scroll_p99_ms");
+        let rows = compare(Some(&full(1.)), &now);
+        assert_eq!(verdict(&rows, "scroll_p99_ms"), Verdict::Missing);
+        assert!(!passed(&rows));
+    }
+
+    #[test]
+    fn one_dropped_frame_or_missed_keystroke_fails() {
+        let mut now = full(1.);
+        now.metrics.insert("scroll_frames_over_budget".into(), 1.);
+        now.metrics.insert("keystroke_missed".into(), 1.);
+        let rows = compare(None, &now);
+        assert_eq!(
+            verdict(&rows, "scroll_frames_over_budget"),
+            Verdict::OverBudget
+        );
+        assert_eq!(verdict(&rows, "keystroke_missed"), Verdict::OverBudget);
+    }
+
+    #[test]
+    fn percentiles_use_the_nearest_rank() {
+        let samples: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(percentile(&samples, 0.99), Some(99.));
+        assert_eq!(percentile(&samples, 1.), Some(100.));
+        assert_eq!(percentile(&samples, 0.), Some(1.));
+        assert_eq!(median(&[3., 1., 2.]), Some(2.));
+        assert_eq!(median(&[]), None);
+    }
+
+    #[test]
+    fn reports_round_trip_through_json() {
+        let mut before = full(1.);
+        before.samples.insert("keystroke_ms".into(), vec![1., 2.]);
+        let json = serde_json::to_string(&before).expect("a report serializes");
+        let after: Report = serde_json::from_str(&json).expect("and parses back");
+        assert_eq!(before, after);
+        let bare: Report =
+            serde_json::from_str(r#"{"host":"x","metrics":{}}"#).expect("samples are optional");
+        assert!(bare.samples.is_empty());
+    }
+
+    #[test]
+    fn the_summary_names_every_failure() {
+        let rows = compare(Some(&full(1.)), &full(2.));
+        let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64");
+        assert!(table.contains(
+            "| cold_start_ms | 300.00ms | 200.00ms | 400.00ms | +100.0% | OVER BUDGET |"
+        ));
+        assert!(table.contains("REGRESSED"));
+        assert!(table.starts_with("Perf on macos-aarch64; baseline: main, macos-aarch64."));
+    }
+}

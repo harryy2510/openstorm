@@ -6809,6 +6809,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "storm-perf"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "storm-syntax"
 version = "0.0.1"
 dependencies = [

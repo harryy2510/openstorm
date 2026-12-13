@@ -59,14 +59,14 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: the command is idempotent and CI caches the fixtures.
 
 ### T8 Perf harness
-- status: todo
+- status: done
 - needs: T6, T7, T14
-- crates: storm-perf, .github/workflows
+- crates: storm-perf, storm-app, storm-editor
 - scope: `storm-perf`: scripted sessions from SPEC (cold start, open project, type 1,000 characters, scroll 10,000 lines), writing RSS, CPU and frame times as JSON.
 - done when: the headless parts run on Linux and the full run works on macOS.
 
 ### T9 macOS perf gate
-- status: todo
+- status: done
 - needs: T8
 - crates: .github/workflows, perf
 - scope: a CI job on macos-latest runs the harness, compares it with `perf/baseline.json` from main, and fails on a budget breach or a regression over 5%. It uploads the report as an artifact.

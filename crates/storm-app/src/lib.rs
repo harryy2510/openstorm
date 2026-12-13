@@ -18,6 +18,8 @@ use storm_buffer::Buffer;
 use storm_editor::Editor;
 use storm_workspace::{Entry, ProjectTree, Row, Tabs};
 
+pub mod perf;
+
 /// The name shown in the menu bar and the window title.
 pub const APP_NAME: &str = "OpenStorm";
 
@@ -178,6 +180,7 @@ fn open_window(
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
+        perf::on_window_open(window);
         cx.new(|cx| MainWindow::new(file, root, window, cx))
     })
 }

@@ -56,4 +56,26 @@ jobs:
       - name: Lock file is current
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --release --bin openstorm
+      - run: cargo build --locked --release --bin openstorm --bin storm-perf
+      # T9: the perf gate. Budgets from SPEC, and main's baseline when it was measured on the
+      # same kind of machine. See .claude/skills/perf/SKILL.md.
+      - name: Perf run
+        run: target/release/storm-perf run --app target/release/openstorm --out perf-report.json --work target/perf
+      - name: Perf gate
+        run: |
+          git fetch --quiet --depth=1 origin main
+          baseline=()
+          if git show FETCH_HEAD:perf/baseline.json > perf-baseline.json 2>/dev/null; then
+            baseline=(--baseline perf-baseline.json)
+          else
+            echo "main has no perf/baseline.json yet: budgets only"
+          fi
+          target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-report
+          path: |
+            perf-report.json
+            target/perf/*.log
+          if-no-files-found: ignore

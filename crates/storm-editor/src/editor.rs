@@ -65,6 +65,17 @@ fn token_color(theme: &Theme, kind: TokenKind) -> Hsla {
     rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
 
+/// What one painted frame of an editor showed, for a [`PaintProbe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Painted {
+    /// Some visible text had syntax colors.
+    pub highlighted: bool,
+}
+
+/// Called at the end of every paint of an editor, inside the window's draw. The perf harness
+/// uses it to time a keystroke or a scroll step to the frame that shows it.
+pub type PaintProbe = Rc<dyn Fn(Painted)>;
+
 /// Editor colors of the JetBrains light and dark themes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorColors {
@@ -130,6 +141,7 @@ pub struct Editor {
     highlighter: Option<Highlighter>,
     /// The reparse that runs on the background executor, if any.
     highlight_task: Option<Task<()>>,
+    paint_probe: Option<PaintProbe>,
 }
 
 impl Editor {
@@ -160,7 +172,14 @@ impl Editor {
             save_error: None,
             highlighter,
             highlight_task: None,
+            paint_probe: None,
         }
+    }
+
+    /// Sets or clears the function called after each paint. Without one, painting does no
+    /// extra work.
+    pub fn set_paint_probe(&mut self, probe: Option<PaintProbe>) {
+        self.paint_probe = probe;
     }
 
     /// Whether a save is writing.
@@ -580,6 +599,7 @@ struct Frame {
     selection: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
+    probe: Option<(PaintProbe, Painted)>,
 }
 
 impl Editor {
@@ -680,6 +700,13 @@ impl Editor {
                 )
             }),
             caret_row: caret_visible.then(|| row(caret.line)),
+            probe: self.paint_probe.clone().map(|probe| {
+                let highlighted = self
+                    .highlighter
+                    .as_ref()
+                    .is_some_and(|highlighter| !highlighter.spans().is_empty());
+                (probe, Painted { highlighted })
+            }),
         }
     }
 }
@@ -712,6 +739,7 @@ fn paint(
         selection,
         caret,
         caret_row,
+        probe,
     } = frame;
     let line_height = px(layout.metrics.line_height);
     // The first line may be only partly visible: keep everything inside the
@@ -749,6 +777,9 @@ fn paint(
             window.paint_quad(fill(caret, colors.caret));
         }
     });
+    if let Some((probe, painted)) = probe {
+        probe(painted);
+    }
 }
 
 /// Logs a failed text paint instead of dropping it.
@@ -1210,6 +1241,47 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
         })
+    }
+
+    #[gpui_kit::test]
+    fn the_paint_probe_sees_every_frame_and_the_first_colors(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "const a = 'x';\n");
+        let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(Some(Rc::new(move |frame| seen.borrow_mut().push(frame))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            painted
+                .borrow()
+                .last()
+                .is_some_and(|frame| frame.highlighted),
+            "the parse that the first frame started ends with a colored frame"
+        );
+        let frames = painted.borrow().len();
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(
+            painted.borrow().len() > frames,
+            "a keystroke paints a frame"
+        );
+
+        editor.update(cx, |editor, cx| {
+            editor.set_paint_probe(None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let frames = painted.borrow().len();
+        cx.simulate_input("y");
+        cx.run_until_parked();
+        assert_eq!(
+            painted.borrow().len(),
+            frames,
+            "a cleared probe is not called"
+        );
     }
 
     #[gpui_kit::test]
