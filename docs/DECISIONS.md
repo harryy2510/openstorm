@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D7 Batch PRs (2026-12-13)
+
+- Context: most tasks are small, and every PR pays for a full CI build, a review and a gate pass. The owner's rule: do more work in fewer PRs, think of 5 or 6 PRs in one, build once, and run the work in parallel.
+- Decision: the orchestrator bundles 5 or 6 ready tasks (same pick rules as before) into one batch branch `agent/batch-<name>`. Their Implementers run in parallel in separate worktrees, with no fixed cap, sized to the server. The orchestrator merges their branches into the batch branch, builds and tests once, and opens one PR. That PR goes through one Reviewer, one Perf guard if any crate in it needs one, and the gate. It sets every bundled task to `done`. Fix rounds name the task id of each item. The two-key gate, comment protocol and hard rules are unchanged.
+- Consequences: one CI run covers the whole batch, but one failing item holds the batch, so tasks with overlapping crates or a needs link stay in separate batches. A blocked item is removed from the batch and returned to `todo` rather than blocking the rest.
+
 ## D12 Buffer save and undo history (2026-12-13)
 
 - Context: T12 makes saves independent of the live buffer and bounds the history kept per document.

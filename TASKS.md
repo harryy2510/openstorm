@@ -2,7 +2,7 @@
 
 Statuses: `todo`, `done`, `blocked`. Each task lists `needs` (tasks that must be `done` on main first) and `crates` (every crate, workflow or top-level directory it edits).
 
-The orchestrator keeps up to 3 Implementers busy. It picks `todo` tasks whose `needs` are all `done`, that have no open agent PR, no needs between them, and `crates` that overlap neither each other nor any running task or open agent PR. For a task that already has an open PR, the PR's `crates` come from `scripts/agent/gate.sh`. Needs and statuses are read from main (`git show origin/main:TASKS.md`). It prefers the task with the most tasks downstream of it. A task's own PR sets it to `done`, and it merges only through the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
+The orchestrator bundles 5 or 6 ready tasks into one batch branch `agent/batch-<name>` and one PR (D7), and runs their Implementers in parallel; there is no fixed cap, it sizes the number to the server. It picks `todo` tasks whose `needs` are all `done`, that have no open agent PR, no needs between them, and `crates` that overlap neither each other nor any running task or open agent PR. For a task that already has an open PR, the PR's `crates` come from `scripts/agent/gate.sh`. Needs and statuses are read from main (`git show origin/main:TASKS.md`). It prefers the task with the most tasks downstream of it. A batch PR sets every bundled task to `done`, and it merges only through the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
 
 ## M0 Foundations
 
@@ -73,7 +73,7 @@ M0 ends when every task below is done and every budget is green on the macOS run
 - done when: the PR shows the gate failing on a deliberately injected regression and passing without it.
 
 ### T10 Reproducible builds
-- status: todo
+- status: done
 - needs: T3
 - crates: Cargo.toml, Cargo.lock, .github/workflows
 - scope: commit `Cargo.lock` and pass `--locked` to every cargo command in `ci.yml` and `nightly.yml`. Today about 850 crates resolve fresh on every run, so a semver-compatible upstream release can turn main red with no code change, and no nightly can be rebuilt from its sha. Generate the lock with the stable Rust that CI uses, because the resolver is MSRV-aware and an older toolchain picks older versions. If your toolchain is older than CI's, push a temporary commit whose linux job runs `cargo generate-lockfile` and uploads `Cargo.lock` as an artifact, download it, commit it, and drop the temporary step. It needs T3 so the lock includes storm-editor and PR #4 is not caught by `--locked`. Found by the retro review of T1 (PR #2).

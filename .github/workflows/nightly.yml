@@ -21,7 +21,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: nightly-release
-      - run: cargo build --release --bin openstorm
+      - name: Lock file is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - run: cargo build --locked --release --bin openstorm
       - name: Package OpenStorm.app (unsigned)
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
