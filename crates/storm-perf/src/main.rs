@@ -132,36 +132,33 @@ impl Target {
         result
     }
 
-    /// One round of every session. `idle` also reads memory and idle CPU of the last empty
-    /// window.
-    fn round(
-        &mut self,
-        launches: u64,
-        idle: Option<Duration>,
-        small: &Path,
-        large: &Path,
-    ) -> io::Result<()> {
-        for i in 0..launches {
-            let (at, run) = self.launch()?;
-            self.samples.starts.push(at);
-            if let (Some(idle), true) = (idle, i + 1 == launches) {
-                thread::sleep(SETTLE);
-                let pid = run.pid();
-                self.samples.rss_mb = Some(process::rss_bytes(pid)? as f64 / (1024. * 1024.));
-                let before = process::cpu_time(pid)?;
-                thread::sleep(idle);
-                let used = process::cpu_time(pid)?.saturating_sub(before);
-                self.samples.idle_cpu =
-                    Some(used.as_secs_f64() / idle.as_secs_f64().max(1.) * 100.);
-            }
-        }
+    fn measure_start(&mut self) -> io::Result<()> {
+        let (at, _) = self.launch()?;
+        self.samples.starts.push(at);
+        Ok(())
+    }
 
-        for _ in 0..launches {
-            let mut run = self.start("open", Some(small))?;
-            let open = run.wait_for("first_highlight", SESSION_TIMEOUT)?;
-            self.samples.opens.push(ms(open.at));
-        }
+    fn measure_open(&mut self, file: &Path) -> io::Result<()> {
+        let mut run = self.start("open", Some(file))?;
+        let open = run.wait_for("first_highlight", SESSION_TIMEOUT)?;
+        self.samples.opens.push(ms(open.at));
+        Ok(())
+    }
 
+    fn measure_idle(&mut self, idle: Duration) -> io::Result<()> {
+        let mut run = self.start("startup", None)?;
+        run.wait_for("first_frame", SESSION_TIMEOUT)?;
+        thread::sleep(SETTLE);
+        let pid = run.pid();
+        self.samples.rss_mb = Some(process::rss_bytes(pid)? as f64 / (1024. * 1024.));
+        let before = process::cpu_time(pid)?;
+        thread::sleep(idle);
+        let used = process::cpu_time(pid)?.saturating_sub(before);
+        self.samples.idle_cpu = Some(used.as_secs_f64() / idle.as_secs_f64().max(1.) * 100.);
+        Ok(())
+    }
+
+    fn measure_editor(&mut self, small: &Path, large: &Path) -> io::Result<()> {
         let mut run = self.start("type", Some(small))?;
         let typed = run.wait_for("keystrokes", SESSION_TIMEOUT)?;
         drop(run);
@@ -183,7 +180,7 @@ impl Target {
         Ok(())
     }
 
-    fn report(&self) -> Report {
+    fn report(&self, paired: bool) -> Report {
         let s = &self.samples;
         let mut report = Report::new();
         eprintln!("storm-perf: {}", self.name);
@@ -230,12 +227,15 @@ impl Target {
         if let Some(idle) = s.idle_cpu {
             record(&mut report, "idle_cpu_percent", idle);
         }
-        report
-            .samples
-            .insert("cold_start_ms".into(), s.starts.clone());
-        report
-            .samples
-            .insert("open_to_highlight_ms".into(), s.opens.clone());
+        for (name, samples) in [
+            ("cold_start_ms", &s.starts),
+            ("open_to_highlight_ms", &s.opens),
+        ] {
+            report.samples.insert(name.into(), samples.clone());
+        }
+        if paired {
+            report.paired_launches = true;
+        }
         report
             .samples
             .insert("keystroke_ms".into(), s.keystrokes.clone());
@@ -297,28 +297,55 @@ fn run(args: &[String]) -> io::Result<bool> {
     for target in &mut targets {
         target.warm_up()?;
     }
-    // Rounds alternate which app goes first, so a machine that slows down or speeds up during
-    // the run weighs on both alike.
+    // Pair each measured launch with the other binary immediately, and balance which runs
+    // first so VM drift and launch order do not systematically favor one side.
+    let paired = targets.len() == 2;
     for round in 0..runs {
-        let idle = (round + 1 == runs).then_some(idle);
-        let order: Vec<usize> = if round % 2 == 0 {
-            (0..targets.len()).collect()
-        } else {
-            (0..targets.len()).rev().collect()
-        };
-        for i in order {
-            eprintln!(
-                "storm-perf: round {} of {runs}, {}",
-                round + 1,
-                targets[i].name
-            );
-            targets[i].round(launches, idle, &small, &large)?;
+        for launch in 0..launches {
+            let mut order = targets.iter_mut();
+            if paired && (round * launches + launch) % 2 == 1 {
+                order.next_back().expect("paired target").measure_start()?;
+            }
+            for target in order {
+                target.measure_start()?;
+            }
         }
+        for launch in 0..launches {
+            let mut order = targets.iter_mut();
+            if paired && (round * launches + launch) % 2 == 0 {
+                order
+                    .next_back()
+                    .expect("paired target")
+                    .measure_open(&small)?;
+            }
+            for target in order {
+                target.measure_open(&small)?;
+            }
+        }
+        let mut order = targets.iter_mut();
+        if paired && round % 2 == 1 {
+            order
+                .next_back()
+                .expect("paired target")
+                .measure_editor(&small, &large)?;
+        }
+        for target in order {
+            eprintln!(
+                "storm-perf: editor round {} of {runs}, {}",
+                round + 1,
+                target.name
+            );
+            target.measure_editor(&small, &large)?;
+        }
+    }
+    for target in &mut targets {
+        target.measure_idle(idle)?;
     }
 
     for target in &targets {
         let path = if target.name == "pr" { &out } else { &base_out };
-        let json = serde_json::to_string_pretty(&target.report()).map_err(io::Error::other)?;
+        let json =
+            serde_json::to_string_pretty(&target.report(paired)).map_err(io::Error::other)?;
         std::fs::write(path, json + "\n")?;
         eprintln!("storm-perf: wrote {}", path.display());
     }

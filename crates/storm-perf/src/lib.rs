@@ -17,9 +17,12 @@ pub struct Report {
     /// `<os>-<arch>`, for example `macos-aarch64`.
     pub host: String,
     pub metrics: BTreeMap<String, f64>,
-    /// Raw samples behind the metrics, for reading a failure; never compared.
+    /// Raw samples behind the metrics, including per-session values used by the gate.
     #[serde(default)]
     pub samples: BTreeMap<String, Vec<f64>>,
+    /// Whether this report came from an interleaved side-by-side run.
+    #[serde(default)]
+    pub paired_launches: bool,
 }
 
 impl Report {
@@ -49,6 +52,8 @@ pub struct Metric {
 pub enum Kind {
     /// One figure from many launches (a median) or one sample: the 5% and the floor decide.
     Value,
+    /// A launch latency with adjacent samples available from a side-by-side run.
+    Launch,
     /// A frame-time percentile over the pooled sessions. The report's samples under the
     /// metric's name hold the same percentile per session, and every session of the PR must
     /// be worse than main's worst session by the 5% and the floor: on the CI VM the level
@@ -70,14 +75,14 @@ pub const METRICS: &[Metric] = &[
         unit: "ms",
         budget: Some(300.),
         noise: 15.,
-        kind: Kind::Value,
+        kind: Kind::Launch,
     },
     Metric {
         name: "open_to_highlight_ms",
         unit: "ms",
         budget: Some(500.),
         noise: 15.,
-        kind: Kind::Value,
+        kind: Kind::Launch,
     },
     Metric {
         name: "keystroke_p50_ms",
@@ -232,6 +237,20 @@ fn beyond_noise(
         per_session(Some(report), metric.name),
     ) {
         (Kind::Value, _, _) | (_, None, _) | (_, _, None) => true,
+        (Kind::Launch, Some(base_samples), Some(samples))
+            if report.paired_launches
+                && baseline.is_some_and(|base| base.paired_launches)
+                && base_samples.len() == samples.len()
+                && samples.len() >= 5 =>
+        {
+            let slower = base_samples
+                .iter()
+                .zip(samples)
+                .filter(|&(&base, &sample)| regressed(metric, base, sample))
+                .count();
+            paired_rise(slower, samples.len())
+        }
+        (Kind::Launch, _, _) => true,
         (Kind::Frames, Some(base_sessions), Some(sessions)) => {
             let worst_main = base_sessions.iter().copied().fold(f64::MIN, f64::max);
             sessions
@@ -245,6 +264,21 @@ fn beyond_noise(
             sessions.len() as f64,
         ),
     }
+}
+
+/// One-sided sign test against equal odds of a pair exceeding the regression threshold.
+/// Sum the binomial tail starting at the observed number of slower pairs.
+fn paired_rise(slower: usize, total: usize) -> bool {
+    if slower <= total / 2 {
+        return false;
+    }
+    let mut term = 0.5_f64.powf(total as f64);
+    let mut probability = term;
+    for faster in 1..=total - slower {
+        term *= (total - faster + 1) as f64 / faster as f64;
+        probability += term;
+    }
+    probability < 0.05
 }
 
 /// Whether a count's mean per session rose by more than three standard deviations of counting
@@ -335,7 +369,7 @@ mod tests {
         Report {
             host: "test".into(),
             metrics: pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect(),
-            samples: BTreeMap::new(),
+            ..Report::default()
         }
     }
 
@@ -459,6 +493,30 @@ mod tests {
         assert!(!passed(&compare(Some(&full(1.)), &now, Budgets::Show)));
         let table = markdown(&rows, Some("macos-aarch64"), "macos-aarch64", Budgets::Show);
         assert!(table.contains("not gated"));
+    }
+
+    #[test]
+    fn a_launch_regression_must_repeat_in_adjacent_pairs() {
+        let name = "open_to_highlight_ms";
+        let with = |samples: Vec<f64>| {
+            let mut result = report(&[(name, median(&samples).unwrap())]);
+            result.samples.insert(name.to_string(), samples);
+            result.paired_launches = true;
+            result
+        };
+        let base = with(vec![580.; 15]);
+        let noisy = with([vec![680.; 8], vec![570.; 7]].concat());
+        let slower = with([vec![630.; 12], vec![570.; 3]].concat());
+        assert_eq!(
+            verdict(&compare(Some(&base), &noisy, Budgets::Show), name),
+            Verdict::OverBudgetShown
+        );
+        assert_eq!(
+            verdict(&compare(Some(&base), &slower, Budgets::Show), name),
+            Verdict::Regressed
+        );
+        assert!(!paired_rise(11, 15));
+        assert!(paired_rise(12, 15));
     }
 
     #[test]
