@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 futures = "0.3"
 gpui-kit.workspace = true
+rustix = { version = "1.1.6", features = ["fs"] }
 storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
 storm-editor = { path = "../storm-editor" }
@@ -21,6 +22,10 @@ storm-search = { path = "../storm-search" }
 storm-terminal = { path = "../storm-terminal" }
 storm-ui = { path = "../storm-ui" }
 storm-workspace = { path = "../storm-workspace" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

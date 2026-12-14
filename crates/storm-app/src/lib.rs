@@ -27,6 +27,7 @@ use storm_workspace::{
 mod analysis_index;
 mod completion;
 mod editor_panes;
+mod file_move;
 mod language;
 mod local_history;
 mod navigation;
@@ -34,6 +35,7 @@ pub mod perf;
 mod problems;
 mod project_find;
 mod project_replace;
+mod project_runtime;
 mod quick_fixes;
 mod refactor;
 mod run_panel;
@@ -146,6 +148,7 @@ pub fn init(cx: &mut App) {
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
+    project_runtime::init(cx);
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(completion::key_bindings());
@@ -268,6 +271,13 @@ fn quit(cx: &mut App) {
         .try_global::<QuitState>()
         .is_some_and(|state| *state != QuitState::Idle)
     {
+        return;
+    }
+    if open_windows(cx).into_iter().any(|handle| {
+        handle
+            .update(cx, |view, _, _| view.file_move_pending())
+            .unwrap_or(false)
+    }) {
         return;
     }
     let dirty_window = open_windows(cx).into_iter().find(|handle| {
@@ -609,6 +619,7 @@ pub struct MainWindow {
     refactoring: refactor::Refactoring,
     quick_fixes: Option<quick_fixes::QuickFixContext>,
     language: language::ProjectLanguage,
+    runtime: project_runtime::ProjectRuntime,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
     search: ProjectSearch,
@@ -670,6 +681,9 @@ impl MainWindow {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_appearance(window.appearance(), cx);
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.project_activation_changed(window.is_window_active(), cx);
+        });
         // The window's watches end with it.
         let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
             this.language.stop(cx);
@@ -689,6 +703,7 @@ impl MainWindow {
             refactoring: refactor::Refactoring::default(),
             quick_fixes: None,
             language: language::ProjectLanguage::configured(root.as_deref()),
+            runtime: project_runtime::ProjectRuntime::new(activation),
             local_history: root
                 .as_deref()
                 .and_then(local_history::LocalHistory::configured),
@@ -902,6 +917,7 @@ impl MainWindow {
             cx.notify();
         }
         if !modified {
+            self.forget_moved_disk_text(path);
             if let Some(pane) = self.closing_after_save.remove(path) {
                 self.close_path(pane, path.to_path_buf(), cx);
             }
@@ -936,6 +952,9 @@ impl MainWindow {
         location: Option<EditorLocation>,
         cx: &mut Context<Self>,
     ) {
+        if self.moving_file(&path) {
+            return;
+        }
         let pane = self.panes.active();
         if self.reopen_document(pane, &path, cx) {
             self.select_location(pane, location, cx);
@@ -948,7 +967,7 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let result = read.await;
             this.update(cx, |this, cx| {
-                if this.panes.tabs(pane).is_none() {
+                if this.panes.tabs(pane).is_none() || this.moving_file(&path) {
                     return;
                 }
                 match result {
@@ -1097,7 +1116,7 @@ impl MainWindow {
     }
 
     fn close_path(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
-        if !self.panes.close(pane, &path) {
+        if self.moving_file(&path) || !self.panes.close(pane, &path) {
             return;
         }
         if let Some(editors) = self.pane_editors.get_mut(&pane) {
@@ -1130,6 +1149,9 @@ impl MainWindow {
             window.remove_window();
             return;
         };
+        if self.moving_file(&path) {
+            return;
+        }
         let pane = self.panes.active();
         let has_other_view = self
             .panes
@@ -1149,6 +1171,9 @@ impl MainWindow {
 
     /// Returns true if the close is waiting for a decision.
     fn confirm_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.file_move_pending() {
+            return true;
+        }
         if self.panes.has_modified() {
             self.prompt_save(None, window, cx);
             true
@@ -1238,13 +1263,17 @@ impl MainWindow {
     }
 
     fn reload_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.moving_file(path) {
+            return;
+        }
         let Some(editor) = self.editors.get(path) else {
             return;
         };
         if editor.read(cx).is_saving() {
             return;
         }
-        if editor.read(cx).buffer().is_modified() {
+        let moved_disk = self.moved_disk_text(path);
+        if editor.read(cx).buffer().is_modified() && moved_disk.is_none() {
             self.panes.set_conflict(path, true);
             cx.notify();
             return;
@@ -1258,7 +1287,8 @@ impl MainWindow {
         let path = path.to_path_buf();
         let read_path = path.clone();
         let current = editor.read(cx).buffer();
-        let (version, rope, bom) = (current.version(), current.rope().clone(), current.has_bom());
+        let version = current.version();
+        let (rope, bom) = moved_disk.unwrap_or_else(|| (current.rope().clone(), current.has_bom()));
         drop(current);
         let read = cx.background_executor().spawn(async move {
             Buffer::load(&read_path)
@@ -1501,6 +1531,8 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::extract_variable))
             .on_action(cx.listener(Self::extract_function))
+            .on_action(cx.listener(Self::optimize_imports))
+            .on_action(cx.listener(Self::move_file))
             .on_action(cx.listener(Self::show_quick_fixes))
             .on_action(cx.listener(Self::undo_last_refactoring))
             .on_action(cx.listener(Self::find_usages))

@@ -19,6 +19,7 @@ use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
 use super::completion::{Candidate, CompletionOrigin};
+use super::project_runtime::MAX_DEFERRED_FILE_EVENTS;
 use super::{MainWindow, editor_panes, navigation::Destination};
 
 actions!(
@@ -61,6 +62,7 @@ pub(super) enum Mode {
     Usages,
     Completion,
     RefactorName,
+    MovePath,
     Refactor,
     QuickFix,
 }
@@ -108,6 +110,7 @@ pub(super) struct ProjectSearch {
     index: FileIndex,
     indexing: Option<Task<()>>,
     index_cancel: Cancel,
+    rebuild: bool,
     pending: Vec<FileEvent>,
     recent: VecDeque<PathBuf>,
     popup: Option<Popup>,
@@ -151,26 +154,32 @@ impl MainWindow {
     }
 
     pub(super) fn start_project_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.search.root = Some(root.clone());
-        let cancel = self.search.index_cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { storm_search::scan(&root, &cancel) });
-        self.search.indexing = Some(cx.spawn(async move |entity, cx| {
-            let index = work.await;
-            entity
-                .update(cx, |view, cx| {
-                    view.search.indexing = None;
-                    match index {
-                        Ok(index) => view.search.index = index,
-                        Err(error) => eprintln!("openstorm: cannot index project files: {error}"),
-                    }
-                    view.update_project_index(cx);
-                    view.refresh_search(cx);
-                    view.refresh_project_find(cx);
-                })
-                .ok();
-        }));
+        self.search.root = Some(root);
+        self.search.rebuild = true;
+        self.update_project_index(cx);
+    }
+
+    pub(super) fn pause_project_search(&mut self) {
+        self.search.index_cancel.cancel();
+        if let Some(popup) = &self.search.popup {
+            popup.cancel.cancel();
+        }
+    }
+
+    pub(super) fn resume_project_search(&mut self, cx: &mut Context<Self>) {
+        self.update_project_index(cx);
+        if self.search.indexing.is_none() {
+            self.refresh_search(cx);
+            self.refresh_project_find(cx);
+        }
+    }
+
+    pub(super) fn evict_project_search(&mut self, cx: &mut Context<Self>) {
+        self.pause_project_search();
+        self.search.rebuild = true;
+        self.search.pending.clear();
+        let index = std::mem::take(&mut self.search.index);
+        cx.background_spawn(async move { drop(index) }).detach();
     }
 
     pub(super) fn update_index_for_changes(
@@ -191,34 +200,62 @@ impl MainWindow {
                     ChangeKind::Modified => None,
                 }),
         );
+        if self.search.pending.len() > MAX_DEFERRED_FILE_EVENTS {
+            self.evict_project_search(cx);
+        }
         self.update_project_index(cx);
     }
 
     fn update_project_index(&mut self, cx: &mut Context<Self>) {
-        if self.search.indexing.is_some() || self.search.pending.is_empty() {
+        if !self.runtime.active
+            || self.search.indexing.is_some()
+            || (!self.search.rebuild && self.search.pending.is_empty())
+        {
             return;
         }
         let Some(root) = self.search.root.clone() else {
             return;
         };
-        let mut index = self.search.index.clone();
+        let rebuild = std::mem::take(&mut self.search.rebuild);
+        let mut index = if rebuild {
+            FileIndex::default()
+        } else {
+            self.search.index.clone()
+        };
         let pending = std::mem::take(&mut self.search.pending);
+        self.search.index_cancel = Cancel::new();
         let cancel = self.search.index_cancel.clone();
+        let cancelled = cancel.clone();
         let work = cx.background_executor().spawn(async move {
+            if rebuild {
+                return storm_search::scan(&root, &cancel);
+            }
             for event in pending {
                 if cancel.is_cancelled() {
                     break;
                 }
                 index.apply(&root, &event);
             }
-            index
+            Ok(index)
         });
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
             entity
                 .update(cx, |view, cx| {
                     view.search.indexing = None;
-                    view.search.index = index;
+                    if cancelled.is_cancelled() {
+                        view.search.rebuild = true;
+                        if let Ok(index) = index {
+                            cx.background_spawn(async move { drop(index) }).detach();
+                        }
+                    } else {
+                        match index {
+                            Ok(index) => view.search.index = index,
+                            Err(error) => {
+                                eprintln!("openstorm: cannot index project files: {error}")
+                            }
+                        }
+                    }
                     view.update_project_index(cx);
                     view.refresh_search(cx);
                     view.refresh_project_find(cx);
@@ -276,12 +313,13 @@ impl MainWindow {
                 Mode::Usages => "Find Usages",
                 Mode::Completion => "Complete Code",
                 Mode::RefactorName => "Enter the new name and press Return",
+                Mode::MovePath => "Enter the new project-relative path",
                 Mode::Refactor => "Refactor Preview",
                 Mode::QuickFix => "Choose an intention or quick fix",
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if mode == Mode::RefactorName {
+            if matches!(mode, Mode::RefactorName | Mode::MovePath) {
                 picker.input_only()
             } else {
                 picker
@@ -380,7 +418,7 @@ impl MainWindow {
         self.search.popup.as_ref().is_some_and(|popup| {
             matches!(
                 popup.mode,
-                Mode::RefactorName | Mode::Refactor | Mode::QuickFix
+                Mode::RefactorName | Mode::MovePath | Mode::Refactor | Mode::QuickFix
             )
         })
     }
@@ -389,9 +427,13 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
-        if popup.mode == Mode::RefactorName {
+        if matches!(popup.mode, Mode::RefactorName | Mode::MovePath) {
             let query = popup.picker.read(cx).query().trim().to_owned();
-            self.build_named_refactor_preview(query, window, cx);
+            if popup.mode == Mode::MovePath {
+                self.build_move_preview(&query, window, cx);
+            } else {
+                self.build_named_refactor_preview(query, window, cx);
+            }
             return;
         }
         if popup.mode == Mode::Refactor {
@@ -431,6 +473,9 @@ impl MainWindow {
     }
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        if !self.runtime.active {
+            return;
+        }
         let Some(popup) = &self.search.popup else {
             return;
         };
@@ -452,7 +497,7 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
-        if mode == Mode::RefactorName {
+        if matches!(mode, Mode::RefactorName | Mode::MovePath) {
             popup.picker.update(cx, |picker, cx| {
                 picker.set_items(vec![PickerItem::new("Preview refactoring")], cx);
             });

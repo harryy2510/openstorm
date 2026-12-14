@@ -29,6 +29,12 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 | Search Everywhere p99, 50,000 files | 1.19 ms | 30 ms |
 | Find in Files first result, 50,000 files | 47.72 ms | 300 ms |
 
+## M2 project lifecycle evidence
+
+The T45 Linux fixture opened five projects with 5,000 TypeScript files each. App RSS increased by 56.25, 36.94, 36.07, 35.55 and 36.04 MiB, respectively, with TypeScript child processes excluded. One TypeScript process remained after the five-minute grace period and inactive app CPU averaged 0.017% over 60 seconds. T47 tracks the reference Mac run.
+
+Run `storm-perf projects --app <openstorm> --typescript <native-tsc> --work <fixture-dir> --out <report.json>` on a desktop session. With the Mac app bundle, the `--typescript` argument is optional because the package supplies the server.
+
 ## M1 manual pass
 
 Download [OpenStorm for Apple silicon](https://github.com/harryy2510/openstorm/releases/download/nightly/OpenStorm-macos-arm64.zip) and unzip it. The [Nightly release notes](https://github.com/harryy2510/openstorm/releases/tag/nightly) name the build commit and explain the first launch.

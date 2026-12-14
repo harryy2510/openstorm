@@ -11,13 +11,17 @@ use oxc_syntax::module_record::{
 };
 
 mod extract;
+mod move_imports;
 mod navigation;
+mod optimize_imports;
 mod project;
 mod rename;
 mod vitest;
 
 pub use extract::{ExtractKind, extract_expression};
+pub use move_imports::ImportMoveEdits;
 pub use navigation::{NavigationSnapshot, SymbolLocation};
+pub use optimize_imports::optimize_imports;
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
 pub use rename::{rename_binding, valid_rename_name};
 pub use vitest::TestDeclaration;
