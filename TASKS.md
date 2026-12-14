@@ -345,3 +345,151 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - crates: docs
 - scope: record the reference Mac results for the existing budgets, project resource and analysis budgets, and the manual M2 checklist.
 - done when: the exact main binaries pass all applicable SPEC budgets on the reference MacBook and HANDOFF records the results and owner validation status.
+
+## M3 Git and run
+
+Git reads and run configurations can start independently of the M2 language work. T48 and T53 are the first tasks. T57 closes M3 once the preceding milestone and all M3 gate evidence are ready.
+
+### T48 Git worktree status
+- status: todo
+- needs: T17
+- crates: storm-git
+- scope: use gix to discover the repository and read branch and staged, unstaged, untracked and conflicted status. Support repositories opened from a subdirectory or a linked worktree.
+- done when: fixtures exercise all status classes, rename and deletion entries, detached HEAD, non-Unicode paths and cancellation during a large scan.
+
+### T49 Diff models
+- status: todo
+- needs: T48
+- crates: storm-git
+- scope: compute staged and unstaged hunks from Git blobs and working text off the UI thread, with limits for binary or large inputs.
+- done when: fixtures compare index, HEAD and working tree for added, deleted, moved and mixed-line-ending files. The cache drops an obsolete diff after another save.
+
+### T50 Git tool window and gutter diff
+- status: todo
+- needs: T49, T25
+- crates: storm-app, storm-editor, storm-ui
+- scope: wire status to the project tree and Git tool window, render gutter changes and open a side-by-side hunk view from the selected path.
+- done when: app tests change a file externally, paint gutter markers, open the correct two versions and clear a marker when its change is reverted.
+
+### T51 Git commit and branches
+- status: todo
+- needs: T48, T50
+- crates: storm-git, storm-app, storm-ui
+- scope: run user-invoked stage, unstage, commit, create and switch branch actions through Git with explicit paths and bounded output. Preserve unrelated changes and honor Git hooks.
+- done when: tests cover partial selection, names beginning with a dash, a hook failing, a dirty switch conflict and branch refresh after commit.
+
+### T52 Git history and blame
+- status: todo
+- needs: T49, T50
+- crates: storm-git, storm-app, storm-editor, storm-ui
+- scope: use gix for paged commit history, path history and editor blame. Link history to the side-by-side viewer.
+- done when: tests cover merge parents, truncated history, missing commits, unsaved edits and selecting the correct author line through scrolling.
+
+### T53 Run configurations and discovery
+- status: todo
+- needs: T24
+- crates: storm-run, storm-workspace
+- scope: discover package scripts, supported package managers and Node files, and store explicit cwd and argument selections in project settings.
+- done when: fixtures cover npm, pnpm and bun workspaces, nested package scripts, missing executables, quoted arguments and deterministic round trips.
+
+### T54 Run tool window and sessions
+- status: todo
+- needs: T53
+- crates: storm-run, storm-app, storm-terminal, storm-ui
+- scope: launch one selected configuration from its project in the Run tool window and support stop, restart, exit status, output and navigation to a source location.
+- done when: app tests assert argv and cwd, exit status, output ordering, stop of child work and independent sessions in two projects.
+
+### T55 Vitest test discovery and gutter actions
+- status: todo
+- needs: T35, T54
+- crates: storm-analysis, storm-run, storm-app, storm-editor
+- scope: find supported Vitest test declarations and use the project's installed Vitest to run a selected test or suite from the gutter.
+- done when: fixture tests distinguish same-named tests in different files and select the right suite, preserve file and line location, and surface a missing project runner.
+
+### T56 Git and run performance and integration
+- status: todo
+- needs: T50, T51, T52, T54, T55
+- crates: storm-git, storm-run, storm-app, storm-perf
+- scope: exercise Git refresh, diff and process output on a fixture while typing, scrolling and opening other windows. Bound cached diffs and captured output.
+- done when: ci and local fixtures cover burst file events and verbose output, measure budgets, and confirm closing a project releases its watchers and run sessions.
+
+### T57 M3 reference gate
+- status: todo
+- needs: T47, T56
+- crates: docs
+- scope: record reference Mac measurements and the Git and run manual checklist.
+- done when: the exact main binaries pass all applicable SPEC budgets and HANDOFF records the Git and run validation status.
+
+## M4 Switch over
+
+Debugger transport, Local History, editor behaviors and settings can progress as their own prerequisites land. T66 closes the engineering gate and publishes the candidate for the two-week owner pass. T67 records the owner follow-through.
+
+### T58 JavaScript debug transport
+- status: todo
+- needs: T34
+- crates: storm-debug, storm-lsp, .github/workflows
+- scope: validate a pinned vscode-js-debug build's stdio entry point, share bounded framing with LSP where useful, and implement DAP initialization, request correlation and child-session routing.
+- done when: protocol fixtures cover responses, events, adapter requests and multiple session IDs. The pinned real adapter initializes and terminates over stdio.
+
+### T59 Node and Chrome debugging
+- status: todo
+- needs: T58, T54
+- crates: storm-debug, storm-app, storm-editor, storm-ui
+- scope: wire debug launch for Node and Chrome through js-debug, breakpoint gutters, step controls, variables, watches and console output.
+- done when: real fixtures stop at breakpoints in Node and Chrome, step through a source map, inspect a local, evaluate a watch and disconnect without leaving launched work running.
+
+### T60 Local History persistence
+- status: todo
+- needs: T17
+- crates: storm-history, storm-workspace
+- scope: persist bounded per-project file versions at durable save boundaries, deduplicate identical content, and prune by age and bytes.
+- done when: fixtures cover restart, concurrent saves, rename and deletion history, eviction, and partial writes. Unchanged saves produce no version.
+
+### T61 Local History UI
+- status: todo
+- needs: T60, T50
+- crates: storm-app, storm-editor, storm-ui
+- scope: browse per-file Local History, open a comparison and restore a chosen version into the editor as an undoable edit.
+- done when: app tests verify preview and undo, preserve dirty buffers, and refuse a stale restoration after another edit.
+
+### T62 Multi-caret, folding and brackets
+- status: todo
+- needs: T16, T28
+- crates: storm-editor, storm-syntax
+- scope: complete multi-caret selection and edits, syntax-driven folding and bracket matching with the IntelliJ action bindings.
+- done when: tests cover overlapping selections, undo, scoped folds, delimiter pairs that ignore strings and comments, and Unicode cursor positions.
+
+### T63 Soft wrap and large-file behavior
+- status: todo
+- needs: T62
+- crates: storm-editor, storm-app, storm-perf
+- scope: add visual soft wrap and a bounded large-file mode, including reliable movement and scrolling on minified lines.
+- done when: editor tests cover hit testing and navigation across wraps, selection and undo, and the 100 MB file and 5 MB line fixtures keep input and paint within SPEC limits.
+
+### T64 Editor preferences and themes
+- status: todo
+- needs: T18, T16
+- crates: storm-workspace, storm-ui, storm-app, storm-editor
+- scope: expose keymap editing, light and dark themes and font preferences with consistent defaults and durable settings.
+- done when: app tests update and reload preferences, confirm shared styling across tool windows, and keep a valid default when a saved keymap or font cannot load.
+
+### T65 Project lifecycle under sustained use
+- status: todo
+- needs: T45, T56, T59, T61, T63, T64
+- crates: storm-app, storm-analysis, storm-debug, storm-lsp, storm-run, storm-perf
+- scope: validate five projects, switching focus, memory pressure and repeated open and close, including user run and debug sessions.
+- done when: lifecycle tests demonstrate no leaked background servers, watchers, terminal or debug processes. Mac sessions cover active and inactive CPU, startup, typing, scroll, index, search and per-project RSS.
+
+### T66 M4 engineering and candidate gate
+- status: todo
+- needs: T47, T57, T65
+- crates: docs, .github/workflows
+- scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
+- done when: the exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+
+### T67 M4 owner daily-use gate
+- status: todo
+- needs: T66
+- crates: docs
+- scope: track two weeks of daily use without returning to WebStorm and capture any regressions as follow-up tasks.
+- done when: the owner confirms the candidate revision and the two-week workday results, and HANDOFF records that evidence.
