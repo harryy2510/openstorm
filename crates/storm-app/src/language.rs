@@ -24,6 +24,31 @@ const MAX_QUEUED_REQUESTS: usize = 8;
 type LanguageJob = Box<dyn FnOnce(&mut ProjectSession) + Send>;
 type Started<T> = Result<(DocumentRequest<T>, PositionEncodingKind), storm_lsp::Error>;
 
+#[cfg(any(target_os = "macos", test))]
+fn bundled_typescript(executable: &Path) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || bundle.extension()? != "app"
+    {
+        return None;
+    }
+    let language_server = contents.join("Resources/typescript/lib/tsc");
+    language_server.is_file().then_some(language_server)
+}
+
+fn typescript_executable() -> Option<PathBuf> {
+    if let Some(executable) = std::env::var_os("OPENSTORM_TYPESCRIPT7") {
+        return Some(PathBuf::from(executable));
+    }
+    #[cfg(target_os = "macos")]
+    return bundled_typescript(&std::env::current_exe().ok()?);
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 struct Configuration {
     root: PathBuf,
     executable: PathBuf,
@@ -44,16 +69,12 @@ pub(super) struct ProjectLanguage {
 
 impl ProjectLanguage {
     pub(super) fn configured(root: Option<&Path>) -> Self {
-        let configuration = root
-            .and_then(|root| {
-                std::env::var_os("OPENSTORM_TYPESCRIPT7").map(|executable| (root, executable))
-            })
-            .map(|(root, executable)| {
-                Arc::new(Configuration {
-                    root: root.to_path_buf(),
-                    executable: PathBuf::from(executable),
-                })
-            });
+        let configuration = root.and_then(|root| {
+            Some(Arc::new(Configuration {
+                root: root.to_path_buf(),
+                executable: typescript_executable()?,
+            }))
+        });
         Self {
             configuration,
             ..Self::default()
@@ -227,6 +248,20 @@ mod tests {
     use super::*;
     use crate::{editor_panes::SplitVertically, init, open, tests::temp_project};
     use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn bundled_typescript_resolves_only_inside_the_app() {
+        let project = temp_project("bundled-typescript");
+        let contents = project.join("OpenStorm.app/Contents");
+        let executable = contents.join("MacOS/openstorm");
+        let typescript = contents.join("Resources/typescript/lib/tsc");
+        assert_eq!(bundled_typescript(&executable), None);
+        std::fs::create_dir_all(typescript.parent().unwrap()).unwrap();
+        std::fs::write(&typescript, "fixture").unwrap();
+        assert_eq!(bundled_typescript(&executable), Some(typescript));
+        assert_eq!(bundled_typescript(&contents.join("bin/openstorm")), None);
+        std::fs::remove_dir_all(project).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn one_language_document_is_shared_until_the_last_split_closes(cx: &mut TestAppContext) {

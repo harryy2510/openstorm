@@ -10,10 +10,11 @@ permissions:
 
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   macos:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +35,7 @@ jobs:
           fi
           mkdir -p "$APP/Contents/MacOS" dist
           cp target/release/openstorm "$APP/Contents/MacOS/openstorm"
+          bash scripts/release/bundle-typescript-macos.sh "$APP"
           sed "s/@VERSION@/$VERSION/g" crates/storm-app/macos/Info.plist > "$APP/Contents/Info.plist"
           plutil -lint "$APP/Contents/Info.plist"
           BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")
@@ -45,13 +47,4 @@ jobs:
       - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete nightly --yes --cleanup-tag || true
-          cat > notes.md <<'NOTES'
-          Built from ${{ github.sha }}. This build is unsigned. After unzipping, move OpenStorm.app to /Applications and run:
-
-          ```
-          xattr -dr com.apple.quarantine /Applications/OpenStorm.app
-          ```
-          NOTES
-          gh release create nightly dist/* --prerelease --title "Nightly" --notes-file notes.md --target ${{ github.sha }}
+        run: bash scripts/release/publish-nightly.sh dist/OpenStorm-macos-arm64.zip
