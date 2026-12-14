@@ -8834,6 +8834,7 @@ dependencies = [
  "storm-buffer",
  "storm-format",
  "storm-syntax",
+ "storm-ui",
  "unicode-width",
 ]
 
@@ -8945,6 +8946,9 @@ version = "0.0.1"
 dependencies = [
  "ignore",
  "notify",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

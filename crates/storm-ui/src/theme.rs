@@ -1,4 +1,4 @@
-use gpui_kit::{Hsla, WindowAppearance, rgb};
+use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb};
 
 /// Light or dark, following the OS appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6,6 +6,11 @@ pub enum Theme {
     Light,
     Dark,
 }
+
+/// A user-selected theme shared by all windows. None follows the platform.
+pub struct ThemeOverride(pub Option<Theme>);
+
+impl Global for ThemeOverride {}
 
 /// Every color the shared components use. Views take colors from here and
 /// never write a color value of their own.
@@ -27,6 +32,19 @@ pub struct Colors {
 }
 
 impl Theme {
+    pub fn effective(appearance: WindowAppearance, cx: &App) -> Self {
+        cx.try_global::<ThemeOverride>()
+            .and_then(|theme| theme.0)
+            .unwrap_or_else(|| Self::from_appearance(appearance))
+    }
+
+    pub fn appearance(self) -> WindowAppearance {
+        match self {
+            Self::Light => WindowAppearance::Light,
+            Self::Dark => WindowAppearance::Dark,
+        }
+    }
+
     pub fn from_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
             WindowAppearance::Light | WindowAppearance::VibrantLight => Theme::Light,

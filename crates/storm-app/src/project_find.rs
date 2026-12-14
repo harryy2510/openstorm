@@ -569,7 +569,7 @@ impl MainWindow {
 
     fn show_project_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
-        let theme = Theme::from_appearance(window.appearance());
+        let theme = Theme::effective(window.appearance(), cx);
         let inputs = self.project_find_inputs();
         let find = cx.new(|cx| ProjectFind::new(theme, inputs, replacing, cx));
         let events = cx.subscribe_in(

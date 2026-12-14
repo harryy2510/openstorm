@@ -266,7 +266,7 @@ impl MainWindow {
             self.dismiss_refactor_preview();
         }
         self.project_find = None;
-        let theme = storm_ui::Theme::from_appearance(window.appearance());
+        let theme = storm_ui::Theme::effective(window.appearance(), cx);
         let picker = cx.new(|cx| {
             let placeholder = match mode {
                 Mode::Everywhere => "Search Everywhere · @symbols · #classes",
@@ -283,10 +283,7 @@ impl MainWindow {
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if matches!(
-                mode,
-                Mode::Rename | Mode::DebugText(_)
-            ) {
+            if matches!(mode, Mode::Rename | Mode::DebugText(_)) {
                 picker.input_only()
             } else {
                 picker
@@ -469,10 +466,7 @@ impl MainWindow {
             });
             return;
         }
-        if matches!(
-            mode,
-            Mode::Refactor | Mode::QuickFix | Mode::DebugText(_)
-        ) {
+        if matches!(mode, Mode::Refactor | Mode::QuickFix | Mode::DebugText(_)) {
             return;
         }
         if mode == Mode::Completion {

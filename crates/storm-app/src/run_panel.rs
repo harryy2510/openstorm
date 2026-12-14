@@ -168,7 +168,7 @@ impl RunPanel {
 
 impl Render for RunPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Theme::from_appearance(window.appearance()).colors();
+        let colors = Theme::effective(window.appearance(), cx).colors();
         let count = self.output.as_ref().map_or(0, |output| output.lines.len());
         let list = uniform_list(
             "run-output",
