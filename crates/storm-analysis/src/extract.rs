@@ -54,7 +54,8 @@ pub fn extract_expression(
         .iter()
         .find(|node| node.span() == selection && expression(node.kind()))
         .ok_or("Select one complete expression.")?;
-    let insertion = insertion_point(&semantic, selected)?;
+    let (insertion, annotation) = insertion_point(&semantic, selected)?;
+    let annotation = annotation.map_or("", |span| span.source_text(source));
 
     if nodes.iter().any(|node| match node.kind() {
         AstKind::BindingIdentifier(binding) => binding.name.as_str() == name,
@@ -73,7 +74,7 @@ pub fn extract_expression(
     let selected_text = selection.source_text(source);
     let (definition, replacement) = match kind {
         ExtractKind::Variable => (
-            format!("const {name} = ({selected_text});"),
+            format!("const {name}{annotation} = ({selected_text});"),
             name.to_owned(),
         ),
         ExtractKind::Function => function(
@@ -82,6 +83,7 @@ pub fn extract_expression(
             insertion,
             selected_text,
             name,
+            annotation,
             source_type.is_typescript(),
         )?,
     };
@@ -144,18 +146,31 @@ fn expression(kind: AstKind<'_>) -> bool {
     )
 }
 
-fn insertion_point(semantic: &Semantic<'_>, selected: &AstNode<'_>) -> Result<u32, &'static str> {
+fn insertion_point(
+    semantic: &Semantic<'_>,
+    selected: &AstNode<'_>,
+) -> Result<(u32, Option<Span>), &'static str> {
     let nodes = semantic.nodes();
     let mut current = selected.span();
     let mut statement = None;
+    let mut annotation = None;
+    let mut whole_expression = true;
     for (id, parent) in nodes.ancestors_enumerated(selected.id()) {
         match parent.kind() {
             AstKind::Program(_) | AstKind::BlockStatement(_) | AstKind::FunctionBody(_) => {
-                return statement.ok_or(CONTROL_FLOW);
+                return statement
+                    .map(|start| (start, annotation))
+                    .ok_or(CONTROL_FLOW);
             }
-            AstKind::BinaryExpression(binary) if binary.left.span() == current => {}
-            AstKind::LogicalExpression(logical) if logical.left.span() == current => {}
-            AstKind::ConditionalExpression(conditional) if conditional.test.span() == current => {}
+            AstKind::BinaryExpression(binary) if binary.left.span() == current => {
+                whole_expression = false;
+            }
+            AstKind::LogicalExpression(logical) if logical.left.span() == current => {
+                whole_expression = false;
+            }
+            AstKind::ConditionalExpression(conditional) if conditional.test.span() == current => {
+                whole_expression = false;
+            }
             AstKind::ParenthesizedExpression(_) => {}
             AstKind::ReturnStatement(_)
             | AstKind::ExpressionStatement(_)
@@ -166,7 +181,12 @@ fn insertion_point(semantic: &Semantic<'_>, selected: &AstNode<'_>) -> Result<u3
                 if declaration
                     .init
                     .as_ref()
-                    .is_some_and(|init| init.span() == current) => {}
+                    .is_some_and(|init| init.span() == current) =>
+            {
+                if whole_expression {
+                    annotation = declaration.type_annotation.as_ref().map(|ty| ty.span);
+                }
+            }
             AstKind::VariableDeclaration(declaration)
                 if declaration
                     .declarations
@@ -202,6 +222,7 @@ fn function(
     insertion: u32,
     text: &str,
     name: &str,
+    annotation: &str,
     typescript: bool,
 ) -> Result<(String, String), &'static str> {
     let scope = semantic.scoping();
@@ -246,7 +267,7 @@ fn function(
     }
     if parameters.is_empty() {
         return Ok((
-            format!("const {name} = () => ({text});"),
+            format!("const {name} = (){annotation} => ({text});"),
             format!("{name}()"),
         ));
     }
@@ -268,7 +289,7 @@ fn function(
             input.push('_');
         }
         format!(
-            "const {name} = ({input}: {{ {types} }}) => {{ const {{ {arguments} }} = {input}; return ({text}); }};"
+            "const {name} = ({input}: {{ {types} }}){annotation} => {{ const {{ {arguments} }} = {input}; return ({text}); }};"
         )
     } else {
         format!("const {name} = ({{ {arguments} }}) => ({text});")
@@ -329,6 +350,20 @@ mod tests {
         assert_eq!(
             extract(source, "before() + outer", ExtractKind::Function).unwrap(),
             "const early = run();\nconst outer = 1;\nfunction run() { const part = () => (before() + outer); return part(); }"
+        );
+    }
+
+    #[test]
+    fn preserves_the_contextual_type_of_a_typed_initializer() {
+        let source = r#"const value: {kind: "ok"} = ({kind: "ok"});"#;
+        let selection = r#"({kind: "ok"})"#;
+        assert_eq!(
+            extract(source, selection, ExtractKind::Variable).unwrap(),
+            "const part: {kind: \"ok\"} = (({kind: \"ok\"}));\nconst value: {kind: \"ok\"} = part;"
+        );
+        assert_eq!(
+            extract(source, selection, ExtractKind::Function).unwrap(),
+            "const part = (): {kind: \"ok\"} => (({kind: \"ok\"}));\nconst value: {kind: \"ok\"} = part();"
         );
     }
 }
