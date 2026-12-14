@@ -155,17 +155,21 @@ impl DebugSession {
         thread::Builder::new()
             .name("openstorm-debug".into())
             .spawn(move || {
-                let result = Session::start(&node, &adapter, &project).and_then(|mut adapter| {
-                    let mut client = Client::new(
-                        &mut adapter,
-                        &publish,
-                        launch.arguments(&project, &node),
-                        breakpoints,
-                    );
-                    let result = client.run(inbox, inbox_settings, stop_signal);
-                    client.disconnect();
-                    result
-                });
+                let result = if matches!(stop_signal.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    Session::start(&node, &adapter, &project).and_then(|mut adapter| {
+                        let mut client = Client::new(
+                            &mut adapter,
+                            &publish,
+                            launch.arguments(&project, &node),
+                            breakpoints,
+                        );
+                        let result = client.run(inbox, inbox_settings, stop_signal);
+                        client.disconnect();
+                        result
+                    })
+                } else {
+                    Ok(())
+                };
                 publish.update(|state| {
                     state.status = result.map_or_else(
                         |error| DebugStatus::Failed(error.to_string()),
