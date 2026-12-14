@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,12 +10,19 @@ use std::{
 
 use gpui_kit::{App, AppContext as _, Context, Task};
 use storm_buffer::Snapshot;
-use storm_lsp::ProjectSession;
+use storm_lsp::{
+    DocumentRequest, ProjectSession,
+    lsp_types::{PositionEncodingKind, TextDocumentPositionParams, request::Request},
+};
 
 use crate::MainWindow;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_QUEUED_REQUESTS: usize = 8;
+
+type LanguageJob = Box<dyn FnOnce(&mut ProjectSession) + Send>;
+type Started<T> = Result<(DocumentRequest<T>, PositionEncodingKind), storm_lsp::Error>;
 
 struct Configuration {
     root: PathBuf,
@@ -31,6 +38,7 @@ pub(super) struct ProjectLanguage {
     running: Option<Task<()>>,
     versions: HashMap<PathBuf, u64>,
     pending: BTreeMap<PathBuf, Option<Snapshot>>,
+    requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -76,6 +84,37 @@ impl ProjectLanguage {
 }
 
 impl MainWindow {
+    pub(super) fn request_language<R: Request>(
+        &mut self,
+        path: PathBuf,
+        byte: usize,
+        params: impl FnOnce(TextDocumentPositionParams) -> R::Params + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<Started<R::Result>>>
+    where
+        R::Result: Send + 'static,
+    {
+        self.sync_language(&path, true, cx);
+        if !self.language.versions.contains_key(&path) {
+            return None;
+        }
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        if self.language.requests.len() == MAX_QUEUED_REQUESTS {
+            self.language.requests.pop_front();
+        }
+        self.language.requests.push_back(Box::new(move |session| {
+            if !sender.is_canceled() {
+                let encoding = session.position_encoding().clone();
+                let reply = session
+                    .request_at::<R>(&path, byte, params)
+                    .map(|request| (request, encoding));
+                let _ = sender.send(reply);
+            }
+        }));
+        self.run_language(cx);
+        Some(receiver)
+    }
+
     pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
         if !self.language.handles(path) {
             return;
@@ -113,6 +152,7 @@ impl MainWindow {
         };
         let current = self.language.server.take();
         let changes = std::mem::take(&mut self.language.pending);
+        let requests = std::mem::take(&mut self.language.requests);
         let stopped = Arc::clone(&self.language.stopped);
         let work = cx.background_spawn(async move {
             let mut session = match current {
@@ -143,6 +183,9 @@ impl MainWindow {
                 let _ = session.shutdown(IO_TIMEOUT);
                 return Ok(None);
             }
+            for request in requests {
+                request(&mut session);
+            }
             Ok::<_, storm_lsp::Error>(Some(session))
         });
         self.language.running = Some(cx.spawn(async move |entity, cx| {
@@ -157,7 +200,7 @@ impl MainWindow {
                             view.language.versions.clear();
                         }
                     }
-                    if !view.language.pending.is_empty() {
+                    if !view.language.pending.is_empty() || !view.language.requests.is_empty() {
                         view.run_language(cx);
                     }
                 })

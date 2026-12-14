@@ -27,6 +27,7 @@ mod analysis_index;
 mod editor_panes;
 mod language;
 mod local_history;
+mod navigation;
 pub mod perf;
 mod project_find;
 mod project_replace;
@@ -137,6 +138,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
     cx.bind_keys(search_picker::key_bindings());
+    cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
     cx.bind_keys(run_panel::key_bindings());
@@ -369,9 +371,14 @@ enum Opened {
     Folder(PathBuf),
 }
 
+#[derive(Clone)]
 enum EditorLocation {
     Point(BufferPoint),
     Symbol(storm_analysis::Name),
+    Protocol(
+        storm_lsp::lsp_types::Position,
+        storm_lsp::lsp_types::PositionEncodingKind,
+    ),
 }
 
 /// Opens a main window. A file path opens in an editor tab and a folder
@@ -525,6 +532,7 @@ impl Theme {
 /// The root view of a main window.
 pub struct MainWindow {
     analysis: analysis_index::AnalysisIndex,
+    navigation: navigation::Navigation,
     language: language::ProjectLanguage,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
@@ -598,6 +606,7 @@ impl MainWindow {
         });
         let mut this = Self {
             analysis: analysis_index::AnalysisIndex::default(),
+            navigation: navigation::Navigation::default(),
             language: language::ProjectLanguage::configured(root.as_deref()),
             local_history: root
                 .as_deref()
@@ -884,6 +893,9 @@ impl MainWindow {
                 let buffer = editor.buffer();
                 let offset = match location {
                     EditorLocation::Point(point) => Some(buffer.point_to_offset(point)),
+                    EditorLocation::Protocol(position, encoding) => {
+                        navigation::protocol_offset(&buffer, position, &encoding)
+                    }
                     EditorLocation::Symbol(name) => {
                         let rope = buffer.rope();
                         let range = name.range.start as usize..name.range.end as usize;
@@ -1365,6 +1377,10 @@ impl Render for MainWindow {
                 this.open_search(SearchMode::Recent, window, cx)
             }))
             .on_action(cx.listener(Self::open_project_find))
+            .on_action(cx.listener(Self::go_to_definition))
+            .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::navigate_back))
+            .on_action(cx.listener(Self::navigate_forward))
             .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))

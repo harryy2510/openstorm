@@ -277,7 +277,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: app tests search project symbols, jump to the right span and keep the outline and breadcrumbs in sync after a save or cursor move.
 
 ### T38 Definition, usages and navigation history
-- status: todo
+- status: done
 - needs: T35, T36, T37
 - crates: storm-analysis, storm-lsp, storm-app
 - scope: use the Oxc index for bindings and imports, and TypeScript for member definition and references. Connect result navigation to back and forward history.

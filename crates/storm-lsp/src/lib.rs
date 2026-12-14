@@ -23,6 +23,11 @@ pub use project::{DocumentRequest, ProjectSession};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Accepts only file URIs from the language server.
+pub fn file_path(uri: &lsp_types::Uri) -> Option<std::path::PathBuf> {
+    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+}
+
 const MAX_PENDING: usize = 32;
 const MAX_QUEUED: usize = 32;
 

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use storm_analysis::{IndexError, ProjectIndex};
+use storm_analysis::{IndexError, ProjectIndex, analyze};
 use storm_workspace::{ChangeKind, FileChange, FileWatcher};
 
 struct Fixture(PathBuf);
@@ -163,5 +163,58 @@ fn cancelled_batch_keeps_the_current_revision_and_directory_renames_refresh_edge
             .map(|(path, _)| path.as_path())
             .collect::<Vec<_>>(),
         [&app as &Path, &new.join("lib.ts")]
+    );
+}
+
+#[test]
+fn resolves_aliased_reexports_and_ignores_shadowing() {
+    let fixture = Fixture::new("aliased-reexports");
+    let definition = "const title = '🚀'; export const answer = 42;";
+    let source = "import {value as local} from '@app/public';\n\
+                  const icon = '🚀'; console.log(local);\n\
+                  function show(local: string) { return local; }";
+    let provider = fixture.write("provider.ts", definition);
+    let consumer = fixture.write("consumer.ts", source);
+    fixture.write("public.ts", "export {answer as value} from './provider';");
+    fixture.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@app/*":["./*"]}}}"#,
+    );
+    let cancel = AtomicBool::default();
+    let index = ProjectIndex::build(&fixture.0, &cancel)
+        .unwrap()
+        .navigation();
+    let live = analyze(&consumer, source).unwrap();
+    let reference = source.find("log(local").unwrap() + "log(".len();
+    let result = index
+        .definition(&consumer, &live, reference as u32, &cancel)
+        .unwrap();
+    assert_eq!(result.path, provider);
+    assert_eq!(
+        &definition[result.name.range.start as usize..result.name.range.end as usize],
+        "answer"
+    );
+    let inner_ref = source.rfind("local").unwrap();
+    let inner = index
+        .definition(&consumer, &live, inner_ref as u32, &cancel)
+        .unwrap();
+    assert_eq!(inner.path, consumer);
+    assert_eq!(
+        inner.name.range.start as usize,
+        source.find("local: string").unwrap()
+    );
+    let usages = index.usages(
+        &provider,
+        &analyze(&provider, definition).unwrap(),
+        result.name.range.start,
+        &cancel,
+    );
+    assert_eq!(
+        usages
+            .iter()
+            .filter(|usage| usage.path == consumer)
+            .map(|usage| usage.name.range.start as usize)
+            .collect::<Vec<_>>(),
+        [reference]
     );
 }

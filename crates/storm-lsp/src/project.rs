@@ -13,7 +13,8 @@ use lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DocumentDiagnosticReportResult, InitializeParams, Position, PositionEncodingKind, Range,
     ServerCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier,
     notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument},
     request::Request,
 };
@@ -231,6 +232,23 @@ impl ProjectSession {
 
     pub fn drain_notifications(&self) -> impl Iterator<Item = crate::ServerNotification> + '_ {
         self.session.notifications().try_iter()
+    }
+
+    pub fn request_at<R: Request>(
+        &mut self,
+        path: &Path,
+        byte: usize,
+        params: impl FnOnce(TextDocumentPositionParams) -> R::Params,
+    ) -> Result<DocumentRequest<R::Result>, Error> {
+        let document = self.documents.get(path).ok_or(Error::Stale)?;
+        let prefix = document.text.get(..byte).ok_or(Error::Stale)?;
+        let position = position(prefix, &self.encoding);
+        self.request::<R>(path, |uri| {
+            params(TextDocumentPositionParams::new(
+                TextDocumentIdentifier::new(uri),
+                position,
+            ))
+        })
     }
 
     pub fn diagnostics(

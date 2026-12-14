@@ -15,7 +15,7 @@ use oxc_span::SourceType;
 use salsa::{DatabaseImpl, Setter};
 use storm_workspace::{ChangeKind, FileChange, is_excluded_dir, is_excluded_path};
 
-use crate::{Binding, FileFacts, Name, analyze};
+use crate::{Binding, FileFacts, Name, NavigationSnapshot, analyze};
 
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 type ProjectFacts = BTreeMap<PathBuf, Arc<FileFacts>>;
@@ -70,8 +70,8 @@ pub struct ProjectIndex {
     resolver: Resolver,
     files: BTreeMap<PathBuf, SourceFile>,
     facts: Arc<ProjectFacts>,
-    outgoing: BTreeMap<PathBuf, Vec<ResolvedImport>>,
-    incoming: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    outgoing: Arc<BTreeMap<PathBuf, Vec<ResolvedImport>>>,
+    incoming: Arc<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
     file_revisions: BTreeMap<PathBuf, u64>,
     revision: u64,
 }
@@ -89,8 +89,8 @@ impl ProjectIndex {
             resolver: Resolver::new(resolve_options()),
             files: BTreeMap::new(),
             facts: Arc::default(),
-            outgoing: BTreeMap::new(),
-            incoming: BTreeMap::new(),
+            outgoing: Arc::default(),
+            incoming: Arc::default(),
             file_revisions: BTreeMap::new(),
             revision: 0,
         };
@@ -132,6 +132,14 @@ impl ProjectIndex {
     /// publishes a new map while existing search jobs can finish against theirs.
     pub fn snapshot(&self) -> Arc<BTreeMap<PathBuf, Arc<FileFacts>>> {
         Arc::clone(&self.facts)
+    }
+
+    pub fn navigation(&self) -> NavigationSnapshot {
+        NavigationSnapshot {
+            files: self.facts.clone(),
+            outgoing: self.outgoing.clone(),
+            incoming: self.incoming.clone(),
+        }
     }
 
     /// Search project-owned declarations without walking dependencies on disk.
@@ -268,8 +276,8 @@ impl ProjectIndex {
         }
         if topology_changed {
             self.resolver.clear_cache();
-            self.outgoing.clear();
-            self.incoming.clear();
+            self.outgoing = Arc::default();
+            self.incoming = Arc::default();
             let paths: Vec<_> = self.files.keys().cloned().collect();
             for path in paths {
                 self.refresh_imports(&path);
@@ -302,11 +310,16 @@ impl ProjectIndex {
     }
 
     fn refresh_imports(&mut self, path: &Path) {
-        for old in self.outgoing.remove(path).into_iter().flatten() {
-            if let Some(incoming) = self.incoming.get_mut(&old.target) {
+        for old in Arc::make_mut(&mut self.outgoing)
+            .remove(path)
+            .into_iter()
+            .flatten()
+        {
+            let map = Arc::make_mut(&mut self.incoming);
+            if let Some(incoming) = map.get_mut(&old.target) {
                 incoming.remove(path);
                 if incoming.is_empty() {
-                    self.incoming.remove(&old.target);
+                    map.remove(&old.target);
                 }
             }
         }
@@ -330,7 +343,7 @@ impl ProjectIndex {
                 }
                 .ok()?;
                 let target = resolution.path().to_path_buf();
-                self.incoming
+                Arc::make_mut(&mut self.incoming)
                     .entry(target.clone())
                     .or_default()
                     .insert(path.to_path_buf());
@@ -341,7 +354,7 @@ impl ProjectIndex {
             })
             .collect();
         if !imports.is_empty() {
-            self.outgoing.insert(path.to_path_buf(), imports);
+            Arc::make_mut(&mut self.outgoing).insert(path.to_path_buf(), imports);
         }
     }
 }

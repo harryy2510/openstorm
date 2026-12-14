@@ -10,8 +10,10 @@ use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, NameSpan,
 };
 
+mod navigation;
 mod project;
 
+pub use navigation::{NavigationSnapshot, SymbolLocation};
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
 
 pub fn is_supported(path: &Path) -> bool {

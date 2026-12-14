@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{AppContext as _, Context, Task};
-use storm_analysis::{FileFacts, ProjectIndex};
+use storm_analysis::{FileFacts, NavigationSnapshot, ProjectIndex};
 use storm_workspace::{FileChange, ProjectTree};
 
 use crate::MainWindow;
@@ -29,6 +29,14 @@ impl Drop for AnalysisIndex {
 }
 
 impl MainWindow {
+    pub(super) fn project_navigation(&self) -> NavigationSnapshot {
+        self.analysis
+            .index
+            .as_ref()
+            .map(ProjectIndex::navigation)
+            .unwrap_or_default()
+    }
+
     pub(super) fn project_facts(&self) -> Option<Arc<BTreeMap<PathBuf, Arc<FileFacts>>>> {
         self.analysis.index.as_ref().map(ProjectIndex::snapshot)
     }
