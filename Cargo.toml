@@ -18,6 +18,9 @@ oxc_parser = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc9357875
 oxc_semantic = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_span = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_syntax = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+# The pinned Oxc revision depends on the separately published resolver at this version.
+oxc_resolver = "=11.24.3"
+salsa = "=0.28.7"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

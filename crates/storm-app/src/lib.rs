@@ -23,7 +23,9 @@ use storm_workspace::{
     ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
 };
 
+mod analysis_index;
 mod editor_panes;
+mod language;
 pub mod perf;
 mod project_find;
 mod project_replace;
@@ -365,7 +367,7 @@ pub fn open(
         cx.background_spawn(async move {
             let path = std::path::absolute(path)?;
             if path.is_dir() {
-                return Ok(Opened::Folder(path));
+                return path.canonicalize().map(Opened::Folder);
             }
             Buffer::load(&path)
                 .map(|buffer| Opened::File(path.clone(), buffer))
@@ -420,6 +422,20 @@ fn open_window(
     root: Option<PathBuf>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
+    if let Some(root) = root.as_deref() {
+        for handle in open_windows(cx) {
+            let reused = handle.update(cx, |view, window, _| {
+                if view.tree().is_some_and(|tree| tree.root() == root) {
+                    window.activate_window();
+                    return true;
+                }
+                false
+            });
+            if reused.unwrap_or(false) {
+                return Task::ready(Ok(handle));
+            }
+        }
+    }
     let title = file
         .as_ref()
         .map(|(path, _)| path)
@@ -491,6 +507,8 @@ impl Theme {
 
 /// The root view of a main window.
 pub struct MainWindow {
+    analysis: analysis_index::AnalysisIndex,
+    language: language::ProjectLanguage,
     format_on_save: bool,
     search: ProjectSearch,
     project_find: Option<(Entity<ProjectFind>, Subscription)>,
@@ -549,6 +567,7 @@ impl MainWindow {
         });
         // The window's watches end with it.
         let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
+            this.language.stop(cx);
             if let Some(watcher) = cx.try_global::<AppWatcher>() {
                 for (path, recursive) in std::mem::take(&mut this.watched) {
                     let _ = watcher.0.send(WatchRequest::Remove(path, recursive));
@@ -556,6 +575,8 @@ impl MainWindow {
             }
         });
         let mut this = Self {
+            analysis: analysis_index::AnalysisIndex::default(),
+            language: language::ProjectLanguage::configured(root.as_deref()),
             format_on_save: false,
             search: ProjectSearch::default(),
             project_find: None,
@@ -717,6 +738,8 @@ impl MainWindow {
             .expect("pane exists")
             .open(path.clone());
         self.search.opened(&path);
+        self.start_analysis(&path, cx);
+        self.sync_language(&path, false, cx);
         self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
@@ -732,6 +755,7 @@ impl MainWindow {
     /// An editor changed: update its tab's modified state, and finish what
     /// waited for a save.
     fn editor_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.sync_language(path, false, cx);
         let (modified, failed) = match self.editors.get(path) {
             Some(editor) => {
                 let editor = editor.read(cx);
@@ -918,6 +942,7 @@ impl MainWindow {
             }
         }
         if !self.panes.all_tabs().any(|tabs| tabs.contains(&path)) {
+            self.close_language_document(&path, cx);
             self.observers.remove(&path);
             self.reloading.remove(&path);
             self.closing_after_save.remove(&path);
@@ -1017,6 +1042,7 @@ impl MainWindow {
             find.update(cx, |find, cx| find.files_changed(changes, cx));
         }
         self.update_index_for_changes(changes, cx);
+        self.update_analysis_for_changes(changes, cx);
         let mut refresh = HashSet::new();
         for change in changes {
             if change.kind != ChangeKind::Modified
@@ -1081,7 +1107,12 @@ impl MainWindow {
                 }
                 let conflict = match result {
                     Ok(Some(buffer)) => {
-                        !editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx))
+                        let reloaded =
+                            editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx));
+                        if reloaded {
+                            this.sync_language(&path, true, cx);
+                        }
+                        !reloaded
                     }
                     Ok(None) => false,
                     Err(_) => true,

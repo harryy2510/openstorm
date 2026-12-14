@@ -20,8 +20,20 @@ def send(message):
 
 
 parked = None
+document_events = []
 while (message := receive()) is not None:
     match message.get("method"):
+        case "initialize":
+            send({"id": message["id"], "result": {"capabilities": {
+                "positionEncoding": "utf-16",
+                "textDocumentSync": {"openClose": True, "change": 2},
+            }}})
+        case "initialized":
+            pass
+        case "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose":
+            document_events.append(message)
+        case "test/documentEvents":
+            send({"id": message["id"], "result": document_events})
         case "test/defer":
             assert parked is None
             parked = message

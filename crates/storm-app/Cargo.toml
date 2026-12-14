@@ -11,8 +11,10 @@ path = "src/main.rs"
 [dependencies]
 futures = "0.3"
 gpui-kit.workspace = true
+storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
 storm-editor = { path = "../storm-editor" }
+storm-lsp = { path = "../storm-lsp" }
 storm-search = { path = "../storm-search" }
 storm-terminal = { path = "../storm-terminal" }
 storm-ui = { path = "../storm-ui" }

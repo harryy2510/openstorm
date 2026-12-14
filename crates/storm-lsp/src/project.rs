@@ -1,0 +1,469 @@
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use lsp_types::{
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentDiagnosticReportResult, InitializeParams, Position, PositionEncodingKind, Range,
+    ServerCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
+    notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument},
+    request::Request,
+};
+use serde_json::json;
+
+use crate::{Cancellation, Error, Pending, Session};
+
+/// One type server and the documents it knows about, owned by a project worker.
+pub struct ProjectSession {
+    session: Session,
+    capabilities: ServerCapabilities,
+    encoding: PositionEncodingKind,
+    sync: TextDocumentSyncKind,
+    open_close: bool,
+    documents: HashMap<PathBuf, Document>,
+}
+
+struct Document {
+    uri: Uri,
+    text: String,
+    version: i32,
+    requests: Vec<Weak<RequestState>>,
+}
+
+impl Document {
+    fn invalidate(&mut self) {
+        for request in self
+            .requests
+            .drain(..)
+            .filter_map(|request| request.upgrade())
+        {
+            request.stale.store(true, Ordering::Release);
+            request.cancel.cancel(Error::Stale);
+        }
+    }
+}
+
+struct RequestState {
+    stale: AtomicBool,
+    cancel: Cancellation,
+}
+
+pub struct DocumentRequest<T> {
+    pending: Pending<T>,
+    state: Arc<RequestState>,
+}
+
+enum PullDiagnostics {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticParams {
+    text_document: TextDocumentIdentifier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_result_id: Option<String>,
+}
+
+impl Request for PullDiagnostics {
+    type Params = DiagnosticParams;
+    type Result = DocumentDiagnosticReportResult;
+    const METHOD: &'static str = "textDocument/diagnostic";
+}
+
+impl<T: serde::de::DeserializeOwned> DocumentRequest<T> {
+    pub fn wait(self, timeout: Duration) -> Result<T, Error> {
+        let result = self.pending.wait(timeout);
+        if self.state.stale.load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        result
+    }
+}
+
+impl ProjectSession {
+    pub fn start(executable: &Path, root: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::initialize(Session::start(executable, root)?, root, timeout)
+    }
+
+    fn initialize(session: Session, root: &Path, timeout: Duration) -> Result<Self, Error> {
+        let root = url::Url::from_directory_path(root).map_err(|()| invalid_path())?;
+        let params: InitializeParams = serde_json::from_value(json!({
+            "rootUri": root.as_str(),
+            "capabilities": {
+                "general": {"positionEncodings": ["utf-16"]},
+                "textDocument": {"diagnostic": {"dynamicRegistration": false}}
+            }
+        }))?;
+        let capabilities = session.initialize(params, timeout)?.capabilities;
+        let encoding = capabilities
+            .position_encoding
+            .clone()
+            .unwrap_or(PositionEncodingKind::UTF16);
+        if !matches!(encoding.as_str(), "utf-8" | "utf-16" | "utf-32") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported LSP position encoding",
+            )
+            .into());
+        }
+        let (sync, open_close) = match &capabilities.text_document_sync {
+            Some(TextDocumentSyncCapability::Kind(kind)) => {
+                (*kind, *kind != TextDocumentSyncKind::NONE)
+            }
+            Some(TextDocumentSyncCapability::Options(options)) => (
+                options.change.unwrap_or(TextDocumentSyncKind::NONE),
+                options.open_close.unwrap_or(false),
+            ),
+            None => (TextDocumentSyncKind::NONE, false),
+        };
+        Ok(Self {
+            session,
+            capabilities,
+            encoding,
+            sync,
+            open_close,
+            documents: HashMap::new(),
+        })
+    }
+
+    pub fn capabilities(&self) -> &ServerCapabilities {
+        &self.capabilities
+    }
+
+    pub fn position_encoding(&self) -> &PositionEncodingKind {
+        &self.encoding
+    }
+
+    /// Synchronize a snapshot. All views of the same path share its open state and version.
+    pub fn sync(&mut self, path: &Path, text: String) -> Result<(), Error> {
+        if let Some(document) = self.documents.get_mut(path) {
+            if text == document.text {
+                return Ok(());
+            }
+            let version = document.version.checked_add(1).ok_or(Error::Closed)?;
+            document.invalidate();
+            if self.sync != TextDocumentSyncKind::NONE {
+                let change = if self.sync == TextDocumentSyncKind::INCREMENTAL {
+                    incremental_change(&document.text, &text, &self.encoding)
+                } else {
+                    TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text: text.clone(),
+                    }
+                };
+                self.session
+                    .notify::<DidChangeTextDocument>(DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier::new(
+                            document.uri.clone(),
+                            version,
+                        ),
+                        content_changes: vec![change],
+                    })?;
+            }
+            document.text = text;
+            document.version = version;
+            return Ok(());
+        }
+
+        let uri = file_uri(path)?;
+        if self.open_close {
+            self.session
+                .notify::<DidOpenTextDocument>(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem::new(
+                        uri.clone(),
+                        language(path).into(),
+                        1,
+                        text.clone(),
+                    ),
+                })?;
+        }
+        self.documents.insert(
+            path.to_path_buf(),
+            Document {
+                uri,
+                text,
+                version: 1,
+                requests: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn close(&mut self, path: &Path) -> Result<(), Error> {
+        if let Some(document) = self.documents.get_mut(path) {
+            document.invalidate();
+            if self.open_close {
+                self.session
+                    .notify::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+                        text_document: TextDocumentIdentifier::new(document.uri.clone()),
+                    })?;
+            }
+            self.documents.remove(path);
+        }
+        Ok(())
+    }
+
+    pub fn request<R: Request>(
+        &mut self,
+        path: &Path,
+        params: impl FnOnce(Uri) -> R::Params,
+    ) -> Result<DocumentRequest<R::Result>, Error> {
+        let document = self.documents.get_mut(path).ok_or(Error::Stale)?;
+        let pending = self.session.request::<R>(params(document.uri.clone()))?;
+        let state = Arc::new(RequestState {
+            stale: AtomicBool::new(false),
+            cancel: pending.cancellation(),
+        });
+        document
+            .requests
+            .retain(|request| request.strong_count() > 0);
+        document.requests.push(Arc::downgrade(&state));
+        Ok(DocumentRequest { pending, state })
+    }
+
+    pub fn drain_notifications(&self) -> impl Iterator<Item = crate::ServerNotification> + '_ {
+        self.session.notifications().try_iter()
+    }
+
+    pub fn diagnostics(
+        &mut self,
+        path: &Path,
+        previous_result_id: Option<String>,
+    ) -> Result<DocumentRequest<DocumentDiagnosticReportResult>, Error> {
+        self.request::<PullDiagnostics>(path, |uri| DiagnosticParams {
+            text_document: TextDocumentIdentifier::new(uri),
+            previous_result_id,
+        })
+    }
+
+    pub fn shutdown(mut self, timeout: Duration) -> Result<(), Error> {
+        for document in self.documents.values_mut() {
+            document.invalidate();
+        }
+        self.session.shutdown(timeout)
+    }
+}
+
+fn file_uri(path: &Path) -> Result<Uri, Error> {
+    url::Url::from_file_path(path)
+        .map_err(|()| invalid_path())?
+        .as_str()
+        .parse()
+        .map_err(|_| invalid_path().into())
+}
+
+fn invalid_path() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid LSP file path")
+}
+
+fn language(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("tsx") => "typescriptreact",
+        Some("js" | "cjs" | "mjs") => "javascript",
+        Some("jsx") => "javascriptreact",
+        _ => "typescript",
+    }
+}
+
+fn incremental_change(
+    old: &str,
+    new: &str,
+    encoding: &PositionEncodingKind,
+) -> TextDocumentContentChangeEvent {
+    let mut start = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    while between_crlf(old, start) || between_crlf(new, start) {
+        start -= 1;
+    }
+    let mut suffix = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    while between_crlf(old, old.len() - suffix) || between_crlf(new, new.len() - suffix) {
+        suffix -= 1;
+    }
+    TextDocumentContentChangeEvent {
+        range: Some(Range::new(
+            position(&old[..start], encoding),
+            position(&old[..old.len() - suffix], encoding),
+        )),
+        range_length: None,
+        text: new[start..new.len() - suffix].to_owned(),
+    }
+}
+
+fn between_crlf(text: &str, offset: usize) -> bool {
+    offset > 0 && text.as_bytes().get(offset - 1..=offset) == Some(b"\r\n")
+}
+
+fn position(prefix: &str, encoding: &PositionEncodingKind) -> Position {
+    let mut line = 0;
+    let mut line_start = 0;
+    let mut after_cr = false;
+    for (offset, byte) in prefix.bytes().enumerate() {
+        match byte {
+            b'\r' => {
+                line += 1;
+                line_start = offset + 1;
+            }
+            b'\n' => {
+                line += u32::from(!after_cr);
+                line_start = offset + 1;
+            }
+            _ => {}
+        }
+        after_cr = byte == b'\r';
+    }
+    let column = &prefix[line_start..];
+    let units = match encoding.as_str() {
+        "utf-8" => column.len(),
+        "utf-32" => column.chars().count(),
+        _ => column.encode_utf16().count(),
+    };
+    Position::new(line, units as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use lsp_types::DocumentDiagnosticReport;
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    enum Park {}
+
+    impl Request for Park {
+        type Params = String;
+        type Result = String;
+        const METHOD: &'static str = "test/defer";
+    }
+
+    enum Events {}
+
+    impl Request for Events {
+        type Params = ();
+        type Result = Vec<serde_json::Value>;
+        const METHOD: &'static str = "test/documentEvents";
+    }
+
+    #[test]
+    fn shared_snapshots_send_one_open_and_cancel_requests_before_incremental_change() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("my file.tsx");
+        let mut command = Command::new("python3");
+        command.args(["-u", "-c", include_str!("mock_server.py")]);
+        let raw = Session::spawn(&mut command).unwrap();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        let before = "// x\r\nconst x = '😀'; x;\r\n";
+        session.sync(&path, before.into()).unwrap();
+        session.sync(&path, before.into()).unwrap();
+        let stale = session.request::<Park>(&path, |_| String::new()).unwrap();
+        session
+            .sync(&path, before.replace("; x;", "; xx;"))
+            .unwrap();
+        assert!(matches!(stale.wait(LIMIT), Err(Error::Stale)));
+        session.close(&path).unwrap();
+        let events = session
+            .session
+            .request::<Events>(())
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["method"], "textDocument/didOpen");
+        assert_eq!(
+            events[0]["params"]["textDocument"]["languageId"],
+            "typescriptreact"
+        );
+        assert!(
+            events[0]["params"]["textDocument"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("my%20file.tsx")
+        );
+        assert_eq!(events[1]["params"]["textDocument"]["version"], 2);
+        assert_eq!(
+            events[1]["params"]["contentChanges"][0],
+            json!({
+                "range":{"start":{"line":1,"character":17},"end":{"line":1,"character":17}},
+                "text":"x"
+            })
+        );
+        assert_eq!(events[2]["method"], "textDocument/didClose");
+        session.shutdown(LIMIT).unwrap();
+    }
+
+    #[test]
+    fn edits_keep_crlf_whole_and_respect_the_negotiated_encoding() {
+        let old = "😀\r\na";
+        let change = incremental_change(old, "😀\ra", &PositionEncodingKind::UTF8);
+        assert_eq!(
+            change.range.unwrap(),
+            Range::new(Position::new(0, 4), Position::new(1, 0))
+        );
+        assert_eq!(change.text, "\r");
+        let change = incremental_change(old, "😀!\r\na", &PositionEncodingKind::UTF32);
+        assert_eq!(change.range.unwrap().start, Position::new(0, 1));
+    }
+
+    #[test]
+    #[ignore = "requires the pinned TypeScript 7 native executable"]
+    fn typescript_7_unsaved_changes_clear_diagnostics() {
+        let executable = std::env::var_os("OPENSTORM_TYPESCRIPT7").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("example.ts");
+        let before = "const emoji = '😀'; const value: number = 'bad';\n";
+        std::fs::write(&path, before).unwrap();
+        std::fs::write(
+            project.path().join("tsconfig.json"),
+            r#"{"files":["example.ts"]}"#,
+        )
+        .unwrap();
+        let mut session =
+            ProjectSession::start(Path::new(&executable), project.path(), LIMIT).unwrap();
+        assert_eq!(session.position_encoding(), &PositionEncodingKind::UTF16);
+        session.sync(&path, before.into()).unwrap();
+        fn diagnostics(session: &mut ProjectSession, path: &Path) -> Vec<lsp_types::Diagnostic> {
+            let response = session
+                .diagnostics(path, None)
+                .unwrap()
+                .wait(LIMIT)
+                .unwrap();
+            match response {
+                DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report)) => {
+                    report.full_document_diagnostic_report.items
+                }
+                other => panic!("expected full diagnostics, got {other:?}"),
+            }
+        }
+        let initial = diagnostics(&mut session, &path);
+        assert_eq!(initial.len(), 1);
+        let before_value = before.split_once("value").unwrap().0;
+        assert_eq!(
+            initial[0].range.start.character as usize,
+            before_value.encode_utf16().count()
+        );
+        session.sync(&path, before.replace("'bad'", "1")).unwrap();
+        assert!(diagnostics(&mut session, &path).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        session.shutdown(LIMIT).unwrap();
+    }
+}

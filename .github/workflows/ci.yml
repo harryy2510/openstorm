@@ -51,7 +51,7 @@ jobs:
             "$scratch/typescript.tgz" | sha512sum -c
           tar -xzf "$scratch/typescript.tgz" -C "$scratch"
           OPENSTORM_TYPESCRIPT7="$scratch/package/lib/tsc" cargo test --locked -p storm-lsp \
-            typescript_7_initializes_hovers_and_shuts_down -- --ignored
+            typescript_7_ -- --ignored
       - uses: actions/cache@v4
         with:
           path: fixtures

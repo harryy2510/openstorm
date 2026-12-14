@@ -5,11 +5,15 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+ignore = "0.4.35"
 oxc_allocator.workspace = true
 oxc_parser.workspace = true
+oxc_resolver.workspace = true
 oxc_semantic.workspace = true
 oxc_span.workspace = true
 oxc_syntax.workspace = true
+salsa.workspace = true
+storm-workspace = { path = "../storm-workspace" }
 
 [lints]
 workspace = true

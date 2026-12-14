@@ -256,14 +256,14 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixtures cover parallel out-of-order replies, malformed and oversized frames, cancellation, timeout, exit and restart. A pinned TypeScript 7 smoke suite checks initialize, hover and shutdown.
 
 ### T35 Incremental project index
-- status: todo
+- status: done
 - needs: T33, T17
 - crates: storm-analysis, storm-workspace
 - scope: build a cancellable Salsa project index with Oxc resolver, dependency tracking and file updates through the workspace watcher. Resolve tsconfig paths and imported declarations without indexing dependency trees wholesale.
 - done when: golden tests verify symbol queries and resolution across a React project and a pnpm monorepo. A saved file invalidates its dependents and stale snapshots are dropped.
 
 ### T36 Live document sync and server ownership
-- status: todo
+- status: done
 - needs: T34, T25
 - crates: storm-lsp, storm-app
 - scope: share one lazy type server per project across splits, send versioned incremental changes in the negotiated position encoding and cancel stale requests.

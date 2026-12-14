@@ -1,0 +1,258 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use gpui_kit::{App, AppContext as _, Context, Task};
+use storm_buffer::Snapshot;
+use storm_lsp::ProjectSession;
+
+use crate::MainWindow;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+struct Configuration {
+    root: PathBuf,
+    executable: PathBuf,
+}
+
+/// One configured server for the whole project window. The owner editor sends
+/// one snapshot per shared buffer, regardless of how many splits show it.
+#[derive(Default)]
+pub(super) struct ProjectLanguage {
+    configuration: Option<Arc<Configuration>>,
+    server: Option<ProjectSession>,
+    running: Option<Task<()>>,
+    versions: HashMap<PathBuf, u64>,
+    pending: BTreeMap<PathBuf, Option<Snapshot>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl ProjectLanguage {
+    pub(super) fn configured(root: Option<&Path>) -> Self {
+        let configuration =
+            root.zip(std::env::var_os("OPENSTORM_TYPESCRIPT7"))
+                .map(|(root, executable)| {
+                    Arc::new(Configuration {
+                        root: root.to_path_buf(),
+                        executable: PathBuf::from(executable),
+                    })
+                });
+        Self {
+            configuration,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn stop(&mut self, cx: &mut App) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(server) = self.server.take() {
+            cx.background_spawn(async move {
+                let _ = server.shutdown(IO_TIMEOUT);
+            })
+            .detach();
+        }
+    }
+
+    fn sync_ready(&mut self, path: &Path, version: u64, force: bool) -> bool {
+        if !self
+            .configuration
+            .as_ref()
+            .is_some_and(|config| path.starts_with(&config.root))
+            || !storm_analysis::is_supported(path)
+        {
+            return false;
+        }
+        let previous = self.versions.insert(path.to_path_buf(), version);
+        force || previous != Some(version)
+    }
+}
+
+impl MainWindow {
+    pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.editors.get(path) else {
+            return;
+        };
+        let buffer = editor.read(cx).buffer();
+        if buffer.rope().len_bytes() > MAX_SOURCE_BYTES {
+            drop(buffer);
+            self.close_language_document(path, cx);
+        } else if self.language.sync_ready(path, buffer.version(), force) {
+            let snapshot = buffer.text_snapshot();
+            drop(buffer);
+            self.language
+                .pending
+                .insert(path.to_path_buf(), Some(snapshot));
+            self.run_language(cx);
+        }
+    }
+
+    pub(super) fn close_language_document(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.language.versions.remove(path).is_some() {
+            self.language.pending.insert(path.to_path_buf(), None);
+            self.run_language(cx);
+        }
+    }
+
+    fn run_language(&mut self, cx: &mut Context<Self>) {
+        if self.language.running.is_some() {
+            return;
+        }
+        let Some(configuration) = self.language.configuration.clone() else {
+            return;
+        };
+        let current = self.language.server.take();
+        let changes = std::mem::take(&mut self.language.pending);
+        let stopped = Arc::clone(&self.language.stopped);
+        let work = cx.background_spawn(async move {
+            let mut session = match current {
+                Some(session) => session,
+                None if changes.values().any(Option::is_some)
+                    && !stopped.load(Ordering::Acquire) =>
+                {
+                    ProjectSession::start(
+                        &configuration.executable,
+                        &configuration.root,
+                        IO_TIMEOUT,
+                    )?
+                }
+                None => return Ok(None),
+            };
+            for (path, snapshot) in changes {
+                if stopped.load(Ordering::Acquire) {
+                    let _ = session.shutdown(IO_TIMEOUT);
+                    return Ok(None);
+                }
+                match snapshot {
+                    Some(snapshot) => session.sync(&path, snapshot.text())?,
+                    None => session.close(&path)?,
+                }
+                session.drain_notifications().for_each(drop);
+            }
+            if stopped.load(Ordering::Acquire) {
+                let _ = session.shutdown(IO_TIMEOUT);
+                return Ok(None);
+            }
+            Ok::<_, storm_lsp::Error>(Some(session))
+        });
+        self.language.running = Some(cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            entity
+                .update(cx, |view, cx| {
+                    view.language.running = None;
+                    match result {
+                        Ok(session) => view.language.server = session,
+                        Err(error) => {
+                            eprintln!("openstorm: TypeScript service: {error}");
+                            view.language.versions.clear();
+                        }
+                    }
+                    if !view.language.pending.is_empty() {
+                        view.run_language(cx);
+                    }
+                })
+                .ok();
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{editor_panes::SplitVertically, init, open, tests::temp_project};
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    async fn one_language_document_is_shared_until_the_last_split_closes(cx: &mut TestAppContext) {
+        let project = temp_project("split-language");
+        let root = project.canonicalize().unwrap();
+        let file = root.join("a.ts");
+        let notes = root.join("notes.txt");
+        std::fs::write(&file, "const value = '🚀';").unwrap();
+        std::fs::write(&notes, "Keep the project window open.").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.expect("project window opens");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.language.configuration = Some(Arc::new(Configuration {
+                    root,
+                    executable: PathBuf::from("unused-test-server"),
+                }));
+                // Hold the queue where the worker would consume it. The LSP
+                // integration fixtures cover the actual transport and child.
+                view.language.running = Some(Task::ready(()));
+                view.open_file(file.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let initial_version = window
+            .update(&mut cx, |view, _, _| {
+                assert_eq!(view.language.pending.len(), 1);
+                assert!(view.language.pending.remove(&file).unwrap().is_some());
+                view.language.versions[&file]
+            })
+            .unwrap();
+        cx.dispatch_action(SplitVertically);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(view.language.pending.is_empty());
+                assert_eq!(view.language.versions[&file], initial_version);
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes("a");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert_ne!(view.language.versions[&file], initial_version);
+                assert_eq!(view.language.pending.len(), 1);
+                assert!(view.language.pending.remove(&file).unwrap().is_some());
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                view.language.pending.clear();
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(view.language.pending.is_empty());
+                assert!(view.language.versions.contains_key(&file));
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(notes, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, window, cx| {
+                view.activate_tab(view.panes.active(), file.clone(), window, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert_eq!(view.language.pending.len(), 1);
+                assert!(view.language.pending.get(&file).unwrap().is_none());
+                assert!(view.language.versions.is_empty());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(project).unwrap();
+    }
+}
