@@ -319,7 +319,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: tests apply one action from each source, reject stale edits and undo a multi-file action.
 
 ### T44 Extract variable and function
-- status: todo
+- status: done
 - needs: T39
 - crates: storm-analysis, storm-app, storm-editor
 - scope: preview and apply extract variable and function, respecting bindings, scope and control flow.

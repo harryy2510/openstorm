@@ -10,11 +10,13 @@ use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, NameSpan,
 };
 
+mod extract;
 mod navigation;
 mod project;
 mod rename;
 mod vitest;
 
+pub use extract::{ExtractKind, extract_expression};
 pub use navigation::{NavigationSnapshot, SymbolLocation};
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
 pub use rename::{rename_binding, valid_rename_name};

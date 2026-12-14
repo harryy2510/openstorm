@@ -1499,6 +1499,8 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::open_project_find))
             .on_action(cx.listener(Self::go_to_definition))
             .on_action(cx.listener(Self::rename_symbol))
+            .on_action(cx.listener(Self::extract_variable))
+            .on_action(cx.listener(Self::extract_function))
             .on_action(cx.listener(Self::show_quick_fixes))
             .on_action(cx.listener(Self::undo_last_refactoring))
             .on_action(cx.listener(Self::find_usages))

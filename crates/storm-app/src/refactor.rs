@@ -10,6 +10,7 @@ use std::{
 };
 
 use gpui_kit::{AppContext as _, Context, KeyBinding, PromptLevel, Window, actions};
+use storm_analysis::{ByteRange, ExtractKind};
 use storm_buffer::{Buffer, Rope};
 use storm_lsp::lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, PositionEncodingKind, RenameParams,
@@ -20,7 +21,15 @@ use storm_workspace::PaneId;
 
 use crate::{MainWindow, navigation::protocol_rope_offset, search_picker::Mode};
 
-actions!(openstorm, [RenameSymbol, UndoLastRefactoring]);
+actions!(
+    openstorm,
+    [
+        RenameSymbol,
+        ExtractVariable,
+        ExtractFunction,
+        UndoLastRefactoring
+    ]
+);
 
 const MAX_FILES: usize = 64;
 const MAX_EDITS: usize = 4096;
@@ -46,10 +55,15 @@ pub(super) struct RefactorPreview {
     files: Vec<PreparedFile>,
 }
 
+enum NamedOperation {
+    Rename(usize),
+    Extract(ByteRange, ExtractKind),
+}
+
 #[derive(Default)]
 pub(super) struct Refactoring {
     undo: Vec<(PathBuf, OpenSource)>,
-    origin: Option<(PathBuf, usize, OpenSource)>,
+    origin: Option<(PathBuf, OpenSource, NamedOperation)>,
     preview: Option<(PaneId, RefactorPreview)>,
     generation: u64,
     disk_epoch: u64,
@@ -59,6 +73,8 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
     let context = Some(MainWindow::KEY_CONTEXT);
     vec![
         KeyBinding::new("shift-f6", RenameSymbol, context),
+        KeyBinding::new("alt-cmd-v", ExtractVariable, context),
+        KeyBinding::new("alt-cmd-m", ExtractFunction, context),
         KeyBinding::new("ctrl-cmd-z", UndoLastRefactoring, context),
     ]
 }
@@ -269,6 +285,7 @@ impl MainWindow {
     pub(super) fn dismiss_refactor_preview(&mut self) {
         self.refactoring.generation = self.refactoring.generation.wrapping_add(1);
         self.refactoring.preview = None;
+        self.refactoring.origin = None;
         self.quick_fixes = None;
     }
 
@@ -286,6 +303,33 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_named_refactoring(None, window, cx);
+    }
+
+    pub(super) fn extract_variable(
+        &mut self,
+        _: &ExtractVariable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_named_refactoring(Some(ExtractKind::Variable), window, cx);
+    }
+
+    pub(super) fn extract_function(
+        &mut self,
+        _: &ExtractFunction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_named_refactoring(Some(ExtractKind::Function), window, cx);
+    }
+
+    fn begin_named_refactoring(
+        &mut self,
+        extract: Option<ExtractKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self
             .tabs()
             .active_path()
@@ -299,23 +343,44 @@ impl MainWindow {
         if buffer.rope().len_bytes() > 2 * 1024 * 1024 {
             return;
         }
-        let byte = buffer.rope().char_to_byte(editor.caret());
+        let operation = if let Some(kind) = extract {
+            let range = editor.selection();
+            if range.is_empty() {
+                drop(buffer);
+                let _prompt = window.prompt(
+                    PromptLevel::Info,
+                    "Select a JavaScript or TypeScript expression to extract.",
+                    None,
+                    &["OK"],
+                    cx,
+                );
+                return;
+            }
+            NamedOperation::Extract(
+                buffer.rope().char_to_byte(range.start) as u32
+                    ..buffer.rope().char_to_byte(range.end) as u32,
+                kind,
+            )
+        } else {
+            NamedOperation::Rename(buffer.rope().char_to_byte(editor.caret()))
+        };
         let source = OpenSource {
             rope: buffer.rope().clone(),
             version: buffer.version(),
         };
         drop(buffer);
-        self.refactoring.origin = Some((path.to_owned(), byte, source));
-        self.open_search(Mode::Rename, window, cx);
+        let path = path.to_owned();
+        self.open_search(Mode::RefactorName, window, cx);
+        self.refactoring.origin = Some((path, source, operation));
     }
 
-    pub(super) fn build_rename_preview(
+    pub(super) fn build_named_refactor_preview(
         &mut self,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((path, byte, source)) = self.refactoring.origin.take() else {
+        let Some((path, source, operation)) = self.refactoring.origin.take() else {
             return;
         };
         let Some(root) = self
@@ -348,17 +413,25 @@ impl MainWindow {
             );
             return;
         }
-        self.set_refactor_rows(vec![PickerItem::new("Preparing rename…")], cx);
+        let (progress, server_position) = match &operation {
+            NamedOperation::Rename(byte) => ("Preparing rename…", Some(*byte)),
+            NamedOperation::Extract(..) => ("Preparing extraction…", None),
+        };
+        self.set_refactor_rows(vec![PickerItem::new(progress)], cx);
         let epoch = self.refactoring.disk_epoch;
         let local_path = path.clone();
         let local_name = name.clone();
         let local = cx.background_spawn(async move {
-            storm_analysis::rename_binding(
-                &local_path,
-                &source.rope.to_string(),
-                byte as u32,
-                &local_name,
-            )
+            let text = source.rope.to_string();
+            match operation {
+                NamedOperation::Rename(byte) => {
+                    storm_analysis::rename_binding(&local_path, &text, byte as u32, &local_name)
+                }
+                NamedOperation::Extract(range, kind) => {
+                    storm_analysis::extract_expression(&local_path, &text, range, &local_name, kind)
+                        .map(Some)
+                }
+            }
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = match local.await {
@@ -380,6 +453,7 @@ impl MainWindow {
                     let request = cx
                         .update(|_, cx| {
                             entity.update(cx, |view, cx| {
+                                let byte = server_position?;
                                 if view.refactoring.generation != generation
                                     || view.refactoring.disk_epoch != epoch
                                 {
@@ -633,6 +707,71 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui_kit::test]
+    async fn extract_variable_previews_applies_and_undoes_without_saving(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("extract-variable");
+        let path = root.join("demo.ts");
+        let source = "const icon = '🚀';\nconst result = 21 * 2;\n";
+        fs::write(&path, source).unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(path.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        let start = source[..source.find("21").unwrap()].chars().count();
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.editor().unwrap().update(cx, |editor, cx| {
+                    editor.select_to(start, false, cx);
+                    editor.select_to(start + "21 * 2".len(), true, cx);
+                });
+            })
+            .unwrap();
+        cx.simulate_keystrokes("alt-cmd-v a n s w e r enter");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let (_, preview) = view
+                    .refactoring
+                    .preview
+                    .as_ref()
+                    .expect("extraction preview");
+                assert_eq!(
+                    preview.labels(&root),
+                    [
+                        "demo.ts:2   → const answer = (21 * 2);",
+                        "demo.ts:2  21 * 2 → answer",
+                    ]
+                );
+                assert_eq!(
+                    view.editor().unwrap().read(cx).buffer().rope().to_string(),
+                    source
+                );
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(
+                    view.editor().unwrap().read(cx).buffer().rope().to_string(),
+                    "const icon = '🚀';\nconst answer = (21 * 2);\nconst result = answer;\n"
+                );
+                view.undo_refactoring(cx).unwrap();
+                assert_eq!(
+                    view.editor().unwrap().read(cx).buffer().rope().to_string(),
+                    source
+                );
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn staged_edits_reject_a_stale_buffer_and_undo_both_files(cx: &mut TestAppContext) {
