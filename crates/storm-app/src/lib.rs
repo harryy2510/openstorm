@@ -28,6 +28,7 @@ mod analysis_index;
 mod completion;
 mod editor_panes;
 mod file_move;
+mod git_panel;
 mod language;
 mod local_history;
 mod navigation;
@@ -127,6 +128,10 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Find in Files", FindInFiles),
             MenuItem::action("Replace in Files", ReplaceInFiles),
         ]),
+        Menu::new("Git").items([
+            MenuItem::action("Show Git Tool Window", git_panel::ToggleGit),
+            MenuItem::action("Refresh Git Status", git_panel::RefreshGit),
+        ]),
         Menu::new("Run").items([
             MenuItem::action("Choose Run Configuration", run_panel::ChooseRun),
             MenuItem::action("Show Run Tool Window", run_panel::ToggleRun),
@@ -154,6 +159,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(completion::key_bindings());
     cx.bind_keys(type_information::key_bindings());
     cx.bind_keys(problems::key_bindings());
+    cx.bind_keys(git_panel::key_bindings());
     cx.bind_keys(refactor::key_bindings());
     cx.bind_keys(quick_fixes::key_bindings());
     cx.bind_keys(project_find::key_bindings());
@@ -627,6 +633,7 @@ pub struct MainWindow {
     dock: Option<Entity<Dock>>,
     terminal: Option<Entity<TerminalPanel>>,
     run: Option<(Entity<run_panel::RunPanel>, Subscription)>,
+    git: git_panel::ProjectGit,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -713,6 +720,7 @@ impl MainWindow {
             dock: None,
             terminal: None,
             run: None,
+            git: git_panel::ProjectGit::default(),
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -742,6 +750,7 @@ impl MainWindow {
             this.watch(root.clone(), true, cx);
             this.start_project_index(root.clone(), cx);
             this.load_dir(root, cx);
+            this.scan_git(cx);
         } else if let Some(dir) = this
             .tabs()
             .active_path()
@@ -751,6 +760,7 @@ impl MainWindow {
         {
             // A lone file: its folder, without what is below it.
             this.watch(dir, false, cx);
+            this.scan_git(cx);
         }
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -883,6 +893,7 @@ impl MainWindow {
         self.refresh_test_gutter(&path, cx);
         self.sync_language(&path, false, cx);
         self.queue_problems(&path, cx);
+        self.git_gutter(&path, cx);
         self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
@@ -1235,6 +1246,7 @@ impl MainWindow {
     }
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        self.git_files_changed(changes, cx);
         if !changes.is_empty() {
             self.refactor_files_changed();
         }
@@ -1319,6 +1331,7 @@ impl MainWindow {
                     Err(_) => true,
                 };
                 this.panes.set_conflict(&path, conflict);
+                this.git_gutter(&path, cx);
                 cx.notify();
             })
             .ok();
@@ -1367,7 +1380,7 @@ impl MainWindow {
                     (false, _) => "  ",
                 };
                 let label = format!("{marker}{}", row.entry.name.to_string_lossy());
-                div()
+                let mut element = div()
                     .h(px(Self::ROW_HEIGHT))
                     .pl(px(8. + 12. * row.depth as f32))
                     .on_mouse_down(
@@ -1380,7 +1393,15 @@ impl MainWindow {
                             }
                         }),
                     )
-                    .child(label)
+                    .child(label);
+                if let Some((status, color)) = self.git.path_style(&row.entry.path) {
+                    element = element
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(color)).child(status));
+                }
+                element
             })
             .collect()
     }
@@ -1543,6 +1564,8 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::show_inlay_hints))
             .on_action(cx.listener(Self::toggle_problems))
+            .on_action(cx.listener(Self::toggle_git))
+            .on_action(cx.listener(Self::refresh_git))
             .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
@@ -1756,7 +1779,7 @@ mod tests {
         let menus = cx.update(|cx| cx.get_menus()).expect("menus are set");
 
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, [APP_NAME, "File", "Search", "Run", "Window"]);
+        assert_eq!(names, [APP_NAME, "File", "Search", "Git", "Run", "Window"]);
 
         let actions: Vec<(String, &str)> = menus
             .iter()
@@ -1780,6 +1803,14 @@ mod tests {
                 ),
                 ("Find in Files".to_string(), FindInFiles.name()),
                 ("Replace in Files".to_string(), ReplaceInFiles.name()),
+                (
+                    "Show Git Tool Window".to_string(),
+                    git_panel::ToggleGit.name()
+                ),
+                (
+                    "Refresh Git Status".to_string(),
+                    git_panel::RefreshGit.name()
+                ),
                 (
                     "Choose Run Configuration".to_string(),
                     run_panel::ChooseRun.name()

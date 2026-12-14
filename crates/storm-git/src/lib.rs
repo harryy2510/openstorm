@@ -27,6 +27,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Git(gix::Error),
     Io(std::io::Error),
+    NotRepository,
     BareRepository,
     Cancelled,
 }
@@ -48,6 +49,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Git(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "{error}"),
+            Self::NotRepository => formatter.write_str("No Git repository found"),
             Self::BareRepository => formatter.write_str("Git repository has no working tree"),
             Self::Cancelled => formatter.write_str("Git status cancelled"),
         }
@@ -132,7 +134,15 @@ pub fn worktree_status(directory: &Path, cancel: Arc<AtomicBool>) -> Result<Work
 }
 
 fn open_for_reading(directory: &Path) -> Result<gix::Repository> {
-    let mut repo = gix::open::Options::isolated().discover(directory)?;
+    let mut repo = gix::open::Options::isolated()
+        .discover(directory)
+        .map_err(|error| {
+            if error.is_not_found() {
+                Error::NotRepository
+            } else {
+                Error::Git(error)
+            }
+        })?;
     // Status and diff run automatically when a project is opened. Do not start
     // external filter or diff drivers declared by that project's Git config.
     let mut config = repo.config_snapshot_mut();

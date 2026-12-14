@@ -39,8 +39,6 @@ pub const FONT_FAMILY: &str = "JetBrains Mono";
 const FONT_SIZE: f32 = 13.;
 const LINE_SPACING: f32 = 1.2;
 const CARET_WIDTH: f32 = 2.;
-const TEST_GUTTER_LEFT: f32 = 7.;
-const TEST_GUTTER_END: f32 = 17.;
 /// How often a drag outside the editor scrolls it and extends the selection.
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -160,6 +158,13 @@ pub enum TextChanged {
     Reload,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineChange {
+    Added,
+    Modified,
+    Deleted,
+}
+
 impl EventEmitter<TextChanged> for Editor {}
 
 /// A text editor over one buffer: caret, selection and vertical scrolling.
@@ -170,6 +175,7 @@ pub struct Editor {
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
     test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
+    changed_lines: Option<(Rope, Arc<BTreeMap<usize, LineChange>>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -230,6 +236,7 @@ impl Editor {
             inlay_hints: None,
             problem_lines: None,
             test_lines: None,
+            changed_lines: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -283,6 +290,7 @@ impl Editor {
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
             view.test_lines = self.test_lines.clone();
+            view.changed_lines = self.changed_lines.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -474,6 +482,32 @@ impl Editor {
             .get(&line)
             .cloned()
             .map(|name| (line, name))
+    }
+
+    pub fn set_changed_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, LineChange>>,
+        cx: &mut Context<Self>,
+    ) {
+        if lines.is_empty() && self.changed_lines.is_none() {
+            return;
+        }
+        self.changed_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    pub fn changed_line(&self, line: usize) -> Option<LineChange> {
+        self.current_changed_lines()?.get(&line).copied()
+    }
+
+    fn current_changed_lines(&self) -> Option<&BTreeMap<usize, LineChange>> {
+        let (source, lines) = self.changed_lines.as_ref()?;
+        self.buffer
+            .borrow()
+            .rope()
+            .is_instance(source)
+            .then_some(lines)
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -1032,7 +1066,7 @@ impl Editor {
         let (x, y) = self.local(event.position);
         let layout = self.layout();
         let offset = layout.hit_test(&self.buffer.borrow(), x, y);
-        if (TEST_GUTTER_LEFT..TEST_GUTTER_END).contains(&x)
+        if (layout.gutter_width()..layout.text_left()).contains(&x)
             && self
                 .current_test_lines()
                 .is_some_and(|lines| lines.contains_key(&layout.line_at_y(y)))
@@ -1155,6 +1189,7 @@ struct Frame {
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
     tests: Vec<gpui_kit::Point<Pixels>>,
+    changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1216,6 +1251,8 @@ impl Editor {
         let test_lines = self.current_test_lines();
         let mut problems = Vec::new();
         let mut tests = Vec::new();
+        let changes = self.current_changed_lines();
+        let mut changed_lines = Vec::new();
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
@@ -1224,10 +1261,29 @@ impl Editor {
                 tests.push(
                     origin
                         + point(
-                            px(TEST_GUTTER_LEFT + 1.),
+                            px(layout.gutter_width() + 1.),
                             px(layout.line_y(line)) + line_height * 0.5,
                         ),
                 );
+            }
+            if let Some(&change) = changes.and_then(|lines| lines.get(&line)) {
+                let y = px(layout.line_y(line));
+                let height = if change == LineChange::Deleted {
+                    px(3.)
+                } else {
+                    line_height
+                };
+                changed_lines.push((
+                    Bounds::new(
+                        origin
+                            + point(
+                                px(layout.gutter_width() - layout.metrics.cell_width + 2.),
+                                y,
+                            ),
+                        size(px(3.), height),
+                    ),
+                    change,
+                ));
             }
             if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
                 problems.push((
@@ -1327,6 +1383,7 @@ impl Editor {
             inlay_hints,
             problems,
             tests,
+            changed_lines,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1380,6 +1437,7 @@ fn paint(
         inlay_hints,
         problems,
         tests,
+        changed_lines,
         selection,
         find_hits,
         caret,
@@ -1413,6 +1471,14 @@ fn paint(
                 );
                 window.paint_quad(fill(marker, rgb(0x5ca86b)));
             }
+        }
+        for (marker, change) in changed_lines {
+            let color = match change {
+                LineChange::Added => 0x46a758,
+                LineChange::Modified => 0x4c8ee8,
+                LineChange::Deleted => 0xe14f55,
+            };
+            window.paint_quad(fill(marker, rgb(color)));
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {

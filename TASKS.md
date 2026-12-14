@@ -365,7 +365,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: fixtures compare index, HEAD and working tree for added, deleted, moved and mixed-line-ending files. The cache drops an obsolete diff after another save.
 
 ### T50 Git tool window and gutter diff
-- status: todo
+- status: done
 - needs: T49, T25
 - crates: storm-app, storm-editor, storm-ui
 - scope: wire status to the project tree and Git tool window, render gutter changes and open a side-by-side hunk view from the selected path.

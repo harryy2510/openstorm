@@ -1,0 +1,774 @@
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    KeyBinding, MouseButton, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription,
+    Task, UniformListScrollHandle, Window, actions, div, px, rgb, uniform_list,
+};
+use storm_buffer::{Buffer, Rope};
+use storm_editor::{FONT_FAMILY, LineChange};
+use storm_git::{Changes, ContentDiff, DiffLayer, Head, Status, WorktreeStatus};
+use storm_ui::Slot;
+use storm_workspace::FileChange;
+
+use crate::MainWindow;
+
+mod diff_rows;
+
+const PANEL: &str = "git";
+const SCAN_DELAY: Duration = Duration::from_millis(240);
+
+actions!(openstorm, [ToggleGit, RefreshGit]);
+
+pub(super) fn key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        "cmd-9",
+        ToggleGit,
+        Some(MainWindow::KEY_CONTEXT),
+    )]
+}
+
+struct PendingGit {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for PendingGit {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Target {
+    path: PathBuf,
+    layer: DiffLayer,
+    source: Option<PathBuf>,
+}
+
+impl Target {
+    fn new(path: &Path, layer: DiffLayer, status: &Status) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            layer,
+            source: match status {
+                Status::RenamedFrom(source) | Status::CopiedFrom(source) => Some(source.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    fn columns(&self) -> (&'static str, &'static str) {
+        match self.layer {
+            DiffLayer::Staged => ("HEAD", "Index"),
+            DiffLayer::Unstaged => ("Index", "Working tree"),
+        }
+    }
+}
+
+fn status_style(status: &Status) -> (&'static str, u32) {
+    match status {
+        Status::Added => ("Added", 0x53a66c),
+        Status::Untracked => ("Untracked", 0x53a66c),
+        Status::Deleted => ("Deleted", 0xdb6969),
+        Status::Modified => ("Modified", 0x6496e5),
+        Status::TypeChanged => ("Type changed", 0x6496e5),
+        Status::Conflict => ("Conflict", 0xdb6969),
+        Status::RenamedFrom(_) => ("Renamed", 0x6496e5),
+        Status::CopiedFrom(_) => ("Copied", 0x6496e5),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProjectGit {
+    scan: Option<PendingGit>,
+    status: Option<WorktreeStatus>,
+    error: Option<String>,
+    panel: Option<(Entity<GitPanel>, Subscription)>,
+    selected: Option<Target>,
+    diff_request: Option<PendingGit>,
+    gutter_requests: BTreeMap<PathBuf, PendingGit>,
+}
+
+impl ProjectGit {
+    pub(super) fn path_style(&self, path: &Path) -> Option<(&'static str, u32)> {
+        let snapshot = self.status.as_ref()?;
+        let changes = snapshot
+            .paths
+            .get(path.strip_prefix(&snapshot.root).ok()?)?;
+        Some(status_style(
+            changes.unstaged.as_ref().or(changes.staged.as_ref())?,
+        ))
+    }
+}
+
+struct ChangeRow {
+    target: Target,
+    status: (&'static str, u32),
+    label: String,
+}
+
+struct GitPanel {
+    branch: String,
+    changes: Vec<ChangeRow>,
+    selected: Option<Target>,
+    notice: String,
+    diff_rows: Vec<diff_rows::Row>,
+    changes_scroll: UniformListScrollHandle,
+    diff_scroll: UniformListScrollHandle,
+}
+
+impl GitPanel {
+    fn new() -> Self {
+        Self {
+            branch: String::new(),
+            changes: Vec::new(),
+            selected: None,
+            notice: String::new(),
+            diff_rows: Vec::new(),
+            changes_scroll: UniformListScrollHandle::new(),
+            diff_scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn set_status(&mut self, status: Option<&WorktreeStatus>, error: Option<&str>, scanning: bool) {
+        self.changes.clear();
+        self.branch = match status {
+            Some(status) => {
+                for (path, changes) in &status.paths {
+                    for (layer, value) in [
+                        (DiffLayer::Staged, changes.staged.as_ref()),
+                        (DiffLayer::Unstaged, changes.unstaged.as_ref()),
+                    ] {
+                        if let Some(value) = value {
+                            let target = Target::new(path, layer, value);
+                            let label = match &target.source {
+                                Some(source) => {
+                                    format!("{} → {}", source.display(), path.display())
+                                }
+                                None => path.display().to_string(),
+                            };
+                            self.changes.push(ChangeRow {
+                                target,
+                                status: status_style(value),
+                                label,
+                            });
+                        }
+                    }
+                }
+                match &status.head {
+                    Head::Branch(name) | Head::Unborn(name) => name.clone(),
+                    Head::Detached(commit) => format!("Detached at {}", &commit.to_string()[..8]),
+                }
+            }
+            None => String::new(),
+        };
+        if self.selected.is_none() {
+            self.notice = match (status, error, scanning) {
+                (_, _, true) => "Reading Git status…".into(),
+                (_, Some(error), _) => error.to_owned(),
+                (None, _, _) => "No Git repository found".into(),
+                (Some(_), _, _) if self.changes.is_empty() => "No changes".into(),
+                _ => "Select a change to compare versions".into(),
+            };
+        }
+    }
+
+    fn select(&mut self, target: Option<Target>) {
+        self.selected = target;
+        self.notice = "Loading diff…".into();
+        self.diff_rows.clear();
+    }
+
+    fn diff_side(side: Option<&diff_rows::Side>, color: u32) -> Div {
+        div()
+            .w_1_2()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_color(rgb(color))
+            .border_l(px(3.))
+            .children(side.map(|side| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .text_right()
+                            .flex_none()
+                            .opacity(0.65)
+                            .child(side.number.to_string()),
+                    )
+                    .child(side.text.clone())
+            }))
+    }
+}
+
+enum PanelAction {
+    Select(Target),
+    Refresh,
+}
+
+impl EventEmitter<PanelAction> for GitPanel {}
+
+impl Render for GitPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = uniform_list(
+            "git-changes",
+            self.changes.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| {
+                        let row = this.changes.get(index)?;
+                        let target = row.target.clone();
+                        let layer = if target.layer == DiffLayer::Staged {
+                            "Staged"
+                        } else {
+                            "Unstaged"
+                        };
+                        let selected = this.selected.as_ref() == Some(&target);
+                        Some(
+                            div()
+                                .h(px(24.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .overflow_hidden()
+                                .when(selected, |div| div.bg(rgb(0x6496e5).opacity(0.23)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.emit(PanelAction::Select(target.clone()));
+                                    }),
+                                )
+                                .child(div().flex_none().opacity(0.7).text_xs().child(layer))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(row.status.1))
+                                        .child(row.status.0),
+                                )
+                                .child(div().min_w_0().flex_none().child(row.label.clone())),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.changes_scroll)
+        .size_full();
+
+        let diff = uniform_list(
+            "git-diff",
+            self.diff_rows.len(),
+            cx.processor(|this, range: Range<usize>, _, _| {
+                range
+                    .filter_map(|index| {
+                        let row = this.diff_rows.get(index)?;
+                        let changed = row.kind == diff_rows::Kind::Changed;
+                        let old_color = if changed && row.before.is_some() {
+                            0xdb6969
+                        } else {
+                            0x60656e
+                        };
+                        let new_color = if changed && row.after.is_some() {
+                            0x53a66c
+                        } else {
+                            0x60656e
+                        };
+                        Some(
+                            div()
+                                .h(px(21.))
+                                .flex()
+                                .font_family(FONT_FAMILY)
+                                .child(Self::diff_side(row.before.as_ref(), old_color))
+                                .child(Self::diff_side(row.after.as_ref(), new_color)),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.diff_scroll)
+        .flex_1()
+        .min_h_0();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_sm()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px_2()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .child("Git")
+                    .child(self.branch.clone())
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_xs()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.emit(PanelAction::Refresh)),
+                            )
+                            .child("Refresh"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(div().w_1_3().min_w_0().h_full().child(files))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .children(self.selected.as_ref().map(|target| {
+                                let (before, after) = target.columns();
+                                div()
+                                    .h(px(24.))
+                                    .flex()
+                                    .flex_none()
+                                    .child(div().w_1_2().pl_2().child(before))
+                                    .child(div().w_1_2().pl_2().child(after))
+                            }))
+                            .when(self.notice.is_empty(), |div| div.child(diff))
+                            .when(!self.notice.is_empty(), |body| {
+                                body.child(div().px_2().child(self.notice.clone()))
+                            }),
+                    ),
+            )
+    }
+}
+
+impl MainWindow {
+    fn git_directory(&self) -> Option<PathBuf> {
+        self.tree()
+            .map(|tree| tree.root().to_path_buf())
+            .or_else(|| self.tabs().active_path()?.parent().map(Path::to_path_buf))
+    }
+
+    pub(super) fn toggle_git(
+        &mut self,
+        _: &ToggleGit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock = self.dock(window, cx);
+        if dock.read(cx).state().panel(Slot::Bottom) == Some(PANEL) {
+            dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
+            self.focus_active(window, cx);
+            return;
+        }
+        if self.git.panel.is_none() {
+            let panel = cx.new(|_| GitPanel::new());
+            let actions = cx.subscribe(&panel, |this, _, action, cx| match action {
+                PanelAction::Refresh => this.scan_git(cx),
+                PanelAction::Select(target) => this.select_git_diff(Some(target.clone()), cx),
+            });
+            dock.update(cx, |dock, _| dock.add_panel(PANEL, panel.clone()));
+            self.git.panel = Some((panel, actions));
+        }
+        dock.update(cx, |dock, cx| dock.open(Slot::Bottom, PANEL, cx));
+        self.scan_git(cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_git(&mut self, _: &RefreshGit, _: &mut Window, cx: &mut Context<Self>) {
+        self.scan_git(cx);
+    }
+
+    pub(super) fn git_files_changed(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        let directory = self
+            .git
+            .status
+            .as_ref()
+            .map(|status| status.root.clone())
+            .or_else(|| self.git_directory());
+        if directory.is_some_and(|root| changes.iter().any(|change| change.path.starts_with(&root)))
+        {
+            self.scan_git(cx);
+        }
+    }
+
+    pub(super) fn scan_git(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.git_directory() else {
+            return;
+        };
+        self.git.scan.take();
+        self.git.gutter_requests.clear();
+        self.git.diff_request = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::clone(&cancel);
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            executor.timer(SCAN_DELAY).await;
+            let result = executor
+                .spawn(async move { storm_git::worktree_status(&dir, active) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.git.scan = None;
+                let (status, error) = match result {
+                    Ok(status) => (Some(status), None),
+                    Err(storm_git::Error::NotRepository) => (None, None),
+                    Err(error) => (None, Some(format!("Git status unavailable: {error}"))),
+                };
+                this.git.status = status;
+                this.git.error = error;
+                let selection = this.git.selected.as_ref().and_then(|target| {
+                    let status = this.git.status.as_ref()?;
+                    let change = change_for(status.paths.get(&target.path)?, target.layer)?;
+                    Some(Target::new(&target.path, target.layer, change))
+                });
+                let paths: Vec<_> = this.editors.keys().cloned().collect();
+                for path in paths {
+                    this.git_gutter(&path, cx);
+                }
+                this.select_git_diff(selection, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.git.scan = Some(PendingGit {
+            cancel,
+            _task: task,
+        });
+        self.sync_git_panel(cx);
+    }
+
+    fn sync_git_panel(&self, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = &self.git.panel {
+            panel.update(cx, |panel, cx| {
+                panel.set_status(
+                    self.git.status.as_ref(),
+                    self.git.error.as_deref(),
+                    self.git.scan.is_some(),
+                );
+                cx.notify();
+            });
+        }
+    }
+
+    fn select_git_diff(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        let Some((panel, _)) = self.git.panel.as_ref() else {
+            return;
+        };
+        let panel = panel.clone();
+        let root = self.git.status.as_ref().map(|status| status.root.clone());
+        self.git.selected = target.clone();
+        self.git.diff_request = None;
+        panel.update(cx, |panel, cx| {
+            panel.select(target.clone());
+            cx.notify();
+        });
+        self.sync_git_panel(cx);
+        let (Some(target), Some(root)) = (target, root) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::clone(&cancel);
+        let worker = cx.background_executor().spawn(async move {
+            let result = storm_git::diff_file(
+                &root,
+                target.layer,
+                &target.path,
+                target.source.as_deref(),
+                &active,
+            );
+            match result {
+                Ok(ContentDiff::Text(diff)) => Ok(diff_rows::align(diff)),
+                Ok(ContentDiff::Binary) => Err("Binary file".into()),
+                Ok(ContentDiff::TooLarge) => Err("File is too large to compare".into()),
+                Ok(ContentDiff::Unsupported) => Err("This file type cannot be compared".into()),
+                Ok(ContentDiff::Conflict) => {
+                    Err("Resolve the index conflict to compare this file".into())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            this.update(cx, |this, cx| {
+                this.git.diff_request = None;
+                panel.update(cx, |panel, cx| {
+                    match result {
+                        Ok((rows, first_change)) => {
+                            panel.diff_rows = rows;
+                            panel.notice = if first_change.is_some() {
+                                String::new()
+                            } else {
+                                "No line changes".into()
+                            };
+                            if let Some(row) = first_change {
+                                panel.diff_scroll.scroll_to_item(row, ScrollStrategy::Top);
+                            }
+                        }
+                        Err(message) => panel.notice = message,
+                    }
+                    cx.notify();
+                });
+            })
+            .ok();
+        });
+        self.git.diff_request = Some(PendingGit {
+            cancel,
+            _task: task,
+        });
+    }
+
+    pub(super) fn git_gutter(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.git.gutter_requests.remove(path);
+        let Some(editor) = self.editors.get(path) else {
+            return;
+        };
+        let source = editor.read(cx).buffer().rope().clone();
+        let target = self.git.status.as_ref().and_then(|snapshot| {
+            let relative = path.strip_prefix(&snapshot.root).ok()?;
+            let changes = snapshot.paths.get(relative)?;
+            for layer in [DiffLayer::Unstaged, DiffLayer::Staged] {
+                if let Some(change) = change_for(changes, layer) {
+                    return Some((snapshot.root.clone(), Target::new(relative, layer, change)));
+                }
+            }
+            None
+        });
+        let Some((root, target)) = target else {
+            self.publish_git_gutter(path, source, BTreeMap::new(), cx);
+            return;
+        };
+        let path = path.to_path_buf();
+        let request_path = path.clone();
+        let expected = source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::clone(&cancel);
+        let work = cx.background_executor().spawn(async move {
+            let result = storm_git::diff_file(
+                &root,
+                target.layer,
+                &target.path,
+                target.source.as_deref(),
+                &active,
+            );
+            let Ok(ContentDiff::Text(diff)) = result else {
+                return BTreeMap::new();
+            };
+            // The diff source may have changed since this editor last loaded it.
+            let matches = diff
+                .after
+                .as_ref()
+                .is_some_and(|text| Buffer::new(text).rope() == &expected);
+            if !matches {
+                return BTreeMap::new();
+            }
+            let mut lines = BTreeMap::new();
+            for hunk in diff.hunks {
+                if hunk.after.is_empty() {
+                    let line = (hunk.after.start as usize).min(expected.len_lines() - 1);
+                    lines.insert(line, LineChange::Deleted);
+                } else {
+                    let change = if hunk.before.is_empty() {
+                        LineChange::Added
+                    } else {
+                        LineChange::Modified
+                    };
+                    lines.extend(hunk.after.map(|line| (line as usize, change)));
+                }
+            }
+            lines
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let lines = work.await;
+            this.update(cx, |this, cx| {
+                this.git.gutter_requests.remove(&request_path);
+                this.publish_git_gutter(&request_path, source, lines, cx);
+            })
+            .ok();
+        });
+        self.git.gutter_requests.insert(
+            path,
+            PendingGit {
+                cancel,
+                _task: task,
+            },
+        );
+    }
+
+    fn publish_git_gutter(
+        &self,
+        path: &Path,
+        source: Rope,
+        lines: BTreeMap<usize, LineChange>,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = Arc::new(lines);
+        let Some(owner) = self.editors.get(path) else {
+            return;
+        };
+        if !owner.read(cx).buffer().rope().is_instance(&source) {
+            return;
+        }
+        owner.update(cx, |editor, cx| {
+            editor.set_changed_lines(source.clone(), Arc::clone(&lines), cx)
+        });
+        for editor in self
+            .pane_editors
+            .values()
+            .filter_map(|editors| editors.get(path))
+        {
+            if editor != owner {
+                editor.update(cx, |editor, cx| {
+                    editor.set_changed_lines(source.clone(), Arc::clone(&lines), cx)
+                });
+            }
+        }
+    }
+}
+
+fn change_for(changes: &Changes, layer: DiffLayer) -> Option<&Status> {
+    match layer {
+        DiffLayer::Staged => changes.staged.as_ref(),
+        DiffLayer::Unstaged => changes.unstaged.as_ref(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use std::{fs, process::Command};
+    use storm_workspace::ChangeKind;
+
+    #[gpui_kit::test]
+    async fn external_worktree_edits_update_the_gutter_and_selected_versions(
+        cx: &mut TestAppContext,
+    ) {
+        let root = crate::tests::temp_project("git-worktree");
+        let path = root.join("notes.txt");
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=OpenStorm",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(&path, "original\nkept\n").unwrap();
+        git(&["add", "--", "notes.txt"]);
+        git(&["commit", "-m", "fixture"]);
+        let executor = cx.executor();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(path.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let change = FileChange {
+            path: path.clone(),
+            kind: ChangeKind::Modified,
+        };
+        fs::write(&path, "from disk\nkept\n").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.apply_changes(std::slice::from_ref(&change), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(view.git.path_style(&path).unwrap().0, "Modified");
+                assert_eq!(
+                    view.editor().unwrap().read(cx).changed_line(0),
+                    Some(LineChange::Modified)
+                );
+                assert_eq!(view.editor().unwrap().read(cx).changed_line(1), None);
+            })
+            .unwrap();
+
+        cx.dispatch_action(ToggleGit);
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                let target = panel.read(cx).changes[0].target.clone();
+                assert_eq!(target.columns(), ("Index", "Working tree"));
+                panel.update(cx, |_, cx| cx.emit(PanelAction::Select(target)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                let row = &panel.diff_rows[0];
+                assert_eq!(row.before.as_ref().unwrap().text, "original");
+                assert_eq!(row.after.as_ref().unwrap().text, "from disk");
+            })
+            .unwrap();
+
+        fs::write(&path, "original\nkept\n").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| view.apply_changes(&[change], cx))
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.git.path_style(&path).is_none());
+                assert!(view.editor().unwrap().read(cx).changed_line(0).is_none());
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert!(panel.diff_rows.is_empty());
+                assert_eq!(panel.notice, "No changes");
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
