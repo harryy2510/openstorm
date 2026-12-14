@@ -30,8 +30,11 @@ mod language;
 mod local_history;
 mod navigation;
 pub mod perf;
+mod problems;
 mod project_find;
 mod project_replace;
+mod quick_fixes;
+mod refactor;
 mod run_panel;
 mod search_picker;
 mod terminal_panel;
@@ -143,6 +146,9 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(completion::key_bindings());
     cx.bind_keys(type_information::key_bindings());
+    cx.bind_keys(problems::key_bindings());
+    cx.bind_keys(refactor::key_bindings());
+    cx.bind_keys(quick_fixes::key_bindings());
     cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
     cx.bind_keys(run_panel::key_bindings());
@@ -540,6 +546,9 @@ pub struct MainWindow {
     completion_request: u64,
     type_card_request: u64,
     inlay_hint_request: u64,
+    problems: problems::ProjectProblems,
+    refactoring: refactor::Refactoring,
+    quick_fixes: Option<quick_fixes::QuickFixContext>,
     language: language::ProjectLanguage,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
@@ -617,6 +626,9 @@ impl MainWindow {
             completion_request: 0,
             type_card_request: 0,
             inlay_hint_request: 0,
+            problems: problems::ProjectProblems::default(),
+            refactoring: refactor::Refactoring::default(),
+            quick_fixes: None,
             language: language::ProjectLanguage::configured(root.as_deref()),
             local_history: root
                 .as_deref()
@@ -795,6 +807,7 @@ impl MainWindow {
         self.search.opened(&path);
         self.start_analysis(&path, cx);
         self.sync_language(&path, false, cx);
+        self.queue_problems(&path, cx);
         self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
@@ -804,11 +817,12 @@ impl MainWindow {
     fn watch_editor(&mut self, path: PathBuf, editor: &Entity<Editor>, cx: &mut Context<Self>) {
         let key = path.clone();
         let observer = cx.observe(editor, move |this, _, cx| this.editor_changed(&key, cx));
-        let language = self.language.handles(&path).then(|| {
+        let language = (self.language.handles(&path) || self.problems_enabled(&path)).then(|| {
             editor.update(cx, |editor, _| editor.enable_text_changes());
             let key = path.clone();
             cx.subscribe(editor, move |this, _, change, cx| {
                 this.sync_language(&key, matches!(change, TextChanged::Reload), cx);
+                this.queue_problems(&key, cx);
             })
         });
         self.observers.insert(path, (observer, language));
@@ -1040,6 +1054,7 @@ impl MainWindow {
         }
         if !self.panes.all_tabs().any(|tabs| tabs.contains(&path)) {
             self.close_language_document(&path, cx);
+            self.close_problems(&path, cx);
             self.observers.remove(&path);
             self.reloading.remove(&path);
             self.closing_after_save.remove(&path);
@@ -1135,6 +1150,9 @@ impl MainWindow {
     }
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
+        if !changes.is_empty() {
+            self.refactor_files_changed();
+        }
         if let Some((find, _)) = &self.project_find {
             find.update(cx, |find, cx| find.files_changed(changes, cx));
         }
@@ -1388,6 +1406,9 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(Self::open_project_find))
             .on_action(cx.listener(Self::go_to_definition))
+            .on_action(cx.listener(Self::rename_symbol))
+            .on_action(cx.listener(Self::show_quick_fixes))
+            .on_action(cx.listener(Self::undo_last_refactoring))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::navigate_back))
             .on_action(cx.listener(Self::navigate_forward))
@@ -1395,6 +1416,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::quick_documentation))
             .on_action(cx.listener(Self::parameter_info))
             .on_action(cx.listener(Self::show_inlay_hints))
+            .on_action(cx.listener(Self::toggle_problems))
             .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))

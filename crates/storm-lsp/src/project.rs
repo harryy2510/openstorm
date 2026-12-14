@@ -105,6 +105,9 @@ impl ProjectSession {
                 "general": {"positionEncodings": ["utf-16"]},
                 "textDocument": {
                     "diagnostic": {"dynamicRegistration": false},
+                    "codeAction": {"codeActionLiteralSupport": {
+                        "codeActionKind": {"valueSet": ["quickfix"]}
+                    }},
                     "completion": {"completionItem": {
                         "resolveSupport": {"properties": ["detail", "documentation", "additionalTextEdits"]}
                     }}

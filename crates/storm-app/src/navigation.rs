@@ -121,12 +121,28 @@ pub(super) fn protocol_offset(
     position: Position,
     encoding: &PositionEncodingKind,
 ) -> Option<usize> {
+    protocol_rope_offset(buffer.rope(), position, encoding)
+}
+
+pub(super) fn protocol_rope_offset(
+    rope: &storm_buffer::Rope,
+    position: Position,
+    encoding: &PositionEncodingKind,
+) -> Option<usize> {
     let line = position.line as usize;
-    if line >= buffer.line_count() {
+    if line >= rope.len_lines() {
         return None;
     }
-    let start = buffer.rope().line_to_char(line);
-    let text = buffer.rope().slice(start..start + buffer.line_len(line));
+    let start = rope.line_to_char(line);
+    let full = rope.line(line);
+    let mut length = full.len_chars();
+    if length > 0 && full.char(length - 1) == '\n' {
+        length -= 1;
+    }
+    if length > 0 && full.char(length - 1) == '\r' {
+        length -= 1;
+    }
+    let text = full.slice(..length);
     let column = position.character as usize;
     let mut units = 0;
     for (character, value) in text.chars().enumerate() {

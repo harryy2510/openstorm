@@ -284,7 +284,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixture tests cover aliases, shadowing, Unicode selections, member fallback and back/forward after visiting a result in another file.
 
 ### T39 Refactor preview and rename
-- status: todo
+- status: done
 - needs: T38, T32
 - crates: storm-analysis, storm-lsp, storm-editor, storm-app, storm-ui
 - scope: preview a rename using Oxc for bindings and exports and TypeScript for members. Apply edits only to matching file versions, with undo.
@@ -305,14 +305,14 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: tests cover deduplication, accepting an auto-import, stale results after document edits and rendering hover, signature and inlay results.
 
 ### T42 Type diagnostics and Oxlint Problems
-- status: todo
+- status: done
 - needs: T35, T36
 - crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
 - scope: combine versioned TypeScript diagnostics and Oxlint findings in editor markers and Problems. Use the pinned Oxc stack in process and the allowed tsgolint child for type-aware lint.
 - done when: tests cover navigation to diagnostics from both sources, fix-and-clear on unsaved edits, and stale diagnostics excluded after a file closes or changes.
 
 ### T43 Alt+Enter intentions and quick fixes
-- status: todo
+- status: done
 - needs: T39, T42
 - crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
 - scope: present Oxc quick fixes and TypeScript code actions, validate workspace edits and apply them with undo.

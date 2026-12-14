@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 ignore = "0.4.35"
 oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_diagnostics.workspace = true
+oxc_linter.workspace = true
 oxc_parser.workspace = true
 oxc_resolver.workspace = true
 oxc_semantic.workspace = true

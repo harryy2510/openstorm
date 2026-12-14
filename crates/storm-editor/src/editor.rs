@@ -166,6 +166,7 @@ pub struct Editor {
     emit_text_changes: bool,
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
+    problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -223,6 +224,7 @@ impl Editor {
             emit_text_changes: false,
             type_information: None,
             inlay_hints: None,
+            problem_lines: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -273,6 +275,7 @@ impl Editor {
             view.anchor = self.anchor;
             view.head = self.head;
             view.scroll_top = self.scroll_top;
+            view.problem_lines = self.problem_lines.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -419,6 +422,26 @@ impl Editor {
             .then_some(by_line)
     }
 
+    /// Marks lines with problems. An error takes precedence over a warning.
+    pub fn set_problem_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.problem_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    fn current_problem_lines(&self) -> Option<&BTreeMap<usize, bool>> {
+        let (source, lines) = self.problem_lines.as_ref()?;
+        self.buffer
+            .borrow()
+            .rope()
+            .is_instance(source)
+            .then_some(lines)
+    }
+
     /// Apply replacements prepared from a clone of the current text as a single undo step.
     /// A clone of the rope shares its root until a mutation or a reload changes it.
     pub fn apply_replacements(
@@ -447,6 +470,50 @@ impl Editor {
         self.buffer.borrow_mut().end_group();
         self.after_change(cx);
         true
+    }
+
+    /// Revert a grouped refactoring after its transaction has checked all buffers.
+    pub fn undo_replacements(&mut self, version: u64, cx: &mut Context<Self>) -> bool {
+        if self.saving || !self.buffer.borrow().can_undo_version(version) {
+            return false;
+        }
+        self.edit_history(false, cx);
+        true
+    }
+
+    fn edit_history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        let highlighter = &mut self.highlighter;
+        let shared = self.document_changes.is_some();
+        let mut edits = Vec::new();
+        let record = |rope: &storm_buffer::Rope,
+                      range: Range<usize>,
+                      inserted: storm_buffer::RopeSlice<'_>| {
+            if highlighter.is_some() || shared {
+                let syntax = history_text_edit(rope, range.clone(), inserted);
+                if let Some(highlighter) = highlighter {
+                    highlighter.record_edit(syntax);
+                }
+                if shared {
+                    edits.push(DocumentEdit {
+                        start: range.start,
+                        end: range.end,
+                        inserted: inserted.len_chars(),
+                        syntax,
+                    });
+                }
+            }
+        };
+        let changed = if !redo {
+            self.buffer.borrow_mut().undo_with(record)
+        } else {
+            self.buffer.borrow_mut().redo_with(record)
+        };
+        for edit in edits {
+            self.publish_document(DocumentChange::Edit(edit), cx);
+        }
+        if let Some(range) = changed {
+            self.set_caret(range.end, cx);
+        }
     }
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
@@ -599,38 +666,7 @@ impl Editor {
             Command::DismissGoToLine | Command::FindNext(_) => cx.propagate(),
             Command::OpenFind(_) => unreachable!("handled by find_action"),
             Command::Undo | Command::Redo => {
-                let highlighter = &mut self.highlighter;
-                let shared = self.document_changes.is_some();
-                let mut edits = Vec::new();
-                let record = |rope: &storm_buffer::Rope,
-                              range: Range<usize>,
-                              inserted: storm_buffer::RopeSlice<'_>| {
-                    if highlighter.is_some() || shared {
-                        let syntax = history_text_edit(rope, range.clone(), inserted);
-                        if let Some(highlighter) = highlighter {
-                            highlighter.record_edit(syntax);
-                        }
-                        if shared {
-                            edits.push(DocumentEdit {
-                                start: range.start,
-                                end: range.end,
-                                inserted: inserted.len_chars(),
-                                syntax,
-                            });
-                        }
-                    }
-                };
-                let changed = if command == Command::Undo {
-                    self.buffer.borrow_mut().undo_with(record)
-                } else {
-                    self.buffer.borrow_mut().redo_with(record)
-                };
-                for edit in edits {
-                    self.publish_document(DocumentChange::Edit(edit), cx);
-                }
-                if let Some(range) = changed {
-                    self.set_caret(range.end, cx);
-                }
+                self.edit_history(command == Command::Redo, cx);
             }
             Command::Reformat => {
                 self.format_buffer(None, cx);
@@ -1050,6 +1086,7 @@ struct Frame {
     colors: EditorColors,
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
+    problems: Vec<(Bounds<Pixels>, bool)>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1107,10 +1144,21 @@ impl Editor {
         let mut lines = Vec::new();
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
+        let problem_lines = self.current_problem_lines();
+        let mut problems = Vec::new();
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
         for line in layout.visible_lines() {
+            if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
+                problems.push((
+                    Bounds::new(
+                        origin + point(px(2.), px(layout.line_y(line)) + line_height * 0.3),
+                        size(px(3.), line_height * 0.4),
+                    ),
+                    error,
+                ));
+            }
             let start = rope.line_to_char(line);
             let len = self.buffer.borrow().line_len(line);
             let StyledLine { text, runs } = self.styled_line(line, max_cells);
@@ -1198,6 +1246,7 @@ impl Editor {
             colors,
             lines,
             inlay_hints,
+            problems,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1249,6 +1298,7 @@ fn paint(
         colors,
         lines,
         inlay_hints,
+        problems,
         selection,
         find_hits,
         caret,
@@ -1268,6 +1318,10 @@ fn paint(
         }
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
+        }
+        for (marker, error) in problems {
+            let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
+            window.paint_quad(fill(marker, color));
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {

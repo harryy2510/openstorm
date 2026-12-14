@@ -60,6 +60,9 @@ pub(super) enum Mode {
     Run,
     Usages,
     Completion,
+    Rename,
+    Refactor,
+    QuickFix,
 }
 
 impl Mode {
@@ -258,6 +261,9 @@ impl MainWindow {
     }
 
     pub(super) fn open_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refactor_picker_is_open() {
+            self.dismiss_refactor_preview();
+        }
         self.project_find = None;
         let theme = storm_ui::Theme::from_appearance(window.appearance());
         let picker = cx.new(|cx| {
@@ -269,9 +275,17 @@ impl MainWindow {
                 Mode::Run => "Choose Run Configuration",
                 Mode::Usages => "Find Usages",
                 Mode::Completion => "Complete Code",
+                Mode::Rename => "Enter the new name and press Return",
+                Mode::Refactor => "Refactor Preview",
+                Mode::QuickFix => "Choose an intention or quick fix",
                 _ => "Type to search",
             };
-            Picker::new(theme, cx).with_placeholder(placeholder)
+            let picker = Picker::new(theme, cx).with_placeholder(placeholder);
+            if mode == Mode::Rename {
+                picker.input_only()
+            } else {
+                picker
+            }
         });
         let subscription =
             cx.subscribe_in(&picker, window, |view, _, event, window, cx| match event {
@@ -328,15 +342,66 @@ impl MainWindow {
     }
 
     pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refactor_picker_is_open() {
+            self.dismiss_refactor_preview();
+        }
         self.search.popup = None;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn set_refactor_rows(
+        &mut self,
+        rows: Vec<PickerItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(popup) = self
+            .search
+            .popup
+            .as_ref()
+            .filter(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
+        else {
+            return false;
+        };
+        popup
+            .picker
+            .update(cx, |picker, cx| picker.set_items(rows, cx));
+        true
+    }
+
+    pub(super) fn refactor_preview_is_open(&self) -> bool {
+        self.search
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.mode == Mode::Refactor)
+    }
+
+    fn refactor_picker_is_open(&self) -> bool {
+        self.search
+            .popup
+            .as_ref()
+            .is_some_and(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
     }
 
     fn confirm_search(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if popup.mode == Mode::Rename {
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            self.build_rename_preview(query, window, cx);
+            return;
+        }
+        if popup.mode == Mode::Refactor {
+            if index == 0 {
+                self.confirm_refactor_preview(window, cx);
+            }
+            return;
+        }
+        if popup.mode == Mode::QuickFix {
+            self.choose_quick_fix(index, window, cx);
+            return;
+        }
         if index >= popup.targets.len() {
             return;
         }
@@ -385,6 +450,15 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if mode == Mode::Rename {
+            popup.picker.update(cx, |picker, cx| {
+                picker.set_items(vec![PickerItem::new("Preview rename")], cx);
+            });
+            return;
+        }
+        if matches!(mode, Mode::Refactor | Mode::QuickFix) {
+            return;
+        }
         if mode == Mode::Completion {
             if let Some((origin, candidates)) = &popup.completions {
                 let (items, targets) = candidates
@@ -648,6 +722,9 @@ fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
         .chain(super::navigation::key_bindings())
         .chain(super::completion::key_bindings())
         .chain(super::type_information::key_bindings())
+        .chain(super::problems::key_bindings())
+        .chain(super::refactor::key_bindings())
+        .chain(super::quick_fixes::key_bindings())
         .map(|binding| binding.action().boxed_clone())
         .chain(editor_panes::actions())
         .collect()

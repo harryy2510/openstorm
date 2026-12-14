@@ -12,9 +12,12 @@ use oxc_syntax::module_record::{
 
 mod navigation;
 mod project;
+mod rename;
 
 pub use navigation::{NavigationSnapshot, SymbolLocation};
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
+pub use rename::{rename_binding, valid_rename_name};
+pub mod lint;
 
 pub fn is_supported(path: &Path) -> bool {
     SourceType::from_path(path).is_ok()
