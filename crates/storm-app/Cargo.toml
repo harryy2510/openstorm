@@ -13,6 +13,7 @@ futures = "0.3"
 gpui-kit.workspace = true
 storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
+storm-debug = { path = "../storm-debug" }
 storm-editor = { path = "../storm-editor" }
 storm-history = { path = "../storm-history" }
 storm-lsp = { path = "../storm-lsp" }
@@ -21,9 +22,11 @@ storm-search = { path = "../storm-search" }
 storm-terminal = { path = "../storm-terminal" }
 storm-ui = { path = "../storm-ui" }
 storm-workspace = { path = "../storm-workspace" }
+url = "2"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 
 [lints]
 workspace = true

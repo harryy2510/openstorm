@@ -10,4 +10,6 @@ The code is built by agents under the rules in [CLAUDE.md](CLAUDE.md) (also [AGE
 
 The Mac Nightly bundles the native TypeScript 7 language server. For development, `OPENSTORM_TYPESCRIPT7` can point to a native TypeScript 7 executable. OpenStorm starts the server when a project first opens a TypeScript or JavaScript file. Split views share the same server and unsaved document state.
 
+The Mac Nightly also bundles the JavaScript debug adapter. Install Node.js 24 or newer to launch a saved JavaScript or TypeScript file from **Run → Debug Current File**. With Google Chrome installed, **Run → Debug in Chrome…** starts a separate browser for the URL you enter. Click the left gutter or press Cmd+F8 to toggle a breakpoint. For local builds, run `bash scripts/release/build-js-debug.sh target/js-debug` and set `OPENSTORM_JS_DEBUG` to the absolute path of `target/js-debug/src/flatSessionLauncher.js`. Set `OPENSTORM_NODE` to an absolute Node executable path when it lives outside the usual install directories.
+
 OpenStorm is not affiliated with, endorsed by or sponsored by JetBrains s.r.o. WebStorm and IntelliJ IDEA are trademarks of JetBrains s.r.o.

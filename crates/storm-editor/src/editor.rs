@@ -1,5 +1,5 @@
 use std::cell::{Ref, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::ops::Range;
@@ -170,6 +170,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    breakpoints: Option<Arc<BTreeSet<u32>>>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -231,6 +232,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            breakpoints: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -285,6 +287,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.breakpoints = self.breakpoints.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -455,6 +458,20 @@ impl Editor {
             .rope()
             .is_instance(source)
             .then_some(lines)
+    }
+
+    pub fn supports_breakpoints(&self) -> bool {
+        matches!(
+            self.path.as_deref().and_then(Language::from_path),
+            Some(Language::JavaScript | Language::TypeScript | Language::Tsx)
+        )
+    }
+
+    pub fn set_breakpoints(&mut self, lines: Option<Arc<BTreeSet<u32>>>, cx: &mut Context<Self>) {
+        if self.breakpoints != lines {
+            self.breakpoints = lines;
+            cx.notify();
+        }
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -1064,6 +1081,11 @@ impl Editor {
         let layout = self.layout();
         let line = self.folds.source_line(layout.line_at_y(y));
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
+        if (5.0..14.0).contains(&x) && self.supports_breakpoints() {
+            self.select_to(offset, false, cx);
+            window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+            return;
+        }
         if Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
             self.select_to(offset, false, cx);
             self.unfold_scope(cx);
@@ -1189,6 +1211,7 @@ struct Frame {
     folded_markers: Vec<gpui_kit::Point<Pixels>>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
+    breakpoints: Vec<Bounds<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     brackets: [Option<Bounds<Pixels>>; 2],
     find_hits: Vec<Bounds<Pixels>>,
@@ -1274,6 +1297,7 @@ impl Editor {
         let hints = self.current_hints();
         let problem_lines = self.current_problem_lines();
         let mut problems = Vec::new();
+        let mut breakpoints = Vec::new();
         let mut selection_rects = Vec::new();
         let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
@@ -1281,6 +1305,14 @@ impl Editor {
         for display in visible.clone() {
             let line = self.folds.source_line(display);
             let y = px(layout.line_y(display));
+            if self.breakpoints.as_ref().is_some_and(|lines| {
+                u32::try_from(line + 1).is_ok_and(|line| lines.contains(&line))
+            }) {
+                breakpoints.push(Bounds::new(
+                    origin + point(px(6.), y + line_height * 0.5 - px(3.5)),
+                    size(px(7.), px(7.)),
+                ));
+            }
             if self.folds.begins_after(line) {
                 folded_markers.push(
                     origin
@@ -1420,6 +1452,7 @@ impl Editor {
             folded_markers,
             inlay_hints,
             problems,
+            breakpoints,
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
@@ -1475,6 +1508,7 @@ fn paint(
         folded_markers,
         inlay_hints,
         problems,
+        breakpoints,
         selection,
         brackets,
         find_hits,
@@ -1516,6 +1550,9 @@ fn paint(
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
             window.paint_quad(fill(marker, color));
+        }
+        for marker in breakpoints {
+            window.paint_quad(fill(marker, rgb(0xe14f55)).corner_radii(px(3.5)));
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {

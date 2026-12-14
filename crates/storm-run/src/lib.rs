@@ -310,22 +310,25 @@ impl Configuration {
             }
         };
         arguments.extend(self.arguments.iter().map(OsString::from));
-        let executable = env::split_paths(search_path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(program))
-            .find(|candidate| is_executable(candidate))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{program} was not found on PATH"),
-                )
-            })?;
+        let executable = path_executable(program, search_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{program} was not found on PATH"),
+            )
+        })?;
         Ok(Invocation {
             executable,
             cwd,
             arguments,
         })
     }
+}
+
+pub fn path_executable(program: &str, search_path: &OsStr) -> Option<PathBuf> {
+    env::split_paths(search_path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(program))
+        .find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(path: &Path) -> bool {

@@ -8793,6 +8793,7 @@ dependencies = [
  "gpui-kit",
  "storm-analysis",
  "storm-buffer",
+ "storm-debug",
  "storm-editor",
  "storm-history",
  "storm-lsp",
@@ -8801,6 +8802,8 @@ dependencies = [
  "storm-terminal",
  "storm-ui",
  "storm-workspace",
+ "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -8815,6 +8818,7 @@ dependencies = [
 name = "storm-debug"
 version = "0.0.1"
 dependencies = [
+ "async-channel",
  "serde",
  "serde_json",
  "storm-lsp",
