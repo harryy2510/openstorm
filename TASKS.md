@@ -291,7 +291,8 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixtures cover a local rename, an exported alias, a TypeScript member and a stale open buffer that cancels the entire operation.
 
 ### T40 Move files and optimize imports
-- status: todo
+- status: blocked
+- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
 - needs: T39
 - crates: storm-analysis, storm-workspace, storm-editor, storm-app
 - scope: preview file moves with resolved import updates and make file plus text changes undoable as one operation. Optimize imports from Oxc facts while preserving side effects.
@@ -319,14 +320,16 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: tests apply one action from each source, reject stale edits and undo a multi-file action.
 
 ### T44 Extract variable and function
-- status: todo
+- status: blocked
+- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
 - needs: T39
 - crates: storm-analysis, storm-app, storm-editor
 - scope: preview and apply extract variable and function, respecting bindings, scope and control flow.
 - done when: golden fixtures cover captured bindings, parameters and unsupported control flow. App tests cover preview and undo.
 
 ### T45 Project resource limits
-- status: todo
+- status: blocked
+- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
 - needs: T35, T36
 - crates: storm-analysis, storm-app, storm-lsp, storm-perf, storm-workspace
 - scope: pause background indexing, queue file events, stop background servers after the configured lifecycle interval, and shed caches on memory pressure.
@@ -365,7 +368,8 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: fixtures compare index, HEAD and working tree for added, deleted, moved and mixed-line-ending files. The cache drops an obsolete diff after another save.
 
 ### T50 Git tool window and gutter diff
-- status: todo
+- status: blocked
+- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
 - needs: T49, T25
 - crates: storm-app, storm-editor, storm-ui
 - scope: wire status to the project tree and Git tool window, render gutter changes and open a side-by-side hunk view from the selected path.
@@ -400,7 +404,8 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: app tests assert argv and cwd, exit status, output ordering, stop of child work and independent sessions in two projects.
 
 ### T55 Vitest test discovery and gutter actions
-- status: todo
+- status: blocked
+- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
 - needs: T35, T54
 - crates: storm-analysis, storm-run, storm-app, storm-editor
 - scope: find supported Vitest test declarations and use the project's installed Vitest to run a selected test or suite from the gutter.
