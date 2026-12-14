@@ -29,6 +29,7 @@ pub enum Command {
     MatchingBrace,
     Collapse,
     Expand,
+    CaretsOnSelectedLines,
     GoToLine,
     OpenFind(bool),
     FindNext(bool),
@@ -119,6 +120,7 @@ registry! {
     MoveToMatchingBrace, "ctrl-m", Command::MatchingBrace;
     CollapseRegion, "cmd--", Command::Collapse;
     ExpandRegion, "cmd-+", Command::Expand;
+    AddCaretToEachLine, "alt-shift-g", Command::CaretsOnSelectedLines;
     GoToLine, "cmd-l", Command::GoToLine;
     Find, "cmd-f", Command::OpenFind(false);
     Replace, "cmd-r", Command::OpenFind(true);

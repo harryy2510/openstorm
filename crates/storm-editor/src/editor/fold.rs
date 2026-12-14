@@ -68,6 +68,24 @@ impl Folds {
         start..end
     }
 
+    pub(super) fn visible_source_lines(&self, display: Range<usize>) -> Vec<Range<usize>> {
+        let source = self.source_range(display);
+        let mut lines = Vec::new();
+        let mut start = source.start;
+        let first = self
+            .ranges
+            .partition_point(|fold| fold.hidden.end <= source.start);
+        for fold in &self.ranges[first..] {
+            if fold.hidden.start >= source.end {
+                break;
+            }
+            lines.push(start..fold.hidden.start);
+            start = fold.hidden.end;
+        }
+        lines.push(start..source.end);
+        lines
+    }
+
     pub(super) fn begins_after(&self, line: usize) -> bool {
         self.ranges
             .binary_search_by_key(&(line + 1), |fold| fold.hidden.start)

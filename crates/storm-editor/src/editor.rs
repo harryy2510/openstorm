@@ -28,6 +28,7 @@ use crate::highlight::{
 use crate::layout::{Layout, Metrics, line_chars};
 use crate::motion::{self, Motion};
 
+mod cursors;
 mod find_bar;
 mod fold;
 mod reformat;
@@ -177,6 +178,7 @@ pub struct Editor {
     path: Option<PathBuf>,
     anchor: usize,
     head: usize,
+    secondary: Vec<cursors::Cursor>,
     scroll_top: f64,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
@@ -235,6 +237,7 @@ impl Editor {
             path,
             anchor: 0,
             head: 0,
+            secondary: Vec::new(),
             scroll_top: 0.,
             goal_column: None,
             selection_history: Vec::new(),
@@ -311,6 +314,9 @@ impl Editor {
             DocumentChange::Edit(edit) => {
                 self.head = move_offset(self.head, edit.start, edit.end, edit.inserted);
                 self.anchor = move_offset(self.anchor, edit.start, edit.end, edit.inserted);
+                for cursor in &mut self.secondary {
+                    cursor.shift(edit.start, edit.end, edit.inserted);
+                }
                 self.folds.edit(edit.syntax);
                 if let Some(highlighter) = &mut self.highlighter {
                     highlighter.record_edit(edit.syntax);
@@ -318,6 +324,7 @@ impl Editor {
             }
             DocumentChange::Reload => {
                 self.folds.reset();
+                self.secondary.clear();
                 self.formatting = None;
                 self.format_error = None;
                 let length = self.buffer.borrow().len_chars();
@@ -468,6 +475,7 @@ impl Editor {
             }
             last_end = range.end;
         }
+        self.secondary.clear();
         self.buffer.borrow_mut().start_group();
         for (range, text) in edits.into_iter().rev() {
             let (start, end) = (range.start, range.end);
@@ -533,6 +541,7 @@ impl Editor {
         }
         *self.buffer.borrow_mut() = buffer;
         self.folds.reset();
+        self.secondary.clear();
         self.publish_document(DocumentChange::Reload, cx);
         self.formatting = None;
         self.format_error = None;
@@ -580,6 +589,7 @@ impl Editor {
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        self.secondary.clear();
         self.set_head(offset, extend);
         self.selection_history.clear();
         self.goal_column = None;
@@ -628,6 +638,7 @@ impl Editor {
                 self.set_caret(caret, cx);
             }
             Command::DuplicateLine => {
+                self.secondary.clear();
                 let copy = motion::duplicate(&self.buffer.borrow(), &self.selection(), self.head);
                 self.edit_buffer(copy.at..copy.at, &copy.text, cx);
                 self.anchor = copy.anchor;
@@ -636,11 +647,19 @@ impl Editor {
             }
             Command::Newline => {
                 let unit = edit::indent_unit(&self.buffer.borrow());
+                if !self.secondary.is_empty() {
+                    self.newline_at_cursors(&unit, cx);
+                    return;
+                }
                 let change = edit::newline(&self.buffer.borrow(), self.anchor, self.head, &unit);
                 self.apply_edit(change, cx);
             }
             Command::Tab | Command::Outdent => {
                 let unit = edit::indent_unit(&self.buffer.borrow());
+                if command == Command::Tab && !self.secondary.is_empty() {
+                    self.type_at_cursors(&unit, cx);
+                    return;
+                }
                 let change = if command == Command::Outdent {
                     edit::outdent_lines(&self.buffer.borrow(), self.anchor, self.head, &unit)
                 } else if self.anchor == self.head {
@@ -678,8 +697,13 @@ impl Editor {
             Command::MatchingBrace => self.sync_brackets(true, cx),
             Command::Collapse => self.fold_scope(cx),
             Command::Expand => self.unfold_scope(cx),
+            Command::CaretsOnSelectedLines => self.carets_on_selected_lines(cx),
             Command::GoToLine => {
                 self.go_to_input = Some(String::new());
+                cx.notify();
+            }
+            Command::DismissGoToLine if !self.secondary.is_empty() => {
+                self.secondary.clear();
                 cx.notify();
             }
             Command::DismissGoToLine | Command::FindNext(_) => cx.propagate(),
@@ -688,6 +712,7 @@ impl Editor {
                 self.edit_history(command == Command::Redo, cx);
             }
             Command::Reformat => {
+                self.secondary.clear();
                 self.format_buffer(None, cx);
             }
             Command::Save => self.save(cx),
@@ -695,6 +720,7 @@ impl Editor {
     }
 
     fn apply_edit(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.secondary.clear();
         self.edit_buffer(change.range, &change.text, cx);
         self.anchor = change.anchor;
         self.head = change.head;
@@ -702,6 +728,7 @@ impl Editor {
     }
 
     fn resize_selection(&mut self, grow: bool, cx: &mut Context<Self>) {
+        self.secondary.clear();
         if grow {
             let Some(range) = edit::next_selection(&self.buffer.borrow(), &self.selection()) else {
                 return;
@@ -748,6 +775,10 @@ impl Editor {
     }
 
     fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
+        if !self.secondary.is_empty() {
+            self.move_secondary_cursors(motion, select, cx);
+            return;
+        }
         let selection = self.selection();
         let goal = self
             .goal_column
@@ -786,6 +817,10 @@ impl Editor {
 
     /// Deletes the selection, or the span from the caret to `step` of it.
     fn delete_selection_or(&mut self, step: fn(&Buffer, usize) -> usize, cx: &mut Context<Self>) {
+        if !self.secondary.is_empty() {
+            self.delete_at_cursors(step, cx);
+            return;
+        }
         let mut range = self.selection();
         if range.is_empty() {
             let to = step(&self.buffer.borrow(), self.head);
@@ -840,13 +875,20 @@ impl Editor {
     /// after an edit, or when the visible lines have no colors yet. Cheap when there is
     /// nothing to do, so the paint step calls it on every frame.
     fn sync_highlights(&mut self, cx: &mut Context<Self>) {
-        let visible = self.folds.source_range(self.layout().visible_lines());
+        let visible = self.layout().visible_lines();
         let Some(highlighter) = &mut self.highlighter else {
             return;
         };
-        let Some(job) = highlighter.request(self.buffer.borrow().rope(), visible) else {
+        let buffer = self.buffer.borrow();
+        let job = if self.folds.has_folds() {
+            highlighter.request_regions(buffer.rope(), &self.folds.visible_source_lines(visible))
+        } else {
+            highlighter.request(buffer.rope(), visible)
+        };
+        let Some(job) = job else {
             return;
         };
+        drop(buffer);
         let work = cx.background_executor().spawn(async move { job.run() });
         self.highlight_task = Some(cx.spawn(async move |this, cx| {
             let output = work.await;
@@ -885,6 +927,7 @@ impl Editor {
     }
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.secondary.clear();
         self.head = offset.min(self.buffer.borrow().len_chars());
         self.anchor = self.head;
         self.after_change(cx);
@@ -928,6 +971,8 @@ impl Editor {
                     .take(48usize.saturating_sub(input.len())),
             );
             cx.notify();
+        } else if !self.secondary.is_empty() {
+            self.type_at_cursors(text, cx);
         } else if matches!(text, "(" | ")" | "[" | "]" | "{" | "}" | "\"" | "'" | "`") {
             let change = edit::typed(&self.buffer.borrow(), self.anchor, self.head, text);
             self.apply_edit(change, cx);
@@ -1022,6 +1067,10 @@ impl Editor {
         if Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
             self.select_to(offset, false, cx);
             self.unfold_scope(cx);
+            return;
+        }
+        if event.modifiers.alt && event.modifiers.shift {
+            self.toggle_caret(offset, cx);
             return;
         }
         self.selecting = true;
@@ -1144,6 +1193,7 @@ struct Frame {
     brackets: [Option<Bounds<Pixels>>; 2],
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
+    secondary_carets: Vec<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
 }
@@ -1225,6 +1275,7 @@ impl Editor {
         let problem_lines = self.current_problem_lines();
         let mut problems = Vec::new();
         let mut selection_rects = Vec::new();
+        let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
         for display in visible.clone() {
@@ -1327,6 +1378,35 @@ impl Editor {
                     size(px(span.end - span.start), line_height),
                 ));
             }
+            let first = self
+                .secondary
+                .partition_point(|cursor| cursor.range().end < start);
+            for cursor in &self.secondary[first..] {
+                let selection = cursor.range();
+                if selection.start > start + len {
+                    break;
+                }
+                if let Some(span) = layout.selection_span(
+                    line_chars(&buffer, line),
+                    start,
+                    len,
+                    &selection,
+                    max_cells,
+                ) {
+                    selection_rects.push(Bounds::new(
+                        origin + point(px(span.start), y),
+                        size(px(span.end - span.start), line_height),
+                    ));
+                }
+                if focused && (start..=start + len).contains(&cursor.head) {
+                    let x =
+                        layout.caret_x(line_chars(&buffer, line), cursor.head - start, max_cells);
+                    secondary_carets.push(Bounds::new(
+                        origin + point(px(x), y),
+                        size(px(CARET_WIDTH), line_height),
+                    ));
+                }
+            }
         }
 
         let caret_display = self
@@ -1354,6 +1434,7 @@ impl Editor {
                     size(px(CARET_WIDTH), line_height),
                 )
             }),
+            secondary_carets,
             caret_row: caret_display.map(row),
             probe: self.paint_probe.clone().map(|probe| {
                 let highlighted = self
@@ -1398,6 +1479,7 @@ fn paint(
         brackets,
         find_hits,
         caret,
+        secondary_carets,
         caret_row,
         probe,
     } = frame;
@@ -1467,6 +1549,9 @@ fn paint(
             ));
         }
         if let Some(caret) = caret {
+            window.paint_quad(fill(caret, colors.caret));
+        }
+        for caret in secondary_carets {
             window.paint_quad(fill(caret, colors.caret));
         }
     });
@@ -1898,6 +1983,7 @@ mod tests {
                 "ctrl-m",
                 "cmd--",
                 "cmd-+",
+                "alt-shift-g",
             ])
             .collect();
         for entry in REGISTRY {
@@ -2285,6 +2371,64 @@ mod tests {
             editor.read_with(cx, |editor, _| editor.folds.display_line(3)),
             Some(3)
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_large_fold_keeps_visible_text_below_it_highlighted(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let body = "  // A line hidden inside a large fold.\n".repeat(10_000);
+        let text = format!("function f() {{\n{body}}}\nconst after = 1;\n");
+        let (editor, cx) = open_ts(cx, &text);
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 10_002, "const"), None);
+        select(&editor, 17, 17, cx);
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.folds.source_line(2), 10_002);
+        });
+        assert_eq!(
+            kind_in(&editor, cx, 10_002, "const"),
+            Some(TokenKind::Keyword)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn add_carets_to_selected_lines_edits_unicode_as_one_undo_step(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "alpha🙂\r\nbêta\r\nlast";
+        let (editor, cx) = open(cx, text, None);
+        select(&editor, 0, 14, cx);
+        cx.simulate_keystrokes("alt-shift-g");
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.caret(), 12);
+            assert_eq!(editor.secondary.len(), 1);
+            assert_eq!(editor.secondary[0].head, 6);
+        });
+        cx.simulate_input("λ");
+        let changed = "alpha🙂λ\r\nbêtaλ\r\nlast";
+        assert_eq!(state(&editor, cx).0, changed);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(&editor, cx).0, text);
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(state(&editor, cx).0, changed);
+    }
+
+    #[gpui_kit::test]
+    fn overlapping_cursor_selections_merge_before_editing(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "abcdef", None);
+        select(&editor, 0, 2, cx);
+        editor.update(cx, |editor, cx| editor.toggle_caret(3, cx));
+        cx.simulate_keystrokes("right shift-cmd-right");
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.selection(), 2..6);
+            assert!(editor.secondary.is_empty());
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(state(&editor, cx).0, "abx");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(&editor, cx).0, "abcdef");
     }
 
     #[gpui_kit::test]
