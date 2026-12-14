@@ -39,6 +39,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: TypeScript 7 native LSP smoke test
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          curl --fail --silent --show-error --location \
+            'https://registry.npmjs.org/@typescript/typescript-linux-x64/-/typescript-linux-x64-7.0.2.tgz' \
+            --output "$scratch/typescript.tgz"
+          printf '%s  %s\n' \
+            '11875fd9c360eeb8025899f109d27e177577f4ef2285bdfb78702ed4b2bca00162ce04d06cf38aef31c75db3edf2b5f6e023aa3835de237b087f47c25c6ec7fc' \
+            "$scratch/typescript.tgz" | sha512sum -c
+          tar -xzf "$scratch/typescript.tgz" -C "$scratch"
+          OPENSTORM_TYPESCRIPT7="$scratch/package/lib/tsc" cargo test --locked -p storm-lsp \
+            typescript_7_initializes_hovers_and_shuts_down -- --ignored
       - uses: actions/cache@v4
         with:
           path: fixtures

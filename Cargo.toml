@@ -14,6 +14,10 @@ unicode-width = { version = "0.2.3", default-features = false }
 oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_formatter = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_formatter_core = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+oxc_parser = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+oxc_semantic = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+oxc_span = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+oxc_syntax = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

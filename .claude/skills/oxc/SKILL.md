@@ -10,7 +10,7 @@ Oxc answers every question that needs syntax, scopes or the import graph, in pro
 ## Rules
 
 - Confirm every API in the pinned source (`cargo fetch`, then `~/.cargo/registry/src/*/oxc_<crate>-<version>`) before using it; Oxc releases often and renames things.
-- Pin all `oxc_*` crates to one exact version in `[workspace.dependencies]` (`=x.y.z`) and upgrade them together in a dedicated PR.
+- Pin all `oxc_*` crates to the same git revision in `[workspace.dependencies]` (D16) and upgrade them together in a dedicated PR.
 - ASTs live in an arena allocator per parse; keep results you store beyond the parse as owned data (symbols, ranges, paths), never AST references.
 - Store ranges as byte offsets into the file text, and convert to line and column through `storm-buffer` only for display.
 - Index work runs on background executors and is cancelled when the file changes again.
@@ -19,8 +19,9 @@ Oxc answers every question that needs syntax, scopes or the import graph, in pro
 
 ## Pinned version
 
-Recorded by the first task that adds Oxc: crate names, exact version, date checked.
+The formatter and the analysis crates use revision `f6bebcc93578755daa0e9701e19090cefb0fd284` (D16).
 
 ## Verified patterns
 
-Each entry: what it does, a minimal snippet, and the source file and line it was checked against. None yet.
+- Call `Parser::new(&arena, text, source_type).parse()` and retain the parser module record for static import and export requests (`crates/oxc_parser/src/lib.rs:179,336` at the pinned revision). Module requests include side-effect imports and reexports alongside bindings (`crates/oxc_syntax/src/module_record.rs:17`).
+- Build semantics with `SemanticBuilder::new().with_build_nodes(true).with_check_syntax_error(true).build(&parsed.program)` to retain declaration and reference nodes (`crates/oxc_semantic/src/builder.rs:240,316`). Use `symbol_span` for the binding name and the declaration node span for the outline (`crates/oxc_semantic/src/scoping.rs:396,404`, `crates/oxc_semantic/src/lib.rs:269,277,296`).
