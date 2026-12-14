@@ -1,0 +1,15 @@
+[package]
+name = "storm-history"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+redb = "=5.0.1"
+sha2 = "=0.11.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,359 @@
+//! Durable local file history for one project.
+
+use std::{
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io,
+    path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use redb::{
+    ConcurrencyMode, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
+    TableDefinition, WriteTransaction, backends::FileBackend,
+};
+use sha2::{Digest, Sha256};
+
+type VersionRow<'a> = (&'a [u8], u64, Option<&'a [u8]>);
+type BlobRow<'a> = (u64, &'a [u8]);
+type PathKey<'a> = (&'a [u8], u64);
+
+const VERSIONS: TableDefinition<u64, VersionRow<'static>> = TableDefinition::new("versions");
+const BY_PATH: TableDefinition<PathKey<'static>, ()> = TableDefinition::new("paths");
+const BLOBS: TableDefinition<&[u8], BlobRow<'static>> = TableDefinition::new("blobs");
+const META: TableDefinition<(), (u64, u64)> = TableDefinition::new("meta");
+pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub age: Duration,
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            age: Duration::from_secs(30 * 24 * 60 * 60),
+            bytes: 100 * 1024 * 1024,
+            entries: 10_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Version {
+    pub id: u64,
+    pub timestamp: u64,
+    pub deleted: bool,
+}
+
+/// One database per project, stored outside the project. Open and call it off the UI thread.
+pub struct History {
+    db: Database,
+    limits: Limits,
+}
+
+impl History {
+    /// Path for a project whose root has already been canonicalized.
+    pub fn database_path(directory: &Path, root: &Path) -> PathBuf {
+        let project = Sha256::digest(root.as_os_str().as_encoded_bytes());
+        let mut name = String::with_capacity(project.len() * 2 + ".redb".len());
+        for byte in project {
+            write!(name, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        name.push_str(".redb");
+        directory.join(name)
+    }
+
+    pub fn open(path: &Path, limits: Limits) -> Result<Self> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        let db = Database::builder()
+            .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+            .create_with_backend(FileBackend::new(file))?;
+        let history = Self { db, limits };
+        history.write(|_, _| Ok(()))?;
+        Ok(history)
+    }
+
+    /// Record the bytes captured by a successful save, including its original newline and BOM.
+    pub fn saved(&self, path: &Path, bytes: &[u8]) -> Result<Option<Version>> {
+        let path = path_key(path)?;
+        if self.limits.entries == 0
+            || bytes.len() > MAX_FILE_BYTES
+            || bytes.len() as u64 > self.limits.bytes
+        {
+            return Ok(None);
+        }
+        let digest = Sha256::digest(bytes);
+        self.write(|store, now| {
+            if store.previous(path)?.flatten().as_deref() == Some(digest.as_slice()) {
+                return Ok(None);
+            }
+            store.add_blob(&digest, bytes)?;
+            store.append(path, Some(&digest), now).map(Some)
+        })
+    }
+
+    pub fn deleted(&self, path: &Path) -> Result<Option<Version>> {
+        let path = path_key(path)?;
+        self.write(|store, now| {
+            if store.previous(path)?.flatten().is_none() {
+                return Ok(None);
+            }
+            store.append(path, None, now).map(Some)
+        })
+    }
+
+    /// Preserve the source's earlier revisions and carry its current content to the new path.
+    pub fn renamed(&self, source: &Path, target: &Path) -> Result<Option<Version>> {
+        let source = path_key(source)?;
+        let target = path_key(target)?;
+        if source == target {
+            return Ok(None);
+        }
+        self.write(|store, now| {
+            let Some(Some(digest)) = store.previous(source)? else {
+                return Ok(None);
+            };
+            if store.previous(target)?.flatten().as_deref() != Some(&digest) {
+                store.retain_blob(&digest)?;
+                store.append(target, Some(&digest), now)?;
+            }
+            store.append(source, None, now).map(Some)
+        })
+    }
+
+    pub fn versions(&self, path: &Path, limit: usize) -> Result<Vec<Version>> {
+        let path = path_key(path)?;
+        let read = self.db.begin_read()?;
+        let by_path = read.open_table(BY_PATH)?;
+        let versions = read.open_table(VERSIONS)?;
+        let mut result = Vec::new();
+        for item in by_path
+            .range((path, 0)..=(path, u64::MAX))?
+            .rev()
+            .take(limit)
+        {
+            let (key, _) = item?;
+            let (_, id) = key.value();
+            let row = versions.get(id)?.ok_or_else(missing)?;
+            let (_, timestamp, blob) = row.value();
+            result.push(Version {
+                id,
+                timestamp,
+                deleted: blob.is_none(),
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn content(&self, path: &Path, id: u64) -> Result<Option<Vec<u8>>> {
+        let path = path_key(path)?;
+        let read = self.db.begin_read()?;
+        let versions = read.open_table(VERSIONS)?;
+        let Some(row) = versions.get(id)? else {
+            return Ok(None);
+        };
+        let (stored_path, _, blob) = row.value();
+        let Some(blob) = blob.filter(|_| stored_path == path) else {
+            return Ok(None);
+        };
+        let blobs = read.open_table(BLOBS)?;
+        let bytes = blobs.get(blob)?.ok_or_else(missing)?;
+        Ok(Some(bytes.value().1.to_vec()))
+    }
+
+    fn write<T>(&self, update: impl FnOnce(&mut Store<'_>, u64) -> Result<T>) -> Result<T> {
+        let transaction = self.db.begin_write()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let result = {
+            let mut store = Store::open(&transaction)?;
+            store.prune(now, self.limits)?;
+            let result = update(&mut store, now)?;
+            store.prune(now, self.limits)?;
+            store.meta.insert((), (store.next_id, store.bytes))?;
+            result
+        };
+        transaction.commit()?;
+        Ok(result)
+    }
+}
+
+struct Store<'txn> {
+    versions: Table<'txn, u64, VersionRow<'static>>,
+    paths: Table<'txn, PathKey<'static>, ()>,
+    blobs: Table<'txn, &'static [u8], BlobRow<'static>>,
+    meta: Table<'txn, (), (u64, u64)>,
+    next_id: u64,
+    bytes: u64,
+}
+
+impl<'txn> Store<'txn> {
+    fn open(transaction: &'txn WriteTransaction) -> Result<Self> {
+        let meta = transaction.open_table(META)?;
+        let (next_id, bytes) = meta.get(())?.map(|row| row.value()).unwrap_or_default();
+        Ok(Self {
+            versions: transaction.open_table(VERSIONS)?,
+            paths: transaction.open_table(BY_PATH)?,
+            blobs: transaction.open_table(BLOBS)?,
+            meta,
+            next_id,
+            bytes,
+        })
+    }
+
+    fn previous(&self, path: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        let mut same_path = self.paths.range((path, 0)..=(path, u64::MAX))?;
+        let Some((key, _)) = same_path.next_back().transpose()? else {
+            return Ok(None);
+        };
+        let row = self.versions.get(key.value().1)?.ok_or_else(missing)?;
+        Ok(Some(row.value().2.map(<[u8]>::to_vec)))
+    }
+
+    fn append(&mut self, path: &[u8], digest: Option<&[u8]>, timestamp: u64) -> Result<Version> {
+        self.next_id = self.next_id.checked_add(1).ok_or_else(missing)?;
+        let id = self.next_id;
+        self.versions.insert(id, (path, timestamp, digest))?;
+        self.paths.insert((path, id), ())?;
+        Ok(Version {
+            id,
+            timestamp,
+            deleted: digest.is_none(),
+        })
+    }
+
+    fn add_blob(&mut self, digest: &[u8], bytes: &[u8]) -> Result<()> {
+        if self.blobs.get(digest)?.is_some() {
+            self.retain_blob(digest)
+        } else {
+            self.blobs.insert(digest, (1, bytes))?;
+            self.bytes += bytes.len() as u64;
+            Ok(())
+        }
+    }
+
+    fn retain_blob(&mut self, digest: &[u8]) -> Result<()> {
+        let (refs, bytes) = self.blob(digest)?;
+        self.blobs.insert(digest, (refs + 1, bytes.as_slice()))?;
+        Ok(())
+    }
+
+    fn blob(&self, digest: &[u8]) -> Result<(u64, Vec<u8>)> {
+        let row = self.blobs.get(digest)?.ok_or_else(missing)?;
+        let (refs, bytes) = row.value();
+        Ok((refs, bytes.to_vec()))
+    }
+
+    fn prune(&mut self, now: u64, limits: Limits) -> Result<()> {
+        let cutoff = now.saturating_sub(limits.age.as_secs());
+        loop {
+            let Some((key, row)) = self.versions.first()? else {
+                break;
+            };
+            let (path, timestamp, digest) = row.value();
+            if timestamp >= cutoff
+                && self.bytes <= limits.bytes
+                && self.versions.len()? <= limits.entries
+            {
+                break;
+            }
+            let id = key.value();
+            let path = path.to_vec();
+            let digest = digest.map(<[u8]>::to_vec);
+            drop(row);
+            drop(key);
+            self.versions.remove(id)?;
+            self.paths.remove((path.as_slice(), id))?;
+            if let Some(digest) = digest {
+                let (refs, bytes) = self.blob(&digest)?;
+                if refs == 1 {
+                    self.blobs.remove(digest.as_slice())?;
+                    self.bytes -= bytes.len() as u64;
+                } else {
+                    self.blobs
+                        .insert(digest.as_slice(), (refs - 1, bytes.as_slice()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn path_key(path: &Path) -> io::Result<&[u8]> {
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history paths must be project-relative",
+        ));
+    }
+    Ok(path.as_os_str().as_encoded_bytes())
+}
+
+fn missing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "local history index is inconsistent",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_update_rolls_back_blobs_and_metadata_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.redb");
+        let history = History::open(&path, Limits::default()).unwrap();
+        let expected = history.saved(Path::new("file"), b"good").unwrap().unwrap();
+        let bad = Sha256::digest(b"bad");
+        let result = history.write(|store, now| {
+            store.add_blob(&bad, b"bad")?;
+            store.append(b"file", Some(&bad), now)?;
+            Err::<(), _>(io::Error::other("injected write failure").into())
+        });
+        assert!(result.is_err());
+        drop(history);
+        let history = History::open(&path, Limits::default()).unwrap();
+        assert_eq!(history.versions(Path::new("file"), 10).unwrap(), [expected]);
+        assert_eq!(
+            history
+                .content(Path::new("file"), expected.id)
+                .unwrap()
+                .unwrap(),
+            b"good"
+        );
+        let read = history.db.begin_read().unwrap();
+        assert!(
+            read.open_table(BLOBS)
+                .unwrap()
+                .get(bad.as_slice())
+                .unwrap()
+                .is_none()
+        );
+    }
+}

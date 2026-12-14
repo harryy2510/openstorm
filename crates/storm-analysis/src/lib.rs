@@ -103,6 +103,19 @@ pub struct FileFacts {
     pub fatal_syntax_error: bool,
     /// Parse and semantic syntax diagnostic messages.
     pub syntax_errors: Vec<String>,
+    outline: Vec<usize>,
+}
+
+impl FileFacts {
+    /// The top-level declaration enclosing a byte in the source.
+    pub fn enclosing_declaration(&self, byte: u32) -> Option<&Binding> {
+        let candidate = self
+            .outline
+            .partition_point(|index| self.bindings[*index].declaration.start <= byte)
+            .checked_sub(1)?;
+        let binding = &self.bindings[self.outline[candidate]];
+        binding.declaration.contains(&byte).then_some(binding)
+    }
 }
 
 /// Analyze a supported file off the UI thread. The facts retain no source or arena references.
@@ -158,6 +171,18 @@ pub fn analyze(path: &Path, text: &str) -> Option<FileFacts> {
                 .collect(),
         })
         .collect();
+
+    facts.outline = facts
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, binding)| binding.scope == ScopeId(0) && !binding.flags.is_import())
+        .map(|(index, _)| index)
+        .collect();
+    facts.outline.sort_by_key(|index| {
+        let span = &facts.bindings[*index].declaration;
+        (span.start, span.end)
+    });
 
     let module = &parsed.module_record;
     for (specifier, requests) in &module.requested_modules {

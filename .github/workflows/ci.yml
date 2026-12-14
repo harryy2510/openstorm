@@ -52,6 +52,28 @@ jobs:
           tar -xzf "$scratch/typescript.tgz" -C "$scratch"
           OPENSTORM_TYPESCRIPT7="$scratch/package/lib/tsc" cargo test --locked -p storm-lsp \
             typescript_7_ -- --ignored
+      - name: Node for the pinned JavaScript adapter
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.24.0'
+      - name: JavaScript debug adapter stdio smoke test
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          curl --fail --silent --show-error --location \
+            'https://codeload.github.com/microsoft/vscode-js-debug/tar.gz/2509223932b4728cba8e46a0934ef6b48302b45c' \
+            --output "$scratch/js-debug.tgz"
+          printf '%s  %s\n' \
+            'f6ec78b0e25e385755e63ef0d240d2df9840542d1b2404f20a451628efeb20c1' \
+            "$scratch/js-debug.tgz" | sha256sum -c
+          tar -xzf "$scratch/js-debug.tgz" -C "$scratch" --strip-components=1
+          (
+            cd "$scratch"
+            npm ci --ignore-scripts --no-audit --no-fund
+            node_modules/.bin/gulp flatSessionBundle
+          )
+          OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
+            cargo test --locked -p storm-debug js_debug_ -- --ignored
       - uses: actions/cache@v4
         with:
           path: fixtures
@@ -140,6 +162,16 @@ jobs:
             echo "::error::the search gate should fail the 50 ms slowdown with exit 1, got $status"; exit 1
           fi
           { echo "### Search self-check: the 50 ms slowdown fails"; cat search-self-check.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Analysis perf gate self-check
+        if: github.event_name == 'pull_request'
+        run: |
+          target/release/storm-perf run --app target/release/openstorm --app-env OPENSTORM_PERF_ANALYSIS_DELAY_US=50000 --base target/release/openstorm --base-out perf-analysis-self-main.json --analysis-only --out perf-analysis-self.json --work target/perf-analysis-self
+          status=0
+          target/release/storm-perf compare --report perf-analysis-self.json --baseline perf-analysis-self-main.json --budgets show --analysis-only --summary analysis-self-check.md || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::the analysis gate should fail the 50 ms save slowdown with exit 1, got $status"; exit 1
+          fi
+          { echo "### Analysis self-check: the 50 ms save slowdown fails"; cat analysis-self-check.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -149,6 +181,7 @@ jobs:
             target/perf/**/*.log
             target/perf-self/**/*.log
             target/perf-search-self/**/*.log
+            target/perf-analysis-self/**/*.log
           if-no-files-found: ignore
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).

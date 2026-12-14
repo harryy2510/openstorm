@@ -26,15 +26,20 @@ use storm_workspace::{
 mod analysis_index;
 mod editor_panes;
 mod language;
+mod local_history;
 pub mod perf;
 mod project_find;
 mod project_replace;
+mod run_panel;
 mod search_picker;
 mod terminal_panel;
 
 use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
 use project_find::{FindInFiles, ProjectFind, ReplaceInFiles};
-use search_picker::{FindAction, GoToFile, Mode as SearchMode, ProjectSearch, RecentFiles};
+use search_picker::{
+    FileStructure, FindAction, GoToClass, GoToFile, GoToSymbol, Mode as SearchMode, ProjectSearch,
+    RecentFiles,
+};
 use terminal_panel::{CloseTerminal, LeaveTerminal, NewTerminal, TerminalPanel, ToggleTerminal};
 
 /// The name shown in the menu bar and the window title.
@@ -110,6 +115,12 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Find in Files", FindInFiles),
             MenuItem::action("Replace in Files", ReplaceInFiles),
         ]),
+        Menu::new("Run").items([
+            MenuItem::action("Choose Run Configuration", run_panel::ChooseRun),
+            MenuItem::action("Show Run Tool Window", run_panel::ToggleRun),
+            MenuItem::action("Rerun", run_panel::Rerun),
+            MenuItem::action("Stop", run_panel::StopRun),
+        ]),
         Menu::new("Window").items([
             MenuItem::action("Close Window", CloseWindow),
             MenuItem::action("Split Right", SplitVertically),
@@ -128,6 +139,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
+    cx.bind_keys(run_panel::key_bindings());
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
@@ -357,6 +369,11 @@ enum Opened {
     Folder(PathBuf),
 }
 
+enum EditorLocation {
+    Point(BufferPoint),
+    Symbol(storm_analysis::Name),
+}
+
 /// Opens a main window. A file path opens in an editor tab and a folder
 /// path opens as a project. The file is read on a background thread.
 pub fn open(
@@ -509,10 +526,13 @@ impl Theme {
 pub struct MainWindow {
     analysis: analysis_index::AnalysisIndex,
     language: language::ProjectLanguage,
+    local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
     search: ProjectSearch,
     project_find: Option<(Entity<ProjectFind>, Subscription)>,
-    terminal: Option<(Entity<Dock>, Entity<TerminalPanel>)>,
+    dock: Option<Entity<Dock>>,
+    terminal: Option<Entity<TerminalPanel>>,
+    run: Option<(Entity<run_panel::RunPanel>, Subscription)>,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -530,6 +550,8 @@ pub struct MainWindow {
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
     observers: HashMap<PathBuf, (Subscription, Option<Subscription>)>,
+    /// Also watch split carets, which are independent of their document owner.
+    split_breadcrumb_observers: HashMap<PaneId, HashMap<PathBuf, Subscription>>,
     /// Focus the active editor on the next render.
     focus_editor: bool,
     /// Remove the window on the next render. Set by code that has no
@@ -577,10 +599,15 @@ impl MainWindow {
         let mut this = Self {
             analysis: analysis_index::AnalysisIndex::default(),
             language: language::ProjectLanguage::configured(root.as_deref()),
+            local_history: root
+                .as_deref()
+                .and_then(local_history::LocalHistory::configured),
             format_on_save: false,
             search: ProjectSearch::default(),
             project_find: None,
+            dock: None,
             terminal: None,
+            run: None,
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -592,6 +619,7 @@ impl MainWindow {
             editors: HashMap::new(),
             pane_editors: HashMap::new(),
             observers: HashMap::new(),
+            split_breadcrumb_observers: HashMap::new(),
             focus_editor: false,
             close_requested: false,
             prompt_open: false,
@@ -657,8 +685,17 @@ impl MainWindow {
         self.tree.as_ref()
     }
 
-    /// Focuses the active editor, or the window when no tab is open.
+    fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> Entity<Dock> {
+        self.dock
+            .get_or_insert_with(|| {
+                let theme = storm_ui::Theme::from_appearance(window.appearance());
+                cx.new(|_| Dock::new(theme))
+            })
+            .clone()
+    }
+
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock(window, cx);
         if self.terminal.is_none() {
             let root = self
                 .tree
@@ -668,15 +705,13 @@ impl MainWindow {
                 .filter(|root| !root.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let panel = cx.new(|_| TerminalPanel::new(root));
-            let theme = storm_ui::Theme::from_appearance(window.appearance());
-            let dock = cx.new(|_| Dock::new(theme));
             dock.update(cx, |dock, _| dock.add_panel("terminal", panel.clone()));
-            self.terminal = Some((dock, panel));
+            self.terminal = Some(panel);
         }
-        let Some((dock, panel)) = self.terminal.as_ref() else {
+        let Some(panel) = self.terminal.as_ref() else {
             return;
         };
-        let open = dock.read(cx).state().is_open(Slot::Bottom);
+        let open = dock.read(cx).state().panel(Slot::Bottom) == Some("terminal");
         dock.update(cx, |dock, cx| {
             if open {
                 dock.close(Slot::Bottom, cx);
@@ -693,13 +728,13 @@ impl MainWindow {
     }
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, panel)) = self.terminal.as_ref() {
+        if let Some(panel) = self.terminal.as_ref() {
             panel.update(cx, |panel, cx| panel.new_tab(window, cx));
         }
     }
 
     fn close_terminal(&mut self, _: &CloseTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dock, panel)) = self.terminal.as_ref()
+        if let (Some(dock), Some(panel)) = (&self.dock, &self.terminal)
             && panel.update(cx, |panel, cx| panel.close_tab(window, cx))
         {
             dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
@@ -723,6 +758,7 @@ impl MainWindow {
             editor.set_format_on_save(self.format_on_save);
             editor
         });
+        self.attach_local_history(&path, &editor, cx);
         self.watch_editor(path.clone(), &editor, cx);
         self.editors.insert(path.clone(), editor.clone());
         self.pane_editors
@@ -769,7 +805,7 @@ impl MainWindow {
             }
             None => return,
         };
-        if self.panes.set_modified(path, modified) {
+        if self.panes.set_modified(path, modified) || storm_analysis::is_supported(path) {
             cx.notify();
         }
         if !modified {
@@ -798,9 +834,18 @@ impl MainWindow {
     }
 
     fn open_file_at(&mut self, path: PathBuf, point: Option<BufferPoint>, cx: &mut Context<Self>) {
+        self.open_file_at_location(path, point.map(EditorLocation::Point), cx);
+    }
+
+    fn open_file_at_location(
+        &mut self,
+        path: PathBuf,
+        location: Option<EditorLocation>,
+        cx: &mut Context<Self>,
+    ) {
         let pane = self.panes.active();
         if self.reopen_document(pane, &path, cx) {
-            self.select_point(pane, point, cx);
+            self.select_location(pane, location, cx);
             return;
         }
         let read_path = path.clone();
@@ -818,7 +863,7 @@ impl MainWindow {
                         if !this.reopen_document(pane, &path, cx) {
                             this.add_tab(pane, path, buffer, cx);
                         }
-                        this.select_point(pane, point, cx);
+                        this.select_location(pane, location, cx);
                     }
                     Err(error) => eprintln!("openstorm: {}: {error}", path.display()),
                 }
@@ -828,11 +873,29 @@ impl MainWindow {
         .detach();
     }
 
-    fn select_point(&self, pane: PaneId, point: Option<BufferPoint>, cx: &mut Context<Self>) {
-        if let (Some(editor), Some(point)) = (self.pane_editor(pane), point) {
+    fn select_location(
+        &self,
+        pane: PaneId,
+        location: Option<EditorLocation>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(editor), Some(location)) = (self.pane_editor(pane), location) {
             editor.update(cx, |editor, cx| {
-                let offset = editor.buffer().point_to_offset(point);
-                editor.select_to(offset, false, cx);
+                let buffer = editor.buffer();
+                let offset = match location {
+                    EditorLocation::Point(point) => Some(buffer.point_to_offset(point)),
+                    EditorLocation::Symbol(name) => {
+                        let rope = buffer.rope();
+                        let range = name.range.start as usize..name.range.end as usize;
+                        rope.get_byte_slice(range.clone())
+                            .filter(|slice| slice == name.text.as_str())
+                            .map(|_| rope.byte_to_char(range.start))
+                    }
+                };
+                drop(buffer);
+                if let Some(offset) = offset {
+                    editor.select_to(offset, false, cx);
+                }
             });
         }
     }
@@ -947,6 +1010,12 @@ impl MainWindow {
                 self.pane_editors.remove(&pane);
             }
         }
+        if let Some(observers) = self.split_breadcrumb_observers.get_mut(&pane) {
+            observers.remove(&path);
+            if observers.is_empty() {
+                self.split_breadcrumb_observers.remove(&pane);
+            }
+        }
         if !self.panes.all_tabs().any(|tabs| tabs.contains(&path)) {
             self.close_language_document(&path, cx);
             self.observers.remove(&path);
@@ -1049,6 +1118,7 @@ impl MainWindow {
         }
         self.update_index_for_changes(changes, cx);
         self.update_analysis_for_changes(changes, cx);
+        self.update_local_history_for_changes(changes, cx);
         let mut refresh = HashSet::new();
         for change in changes {
             if change.kind != ChangeKind::Modified
@@ -1261,7 +1331,7 @@ impl Render for MainWindow {
         }
         let tree_panel = self.render_tree(cx);
         let editor_area = self.render_pane_layout(self.panes.layout(), cx);
-        let body = if let Some((dock, _)) = self.terminal.as_ref() {
+        let body = if let Some(dock) = self.dock.as_ref() {
             let theme = storm_ui::Theme::from_appearance(window.appearance());
             dock.update(cx, |dock, cx| {
                 dock.set_theme(theme, cx);
@@ -1278,6 +1348,15 @@ impl Render for MainWindow {
             .capture_key_down(cx.listener(|this, _, _, _| this.search.reset_shift()))
             .on_action(cx.listener(|this, _: &GoToFile, window, cx| {
                 this.open_search(SearchMode::Files, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToClass, window, cx| {
+                this.open_search(SearchMode::Classes, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| {
+                this.open_search(SearchMode::Symbols, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FileStructure, window, cx| {
+                this.open_search(SearchMode::Structure, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FindAction, window, cx| {
                 this.open_search(SearchMode::Actions, window, cx)
@@ -1298,6 +1377,10 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_terminal))
+            .on_action(cx.listener(Self::choose_run))
+            .on_action(cx.listener(Self::toggle_run))
+            .on_action(cx.listener(Self::stop_run))
+            .on_action(cx.listener(Self::rerun))
             .on_action(cx.listener(|this, _: &LeaveTerminal, window, cx| {
                 this.focus_active(window, cx);
             }))
@@ -1442,7 +1525,7 @@ mod tests {
         let menus = cx.update(|cx| cx.get_menus()).expect("menus are set");
 
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, [APP_NAME, "File", "Search", "Window"]);
+        assert_eq!(names, [APP_NAME, "File", "Search", "Run", "Window"]);
 
         let actions: Vec<(String, &str)> = menus
             .iter()
@@ -1465,6 +1548,16 @@ mod tests {
                 ),
                 ("Find in Files".to_string(), FindInFiles.name()),
                 ("Replace in Files".to_string(), ReplaceInFiles.name()),
+                (
+                    "Choose Run Configuration".to_string(),
+                    run_panel::ChooseRun.name()
+                ),
+                (
+                    "Show Run Tool Window".to_string(),
+                    run_panel::ToggleRun.name()
+                ),
+                ("Rerun".to_string(), run_panel::Rerun.name()),
+                ("Stop".to_string(), run_panel::StopRun.name()),
                 ("Close Window".to_string(), CloseWindow.name()),
                 ("Split Right".to_string(), SplitVertically.name()),
                 ("Split Down".to_string(), SplitHorizontally.name()),

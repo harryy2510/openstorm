@@ -270,7 +270,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: a fake server and the TypeScript 7 smoke suite verify UTF-16 changes after supplementary characters, unsaved diagnostics, shared split state, intentional shutdown and stale-result rejection.
 
 ### T37 Outline, breadcrumbs and symbol search
-- status: todo
+- status: done
 - needs: T35, T22
 - crates: storm-analysis, storm-search, storm-app, storm-ui
 - scope: show file structure and breadcrumbs and add Go to Class and Go to Symbol to Search Everywhere.
@@ -333,9 +333,9 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixture sessions open five projects, verify the server and background behavior, and measure per-project memory and inactive CPU.
 
 ### T46 Analysis performance probes
-- status: todo
+- status: done
 - needs: T35, T37
-- crates: storm-analysis, storm-perf, .github/workflows
+- crates: storm-analysis, storm-app, storm-perf, .github/workflows
 - scope: measure the 5,000-file Oxc index cold and for a single-file save using deterministic TS fixtures and report the measurements through CI.
 - done when: both metrics are in the perf report, a planted slowdown fails the regression check and a run from main is usable as the baseline.
 
@@ -393,7 +393,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: fixtures cover npm, pnpm and bun workspaces, nested package scripts, missing executables, quoted arguments and deterministic round trips.
 
 ### T54 Run tool window and sessions
-- status: todo
+- status: done
 - needs: T53
 - crates: storm-run, storm-app, storm-terminal, storm-ui
 - scope: launch one selected configuration from its project in the Run tool window and support stop, restart, exit status, output and navigation to a source location.
@@ -425,7 +425,7 @@ Git reads and run configurations can start independently of the M2 language work
 Debugger transport, Local History, editor behaviors and settings can progress as their own prerequisites land. T66 closes the engineering gate and publishes the candidate for the two-week owner pass. T67 records the owner follow-through.
 
 ### T58 JavaScript debug transport
-- status: todo
+- status: done
 - needs: T34
 - crates: storm-debug, storm-lsp, .github/workflows
 - scope: validate a pinned vscode-js-debug build's stdio entry point, share bounded framing with LSP where useful, and implement DAP initialization, request correlation and child-session routing.
@@ -439,9 +439,9 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: real fixtures stop at breakpoints in Node and Chrome, step through a source map, inspect a local, evaluate a watch and disconnect without leaving launched work running.
 
 ### T60 Local History persistence
-- status: todo
+- status: done
 - needs: T17
-- crates: storm-history, storm-workspace
+- crates: storm-history, storm-workspace, storm-app, storm-buffer, storm-editor
 - scope: persist bounded per-project file versions at durable save boundaries, deduplicate identical content, and prune by age and bytes.
 - done when: fixtures cover restart, concurrent saves, rename and deletion history, eviction, and partial writes. Unchanged saves produce no version.
 

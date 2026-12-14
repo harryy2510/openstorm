@@ -18,6 +18,7 @@ use storm_workspace::{ChangeKind, FileChange, is_excluded_dir, is_excluded_path}
 use crate::{Binding, FileFacts, Name, analyze};
 
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+type ProjectFacts = BTreeMap<PathBuf, Arc<FileFacts>>;
 
 #[salsa::input]
 struct SourceFile {
@@ -68,6 +69,7 @@ pub struct ProjectIndex {
     db: DatabaseImpl,
     resolver: Resolver,
     files: BTreeMap<PathBuf, SourceFile>,
+    facts: Arc<ProjectFacts>,
     outgoing: BTreeMap<PathBuf, Vec<ResolvedImport>>,
     incoming: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     file_revisions: BTreeMap<PathBuf, u64>,
@@ -86,6 +88,7 @@ impl ProjectIndex {
             db: DatabaseImpl::default(),
             resolver: Resolver::new(resolve_options()),
             files: BTreeMap::new(),
+            facts: Arc::default(),
             outgoing: BTreeMap::new(),
             incoming: BTreeMap::new(),
             file_revisions: BTreeMap::new(),
@@ -95,6 +98,8 @@ impl ProjectIndex {
             check_cancelled(cancelled)?;
             if let Some(text) = read_source(&path)? {
                 let input = SourceFile::new(&index.db, path.clone(), text);
+                Arc::make_mut(&mut index.facts)
+                    .insert(path.clone(), file_facts(&index.db, input).clone());
                 index.files.insert(path, input);
             }
         }
@@ -120,18 +125,20 @@ impl ProjectIndex {
     }
 
     pub fn facts(&self, path: &Path) -> Option<Arc<FileFacts>> {
-        self.files
-            .get(&self.index_path(path)?)
-            .map(|file| file_facts(&self.db, *file))
-            .cloned()
+        self.facts.get(&self.index_path(path)?).cloned()
+    }
+
+    /// Cheap immutable view for project search and file structure. A save
+    /// publishes a new map while existing search jobs can finish against theirs.
+    pub fn snapshot(&self) -> Arc<BTreeMap<PathBuf, Arc<FileFacts>>> {
+        Arc::clone(&self.facts)
     }
 
     /// Search project-owned declarations without walking dependencies on disk.
     pub fn symbols(&self, name: &str) -> Vec<(PathBuf, Binding)> {
-        self.files
+        self.facts
             .iter()
-            .flat_map(|(path, file)| {
-                let facts = file_facts(&self.db, *file);
+            .flat_map(|(path, facts)| {
                 facts
                     .bindings
                     .iter()
@@ -240,17 +247,21 @@ impl ProjectIndex {
                 }
             }
         }
+        let facts = Arc::make_mut(&mut self.facts);
         for (path, text) in &mut updates {
             match (self.files.get(path).copied(), text.take()) {
                 (Some(file), Some(text)) => {
                     file.set_text(&mut self.db).to(text);
+                    facts.insert(path.clone(), file_facts(&self.db, file).clone());
                 }
                 (None, Some(text)) => {
                     let file = SourceFile::new(&self.db, path.clone(), text);
                     self.files.insert(path.clone(), file);
+                    facts.insert(path.clone(), file_facts(&self.db, file).clone());
                 }
                 (_, None) => {
                     self.files.remove(path);
+                    facts.remove(path);
                     self.file_revisions.remove(path);
                 }
             }
@@ -402,7 +413,12 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
     match File::open(path).and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
     {
-        Ok(size) if size as u64 <= MAX_SOURCE_BYTES => Ok(String::from_utf8(bytes).ok()),
+        Ok(size) if size as u64 <= MAX_SOURCE_BYTES => {
+            if bytes.starts_with(b"\xef\xbb\xbf") {
+                bytes.drain(..3);
+            }
+            Ok(String::from_utf8(bytes).ok())
+        }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

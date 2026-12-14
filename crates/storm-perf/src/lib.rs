@@ -160,6 +160,20 @@ pub const METRICS: &[Metric] = &[
         noise: 10.,
         kind: Kind::Sessions,
     },
+    Metric {
+        name: "analysis_index_cold_ms",
+        unit: "ms",
+        budget: Some(2000.),
+        noise: 25.,
+        kind: Kind::Sessions,
+    },
+    Metric {
+        name: "analysis_saved_file_ms",
+        unit: "ms",
+        budget: Some(10.),
+        noise: 1.,
+        kind: Kind::Sessions,
+    },
 ];
 
 /// The largest regression, as a fraction of the baseline, that passes.
@@ -408,6 +422,8 @@ mod tests {
             ("search_everywhere_p50_ms", 5. * scale),
             ("search_everywhere_p99_ms", 10. * scale),
             ("find_in_files_first_ms", 75. * scale),
+            ("analysis_index_cold_ms", 950. * scale),
+            ("analysis_saved_file_ms", 4. * scale),
         ])
     }
 
@@ -432,6 +448,8 @@ mod tests {
         assert_eq!(budget("scroll_frames_over_budget"), Some(0.));
         assert_eq!(budget("idle_cpu_percent"), Some(0.5));
         assert_eq!(budget("empty_window_rss_mb"), Some(150.));
+        assert_eq!(budget("analysis_index_cold_ms"), Some(2000.));
+        assert_eq!(budget("analysis_saved_file_ms"), Some(10.));
     }
 
     #[test]

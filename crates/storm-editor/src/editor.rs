@@ -354,6 +354,21 @@ impl Editor {
         self.save_error.as_deref()
     }
 
+    /// Observe the exact snapshot after a successful disk write, on the save worker.
+    pub fn observe_saved(&mut self, observer: impl Fn(&Snapshot, &Path) + Send + Sync + 'static) {
+        let saver = Rc::clone(&self.saver);
+        let observer = Arc::new(observer);
+        self.saver = Rc::new(move |snapshot, path| {
+            let write = saver(snapshot.clone(), path.clone());
+            let observer = Arc::clone(&observer);
+            Box::pin(async move {
+                write.await?;
+                observer(&snapshot, &path);
+                Ok(())
+            })
+        });
+    }
+
     pub fn buffer(&self) -> Ref<'_, Buffer> {
         self.buffer.borrow()
     }

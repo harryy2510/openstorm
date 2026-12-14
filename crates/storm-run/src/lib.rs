@@ -12,6 +12,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod session;
+pub use session::{RunOutput, RunSession, RunStatus, SourceLocation};
+
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_CANDIDATES: usize = 50_000;
 const CONFIG_PATH: &str = ".openstorm/run.json";

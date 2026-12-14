@@ -1,6 +1,6 @@
 //! TypeScript language server transport. Run session operations off the UI thread.
 
-mod frame;
+pub mod frame;
 mod project;
 
 use std::{
