@@ -12,9 +12,10 @@ use futures::channel::mpsc;
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global,
     Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
-    MouseDownEvent, ParentElement as _, PromptLevel, Render, Styled as _, Subscription, Task,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowHandle,
-    WindowOptions, actions, div, px, rgb, size, uniform_list,
+    MouseDownEvent, ParentElement as _, PathPromptOptions, PromptLevel, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, px, rgb, size, uniform_list,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
 use storm_editor::{Editor, TextChanged};
@@ -56,6 +57,8 @@ actions!(
     [
         /// Quits the application.
         Quit,
+        /// Selects a file or project folder in the system Open dialog.
+        OpenFileOrFolder,
         /// Closes the focused window.
         CloseWindow,
         /// Closes the active editor tab. With one tab or none, closes the
@@ -114,6 +117,7 @@ pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu::new(APP_NAME).items([MenuItem::action("Quit OpenStorm", Quit)]),
         Menu::new("File").items([
+            MenuItem::action("Open File or Folder…", OpenFileOrFolder),
             MenuItem::action("Save All", SaveAll),
             MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
         ]),
@@ -155,7 +159,62 @@ pub fn init(cx: &mut App) {
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
+    cx.on_action(|_: &OpenFileOrFolder, cx| cx.defer(choose_path));
     cx.set_menus(app_menus());
+}
+
+fn choose_path(cx: &mut App) {
+    let origin = cx
+        .active_window()
+        .and_then(|window| window.downcast::<MainWindow>());
+    let choice = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    cx.spawn(async move |cx| {
+        let result = match choice.await {
+            Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                let path = paths.pop().expect("there is one selected path");
+                cx.update(|cx| open(Some(path), cx)).await
+            }
+            Ok(Err(error)) => Err(error),
+            _ => return,
+        };
+        match result {
+            Ok(opened) => {
+                if let Some(origin) =
+                    origin.filter(|origin| origin.window_id() != opened.window_id())
+                {
+                    let _ = cx.update(|cx| {
+                        origin.update(cx, |view, window, _| {
+                            if view.is_launcher() {
+                                window.remove_window();
+                            }
+                        })
+                    });
+                }
+            }
+            Err(error) => {
+                eprintln!("openstorm: {error:#}");
+                if let Some(origin) = origin {
+                    let _ = cx.update(|cx| {
+                        origin.update(cx, |_, window, cx| {
+                            let _prompt = window.prompt(
+                                PromptLevel::Warning,
+                                "Could not open the selected item.",
+                                Some(&error.to_string()),
+                                &["OK"],
+                                cx,
+                            );
+                        })
+                    });
+                }
+            }
+        }
+    })
+    .detach();
 }
 
 /// The open main windows, so app-level work (quit, file events) can reach
@@ -1358,6 +1417,36 @@ impl MainWindow {
             window.remove_window();
         }
     }
+
+    fn is_launcher(&self) -> bool {
+        self.tree.is_none() && self.editors.is_empty() && self.dock.is_none()
+    }
+
+    fn render_launcher(appearance: WindowAppearance) -> Div {
+        let colors = storm_ui::Theme::from_appearance(appearance).colors();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("open-file-or-folder")
+                    .debug_selector(|| "open-file-or-folder".to_owned())
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface)
+                    .hover(|style| style.bg(colors.selection))
+                    .cursor_pointer()
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(OpenFileOrFolder), cx)
+                    })
+                    .child("Open File or Folder…"),
+            )
+    }
 }
 
 impl Render for MainWindow {
@@ -1371,7 +1460,9 @@ impl Render for MainWindow {
         }
         let tree_panel = self.render_tree(cx);
         let editor_area = self.render_pane_layout(self.panes.layout(), cx);
-        let body = if let Some(dock) = self.dock.as_ref() {
+        let body = if self.is_launcher() {
+            Self::render_launcher(window.appearance())
+        } else if let Some(dock) = self.dock.as_ref() {
             let theme = storm_ui::Theme::from_appearance(window.appearance());
             dock.update(cx, |dock, cx| {
                 dock.set_theme(theme, cx);
@@ -1470,7 +1561,10 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Action as _, Keystroke, OwnedMenuItem, ScrollStrategy, TestAppContext};
+    use gpui_kit::{
+        Action as _, Keystroke, Modifiers, OwnedMenuItem, ScrollStrategy, TestAppContext,
+        VisualTestContext,
+    };
 
     async fn open_empty_window(cx: &mut TestAppContext) -> WindowHandle<MainWindow> {
         cx.update(init);
@@ -1557,6 +1651,55 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn native_open_dialog_replaces_launcher_with_project(cx: &mut TestAppContext) {
+        let root = temp_project("launcher-project");
+        std::fs::write(root.join("index.ts"), "export const value = 5;\n").unwrap();
+        let window = open_empty_window(cx).await;
+        window
+            .update(cx, |view, window, _| {
+                assert!(view.is_launcher());
+                window.activate_window();
+            })
+            .unwrap();
+
+        cx.dispatch_action(window.into(), OpenFileOrFolder);
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && options.directories && !options.multiple);
+            None
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+
+        {
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            let button = visual
+                .debug_bounds("open-file-or-folder")
+                .expect("open button is visible");
+            visual.simulate_click(button.center(), Modifiers::default());
+        }
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 1);
+        assert!(window.update(cx, |_, _, _| ()).is_err());
+        let project = cx.windows()[0].downcast::<MainWindow>().unwrap();
+        project
+            .update(cx, |view, _, _| {
+                assert_eq!(view.tree().unwrap().root(), root);
+                assert!(
+                    view.rows
+                        .iter()
+                        .any(|row| row.entry.path == root.join("index.ts"))
+                );
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn cmd_q_is_bound_to_a_global_quit_action(cx: &mut TestAppContext) {
         cx.update(init);
         cx.update(|cx| {
@@ -1593,6 +1736,7 @@ mod tests {
             actions,
             [
                 ("Quit OpenStorm".to_string(), Quit.name()),
+                ("Open File or Folder…".to_string(), OpenFileOrFolder.name()),
                 ("Save All".to_string(), SaveAll.name()),
                 (
                     "Toggle Format on Save".to_string(),
