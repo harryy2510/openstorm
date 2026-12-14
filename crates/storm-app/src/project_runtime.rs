@@ -58,8 +58,13 @@ impl NativePressure {
         });
         let mask =
             Flags::DISPATCH_MEMORYPRESSURE_WARN.0 | Flags::DISPATCH_MEMORYPRESSURE_CRITICAL.0;
-        // SAFETY: The address is Apple's static memory-pressure source type. This source uses
-        // handle zero and a memory-pressure mask. Dispatch copies the block, which owns its sender.
+        // SAFETY: The address is Apple's static memory-pressure source type. It takes handle
+        // zero and a memory-pressure mask. Dispatch copies the block before activation and
+        // runs it on the main queue. The block owns the sender it captures.
+        #[expect(
+            unsafe_code,
+            reason = "dispatch2 0.3.1 only exposes this source through FFI"
+        )]
         let source = unsafe {
             let source = DispatchSource::new(
                 std::ptr::addr_of!(_dispatch_source_type_memorypressure).cast_mut(),
