@@ -160,7 +160,10 @@ fn reports_both_dirty_layers_rename_deletion_and_exact_path_bytes() {
     run(root, &["mv", "move.txt", "sub/moved.txt"]);
     fs::remove_file(root.join("gone.txt")).unwrap();
     fs::write(root.join("sub/untracked.ts"), "let x = 1;").unwrap();
-    #[cfg(unix)]
+    let unicode = Path::new("sub/café-😀.ts");
+    fs::write(root.join(unicode), "export {};").unwrap();
+    // APFS rejects invalid UTF-8 before a worktree scan can see it.
+    #[cfg(target_os = "linux")]
     let non_utf8 = {
         use std::os::unix::ffi::OsStrExt as _;
         let name = Path::new(OsStr::from_bytes(b"bad-\xff.ts"));
@@ -198,7 +201,8 @@ fn reports_both_dirty_layers_rename_deletion_and_exact_path_bytes() {
         status.paths[Path::new("sub/untracked.ts")].unstaged,
         Some(Status::Untracked)
     );
-    #[cfg(unix)]
+    assert_eq!(status.paths[unicode].unstaged, Some(Status::Untracked));
+    #[cfg(target_os = "linux")]
     assert_eq!(status.paths[non_utf8].unstaged, Some(Status::Untracked));
 }
 
