@@ -116,7 +116,7 @@ M0 ends when every task below is done and every budget is green on the reference
 
 ## M1 Daily editor
 
-M1 ends when every task below is done, every budget (including the two search budgets) is green on the reference MacBook (D15), and the owner can edit, search, format and run a terminal in a real project for a day. First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
+M1 closes when every task below is done, the reference budgets are green (D15), and the owner confirms the real-project workday listed in HANDOFF. M2 work proceeds while the workday is pending (D17). First batch, no needs between them and no shared crates: T16 (storm-editor), T17 (storm-workspace), T18 (storm-ui), T20 (storm-search), T26 (storm-format). Then T19, T21, T23, T25, T28, then T22, T27, then T24, T29, and T30 last. Critical paths: T20, T22, T24, T30 and T20, T21, T29, T30.
 
 ### T16 Editor keymap, IntelliJ editing subset
 - status: done
@@ -216,8 +216,8 @@ M1 ends when every task below is done, every budget (including the two search bu
 - scope: two more harness sessions: 100 Search Everywhere queries on the 50,000-file fixture (time to first results, p50 and p99) and one Find in Files query on it (time to first results), with budget rows in `METRICS` and the fixture cached on the macOS runner. Main's app does not know the new sessions (it ignores an unknown `OPENSTORM_PERF` value), so the side-by-side run (D15) measures them on the PR alone until main has them.
 - done when: the macOS CI job reports both metrics in the gate table, and a deliberately slowed matcher fails the gate.
 
-### T30 M1 gate
-- status: todo
+### T30 M1 reference benchmark and manual checklist
+- status: done
 - needs: T16, T17, T19, T22, T24, T25, T27, T28, T29, T31, T32
 - crates: docs
 - scope: every budget green on the reference MacBook, the M1 checklist in HANDOFF, and tightened budgets.
@@ -236,3 +236,112 @@ M1 ends when every task below is done, every budget (including the two search bu
 - crates: storm-app, storm-editor, storm-search
 - scope: Shift+Cmd+R previews the matching files and stages their replacements in editors. Every changed file gets one undo step. Validate open buffers and the disk snapshot before making any change. Review the edited files before saving as usual.
 - done when: app tests stage the changes in two Unicode files and undo one file, files on disk are unchanged until save, and a changed file invalidates the plan before any editor is modified.
+
+## M2 TS smarts
+
+Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T36 when their prerequisites land. The analysis path to T47 runs through T33, T35, T37 and T46. The editor intelligence path runs through T34, T36, T41 and T43. T47 records the reference measurements and the manual checklist.
+
+### T33 Oxc file facts
+- status: todo
+- needs: T26, T30
+- crates: storm-analysis
+- scope: parse TS, TSX, JS and JSX with the workspace Oxc revision. Extract scopes, symbol declarations and references, outline spans, imports and exports in byte offsets.
+- done when: fixtures assert scopes for shadowed bindings, import aliases, JSX, syntax recovery and Unicode spans.
+
+### T34 TypeScript 7 LSP transport
+- status: todo
+- needs: T30
+- crates: storm-lsp
+- scope: implement bounded LSP stdio framing, typed requests, replies and notifications, cancellation, lifecycle and failure recovery for a configured TypeScript 7 executable.
+- done when: fixtures cover parallel out-of-order replies, malformed and oversized frames, cancellation, timeout, exit and restart. A pinned TypeScript 7 smoke suite checks initialize, hover and shutdown.
+
+### T35 Incremental project index
+- status: todo
+- needs: T33, T17
+- crates: storm-analysis, storm-workspace
+- scope: build a cancellable Salsa project index with Oxc resolver, dependency tracking and file updates through the workspace watcher. Resolve tsconfig paths and imported declarations without indexing dependency trees wholesale.
+- done when: golden tests verify symbol queries and resolution across a React project and a pnpm monorepo. A saved file invalidates its dependents and stale snapshots are dropped.
+
+### T36 Live document sync and server ownership
+- status: todo
+- needs: T34, T25
+- crates: storm-lsp, storm-app
+- scope: share one lazy type server per project across splits, send versioned incremental changes in the negotiated position encoding and cancel stale requests.
+- done when: a fake server and the TypeScript 7 smoke suite verify UTF-16 changes after supplementary characters, unsaved diagnostics, shared split state, intentional shutdown and stale-result rejection.
+
+### T37 Outline, breadcrumbs and symbol search
+- status: todo
+- needs: T35, T22
+- crates: storm-analysis, storm-search, storm-app, storm-ui
+- scope: show file structure and breadcrumbs and add Go to Class and Go to Symbol to Search Everywhere.
+- done when: app tests search project symbols, jump to the right span and keep the outline and breadcrumbs in sync after a save or cursor move.
+
+### T38 Definition, usages and navigation history
+- status: todo
+- needs: T35, T36, T37
+- crates: storm-analysis, storm-lsp, storm-app
+- scope: use the Oxc index for bindings and imports, and TypeScript for member definition and references. Connect result navigation to back and forward history.
+- done when: fixture tests cover aliases, shadowing, Unicode selections, member fallback and back/forward after visiting a result in another file.
+
+### T39 Refactor preview and rename
+- status: todo
+- needs: T38, T32
+- crates: storm-analysis, storm-lsp, storm-editor, storm-app, storm-ui
+- scope: preview a rename using Oxc for bindings and exports and TypeScript for members. Apply edits only to matching file versions, with undo.
+- done when: fixtures cover a local rename, an exported alias, a TypeScript member and a stale open buffer that cancels the entire operation.
+
+### T40 Move files and optimize imports
+- status: todo
+- needs: T39
+- crates: storm-analysis, storm-workspace, storm-editor, storm-app
+- scope: preview file moves with resolved import updates and make file plus text changes undoable as one operation. Optimize imports from Oxc facts while preserving side effects.
+- done when: fixtures cover moving across folders with aliases and relative imports, undo, a destination collision, and side-effect and type-only imports.
+
+### T41 Completion and editor type information
+- status: todo
+- needs: T35, T36
+- crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
+- scope: merge local symbols and server completions with auto-import edits. Wire quick docs, parameter info and inlay hints to editor state.
+- done when: tests cover deduplication, accepting an auto-import, stale results after document edits and rendering hover, signature and inlay results.
+
+### T42 Type diagnostics and Oxlint Problems
+- status: todo
+- needs: T35, T36
+- crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
+- scope: combine versioned TypeScript diagnostics and Oxlint findings in editor markers and Problems. Use the pinned Oxc stack in process and the allowed tsgolint child for type-aware lint.
+- done when: tests cover navigation to diagnostics from both sources, fix-and-clear on unsaved edits, and stale diagnostics excluded after a file closes or changes.
+
+### T43 Alt+Enter intentions and quick fixes
+- status: todo
+- needs: T39, T42
+- crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
+- scope: present Oxc quick fixes and TypeScript code actions, validate workspace edits and apply them with undo.
+- done when: tests apply one action from each source, reject stale edits and undo a multi-file action.
+
+### T44 Extract variable and function
+- status: todo
+- needs: T39
+- crates: storm-analysis, storm-app, storm-editor
+- scope: preview and apply extract variable and function, respecting bindings, scope and control flow.
+- done when: golden fixtures cover captured bindings, parameters and unsupported control flow. App tests cover preview and undo.
+
+### T45 Project resource limits
+- status: todo
+- needs: T35, T36
+- crates: storm-analysis, storm-app, storm-lsp, storm-perf, storm-workspace
+- scope: pause background indexing, queue file events, stop background servers after the configured lifecycle interval, and shed caches on memory pressure.
+- done when: fixture sessions open five projects, verify the server and background behavior, and measure per-project memory and inactive CPU.
+
+### T46 Analysis performance probes
+- status: todo
+- needs: T35, T37
+- crates: storm-analysis, storm-perf, .github/workflows
+- scope: measure the 5,000-file Oxc index cold and for a single-file save using deterministic TS fixtures and report the measurements through CI.
+- done when: both metrics are in the perf report, a planted slowdown fails the regression check and a run from main is usable as the baseline.
+
+### T47 M2 reference gate
+- status: todo
+- needs: T38, T40, T41, T43, T44, T45, T46
+- crates: docs
+- scope: record the reference Mac results for the existing budgets, project resource and analysis budgets, and the manual M2 checklist.
+- done when: the exact main binaries pass all applicable SPEC budgets on the reference MacBook and HANDOFF records the results and owner validation status.

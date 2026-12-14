@@ -14,7 +14,7 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 - **Main:** The final M1 feature build is `9d3cb92`. [CI](https://github.com/harryy2510/openstorm/actions/runs/49181883309) and [Nightly](https://github.com/harryy2510/openstorm/actions/runs/49181883303) passed at that commit. The nightly prerelease publishes `OpenStorm-macos-arm64.zip`.
 - **M0 closed:** Main's published CI binaries passed every reference budget on the M4 Max: 145.96 ms cold start, 150.87 ms to highlight, 0.95 ms keystroke p99, 3.69 ms scroll p99, zero missed keystrokes or dropped frames, 0.02% idle CPU and 78.39 MB RSS. CI gates regressions against main on the same macOS VM (D15).
 - **M1:** PRs [#11](https://github.com/harryy2510/openstorm/pull/11) and [#12](https://github.com/harryy2510/openstorm/pull/12) shipped the editor actions, file watching, format and search engines, editor Find and Replace, and Search Everywhere. PR [#13](https://github.com/harryy2510/openstorm/pull/13) added the terminal, editor splits, Find in Files and search performance sessions. PR [#14](https://github.com/harryy2510/openstorm/pull/14) added project-wide replacement with preview and per-file undo.
-- **T30:** The 2026-12-14 reference run used the checksum-verified `macos-binaries` from the linked CI run on the M4 Max. `storm-perf compare --report ref.json --budgets gate` passed every measured M1 budget. The owner workday below is still pending.
+- **T30 complete:** The 2026-12-14 reference run used the checksum-verified `macos-binaries` from the linked CI run on the M4 Max. `storm-perf compare --report ref.json --budgets gate` passed every measured M1 budget. The owner workday below is still pending. M2 delivery proceeds under D17 while this validation is pending.
 
 | M1 reference metric | Measured | Budget |
 | --- | ---: | ---: |
@@ -30,6 +30,8 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 | Find in Files first result, 50,000 files | 47.72 ms | 300 ms |
 
 ## M1 manual pass
+
+Download [OpenStorm for Apple silicon](https://github.com/harryy2510/openstorm/releases/download/nightly/OpenStorm-macos-arm64.zip) and unzip it. The [Nightly release notes](https://github.com/harryy2510/openstorm/releases/tag/nightly) name the build commit and include the steps for opening the unsigned app.
 
 Use the main Nightly on one real TypeScript or React project for a normal workday. Open files with Search Everywhere, edit and move lines using the IntelliJ bindings, save a formatted change, find and replace inside an editor, open a project-wide search result, preview a replacement across files and save it, edit the same file in both splits, and run a package script in the terminal. Note the project, the Nightly commit and any task that sends you back to WebStorm.
 
