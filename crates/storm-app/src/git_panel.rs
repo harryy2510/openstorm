@@ -408,12 +408,12 @@ impl MainWindow {
     }
 
     pub(super) fn git_files_changed(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
-        let directory = self
-            .git
-            .status
-            .as_ref()
-            .map(|status| status.root.clone())
-            .or_else(|| self.git_directory());
+        let directory = if self.git.panel.is_some() {
+            self.git.status.as_ref().map(|status| status.root.clone())
+        } else {
+            None
+        }
+        .or_else(|| self.git_directory());
         if directory.is_some_and(|root| changes.iter().any(|change| change.path.starts_with(&root)))
         {
             self.scan_git(cx);
@@ -430,12 +430,17 @@ impl MainWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Arc::clone(&cancel);
         let needs_rows = self.git.panel.is_some();
+        let read_status = if needs_rows || self.tree().is_none() {
+            storm_git::worktree_status
+        } else {
+            storm_git::worktree_status_in_directory
+        };
         let executor = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
             executor.timer(SCAN_DELAY).await;
             let result = executor
                 .spawn(async move {
-                    let status = storm_git::worktree_status(&dir, Arc::clone(&active))?;
+                    let status = read_status(&dir, Arc::clone(&active))?;
                     let changes = needs_rows.then(|| ChangeList::build(&status, &active));
                     Ok((status, changes))
                 })

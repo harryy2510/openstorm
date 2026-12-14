@@ -14,7 +14,7 @@ use std::{
 };
 
 use gix::{
-    bstr::BStr,
+    bstr::{BStr, BString},
     diff::index::Change as IndexChange,
     status::{
         Item, UntrackedFiles, index_worktree, plumbing::index_as_worktree_with_renames::Summary,
@@ -91,9 +91,41 @@ pub struct WorktreeStatus {
 }
 
 pub fn worktree_status(directory: &Path, cancel: Arc<AtomicBool>) -> Result<WorktreeStatus> {
+    read_status(directory, false, cancel)
+}
+
+/// Reads the status needed by a project tree or change gutters. A directory
+/// inside a repository limits the status walk to that subtree.
+pub fn worktree_status_in_directory(
+    directory: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<WorktreeStatus> {
+    check_cancelled(&cancel)?;
+    read_status(&directory.canonicalize()?, true, cancel)
+}
+
+fn read_status(
+    directory: &Path,
+    scope_to_directory: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<WorktreeStatus> {
     check_cancelled(&cancel)?;
     let repo = open_for_reading(directory)?;
     let root = repo.workdir().ok_or(Error::BareRepository)?.to_path_buf();
+    let pattern = if scope_to_directory {
+        directory
+            .strip_prefix(&root)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| -> Result<_> {
+                let mut pattern = BString::from(":(top,literal)");
+                pattern.extend_from_slice(gix::path::into_bstr(relative)?.as_ref());
+                Ok(pattern)
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let raw_head = repo.head()?;
     let head = if let Some(name) = raw_head.referent_name() {
         let name = name.shorten().to_string();
@@ -110,7 +142,7 @@ pub fn worktree_status(directory: &Path, cancel: Arc<AtomicBool>) -> Result<Work
         .untracked_files(UntrackedFiles::Files)
         .dirwalk_options(|options| options.empty_patterns_match_prefix(false))
         .should_interrupt_owned(Arc::clone(&cancel))
-        .into_iter(None)?;
+        .into_iter(pattern)?;
     let mut paths: BTreeMap<PathBuf, Changes> = BTreeMap::new();
     for item in items {
         check_cancelled(&cancel)?;

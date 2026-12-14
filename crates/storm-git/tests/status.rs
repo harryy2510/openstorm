@@ -11,6 +11,7 @@ use std::{
 
 use storm_git::{
     ContentDiff, DiffLayer, DiffSelection, Error, Head, Hunk, Status, diff_file, worktree_status,
+    worktree_status_in_directory,
 };
 
 fn git(path: &Path, args: &[&OsStr]) -> Output {
@@ -204,6 +205,51 @@ fn reports_both_dirty_layers_rename_deletion_and_exact_path_bytes() {
     assert_eq!(status.paths[unicode].unstaged, Some(Status::Untracked));
     #[cfg(target_os = "linux")]
     assert_eq!(status.paths[non_utf8].unstaged, Some(Status::Untracked));
+}
+
+#[test]
+fn scopes_automatic_status_to_a_literal_directory_in_the_parent_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    let project = root.join("packages/app[1]");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::create_dir_all(root.join("packages/app1")).unwrap();
+    fs::write(project.join("src/tracked.ts"), "first").unwrap();
+    run(root, &["add", "--", ":(literal)packages/app[1]"]);
+    run(root, &["commit", "-m", "tracked project"]);
+    fs::write(project.join("src/tracked.ts"), "changed").unwrap();
+    fs::write(project.join("src/untracked.ts"), "new").unwrap();
+    fs::write(root.join("packages/app1/outside.ts"), "outside").unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    run(root, &["add", "--", "gone.txt"]);
+    fs::create_dir(root.join("output")).unwrap();
+    fs::write(root.join("output/generated.ts"), "generated").unwrap();
+    fs::write(root.join(".git/info/exclude"), "/output/\n").unwrap();
+
+    let status = worktree_status_in_directory(&project, Arc::default()).unwrap();
+    assert_eq!(
+        status.root.canonicalize().unwrap(),
+        root.canonicalize().unwrap()
+    );
+    assert_eq!(status.paths.len(), 2);
+    assert_eq!(
+        status.paths[Path::new("packages/app[1]/src/tracked.ts")].unstaged,
+        Some(Status::Modified)
+    );
+    assert_eq!(
+        status.paths[Path::new("packages/app[1]/src/untracked.ts")].unstaged,
+        Some(Status::Untracked)
+    );
+
+    let full = worktree_status(&project, Arc::default()).unwrap();
+    assert_eq!(full.paths.len(), 4);
+    assert_eq!(
+        full.paths[Path::new("gone.txt")].staged,
+        Some(Status::Deleted)
+    );
+    let ignored = worktree_status_in_directory(&root.join("output"), Arc::default()).unwrap();
+    assert!(ignored.paths.is_empty());
 }
 
 #[test]

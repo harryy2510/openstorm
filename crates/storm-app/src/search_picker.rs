@@ -2,6 +2,7 @@
 //! reused so the same action runs from the keyboard and from Find Action.
 
 use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -225,14 +226,13 @@ impl MainWindow {
         let pending = std::mem::take(&mut self.search.pending);
         self.search.index_cancel = Cancel::new();
         let cancel = self.search.index_cancel.clone();
-        let cancelled = cancel.clone();
         let work = cx.background_executor().spawn(async move {
             if rebuild {
                 return storm_search::scan(&root, &cancel);
             }
             for event in pending {
                 if cancel.is_cancelled() {
-                    break;
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
                 index.apply(&root, &event);
             }
@@ -241,27 +241,31 @@ impl MainWindow {
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
             entity
-                .update(cx, |view, cx| {
-                    view.search.indexing = None;
-                    if cancelled.is_cancelled() {
-                        view.search.rebuild = true;
-                        if let Ok(index) = index {
-                            cx.background_spawn(async move { drop(index) }).detach();
-                        }
-                    } else {
-                        match index {
-                            Ok(index) => view.search.index = index,
-                            Err(error) => {
-                                eprintln!("openstorm: cannot index project files: {error}")
-                            }
-                        }
-                    }
-                    view.update_project_index(cx);
-                    view.refresh_search(cx);
-                    view.refresh_project_find(cx);
-                })
+                .update(cx, |view, cx| view.finish_project_index(index, cx))
                 .ok();
         }));
+    }
+
+    fn finish_project_index(&mut self, index: io::Result<FileIndex>, cx: &mut Context<Self>) {
+        self.search.indexing = None;
+        match index {
+            Ok(index) if self.search.rebuild => {
+                // Pressure or an event overflow invalidated this job.
+                cx.background_spawn(async move { drop(index) }).detach();
+            }
+            Ok(index) => {
+                // A focus change after the job finished does not invalidate its result.
+                let previous = std::mem::replace(&mut self.search.index, index);
+                cx.background_spawn(async move { drop(previous) }).detach();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                self.search.rebuild = true;
+            }
+            Err(error) => eprintln!("openstorm: cannot index project files: {error}"),
+        }
+        self.update_project_index(cx);
+        self.refresh_search(cx);
+        self.refresh_project_find(cx);
     }
 
     pub(super) fn search_modifiers(
@@ -907,6 +911,28 @@ mod tests {
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         (root, open.await.unwrap())
+    }
+
+    #[gpui_kit::test]
+    async fn focus_change_keeps_a_completed_index_until_pressure_evicts_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window) = project(cx, "index-completion-after-focus").await;
+        window
+            .update(cx, |view, _, cx| {
+                view.project_activation_changed(false, cx);
+                let completed = FileIndex::from_relative_paths(["finished.ts".into()]);
+                view.finish_project_index(Ok(completed.clone()), cx);
+                assert!(view.search.index.contains(Path::new("finished.ts")));
+                assert!(!view.search.rebuild);
+
+                view.shed_background_resources(cx);
+                view.finish_project_index(Ok(completed), cx);
+                assert!(view.search.index.is_empty());
+                assert!(view.search.rebuild);
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
