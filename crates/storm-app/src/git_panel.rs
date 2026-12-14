@@ -118,6 +118,42 @@ struct ChangeRow {
     label: String,
 }
 
+#[derive(Default)]
+struct ChangeList {
+    branch: String,
+    rows: Vec<ChangeRow>,
+}
+
+impl ChangeList {
+    fn build(status: &WorktreeStatus, cancelled: &AtomicBool) -> Self {
+        let branch = match &status.head {
+            Head::Branch(name) | Head::Unborn(name) => name.clone(),
+            Head::Detached(commit) => format!("Detached at {}", &commit.to_string()[..8]),
+        };
+        let mut rows = Vec::new();
+        for (path, changes) in &status.paths {
+            if cancelled.load(Ordering::Relaxed) {
+                return Self::default();
+            }
+            for layer in [DiffLayer::Staged, DiffLayer::Unstaged] {
+                if let Some(value) = change_for(changes, layer) {
+                    let target = Target::new(path, layer, value);
+                    let label = match &target.source {
+                        Some(source) => format!("{} → {}", source.display(), path.display()),
+                        None => path.display().to_string(),
+                    };
+                    rows.push(ChangeRow {
+                        target,
+                        status: status_style(value),
+                        label,
+                    });
+                }
+            }
+        }
+        Self { branch, rows }
+    }
+}
+
 struct GitPanel {
     branch: String,
     changes: Vec<ChangeRow>,
@@ -142,37 +178,6 @@ impl GitPanel {
     }
 
     fn set_status(&mut self, status: Option<&WorktreeStatus>, error: Option<&str>, scanning: bool) {
-        self.changes.clear();
-        self.branch = match status {
-            Some(status) => {
-                for (path, changes) in &status.paths {
-                    for (layer, value) in [
-                        (DiffLayer::Staged, changes.staged.as_ref()),
-                        (DiffLayer::Unstaged, changes.unstaged.as_ref()),
-                    ] {
-                        if let Some(value) = value {
-                            let target = Target::new(path, layer, value);
-                            let label = match &target.source {
-                                Some(source) => {
-                                    format!("{} → {}", source.display(), path.display())
-                                }
-                                None => path.display().to_string(),
-                            };
-                            self.changes.push(ChangeRow {
-                                target,
-                                status: status_style(value),
-                                label,
-                            });
-                        }
-                    }
-                }
-                match &status.head {
-                    Head::Branch(name) | Head::Unborn(name) => name.clone(),
-                    Head::Detached(commit) => format!("Detached at {}", &commit.to_string()[..8]),
-                }
-            }
-            None => String::new(),
-        };
         if self.selected.is_none() {
             self.notice = match (status, error, scanning) {
                 (_, _, true) => "Reading Git status…".into(),
@@ -424,21 +429,33 @@ impl MainWindow {
         self.git.diff_request = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Arc::clone(&cancel);
+        let needs_rows = self.git.panel.is_some();
         let executor = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
             executor.timer(SCAN_DELAY).await;
             let result = executor
-                .spawn(async move { storm_git::worktree_status(&dir, active) })
+                .spawn(async move {
+                    let status = storm_git::worktree_status(&dir, Arc::clone(&active))?;
+                    let changes = needs_rows.then(|| ChangeList::build(&status, &active));
+                    Ok((status, changes))
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.git.scan = None;
-                let (status, error) = match result {
-                    Ok(status) => (Some(status), None),
-                    Err(storm_git::Error::NotRepository) => (None, None),
-                    Err(error) => (None, Some(format!("Git status unavailable: {error}"))),
+                let (status, changes, error) = match result {
+                    Ok((status, changes)) => (Some(status), changes, None),
+                    Err(storm_git::Error::NotRepository) => (None, None, None),
+                    Err(error) => (None, None, Some(format!("Git status unavailable: {error}"))),
                 };
                 this.git.status = status;
                 this.git.error = error;
+                if let Some((panel, _)) = &this.git.panel {
+                    panel.update(cx, |panel, _| {
+                        let changes = changes.unwrap_or_default();
+                        panel.branch = changes.branch;
+                        panel.changes = changes.rows;
+                    });
+                }
                 let selection = this.git.selected.as_ref().and_then(|target| {
                     let status = this.git.status.as_ref()?;
                     let change = change_for(status.paths.get(&target.path)?, target.layer)?;

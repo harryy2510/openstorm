@@ -1,6 +1,10 @@
 use std::ops::Range;
 use storm_git::TextDiff;
 
+// Diff rows have no horizontal scrolling. Bound the text sent to GPUI even for a
+// minified line near the Git diff byte limit. Keep the untruncated source for diffing.
+const MAX_PREVIEW_CHARS: usize = 512;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Context,
@@ -30,7 +34,7 @@ pub(super) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     let side = |source: &[&str], number: usize| {
         source.get(number).map(|line| Side {
             number: number + 1,
-            text: (*line).to_owned(),
+            text: preview(line),
         })
     };
     let mut push = |before_range: Range<usize>, after_range: Range<usize>, kind| {
@@ -75,10 +79,35 @@ pub(super) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     (rows, first_change)
 }
 
+fn preview(line: &str) -> String {
+    match line.char_indices().nth(MAX_PREVIEW_CHARS) {
+        Some((offset, _)) => format!("{}…", &line[..offset]),
+        None => line.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use storm_git::Hunk;
+
+    #[test]
+    fn minified_unicode_diff_rows_have_bounded_paint_text() {
+        let before = format!("{}before", "🦀".repeat(200_000));
+        let after = format!("{}after", "🦀".repeat(200_000));
+        let (rows, first) = align(TextDiff {
+            before: Some(before),
+            after: Some(after),
+            hunks: vec![Hunk {
+                before: 0..1,
+                after: 0..1,
+            }],
+        });
+        assert_eq!(first, Some(0));
+        let text = &rows[0].after.as_ref().unwrap().text;
+        assert_eq!(text.chars().count(), MAX_PREVIEW_CHARS + 1);
+        assert!(text.ends_with('…'));
+    }
 
     #[test]
     fn aligns_insertions_and_deletions_with_independent_line_numbers() {
