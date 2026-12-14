@@ -39,7 +39,7 @@ fi
 cat > "$scratch/notes.md" <<NOTES
 Built from $commit. Download OpenStorm-macos-arm64.zip for Apple silicon and unzip it.
 
-This build is unsigned. If macOS blocks OpenStorm after your first attempt to open it, follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445) for this app.
+This test build has an ad hoc signature and awaits notarization. If macOS says it cannot verify the developer, follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445) for this app.
 NOTES
 
 if ! release=$(gh api "$release_endpoint/tags/nightly" --jq '.id'); then

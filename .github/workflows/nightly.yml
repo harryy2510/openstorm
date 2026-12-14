@@ -25,25 +25,8 @@ jobs:
       - name: Lock file is current
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo build --locked --release --bin openstorm
-      - name: Package OpenStorm.app (unsigned)
-        run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          APP=build/OpenStorm.app
-          if [ -z "$VERSION" ]; then
-            echo "empty version read from Cargo.toml" >&2
-            exit 1
-          fi
-          mkdir -p "$APP/Contents/MacOS" dist
-          cp target/release/openstorm "$APP/Contents/MacOS/openstorm"
-          bash scripts/release/bundle-typescript-macos.sh "$APP"
-          sed "s/@VERSION@/$VERSION/g" crates/storm-app/macos/Info.plist > "$APP/Contents/Info.plist"
-          plutil -lint "$APP/Contents/Info.plist"
-          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")
-          if [ "$BUNDLE_ID" != "io.github.harryy2510.openstorm" ]; then
-            echo "unexpected CFBundleIdentifier: $BUNDLE_ID" >&2
-            exit 1
-          fi
-          ditto -c -k --keepParent "$APP" dist/OpenStorm-macos-arm64.zip
+      - name: Package and verify OpenStorm.app
+        run: bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
       - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}
