@@ -242,16 +242,16 @@ M1 closes when every task below is done, the reference budgets are green (D15), 
 Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T36 when their prerequisites land. The analysis path to T47 runs through T33, T35, T37 and T46. The editor intelligence path runs through T34, T36, T41 and T43. T47 records the reference measurements and the manual checklist.
 
 ### T33 Oxc file facts
-- status: todo
+- status: done
 - needs: T26, T30
 - crates: storm-analysis
 - scope: parse TS, TSX, JS and JSX with the workspace Oxc revision. Extract scopes, symbol declarations and references, outline spans, imports and exports in byte offsets.
 - done when: fixtures assert scopes for shadowed bindings, import aliases, JSX, syntax recovery and Unicode spans.
 
 ### T34 TypeScript 7 LSP transport
-- status: todo
+- status: done
 - needs: T30
-- crates: storm-lsp
+- crates: storm-lsp, .github/workflows
 - scope: implement bounded LSP stdio framing, typed requests, replies and notifications, cancellation, lifecycle and failure recovery for a configured TypeScript 7 executable.
 - done when: fixtures cover parallel out-of-order replies, malformed and oversized frames, cancellation, timeout, exit and restart. A pinned TypeScript 7 smoke suite checks initialize, hover and shutdown.
 

@@ -57,6 +57,8 @@ Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that bui
 
 Logic that needs no GPU (layout math, hit-testing, selection geometry, argument parsing) goes in plain functions with plain unit tests, so it runs everywhere, including machines that cannot build GPUI.
 
+For the native TypeScript smoke test (storm-lsp), set `OPENSTORM_TYPESCRIPT7` to an absolute path to the unpacked platform package's `lib/tsc`, then run `cargo test --locked -p storm-lsp typescript_7_initializes_hovers_and_shuts_down -- --ignored`. Linux CI fetches Microsoft's 7.0.2 native package and verifies SHA-512 before running it. Launch with `--lsp --stdio` and omit params for `shutdown` and `exit`. A status of 1 after the acknowledged shutdown is normal for that binary. The standard tests use a stdio fixture peer.
+
 ## Worst-case inputs
 
 Cover the ones your code claims to handle:
