@@ -41,13 +41,15 @@ impl MainWindow {
         };
         let editors = self.pane_editors.entry(pane).or_default();
         if !editors.contains_key(path) {
-            editors.insert(path.to_path_buf(), owner.update(cx, Editor::split));
+            let editor = owner.update(cx, Editor::split);
+            editors.insert(path.to_path_buf(), editor.clone());
             let modified = owner.read(cx).buffer().is_modified();
             let conflict = self.panes.all_tabs().any(|tabs| tabs.has_conflict(path));
             let strip = self.panes.tabs_mut(pane).expect("pane exists");
             strip.open(path.to_path_buf());
             strip.set_modified(path, modified);
             strip.set_conflict(path, conflict);
+            self.watch_split_breadcrumb(pane, path, &editor, cx);
         }
         self.activate_file(pane, path.to_path_buf(), cx);
         true
@@ -87,6 +89,7 @@ impl MainWindow {
             .to_path_buf();
         let new_pane = self.panes.split(direction).expect("pane has an active tab");
         let new_editor = source.update(cx, Editor::split);
+        self.watch_split_breadcrumb(new_pane, &path, &new_editor, cx);
         self.pane_editors
             .entry(new_pane)
             .or_default()
@@ -107,6 +110,66 @@ impl MainWindow {
         }
     }
 
+    fn watch_split_breadcrumb(
+        &mut self,
+        pane: PaneId,
+        path: &Path,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        if storm_analysis::is_supported(path) {
+            let document = path.to_path_buf();
+            let observer = cx.observe(editor, move |view, _, cx| {
+                if view.panes.tabs(pane).and_then(|tabs| tabs.active_path()) == Some(&document) {
+                    cx.notify();
+                }
+            });
+            self.split_breadcrumb_observers
+                .entry(pane)
+                .or_default()
+                .insert(path.to_path_buf(), observer);
+        }
+    }
+
+    pub(super) fn breadcrumb_symbol(&self, pane: PaneId, cx: &Context<Self>) -> Option<String> {
+        let path = self.panes.tabs(pane)?.active_path()?;
+        let facts = self.file_facts(path)?;
+        let editor = self.pane_editor(pane)?.read(cx);
+        let buffer = editor.buffer();
+        if buffer.is_modified() {
+            return None;
+        }
+        let rope = buffer.rope();
+        let byte = u32::try_from(rope.char_to_byte(editor.caret())).ok()?;
+        let binding = facts.enclosing_declaration(byte)?;
+        let name = &binding.name;
+        let spelling = rope.get_byte_slice(name.range.start as usize..name.range.end as usize)?;
+        (spelling == name.text.as_str()).then(|| name.text.clone())
+    }
+
+    fn render_breadcrumb(&self, pane: PaneId, cx: &Context<Self>) -> Option<Div> {
+        let path = self.panes.tabs(pane)?.active_path()?;
+        if !storm_analysis::is_supported(path) {
+            return None;
+        }
+        let file = path.file_name()?.to_string_lossy();
+        let label = match self.breadcrumb_symbol(pane, cx) {
+            Some(symbol) => format!("{file} › {symbol}"),
+            None => file.into_owned(),
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .text_xs()
+                .text_color(self.theme.foreground())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(label),
+        )
+    }
+
     pub(super) fn render_pane_layout(&self, layout: &PaneLayout, cx: &mut Context<Self>) -> Div {
         match layout {
             PaneLayout::Leaf(pane) => {
@@ -121,6 +184,7 @@ impl MainWindow {
                         }
                     }))
                     .child(self.render_tabs(pane, cx))
+                    .children(self.render_breadcrumb(pane, cx))
                     .child(
                         div()
                             .min_h_0()

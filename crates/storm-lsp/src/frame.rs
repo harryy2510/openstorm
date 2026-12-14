@@ -1,4 +1,4 @@
-//! Bounded message framing for the LSP base protocol.
+//! Bounded Content-Length framing shared by LSP and DAP.
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -20,51 +20,51 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<String>> {
         }
         consumed += size;
         if consumed > MAX_HEADER_BYTES {
-            return Err(invalid("LSP header too large"));
+            return Err(invalid("protocol header too large"));
         }
         let line = line.strip_suffix(b"\r\n").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated LSP header")
+            io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated protocol header")
         })?;
         if line.is_empty() {
             break;
         }
         if !line.is_ascii() {
-            return Err(invalid("LSP header must be ASCII"));
+            return Err(invalid("protocol header must be ASCII"));
         }
         let separator = line
             .iter()
             .position(|byte| *byte == b':')
-            .ok_or_else(|| invalid("malformed LSP header"))?;
+            .ok_or_else(|| invalid("malformed protocol header"))?;
         let (key, value) = (&line[..separator], &line[separator + 1..]);
         if key.eq_ignore_ascii_case(b"content-length") {
             if length.is_some() {
-                return Err(invalid("duplicate LSP Content-Length"));
+                return Err(invalid("duplicate Content-Length"));
             }
             let value = value.trim_ascii();
             if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return Err(invalid("invalid LSP Content-Length"));
+                return Err(invalid("invalid Content-Length"));
             }
             length = std::str::from_utf8(value)
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|&value| value <= MAX_BODY_BYTES);
             if length.is_none() {
-                return Err(invalid("LSP message too large"));
+                return Err(invalid("protocol message too large"));
             }
         }
     }
 
-    let mut body = vec![0; length.ok_or_else(|| invalid("missing LSP Content-Length"))?];
+    let mut body = vec![0; length.ok_or_else(|| invalid("missing Content-Length"))?];
     reader.read_exact(&mut body)?;
     String::from_utf8(body)
         .map(Some)
-        .map_err(|_| invalid("LSP body must be UTF-8"))
+        .map_err(|_| invalid("protocol body must be UTF-8"))
 }
 
 /// Write a frame and flush it for delivery to the child.
 pub fn write_message(writer: &mut impl Write, body: &str) -> io::Result<()> {
     if body.len() > MAX_BODY_BYTES {
-        return Err(invalid("LSP message too large"));
+        return Err(invalid("protocol message too large"));
     }
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(body.as_bytes())?;

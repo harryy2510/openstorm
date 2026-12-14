@@ -20,9 +20,9 @@ const USAGE: &str = "usage:
   storm-perf run --app <openstorm binary> [--out perf-report.json]
                  [--base <main's openstorm binary> --base-out perf-main.json]
                  [--app-env KEY=VALUE] [--work <dir>] [--runs 3] [--launches 3] [--idle-secs 60]
-                 [--search-only] [--search-cache <dir>]
+                 [--search-only | --analysis-only] [--search-cache <dir>]
   storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]
-                     [--search-only]";
+                     [--search-only | --analysis-only]";
 
 /// How long one session may take before the run fails.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -90,6 +90,8 @@ struct Samples {
     file_search: Vec<f64>,
     file_search_sessions: Vec<Vec<f64>>,
     text_search: Vec<f64>,
+    analysis_cold: Vec<f64>,
+    analysis_saved: Vec<f64>,
 }
 
 impl Target {
@@ -239,7 +241,36 @@ impl Target {
         Ok(true)
     }
 
-    fn report(&self, paired: bool, search_only: bool) -> Report {
+    fn measure_analysis(&mut self, root: &Path, round: u64) -> io::Result<bool> {
+        let mut run = self.start_log("analysis", Some(root), &format!("analysis-{round}"))?;
+        let timeout = if self.name == "main" {
+            Duration::from_secs(3)
+        } else {
+            SESSION_TIMEOUT
+        };
+        match run.wait_for("analysis_supported", timeout) {
+            Ok(_) => {}
+            Err(error) if self.name == "main" && error.kind() == io::ErrorKind::TimedOut => {
+                eprintln!("storm-perf: main does not implement M2 analysis sessions");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+        match run
+            .wait_for("analysis_results", SESSION_TIMEOUT)?
+            .samples_ms()
+            .as_slice()
+        {
+            &[cold, saved] if cold.is_finite() && saved.is_finite() && cold > 0. && saved > 0. => {
+                self.samples.analysis_cold.push(cold);
+                self.samples.analysis_saved.push(saved);
+                Ok(true)
+            }
+            _ => Err(io::Error::other("Analysis must produce two valid timings")),
+        }
+    }
+
+    fn report(&self, paired: bool, probe_only: bool) -> Report {
         let s = &self.samples;
         let mut report = Report::new();
         eprintln!("storm-perf: {}", self.name);
@@ -261,7 +292,16 @@ impl Target {
                 report.samples.insert(name.into(), session_percentiles);
             }
         }
-        if search_only {
+        for (samples, name) in [
+            (&s.analysis_cold, "analysis_index_cold_ms"),
+            (&s.analysis_saved, "analysis_saved_file_ms"),
+        ] {
+            if let Some(value) = median(samples) {
+                record(&mut report, name, value);
+                report.samples.insert(name.into(), samples.clone());
+            }
+        }
+        if probe_only {
             return report;
         }
         let nan = f64::NAN;
@@ -372,32 +412,74 @@ fn run(args: &[String]) -> io::Result<bool> {
         targets.push(Target::new("main", base, Vec::new(), &work)?);
     }
     let search_only = args.iter().any(|arg| arg == "--search-only");
-    let search_fixture = match flag(args, "--search-cache") {
-        Some(path) => search_fixture::prepare(Path::new(path))?,
-        None => search_fixture::prepare(&work)?,
-    };
+    let analysis_only = args.iter().any(|arg| arg == "--analysis-only");
+    if analysis_only && search_only {
+        return Err(io::Error::other(
+            "choose either --analysis-only or --search-only",
+        ));
+    }
     let paired = targets.len() == 2;
-    if !search_only {
+    let search = if analysis_only {
+        None
+    } else {
+        let cache = flag(args, "--search-cache").map_or(work.as_path(), Path::new);
+        Some(search_fixture::prepare(cache)?)
+    };
+    if !search_only && !analysis_only {
         measure_editor_session(&mut targets, &work, runs, launches, idle)?;
     }
-    let mut baseline_has_search = paired;
-    for round in 0..runs {
-        if baseline_has_search && round % 2 == 1 {
-            baseline_has_search = targets[1].measure_search(&search_fixture, round)?;
-        }
-        targets[0].measure_search(&search_fixture, round)?;
-        if baseline_has_search && round.is_multiple_of(2) {
-            baseline_has_search = targets[1].measure_search(&search_fixture, round)?;
-        }
+    if let Some(fixture) = search {
+        measure_project(&mut targets, &fixture, runs, Target::measure_search)?;
+    }
+    if !search_only {
+        let fixture = analysis_fixture(&work)?;
+        measure_project(&mut targets, &fixture, runs, Target::measure_analysis)?;
     }
     for target in &targets {
         let path = if target.name == "pr" { &out } else { &base_out };
-        let json = serde_json::to_string_pretty(&target.report(paired, search_only))
-            .map_err(io::Error::other)?;
+        let json =
+            serde_json::to_string_pretty(&target.report(paired, search_only || analysis_only))
+                .map_err(io::Error::other)?;
         std::fs::write(path, json + "\n")?;
         eprintln!("storm-perf: wrote {}", path.display());
     }
     Ok(true)
+}
+
+fn measure_project(
+    targets: &mut [Target],
+    fixture: &Path,
+    runs: u64,
+    measure: fn(&mut Target, &Path, u64) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut supported = targets.len() == 2;
+    for round in 0..runs {
+        if supported && round % 2 == 1 {
+            supported = measure(&mut targets[1], fixture, round)?;
+        }
+        measure(&mut targets[0], fixture, round)?;
+        if supported && round.is_multiple_of(2) {
+            supported = measure(&mut targets[1], fixture, round)?;
+        }
+    }
+    Ok(())
+}
+
+fn analysis_fixture(work: &Path) -> io::Result<PathBuf> {
+    let root = work.join("analysis-fixture-v1");
+    std::fs::create_dir_all(&root)?;
+    for n in 0..5000 {
+        let group = n / 50 * 50;
+        let source = if n == group {
+            format!("export const value = {n};\n")
+        } else {
+            format!(
+                "import {{ value }} from './model-{group}';\nexport const sample = value + {n};\n"
+            )
+        };
+        std::fs::write(root.join(format!("model-{n}.ts")), source)?;
+    }
+    root.canonicalize()
 }
 
 fn measure_editor_session(
@@ -512,6 +594,14 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
             matches!(
                 row.metric.name,
                 "search_everywhere_p50_ms" | "search_everywhere_p99_ms" | "find_in_files_first_ms"
+            )
+        });
+    }
+    if args.iter().any(|arg| arg == "--analysis-only") {
+        rows.retain(|row| {
+            matches!(
+                row.metric.name,
+                "analysis_index_cold_ms" | "analysis_saved_file_ms"
             )
         });
     }

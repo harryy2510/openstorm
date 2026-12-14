@@ -1,8 +1,12 @@
 //! The project picker and its background file index. The editor's command bindings are
 //! reused so the same action runs from the keyboard and from Find Action.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt as _, channel::mpsc};
@@ -14,9 +18,19 @@ use storm_search::{Cancel, FileEvent, FileIndex, Match, Snapshot};
 use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
-use super::{MainWindow, editor_panes};
+use super::{EditorLocation, MainWindow, editor_panes};
 
-actions!(openstorm, [GoToFile, FindAction, RecentFiles]);
+actions!(
+    openstorm,
+    [
+        GoToFile,
+        GoToClass,
+        GoToSymbol,
+        FileStructure,
+        FindAction,
+        RecentFiles
+    ]
+);
 
 const MAX_RESULTS: usize = 100;
 const MAX_RECENT: usize = 50;
@@ -25,6 +39,9 @@ const DOUBLE_TAP: Duration = Duration::from_millis(300);
 pub(super) fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("shift-cmd-o", GoToFile, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("cmd-o", GoToClass, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("alt-cmd-o", GoToSymbol, Some(MainWindow::KEY_CONTEXT)),
+        KeyBinding::new("cmd-f12", FileStructure, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("shift-cmd-a", FindAction, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("cmd-e", RecentFiles, Some(MainWindow::KEY_CONTEXT)),
     ]
@@ -36,11 +53,23 @@ pub(super) enum Mode {
     Files,
     Actions,
     Recent,
+    Classes,
+    Symbols,
+    Structure,
+    Run,
+}
+
+impl Mode {
+    fn symbols(self) -> bool {
+        matches!(self, Self::Classes | Self::Symbols | Self::Structure)
+    }
 }
 
 enum Target {
     File(PathBuf),
+    Symbol(PathBuf, storm_analysis::Name),
     Action(&'static str),
+    Run(storm_run::Configuration),
 }
 
 struct Popup {
@@ -50,11 +79,16 @@ struct Popup {
     targets: Vec<Target>,
     cancel: Cancel,
     query_task: Option<Task<()>>,
+    runs: Option<Arc<Vec<storm_run::Configuration>>>,
+    run_scan: Option<(Arc<AtomicBool>, Task<()>)>,
 }
 
 impl Drop for Popup {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some((cancel, _)) = &self.run_scan {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -219,7 +253,17 @@ impl MainWindow {
     pub(super) fn open_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.project_find = None;
         let theme = storm_ui::Theme::from_appearance(window.appearance());
-        let picker = cx.new(|cx| Picker::new(theme, cx));
+        let picker = cx.new(|cx| {
+            let placeholder = match mode {
+                Mode::Everywhere => "Search Everywhere · @symbols · #classes",
+                Mode::Classes => "Go to Class",
+                Mode::Symbols => "Go to Symbol",
+                Mode::Structure => "File Structure",
+                Mode::Run => "Choose Run Configuration",
+                _ => "Type to search",
+            };
+            Picker::new(theme, cx).with_placeholder(placeholder)
+        });
         let subscription =
             cx.subscribe_in(&picker, window, |view, _, event, window, cx| match event {
                 PickerEvent::QueryChanged(_) => view.refresh_search(cx),
@@ -234,8 +278,13 @@ impl MainWindow {
             targets: Vec::new(),
             cancel: Cancel::new(),
             query_task: None,
+            runs: None,
+            run_scan: None,
         });
         window.focus(&focus, cx);
+        if mode == Mode::Run {
+            self.scan_run_configurations(cx);
+        }
         self.refresh_search(cx);
         cx.notify();
     }
@@ -257,6 +306,10 @@ impl MainWindow {
         self.close_search(window, cx);
         match target {
             Target::File(path) => self.open_file(path, cx),
+            Target::Symbol(path, name) => {
+                self.open_file_at_location(path, Some(EditorLocation::Symbol(name)), cx);
+            }
+            Target::Run(configuration) => self.start_run(configuration, window, cx),
             Target::Action(name) => {
                 if let Some(action) = search_actions()
                     .into_iter()
@@ -269,6 +322,24 @@ impl MainWindow {
     }
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = &self.search.popup else {
+            return;
+        };
+        let query = popup.picker.read(cx).query();
+        let (mode, query) = symbol_query(popup.mode, query);
+        let query = query.to_owned();
+        if matches!(mode, Mode::Classes | Mode::Symbols) {
+            self.start_project_analysis(cx);
+        }
+        let project_facts = mode.symbols().then(|| self.project_facts()).flatten();
+        let active_document = (mode == Mode::Structure)
+            .then(|| {
+                let path = self.tabs().active_path()?;
+                let buffer = self.editor()?.read(cx).buffer();
+                (storm_analysis::is_supported(path) && buffer.rope().len_bytes() <= 2 * 1024 * 1024)
+                    .then(|| (path.to_path_buf(), buffer.text_snapshot()))
+            })
+            .flatten();
         let Some(popup) = &mut self.search.popup else {
             return;
         };
@@ -276,18 +347,54 @@ impl MainWindow {
         let cancel = Cancel::new();
         popup.cancel = cancel.clone();
         popup.query_task = None;
-        let query = popup.picker.read(cx).query().to_owned();
         popup.targets.clear();
         popup
             .picker
             .update(cx, |picker, cx| picker.set_items(Vec::new(), cx));
-        let mode = popup.mode;
         let root = self.search.root.clone();
         let files = self.search.index.snapshot();
         let recent = matches!(mode, Mode::Recent).then(|| self.search.recent.clone());
+        let runs = popup.runs.clone();
         let (sender, mut receiver) = mpsc::unbounded();
         let search_cancel = cancel.clone();
         let work = cx.background_executor().spawn(async move {
+            if mode == Mode::Run {
+                if let Some(runs) = runs {
+                    let query = query.to_lowercase();
+                    let rows = runs
+                        .iter()
+                        .take_while(|_| !search_cancel.is_cancelled())
+                        .filter(|entry| entry.name.to_lowercase().contains(&query))
+                        .take(MAX_RESULTS)
+                        .map(|entry| {
+                            (
+                                PickerItem::new(entry.name.clone()),
+                                Target::Run(entry.clone()),
+                            )
+                        })
+                        .collect();
+                    let _ = sender.unbounded_send(rows);
+                }
+                return;
+            }
+            if mode.symbols() {
+                let facts = if mode == Mode::Structure {
+                    active_document
+                        .filter(|_| !search_cancel.is_cancelled())
+                        .and_then(|(path, snapshot)| {
+                            let facts = storm_analysis::analyze(&path, &snapshot.text())?;
+                            Some(Arc::new(BTreeMap::from([(path, Arc::new(facts))])))
+                        })
+                } else {
+                    project_facts
+                };
+                if let Some(facts) = facts {
+                    let rows =
+                        symbol_results(mode, root.as_deref(), &facts, &query, &search_cancel);
+                    let _ = sender.unbounded_send(rows);
+                }
+                return;
+            }
             search_results(
                 mode,
                 root.as_deref(),
@@ -320,12 +427,139 @@ impl MainWindow {
             work.await;
         }));
     }
+
+    fn scan_run_configurations(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.tree.as_ref().map(|tree| tree.root().to_path_buf()) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let background_cancel = cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            let mut configured = storm_run::load(&root).unwrap_or_else(|error| {
+                eprintln!("openstorm: cannot load run configurations: {error}");
+                Vec::new()
+            });
+            if let Ok(discovered) = storm_run::discover(&root, &background_cancel) {
+                let saved: HashSet<_> = configured
+                    .iter()
+                    .map(|entry| (entry.cwd.clone(), entry.name.clone()))
+                    .collect();
+                configured.extend(
+                    discovered
+                        .configurations
+                        .into_iter()
+                        .filter(|entry| !saved.contains(&(entry.cwd.clone(), entry.name.clone()))),
+                );
+            }
+            configured
+        });
+        let scan = cx.spawn(async move |entity, cx| {
+            let runs = work.await;
+            entity
+                .update(cx, |view, cx| {
+                    if let Some(popup) = &mut view.search.popup {
+                        popup.runs = Some(Arc::new(runs));
+                        view.refresh_search(cx);
+                    }
+                })
+                .ok();
+        });
+        if let Some(popup) = &mut self.search.popup {
+            popup.run_scan = Some((cancel, scan));
+        }
+    }
+
+    pub(super) fn refresh_symbol_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.popup.as_ref().is_some_and(|popup| {
+            matches!(
+                symbol_query(popup.mode, popup.picker.read(cx).query()).0,
+                Mode::Classes | Mode::Symbols
+            )
+        }) {
+            self.refresh_search(cx);
+        }
+    }
+}
+
+fn symbol_query(mode: Mode, query: &str) -> (Mode, &str) {
+    if mode == Mode::Everywhere {
+        if let Some(query) = query.strip_prefix('@') {
+            return (Mode::Symbols, query.trim_start());
+        }
+        if let Some(query) = query.strip_prefix('#') {
+            return (Mode::Classes, query.trim_start());
+        }
+    }
+    (mode, query)
+}
+
+fn symbol_results(
+    mode: Mode,
+    root: Option<&Path>,
+    files: &BTreeMap<PathBuf, Arc<storm_analysis::FileFacts>>,
+    query: &str,
+    cancel: &Cancel,
+) -> Vec<(PickerItem, Target)> {
+    let query = query.trim().to_lowercase();
+    let mut ranked = BinaryHeap::new();
+    for (path, facts) in files {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        for (index, binding) in facts.bindings.iter().enumerate() {
+            if binding.flags.is_import()
+                || (mode == Mode::Classes && !binding.flags.is_class())
+                || (mode == Mode::Symbols && binding.scope != storm_analysis::ScopeId(0))
+            {
+                continue;
+            }
+            let name = binding.name.text.to_lowercase();
+            let score = if query.is_empty() || name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else if name.contains(&query) {
+                2
+            } else {
+                continue;
+            };
+            let order = if mode == Mode::Structure {
+                binding.name.range.start
+            } else {
+                0
+            };
+            ranked.push((score, order, &binding.name.text, path, index));
+            if ranked.len() > MAX_RESULTS {
+                ranked.pop();
+            }
+        }
+    }
+    ranked
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, title, path, index)| {
+            let binding = &files[path].bindings[index];
+            let display_path = root
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path);
+            let label = if mode == Mode::Structure {
+                title.clone()
+            } else {
+                format!("{title} · {}", display_path.display())
+            };
+            (
+                PickerItem::new(label),
+                Target::Symbol(path.clone(), binding.name.clone()),
+            )
+        })
+        .collect()
 }
 
 fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
     storm_editor::actions::key_bindings()
         .into_iter()
         .chain(super::key_bindings())
+        .chain(super::run_panel::key_bindings())
         .map(|binding| binding.action().boxed_clone())
         .chain(editor_panes::actions())
         .collect()
@@ -461,6 +695,101 @@ mod tests {
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         (root, open.await.unwrap())
+    }
+
+    #[gpui_kit::test]
+    async fn symbol_picker_jumps_to_unicode_file_and_outline_follows_saves(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window) = project(cx, "symbol-navigation").await;
+        let path = root.join("api.ts");
+        let source = "// 🚀\r\nexport class Rocket {}\r\nexport function launch() {}";
+        fs::write(&path, format!("\u{feff}{source}")).unwrap();
+        let rocket = source[..source.find("Rocket").unwrap()].chars().count();
+        let launch = source[..source.find("launch").unwrap()].chars().count();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.dispatch_action(GoToClass);
+        cx.simulate_keystrokes("r o c k");
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(matches!(
+                    &view.search.popup.as_ref().unwrap().targets[..],
+                    [Target::Symbol(found, name)] if found == &path && name.text == "Rocket"
+                ));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        window
+            .update(&mut cx, |view, _, cx| {
+                let editor = view.editor().unwrap();
+                assert_eq!(view.tabs().active_path(), Some(path.as_path()));
+                assert_eq!(editor.read(cx).caret(), rocket);
+                assert_eq!(
+                    view.breadcrumb_symbol(view.panes.active(), cx).as_deref(),
+                    Some("Rocket")
+                );
+                editor.update(cx, |editor, cx| editor.select_to(launch, false, cx));
+                assert_eq!(
+                    view.breadcrumb_symbol(view.panes.active(), cx).as_deref(),
+                    Some("launch")
+                );
+                editor.update(cx, |editor, cx| {
+                    let source = editor.buffer().rope().clone();
+                    assert!(editor.apply_replacements(
+                        &source,
+                        vec![(launch..launch + 6, "liftoff".into())],
+                        cx
+                    ));
+                });
+            })
+            .unwrap();
+        cx.dispatch_action(FileStructure);
+        cx.simulate_keystrokes("l i f t");
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(matches!(
+                    &view.search.popup.as_ref().unwrap().targets[..],
+                    [Target::Symbol(found, name)] if found == &path && name.text == "liftoff"
+                ));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("enter cmd-s");
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("function liftoff")
+        );
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.apply_changes(
+                    &[FileChange {
+                        path: path.clone(),
+                        kind: ChangeKind::Modified,
+                    }],
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, window, cx| {
+                assert_eq!(
+                    view.breadcrumb_symbol(view.panes.active(), cx).as_deref(),
+                    Some("liftoff")
+                );
+                view.open_search(Mode::Everywhere, window, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("@ l i f t");
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(matches!(
+                    &view.search.popup.as_ref().unwrap().targets[..],
+                    [Target::Symbol(found, name)] if found == &path && name.text == "liftoff"
+                ));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]

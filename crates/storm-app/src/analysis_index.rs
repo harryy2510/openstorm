@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{AppContext as _, Context, Task};
-use storm_analysis::ProjectIndex;
+use storm_analysis::{FileFacts, ProjectIndex};
 use storm_workspace::{FileChange, ProjectTree};
 
 use crate::MainWindow;
@@ -29,17 +29,35 @@ impl Drop for AnalysisIndex {
 }
 
 impl MainWindow {
+    pub(super) fn project_facts(&self) -> Option<Arc<BTreeMap<PathBuf, Arc<FileFacts>>>> {
+        self.analysis.index.as_ref().map(ProjectIndex::snapshot)
+    }
+
+    pub(super) fn file_facts(&self, path: &Path) -> Option<Arc<FileFacts>> {
+        self.analysis.index.as_ref()?.facts(path)
+    }
+
     pub(super) fn start_analysis(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.analysis.root.is_some() || !storm_analysis::is_supported(path) {
+        if !storm_analysis::is_supported(path)
+            || !self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| path.starts_with(tree.root()))
+        {
+            return;
+        }
+        self.start_project_analysis(cx);
+    }
+
+    pub(super) fn start_project_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.analysis.root.is_some() {
             return;
         }
         let Some(root) = self.tree.as_ref().map(ProjectTree::root) else {
             return;
         };
-        if path.starts_with(root) {
-            self.analysis.root = Some(root.to_path_buf());
-            self.run_analysis(cx);
-        }
+        self.analysis.root = Some(root.to_path_buf());
+        self.run_analysis(cx);
     }
 
     pub(super) fn update_analysis_for_changes(
@@ -93,6 +111,7 @@ impl MainWindow {
                     if !view.analysis.pending.is_empty() {
                         view.run_analysis(cx);
                     }
+                    view.refresh_symbol_search(cx);
                     cx.notify();
                 })
                 .ok();

@@ -10,6 +10,11 @@ fn main() {
         Command::Open { path } => path,
     };
 
+    if std::env::var(storm_app::perf::ENV).as_deref() == Ok("analysis") {
+        storm_app::perf::run_analysis(path.as_deref());
+        return;
+    }
+
     let app = gpui_kit::application();
     storm_app::perf::phase("platform");
     app.on_reopen(storm_app::reopen);

@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::io::Write as _;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,57 @@ use storm_editor::{Editor, Painted};
 use crate::MainWindow;
 
 mod search;
+
+/// A separate process measures both index operations without opening a window.
+pub fn run_analysis(root: Option<&Path>) {
+    emit(r#"{"event":"analysis_supported"}"#);
+    let result = (|| {
+        let root = root.ok_or("analysis fixture path is required")?;
+        let path = root.join("model-2500.ts");
+        let original = std::fs::read(&path)?;
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut index = storm_analysis::ProjectIndex::build(root, &cancel)?;
+        let cold = start.elapsed();
+        if index.snapshot().len() != 5000 {
+            return Err("analysis fixture must index 5000 files".into());
+        }
+        std::fs::write(&path, "export const value = 'updated';\n")?;
+        let start = Instant::now();
+        let delay = std::env::var("OPENSTORM_PERF_ANALYSIS_DELAY_US")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        if delay != 0 {
+            std::thread::sleep(Duration::from_micros(delay));
+        }
+        let revision = index.apply_changes(
+            &[storm_workspace::FileChange {
+                path: path.clone(),
+                kind: storm_workspace::ChangeKind::Modified,
+            }],
+            &cancel,
+        );
+        let incremental = start.elapsed();
+        std::fs::write(path, original)?;
+        if revision? != 1 {
+            return Err("analysis fixture save must update the index".into());
+        }
+        Ok::<_, Box<dyn std::error::Error>>([
+            cold.as_micros() as u64,
+            incremental.as_micros() as u64,
+        ])
+    })();
+    match result {
+        Ok([cold, incremental]) => emit(&format!(
+            r#"{{"event":"analysis_results","samples_us":[{cold},{incremental}]}}"#
+        )),
+        Err(error) => {
+            eprintln!("openstorm: analysis benchmark: {error}");
+            emit(r#"{"event":"error","message":"analysis benchmark failed; see session log"}"#);
+        }
+    }
+}
 
 /// The environment variable that turns perf mode on and names the session.
 pub const ENV: &str = "OPENSTORM_PERF";

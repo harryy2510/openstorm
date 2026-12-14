@@ -1,0 +1,479 @@
+use std::{ffi::OsString, path::PathBuf};
+
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+    MouseButton, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, actions, div, px, uniform_list,
+};
+use storm_buffer::Point;
+use storm_run::{Configuration, RunOutput, RunSession, RunStatus, SourceLocation};
+use storm_ui::{Slot, Theme};
+
+use crate::{MainWindow, SearchMode};
+
+actions!(openstorm, [ChooseRun, ToggleRun, StopRun, Rerun]);
+
+pub(super) fn key_bindings() -> Vec<KeyBinding> {
+    let context = Some(MainWindow::KEY_CONTEXT);
+    vec![
+        KeyBinding::new("ctrl-alt-r", ChooseRun, context),
+        KeyBinding::new("cmd-4", ToggleRun, context),
+        KeyBinding::new("cmd-f2", StopRun, context),
+        KeyBinding::new("ctrl-r", Rerun, context),
+    ]
+}
+
+pub(super) struct RunPanel {
+    root: PathBuf,
+    search_path: OsString,
+    cwd: Option<PathBuf>,
+    configuration: Option<Configuration>,
+    queued: Option<Configuration>,
+    session: Option<RunSession>,
+    output: Option<RunOutput>,
+    status: String,
+    task: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+}
+
+impl gpui_kit::EventEmitter<SourceLocation> for RunPanel {}
+
+impl RunPanel {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
+            cwd: None,
+            configuration: None,
+            queued: None,
+            session: None,
+            output: None,
+            status: String::new(),
+            task: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn start(&mut self, configuration: Configuration, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            self.queued = Some(configuration);
+            session.stop();
+            return;
+        }
+        let root = self.root.clone();
+        let selected = configuration.clone();
+        self.configuration = Some(configuration);
+        self.output = None;
+        self.cwd = None;
+        self.status = "Starting…".into();
+        let search_path = self.search_path.clone();
+        let prepare = cx.background_executor().spawn(async move {
+            let invocation = selected.invocation(&root, &search_path)?;
+            let cwd = invocation.cwd.clone();
+            RunSession::start(invocation).map(|session| (cwd, session))
+        });
+        self.task = Some(cx.spawn(async move |entity, cx| {
+            let (cwd, session) = match prepare.await {
+                Ok(started) => started,
+                Err(error) => {
+                    entity
+                        .update(cx, |panel, cx| {
+                            panel.status = error.to_string();
+                            cx.notify();
+                        })
+                        .ok();
+                    return;
+                }
+            };
+            let events = session.notifications();
+            if entity
+                .update(cx, |panel, cx| {
+                    panel.cwd = Some(cwd);
+                    panel.session = Some(session);
+                    panel.refresh(cx);
+                })
+                .is_err()
+            {
+                return;
+            }
+            while events.recv().await.is_ok() {
+                if entity.update(cx, |panel, cx| panel.refresh(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(output) = self.session.as_ref().and_then(|session| {
+            session.changes_since(self.output.as_ref().map(|output| output.revision))
+        }) else {
+            return;
+        };
+        self.status = match &output.status {
+            RunStatus::Running => "Running".into(),
+            RunStatus::Exited(Some(code)) => format!("Exit code {code}"),
+            RunStatus::Exited(None) => "Terminated by signal".into(),
+            RunStatus::Stopped => "Stopped".into(),
+            RunStatus::Failed(error) => error.clone(),
+        };
+        let finished = output.status != RunStatus::Running;
+        if !output.lines.is_empty() {
+            self.scroll
+                .scroll_to_item(output.lines.len() - 1, ScrollStrategy::Bottom);
+        }
+        self.output = Some(output);
+        if finished {
+            self.session = None;
+            if let Some(configuration) = self.queued.take() {
+                self.start(configuration, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.queued = None;
+        if let Some(session) = &self.session {
+            session.stop();
+            self.status = "Stopping…".into();
+        } else if self.status == "Starting…" {
+            self.task = None;
+            self.status = "Stopped".into();
+        }
+        cx.notify();
+    }
+
+    fn rerun(&mut self, cx: &mut Context<Self>) {
+        if let Some(configuration) = self.configuration.clone() {
+            self.start(configuration, cx);
+        }
+    }
+
+    fn open_location(&self, line: std::sync::Arc<str>, cx: &mut Context<Self>) {
+        let Some(cwd) = self.cwd.clone() else { return };
+        let root = self.root.clone();
+        let locate = cx
+            .background_executor()
+            .spawn(async move { SourceLocation::resolve(&line, &cwd, &root) });
+        cx.spawn(async move |entity, cx| {
+            if let Some(location) = locate.await {
+                entity.update(cx, |_, cx| cx.emit(location)).ok();
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for RunPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::from_appearance(window.appearance()).colors();
+        let count = self.output.as_ref().map_or(0, |output| output.lines.len());
+        let list = uniform_list(
+            "run-output",
+            count,
+            cx.processor(|panel, range: std::ops::Range<usize>, _, cx| {
+                panel
+                    .output
+                    .as_ref()
+                    .map(|output| {
+                        range
+                            .filter_map(|index| output.lines.get(index))
+                            .map(|line| {
+                                let target = line.clone();
+                                div()
+                                    .h(px(20.))
+                                    .px_3()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |panel, _, _, cx| {
+                                            panel.open_location(target.clone(), cx);
+                                        }),
+                                    )
+                                    .child(line.to_string())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        let control = |title| {
+            div()
+                .px_3()
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(title)
+        };
+        let choose = control("Run…").on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.dispatch_action(Box::new(ChooseRun), cx);
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.surface)
+            .text_color(colors.foreground)
+            .text_sm()
+            .child(
+                div()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(choose)
+                    .child(control("Rerun").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|panel, _, _, cx| panel.rerun(cx)),
+                    ))
+                    .child(control("Stop").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|panel, _, _, cx| panel.stop(cx)),
+                    ))
+                    .child(
+                        self.configuration
+                            .as_ref()
+                            .map_or_else(String::new, |configuration| {
+                                format!("{} · {}", configuration.name, self.status)
+                            }),
+                    ),
+            )
+            .child(list)
+    }
+}
+
+impl MainWindow {
+    fn run_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Entity<RunPanel>> {
+        if let Some((panel, _)) = &self.run {
+            return Some(panel.clone());
+        }
+        let root = self.tree.as_ref()?.root().to_path_buf();
+        let panel = cx.new(|_| RunPanel::new(root));
+        let events: Subscription =
+            cx.subscribe(&panel, |view, _, location: &SourceLocation, cx| {
+                view.open_file_at(
+                    location.path.clone(),
+                    Some(Point::new(location.line, location.column)),
+                    cx,
+                );
+            });
+        self.dock(window, cx)
+            .update(cx, |dock, _| dock.add_panel("run", panel.clone()));
+        self.run = Some((panel.clone(), events));
+        Some(panel)
+    }
+
+    pub(super) fn choose_run(
+        &mut self,
+        _: &ChooseRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.is_some() {
+            self.open_search(SearchMode::Run, window, cx);
+        }
+    }
+
+    pub(super) fn toggle_run(
+        &mut self,
+        _: &ToggleRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.run_panel(window, cx).is_some() {
+            self.dock(window, cx).update(cx, |dock, cx| {
+                if dock.state().panel(Slot::Bottom) == Some("run") {
+                    dock.close(Slot::Bottom, cx);
+                } else {
+                    dock.open(Slot::Bottom, "run", cx);
+                }
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_run(
+        &mut self,
+        configuration: Configuration,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.run_panel(window, cx) {
+            self.dock(window, cx)
+                .update(cx, |dock, cx| dock.open(Slot::Bottom, "run", cx));
+            panel.update(cx, |panel, cx| panel.start(configuration, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn stop_run(&mut self, _: &StopRun, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = &self.run {
+            panel.update(cx, RunPanel::stop);
+        }
+    }
+
+    pub(super) fn rerun(&mut self, _: &Rerun, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.run.as_ref().map(|(panel, _)| panel.clone()) {
+            self.dock(window, cx)
+                .update(cx, |dock, cx| dock.open(Slot::Bottom, "run", cx));
+            panel.update(cx, RunPanel::rerun);
+            cx.notify();
+        } else {
+            self.choose_run(&ChooseRun, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    #[gpui_kit::test]
+    async fn run_panels_resolve_literal_argv_stop_child_work_and_stay_per_project(
+        cx: &mut TestAppContext,
+    ) {
+        // The real process worker wakes the UI when its output or status changes.
+        cx.executor().allow_parking();
+        let fixture = crate::tests::temp_project("run-panels");
+        let fixture_path = fixture.canonicalize().unwrap();
+        let executable = fixture_path.join("node");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' "$PWD" "$2"
+printf 'problem\n' >&2
+if [ "$2" = long ]; then
+  (while [ ! -e release ]; do sleep 0.02; done; printf 'survived\n' >escaped) &
+fi
+printf 'main.js:2:1\n'
+if [ "$2" = long ]; then
+  wait
+fi
+exit 7
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let first = fixture_path.join("first");
+        let second = fixture_path.join("second");
+        for root in [&first, &second] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("main.js"), "first\nsecond\n").unwrap();
+        }
+        cx.update(crate::init);
+        let first_window = cx.update(|cx| crate::open(Some(first.clone()), cx));
+        let second_window = cx.update(|cx| crate::open(Some(second.clone()), cx));
+        cx.run_until_parked();
+        let first_window = first_window.await.unwrap();
+        let second_window = second_window.await.unwrap();
+        let mut cx = VisualTestContext::from_window(first_window.into(), cx);
+        let launch = |argument: &str| Configuration {
+            name: "Fixture".into(),
+            cwd: PathBuf::new(),
+            target: storm_run::Target::Node {
+                file: "main.js".into(),
+            },
+            arguments: vec![argument.into()],
+        };
+        let panel = first_window
+            .update(&mut cx, |view, window, cx| {
+                let panel = view.run_panel(window, cx).unwrap();
+                panel.update(cx, |panel, _| {
+                    panel.search_path = fixture_path.clone().into_os_string()
+                });
+                view.start_run(launch("long"), window, cx);
+                panel
+            })
+            .unwrap();
+        let other = second_window
+            .update(&mut cx, |view, window, cx| {
+                let panel = view.run_panel(window, cx).unwrap();
+                panel.update(cx, |panel, _| {
+                    panel.search_path = fixture_path.clone().into_os_string()
+                });
+                view.start_run(launch("a b; $HOME"), window, cx);
+                panel
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            let ready = panel.read_with(&cx, |panel, _| {
+                panel
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.lines.len() == 4)
+            });
+            let exited = other.read_with(&cx, |panel, _| {
+                panel
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.status == RunStatus::Exited(Some(7)))
+            });
+            if ready && exited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run fixtures did not report their output"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        other.read_with(&cx, |panel, _| {
+            let output = panel.output.as_ref().unwrap();
+            let lines: Vec<_> = output.lines.iter().map(AsRef::as_ref).collect();
+            assert_eq!(
+                lines,
+                [
+                    second.to_str().unwrap(),
+                    "a b; $HOME",
+                    "problem",
+                    "main.js:2:1"
+                ]
+            );
+        });
+        panel.update(&mut cx, RunPanel::stop);
+        let navigation = "main.js:2:1".into();
+        panel.update(&mut cx, |panel, cx| panel.open_location(navigation, cx));
+        loop {
+            cx.run_until_parked();
+            let status = panel.read_with(&cx, |panel, _| {
+                panel.output.as_ref().map(|output| output.status.clone())
+            });
+            let caret = first_window
+                .update(&mut cx, |view, _, cx| {
+                    view.editor().map(|editor| editor.read(cx).caret())
+                })
+                .unwrap();
+            if status == Some(RunStatus::Stopped) && caret == Some("first\n".len()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run status: {status:?}, caret: {caret:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(first.join("release"), "").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(!first.join("escaped").exists());
+        fs::remove_dir_all(fixture).unwrap();
+    }
+}

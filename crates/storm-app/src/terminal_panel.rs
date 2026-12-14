@@ -155,9 +155,9 @@ mod tests {
         cx.simulate_keystrokes("alt-f12");
         let panel = handle
             .update(&mut cx, |view, _, cx| {
-                let (dock, panel) = view.terminal.as_ref().unwrap();
+                let dock = view.dock.as_ref().unwrap();
                 assert!(dock.read(cx).state().is_open(Slot::Bottom));
-                panel.clone()
+                view.terminal.as_ref().unwrap().clone()
             })
             .unwrap();
         let first = panel.read_with(&cx, |panel, _| panel.tabs[0].1.clone());
@@ -198,10 +198,9 @@ mod tests {
             .update(&mut cx, |view, _, cx| {
                 assert!(
                     !view
-                        .terminal
+                        .dock
                         .as_ref()
                         .unwrap()
-                        .0
                         .read(cx)
                         .state()
                         .is_open(Slot::Bottom)

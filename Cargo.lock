@@ -7473,6 +7473,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8417,7 +8426,9 @@ dependencies = [
  "storm-analysis",
  "storm-buffer",
  "storm-editor",
+ "storm-history",
  "storm-lsp",
+ "storm-run",
  "storm-search",
  "storm-terminal",
  "storm-ui",
@@ -8430,6 +8441,16 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "ropey 1.6.1",
+]
+
+[[package]]
+name = "storm-debug"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "storm-lsp",
+ "tempfile",
 ]
 
 [[package]]
@@ -8463,6 +8484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "storm-history"
+version = "0.0.1"
+dependencies = [
+ "redb",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
 name = "storm-lsp"
 version = "0.0.1"
 dependencies = [
@@ -8485,7 +8515,9 @@ dependencies = [
 name = "storm-run"
 version = "0.0.1"
 dependencies = [
+ "async-channel",
  "ignore",
+ "rustix",
  "serde",
  "serde_json",
  "storm-workspace",

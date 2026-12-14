@@ -4,6 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D18 Build the external JavaScript debugger's stdio entry point (2026-12-14)
+
+- The Microsoft js-debug v1.151.0 standalone release bundles its socket server. OpenStorm's debugger uses the separate stdio `flatSessionLauncher.js`. CI builds it with the upstream `flatSessionBundle` target from the checksum-verified tag commit and npm lock file, with install scripts disabled. Node and the adapter run out of process.
+- The root DAP session omits `sessionId`. Child messages carry the adapter's ID and responses must match the request's ID, command and session. The upstream `attachedChildSession` request announces a child without expecting a response. Close launched children before waiting for root disconnect, then stop and reap the adapter even if Node keeps handles open after disconnect.
+
 ## D17 Continue delivery while owner validation is pending (2026-12-14)
 
 - Context: M1 shipped and passed its reference benchmarks. Waiting for the owner's workday halted delivery even though M2 had independent work.

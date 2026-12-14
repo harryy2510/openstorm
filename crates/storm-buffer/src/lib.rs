@@ -102,7 +102,7 @@ struct Group {
 }
 
 /// An immutable buffer version that can be saved on a background thread.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     rope: Rope,
     bom: bool,
@@ -118,6 +118,16 @@ impl Snapshot {
     /// Materialize the text for a background analysis consumer.
     pub fn text(&self) -> String {
         self.rope.to_string()
+    }
+
+    /// The number of bytes this snapshot writes, including its BOM.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes() + if self.bom { BOM.len() } else { 0 }
+    }
+
+    /// Writes the exact file contents, BOM included.
+    pub fn write_to(&self, writer: impl Write) -> io::Result<()> {
+        write_rope(&self.rope, self.bom, writer)
     }
 
     /// Writes to a temporary file beside the target, syncs it, then renames it
@@ -150,7 +160,7 @@ impl Snapshot {
                 file.set_permissions(permissions)?;
             }
             let mut writer = BufWriter::new(file);
-            write_rope(&self.rope, self.bom, &mut writer)?;
+            self.write_to(&mut writer)?;
             let file = writer.into_inner().map_err(|error| error.into_error())?;
             file.sync_all()?;
             drop(file);
