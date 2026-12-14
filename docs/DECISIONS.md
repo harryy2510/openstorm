@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D17 Continue delivery while owner validation is pending (2026-12-14)
+
+- Context: M1 shipped and passed its reference benchmarks. Waiting for the owner's workday halted delivery even though M2 had independent work.
+- Decision: Track owner validation in HANDOFF and close milestones in order once their evidence is present. Start subsequent plans and eligible tasks while validation runs. Keep one persistent delivery goal in the agent host and resume using the queue on main, exact-head PR and CI state, and the recorded worktree for in-progress changes.
+- Consequences: T30 records the measured benchmark and publishes the manual checklist. The workday stays pending until the owner reports it. Per-PR review and performance requirements and the reference budgets still apply.
+
 ## D16 Formatter libraries and configuration (2026-12-14)
 
 - TypeScript, TSX, JavaScript and JSX use Oxc's formatter directly. The workspace pins the unpublished library and its sibling crates at `f6bebcc93578755daa0e9701e19090cefb0fd284`. Later Oxc consumers should use the same revision.

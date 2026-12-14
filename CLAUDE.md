@@ -28,12 +28,12 @@ Skills hold verified know-how. Read `.claude/skills/<name>/SKILL.md` before the 
 
 ## The loop
 
-Work continuously until the finish line. No schedule, no watchdog.
+Work continuously until the finish line. Keep one active delivery goal in the agent host so a turn boundary can resume work. The queue lives in TASKS.md, agent PRs and their check runs. Keep incomplete changes in their named worktrees and record their path, branch, exact head and next command in the delivery notebook before each handoff. On resumption, re-read main and recover from those records before starting any duplicate work. No recurring schedule or watchdog.
 
 1. **Sync.** `git fetch origin --prune`. If the latest `CI` or `Nightly` run on main failed (a run cancelled by a newer push does not count), fixing main is the only work until it is green: branch `agent/fix-main-<short sha>`, fix it with a test that would have caught it, PR titled `Fix main: <what>`.
 2. **Gate open PRs.** For each open PR labelled `agent`, run `scripts/agent/gate.sh <n>` and act on `decision`: `MERGE`: `gate.sh <n> --merge`, then check main. `WAIT`: check the head yourself (below) if its keys are missing; re-run a cancelled job (`rerun_job_ids`), never a failed one; otherwise wait for CI. `FIX`: fix every item on the same branch, push, post `FIXED`, check the new head. `SKIP`, `CLOSED`: ignore.
 3. **Next batch.** Read `git show origin/main:TASKS.md` and take 5 or 6 ready tasks (D7): `todo`, every `needs` `done`, not in an open PR. Prefer the tasks with the most tasks downstream, then the lowest ids. Branch `agent/batch-<name>` from `origin/main`, write them, run fmt, clippy `-D warnings` and the tests once for the batch, push, and open one PR titled with the task ids, labelled `agent`, ready for review. Set every bundled task to `done` in TASKS.md in that PR.
-4. **Milestones.** When every task of the current milestone is `done` and its gate task's checks hold, plan the next milestone (`planner.md`) in a `Plan M<n>` PR through the same gate.
+4. **Milestones.** Plan the next milestone (`planner.md`) in a `Plan M<n>` PR through the same gate once its scope and dependencies are known. Implement tasks whose own prerequisites are ready. Keep milestone closure ordered by its gate evidence. An owner workday or a pending reference run remains listed in HANDOFF and only delays work that needs its result.
 
 **Checking a head.** Before posting keys, go through `reviewer.md` and, when the PR touches a perf crate, `perf-guard.md` against the diff at that exact head, run the benches that cover it, and post `REVIEW APPROVE` or `REVIEW CHANGES`, and `PERF OK` or `PERF FAIL`, with the findings below the first line. A blocking finding is fixed before approval, not argued away.
 
@@ -41,7 +41,7 @@ Work continuously until the finish line. No schedule, no watchdog.
 
 **Retro reviews.** Code that reached main without both keys gets a `RETRO REVIEW <sha>` comment; its must-fix items become a task in TASKS.md.
 
-**Stop** only at the finish line, when nothing can move (every remaining task blocked or waiting on the owner), or when told to. Report one line per PR opened, reviewed or merged with its link and CI state, plus anything blocked.
+**Continue.** When a PR is waiting for CI, start the next independent task or prepare the next plan in a separate worktree. If every immediate action waits on an external result, record the run ID, head and next action and use a one-shot return for that result when the host supports it. Recheck the live state on return. A progress report does not close the goal. Close it at the finish line or pause when the owner asks.
 
 ## Fix rounds and blocked tasks
 

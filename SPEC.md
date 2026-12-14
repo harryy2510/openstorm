@@ -220,13 +220,13 @@ Every PR passes correctness tests on Linux and the perf gate on an Apple-silicon
 
 ## Delivery system
 
-The build runs unattended: a continuous orchestrator fans independent tasks out to parallel subagents, and nothing merges without green CI and an independent reviewer's approval. The run loop lives in CLAUDE.md, the agent roles in `.claude/agents`, and verified know-how in `.claude/skills`.
+The OpenStorm agent delivers continuously under D13 and D17. It works on independent tasks while CI runs and merges only through the gate. CLAUDE.md holds the loop, `.claude/agents` holds the review and implementation checklists, and `.claude/skills` holds verified procedures.
 
-| Agent | Job |
+| Checklist | Job |
 | --- | --- |
-| Orchestrator | the continuous loop: gate open PRs, keep up to 3 independent tasks building, merge |
+| Orchestrator | recover delivery state, gate open PRs, prepare independent batches, merge |
 | Implementer | builds one task in its own worktree and opens its PR |
-| Reviewer | fresh-context review; posts `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
+| Reviewer | review the exact head; post `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
 | Perf guard | checks budget-sensitive PRs; posts `PERF OK <sha>` or `PERF FAIL <sha>` |
 | Planner | splits the next milestone into PR-sized, maximally independent tasks |
 
@@ -244,7 +244,7 @@ The build runs unattended: a continuous orchestrator fans independent tasks out 
 | M3 Git + run | status, diff, commit, blame, run configs, Vitest gutter | budgets green |
 | M4 Switch over | js-debug, Local History, server lifecycle, daily use | 2 weeks without WebStorm |
 
-The phases come in a fixed order with no dates; each phase ends only when its gate passes. TASKS.md starts with M0 split into PR-sized tasks.
+The phases close in order once their gates pass. Planning and implementation can proceed across phases when the task dependencies are ready, including while owner validation is pending (D17). TASKS.md holds the current delivery queue.
 
 ## Risks and open questions
 
@@ -256,7 +256,7 @@ The biggest risk is refactoring depth: WebStorm-grade refactors go beyond what t
 - **GPUI is pre-1.0:** upstream API churn. Mitigation: pin one gpui-kit version and upgrade on purpose.
 - **tsrs is experimental:** TypeScript 7 stays the default until tsrs passes the fixture suite.
 - **Debugger needs Node:** vscode-js-debug is the only practical adapter.
-- **Agent churn:** a high volume of agent-written code is what made OpenIDEA hard to trust. Mitigation: small tasks, an independent review of every PR, perf gates, and the owner's daily-use gate.
+- **Agent churn:** a high volume of agent-written code is what made OpenIDEA hard to trust. Mitigation: small tasks, an exact-head review of every PR, perf gates, and the owner's daily-use gate.
 
 **Open questions**
 
