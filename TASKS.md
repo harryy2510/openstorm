@@ -298,7 +298,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixtures cover moving across folders with aliases and relative imports, undo, a destination collision, and side-effect and type-only imports.
 
 ### T41 Completion and editor type information
-- status: todo
+- status: done
 - needs: T35, T36
 - crates: storm-analysis, storm-app, storm-editor, storm-lsp, storm-ui
 - scope: merge local symbols and server completions with auto-import edits. Wire quick docs, parameter info and inlay hints to editor state.

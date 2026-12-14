@@ -18,6 +18,7 @@ use storm_search::{Cancel, FileEvent, FileIndex, Match, Snapshot};
 use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
+use super::completion::{Candidate, CompletionOrigin};
 use super::{MainWindow, editor_panes, navigation::Destination};
 
 actions!(
@@ -58,6 +59,7 @@ pub(super) enum Mode {
     Structure,
     Run,
     Usages,
+    Completion,
 }
 
 impl Mode {
@@ -72,6 +74,7 @@ enum Target {
     Action(&'static str),
     Run(storm_run::Configuration),
     Usage(Destination),
+    Completion(CompletionOrigin, Candidate),
 }
 
 struct Popup {
@@ -84,6 +87,7 @@ struct Popup {
     runs: Option<Arc<Vec<storm_run::Configuration>>>,
     run_scan: Option<(Arc<AtomicBool>, Task<()>)>,
     usages: Vec<Destination>,
+    completions: Option<(CompletionOrigin, Vec<Candidate>)>,
 }
 
 impl Drop for Popup {
@@ -264,6 +268,7 @@ impl MainWindow {
                 Mode::Structure => "File Structure",
                 Mode::Run => "Choose Run Configuration",
                 Mode::Usages => "Find Usages",
+                Mode::Completion => "Complete Code",
                 _ => "Type to search",
             };
             Picker::new(theme, cx).with_placeholder(placeholder)
@@ -285,6 +290,7 @@ impl MainWindow {
             runs: None,
             run_scan: None,
             usages: Vec::new(),
+            completions: None,
         });
         window.focus(&focus, cx);
         if mode == Mode::Run {
@@ -303,6 +309,20 @@ impl MainWindow {
         self.open_search(Mode::Usages, window, cx);
         if let Some(popup) = &mut self.search.popup {
             popup.usages = destinations;
+        }
+        self.refresh_search(cx);
+    }
+
+    pub(super) fn show_completion_items(
+        &mut self,
+        origin: CompletionOrigin,
+        candidates: Vec<Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_search(Mode::Completion, window, cx);
+        if let Some(popup) = &mut self.search.popup {
+            popup.completions = Some((origin, candidates));
         }
         self.refresh_search(cx);
     }
@@ -329,6 +349,9 @@ impl MainWindow {
             }
             Target::Run(configuration) => self.start_run(configuration, window, cx),
             Target::Usage(destination) => self.visit_destination(destination, cx),
+            Target::Completion(origin, completion) => {
+                self.accept_completion(origin, completion, cx)
+            }
             Target::Action(name) => {
                 if let Some(action) = search_actions()
                     .into_iter()
@@ -362,6 +385,29 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if mode == Mode::Completion {
+            if let Some((origin, candidates)) = &popup.completions {
+                let (items, targets) = candidates
+                    .iter()
+                    .filter(|candidate| candidate.matches(&query))
+                    .map(|candidate| {
+                        let label = candidate.source().map_or_else(
+                            || candidate.label().to_owned(),
+                            |source| format!("{} · {source}", candidate.label()),
+                        );
+                        (
+                            PickerItem::new(label),
+                            Target::Completion(origin.clone(), candidate.clone()),
+                        )
+                    })
+                    .unzip();
+                popup.targets = targets;
+                popup
+                    .picker
+                    .update(cx, |picker, cx| picker.set_items(items, cx));
+            }
+            return;
+        }
         if mode == Mode::Usages {
             let query = query.to_lowercase();
             let (items, targets) = popup
@@ -600,6 +646,8 @@ fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
         .chain(super::key_bindings())
         .chain(super::run_panel::key_bindings())
         .chain(super::navigation::key_bindings())
+        .chain(super::completion::key_bindings())
+        .chain(super::type_information::key_bindings())
         .map(|binding| binding.action().boxed_clone())
         .chain(editor_panes::actions())
         .collect()

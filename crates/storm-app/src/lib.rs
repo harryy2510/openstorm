@@ -24,6 +24,7 @@ use storm_workspace::{
 };
 
 mod analysis_index;
+mod completion;
 mod editor_panes;
 mod language;
 mod local_history;
@@ -34,6 +35,7 @@ mod project_replace;
 mod run_panel;
 mod search_picker;
 mod terminal_panel;
+mod type_information;
 
 use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
 use project_find::{FindInFiles, ProjectFind, ReplaceInFiles};
@@ -139,6 +141,8 @@ pub fn init(cx: &mut App) {
     storm_ui::init(cx);
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(navigation::key_bindings());
+    cx.bind_keys(completion::key_bindings());
+    cx.bind_keys(type_information::key_bindings());
     cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
     cx.bind_keys(run_panel::key_bindings());
@@ -533,6 +537,9 @@ impl Theme {
 pub struct MainWindow {
     analysis: analysis_index::AnalysisIndex,
     navigation: navigation::Navigation,
+    completion_request: u64,
+    type_card_request: u64,
+    inlay_hint_request: u64,
     language: language::ProjectLanguage,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
@@ -607,6 +614,9 @@ impl MainWindow {
         let mut this = Self {
             analysis: analysis_index::AnalysisIndex::default(),
             navigation: navigation::Navigation::default(),
+            completion_request: 0,
+            type_card_request: 0,
+            inlay_hint_request: 0,
             language: language::ProjectLanguage::configured(root.as_deref()),
             local_history: root
                 .as_deref()
@@ -1381,6 +1391,10 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::navigate_back))
             .on_action(cx.listener(Self::navigate_forward))
+            .on_action(cx.listener(Self::show_completion))
+            .on_action(cx.listener(Self::quick_documentation))
+            .on_action(cx.listener(Self::parameter_info))
+            .on_action(cx.listener(Self::show_inlay_hints))
             .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))

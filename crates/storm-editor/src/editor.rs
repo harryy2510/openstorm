@@ -1,4 +1,5 @@
 use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::ops::Range;
@@ -163,6 +164,8 @@ impl EventEmitter<TextChanged> for Editor {}
 pub struct Editor {
     buffer: Rc<RefCell<Buffer>>,
     emit_text_changes: bool,
+    type_information: Option<(Rope, usize, SharedString)>,
+    inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -218,6 +221,8 @@ impl Editor {
         Self {
             buffer,
             emit_text_changes: false,
+            type_information: None,
+            inlay_hints: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -371,6 +376,47 @@ impl Editor {
 
     pub fn buffer(&self) -> Ref<'_, Buffer> {
         self.buffer.borrow()
+    }
+
+    pub fn show_type_information(
+        &mut self,
+        source: Rope,
+        caret: usize,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.type_information = Some((source, caret, text.into()));
+        cx.notify();
+    }
+
+    pub fn show_inlay_hints(
+        &mut self,
+        source: Rope,
+        by_line: BTreeMap<usize, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inlay_hints = Some((
+            source,
+            by_line
+                .into_iter()
+                .map(|(line, text)| (line, text.into()))
+                .collect(),
+        ));
+        cx.notify();
+    }
+
+    fn visible_type_information(&self) -> Option<&SharedString> {
+        let (source, caret, text) = self.type_information.as_ref()?;
+        (self.head == *caret && self.buffer.borrow().rope().is_instance(source)).then_some(text)
+    }
+
+    fn current_hints(&self) -> Option<&BTreeMap<usize, SharedString>> {
+        let (source, by_line) = self.inlay_hints.as_ref()?;
+        self.buffer
+            .borrow()
+            .rope()
+            .is_instance(source)
+            .then_some(by_line)
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -1003,6 +1049,7 @@ struct Frame {
     layout: Layout,
     colors: EditorColors,
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
+    inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1058,6 +1105,8 @@ impl Editor {
         let theme = syntax_theme(window.appearance());
 
         let mut lines = Vec::new();
+        let mut inlay_hints = Vec::new();
+        let hints = self.current_hints();
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
@@ -1081,6 +1130,19 @@ impl Editor {
                 ),
                 colors: line_colors,
             };
+            if let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
+                let x =
+                    px(layout.text_left() + layout.metrics.cell_width * 2.) + shaped.layout.width;
+                if x < width {
+                    let glyphs = window.text_system().shape_line(
+                        hint.clone(),
+                        px(FONT_SIZE - 1.),
+                        &[run(hint.len(), colors.line_number)],
+                        None,
+                    );
+                    inlay_hints.push((point(x, px(layout.line_y(line))), glyphs));
+                }
+            }
             let number = (line + 1).to_string();
             let number_len = number.len();
             let number = window.text_system().shape_line(
@@ -1135,6 +1197,7 @@ impl Editor {
             layout,
             colors,
             lines,
+            inlay_hints,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1185,6 +1248,7 @@ fn paint(
         layout,
         colors,
         lines,
+        inlay_hints,
         selection,
         find_hits,
         caret,
@@ -1222,6 +1286,16 @@ fn paint(
                 line_height,
                 &text,
                 colors.text,
+                window,
+                cx,
+            ));
+        }
+        for (position, hint) in inlay_hints {
+            report(hint.paint(
+                bounds.origin + position,
+                line_height,
+                TextAlign::Left,
+                None,
                 window,
                 cx,
             ));
@@ -1341,6 +1415,21 @@ impl Render for Editor {
                 })
         });
         let find_bar = self.find_bar(colors, cx);
+        let type_information = self.visible_type_information().map(|text| {
+            div()
+                .absolute()
+                .bottom_2()
+                .left_2()
+                .max_w(px(560.))
+                .rounded_md()
+                .border_1()
+                .border_color(colors.line_number)
+                .bg(colors.background)
+                .text_color(colors.text)
+                .px_3()
+                .py_2()
+                .child(text.clone())
+        });
         let format_status = self.format_error.as_ref().map(|error| {
             div()
                 .absolute()
@@ -1396,6 +1485,7 @@ impl Render for Editor {
             .children(find_bar)
             .child(content)
             .children(go_to_prompt)
+            .children(type_information)
             .children(format_status)
     }
 }
@@ -1425,6 +1515,28 @@ mod tests {
 
     use crate::actions::REGISTRY;
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn type_card_and_hints_follow_the_document_snapshot(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::new(Buffer::new("const item = make();\n"), None, cx));
+        editor.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            editor.show_type_information(source.clone(), 0, "make(): string".into(), cx);
+            editor.show_inlay_hints(source.clone(), BTreeMap::from([(0, ": string".into())]), cx);
+            assert_eq!(
+                editor.visible_type_information().unwrap().as_ref(),
+                "make(): string"
+            );
+            assert_eq!(editor.current_hints().unwrap()[&0].as_ref(), ": string");
+            editor.select_to(1, false, cx);
+            assert!(editor.visible_type_information().is_none());
+            assert!(editor.current_hints().is_some());
+            editor.apply_replacements(&source, vec![(6..10, "newItem".into())], cx);
+            editor.select_to(0, false, cx);
+            assert!(editor.visible_type_information().is_none());
+            assert!(editor.current_hints().is_none());
+        });
+    }
 
     #[gpui_kit::test]
     fn selection_extends_from_the_anchor(cx: &mut TestAppContext) {

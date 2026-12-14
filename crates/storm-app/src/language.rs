@@ -94,6 +94,21 @@ impl MainWindow {
     where
         R::Result: Send + 'static,
     {
+        self.request_language_document(
+            path,
+            move |session, path| session.request_at::<R>(path, byte, params),
+            cx,
+        )
+    }
+
+    pub(super) fn request_language_document<T: Send + 'static>(
+        &mut self,
+        path: PathBuf,
+        request: impl FnOnce(&mut ProjectSession, &Path) -> Result<DocumentRequest<T>, storm_lsp::Error>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<Started<T>>> {
         self.sync_language(&path, true, cx);
         if !self.language.versions.contains_key(&path) {
             return None;
@@ -105,9 +120,7 @@ impl MainWindow {
         self.language.requests.push_back(Box::new(move |session| {
             if !sender.is_canceled() {
                 let encoding = session.position_encoding().clone();
-                let reply = session
-                    .request_at::<R>(&path, byte, params)
-                    .map(|request| (request, encoding));
+                let reply = request(session, &path).map(|request| (request, encoding));
                 let _ = sender.send(reply);
             }
         }));
