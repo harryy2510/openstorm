@@ -39,6 +39,8 @@ pub const FONT_FAMILY: &str = "JetBrains Mono";
 const FONT_SIZE: f32 = 13.;
 const LINE_SPACING: f32 = 1.2;
 const CARET_WIDTH: f32 = 2.;
+const TEST_GUTTER_LEFT: f32 = 7.;
+const TEST_GUTTER_END: f32 = 17.;
 /// How often a drag outside the editor scrolls it and extends the selection.
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -167,6 +169,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -225,6 +228,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            test_lines: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -276,6 +280,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.test_lines = self.test_lines.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -440,6 +445,33 @@ impl Editor {
             .rope()
             .is_instance(source)
             .then_some(lines)
+    }
+
+    pub fn set_test_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, SharedString>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.test_lines.is_none() && lines.is_empty() {
+            return;
+        }
+        self.test_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    fn current_test_lines(&self) -> Option<&BTreeMap<usize, SharedString>> {
+        let (source, lines) = self.test_lines.as_ref()?;
+        let buffer = self.buffer.borrow();
+        (!buffer.is_modified() && buffer.rope().is_instance(source)).then_some(lines)
+    }
+
+    pub fn test_at_caret(&self) -> Option<(usize, SharedString)> {
+        let line = self.buffer.borrow().offset_to_point(self.head).line;
+        self.current_test_lines()?
+            .get(&line)
+            .cloned()
+            .map(|name| (line, name))
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -973,7 +1005,17 @@ impl Editor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
-        let offset = self.layout().hit_test(&self.buffer.borrow(), x, y);
+        let layout = self.layout();
+        let offset = layout.hit_test(&self.buffer.borrow(), x, y);
+        if (TEST_GUTTER_LEFT..TEST_GUTTER_END).contains(&x)
+            && self
+                .current_test_lines()
+                .is_some_and(|lines| lines.contains_key(&layout.line_at_y(y)))
+        {
+            self.select_to(offset, false, cx);
+            window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+            return;
+        }
         self.selecting = true;
         self.pointer = event.position;
         self.select_to(offset, event.modifiers.shift, cx);
@@ -1087,6 +1129,7 @@ struct Frame {
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
+    tests: Vec<gpui_kit::Point<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1145,11 +1188,22 @@ impl Editor {
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
         let problem_lines = self.current_problem_lines();
+        let test_lines = self.current_test_lines();
         let mut problems = Vec::new();
+        let mut tests = Vec::new();
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
         for line in layout.visible_lines() {
+            if test_lines.is_some_and(|lines| lines.contains_key(&line)) {
+                tests.push(
+                    origin
+                        + point(
+                            px(TEST_GUTTER_LEFT + 1.),
+                            px(layout.line_y(line)) + line_height * 0.5,
+                        ),
+                );
+            }
             if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
                 problems.push((
                     Bounds::new(
@@ -1247,6 +1301,7 @@ impl Editor {
             lines,
             inlay_hints,
             problems,
+            tests,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1299,6 +1354,7 @@ fn paint(
         lines,
         inlay_hints,
         problems,
+        tests,
         selection,
         find_hits,
         caret,
@@ -1322,6 +1378,16 @@ fn paint(
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
             window.paint_quad(fill(marker, color));
+        }
+        for origin in tests {
+            for column in 0..5 {
+                let half_height = px((5 - column) as f32 * 0.9);
+                let marker = Bounds::new(
+                    origin + point(px(column as f32 * 1.3), -half_height),
+                    size(px(1.3), half_height * 2.),
+                );
+                window.paint_quad(fill(marker, rgb(0x5ca86b)));
+            }
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {

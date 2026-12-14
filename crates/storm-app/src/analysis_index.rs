@@ -120,6 +120,9 @@ impl MainWindow {
                         view.run_analysis(cx);
                     }
                     view.refresh_symbol_search(cx);
+                    for path in view.editors.keys() {
+                        view.refresh_test_gutter(path, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
