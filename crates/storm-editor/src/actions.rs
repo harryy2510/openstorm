@@ -26,6 +26,7 @@ pub enum Command {
     MoveLine(bool),
     ExtendSelection,
     ShrinkSelection,
+    MatchingBrace,
     GoToLine,
     OpenFind(bool),
     FindNext(bool),
@@ -113,6 +114,7 @@ registry! {
     MoveLineDown, "shift-cmd-down", Command::MoveLine(true);
     ExtendSelection, "alt-up", Command::ExtendSelection;
     ShrinkSelection, "alt-down", Command::ShrinkSelection;
+    MoveToMatchingBrace, "ctrl-m", Command::MatchingBrace;
     GoToLine, "cmd-l", Command::GoToLine;
     Find, "cmd-f", Command::OpenFind(false);
     Replace, "cmd-r", Command::OpenFind(true);

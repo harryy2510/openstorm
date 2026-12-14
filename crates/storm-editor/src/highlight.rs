@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use storm_buffer::{Rope, RopeSlice};
 use storm_syntax::{
-    HighlightSpan, Language, Point, SyntaxError, SyntaxTree, TextEdit, TextSource, TokenKind,
+    HighlightSpan, Language, Point, SyntaxError, SyntaxStructure, SyntaxTree, TextEdit, TextSource,
+    TokenKind,
 };
 
 use crate::layout::{MAX_ZERO_WIDTH_RUN, advance};
@@ -271,6 +272,14 @@ impl Highlighter {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// The current parsed revision, when it is available for a structural query.
+    pub fn structure(&self) -> Option<SyntaxStructure> {
+        if self.full || self.running || self.disabled || !self.pending.is_empty() {
+            return None;
+        }
+        self.tree.as_ref()?.structure()
     }
 
     /// How many times the text has changed.

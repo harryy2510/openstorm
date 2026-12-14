@@ -155,6 +155,40 @@ pub struct DelimiterPair {
     pub matching: usize,
 }
 
+/// An immutable snapshot of a parsed revision for background structural queries.
+#[derive(Clone)]
+pub struct SyntaxStructure(Tree);
+
+impl SyntaxStructure {
+    /// Finds a structural delimiter immediately at or before the caret.
+    pub fn matching_delimiter(&self, caret: usize) -> Option<DelimiterPair> {
+        matching_delimiter(self.0.root_node(), caret)
+    }
+
+    /// The innermost foldable scope as a range of hidden lines.
+    pub fn fold_region(&self, caret: usize) -> Option<Range<usize>> {
+        fold_region(self.0.root_node(), caret)
+    }
+}
+
+fn matching_delimiter(root: Node<'_>, caret: usize) -> Option<DelimiterPair> {
+    pair_at(root, caret).or_else(|| pair_at(root, caret.checked_sub(1)?))
+}
+
+fn fold_region(root: Node<'_>, caret: usize) -> Option<Range<usize>> {
+    let at = root.descendant_for_byte_range(caret, caret)?;
+    for node in std::iter::successors(Some(at), Node::parent) {
+        if let Some((open, close)) = scoped_delimiters(node) {
+            let first_hidden = open.start_position().row + 1;
+            let end = close.start_position().row;
+            if first_hidden < end {
+                return Some(first_hidden..end);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delimiter {
     Open(&'static str),
@@ -291,6 +325,10 @@ impl SyntaxTree {
         self.tree.is_some()
     }
 
+    pub fn structure(&self) -> Option<SyntaxStructure> {
+        self.tree.clone().map(SyntaxStructure)
+    }
+
     /// Whether the tree has a syntax error somewhere. Highlighting still works.
     pub fn has_errors(&self) -> bool {
         self.tree
@@ -301,25 +339,13 @@ impl SyntaxTree {
     /// Finds a structural delimiter immediately at or before the caret. String text,
     /// comments, and regular expressions are never punctuation nodes.
     pub fn matching_delimiter(&self, caret: usize) -> Option<DelimiterPair> {
-        let root = self.tree.as_ref()?.root_node();
-        pair_at(root, caret).or_else(|| pair_at(root, caret.checked_sub(1)?))
+        matching_delimiter(self.tree.as_ref()?.root_node(), caret)
     }
 
     /// The innermost foldable scope at `caret` as a range of hidden lines. The
     /// opening and closing lines remain visible and an empty fold is skipped.
     pub fn fold_region(&self, caret: usize) -> Option<Range<usize>> {
-        let root = self.tree.as_ref()?.root_node();
-        let at = root.descendant_for_byte_range(caret, caret)?;
-        for node in std::iter::successors(Some(at), Node::parent) {
-            if let Some((open, close)) = scoped_delimiters(node) {
-                let first_hidden = open.start_position().row + 1;
-                let end = close.start_position().row;
-                if first_hidden < end {
-                    return Some(first_hidden..end);
-                }
-            }
-        }
-        None
+        fold_region(self.tree.as_ref()?.root_node(), caret)
     }
 
     /// Parses `text` from scratch and drops the old tree.

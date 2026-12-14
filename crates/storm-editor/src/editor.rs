@@ -30,6 +30,7 @@ use crate::motion::{self, Motion};
 
 mod find_bar;
 mod reformat;
+mod structure;
 
 use find_bar::FindBar;
 use reformat::Formatting;
@@ -205,6 +206,7 @@ pub struct Editor {
     highlighter: Option<Highlighter>,
     /// The reparse that runs on the background executor, if any.
     highlight_task: Option<Task<()>>,
+    brackets: structure::Brackets,
     paint_probe: Option<PaintProbe>,
 }
 
@@ -256,6 +258,7 @@ impl Editor {
             format_error: None,
             highlighter,
             highlight_task: None,
+            brackets: structure::Brackets::default(),
             paint_probe: None,
         }
     }
@@ -659,6 +662,7 @@ impl Editor {
             Command::ExtendSelection | Command::ShrinkSelection => {
                 self.resize_selection(command == Command::ExtendSelection, cx);
             }
+            Command::MatchingBrace => self.sync_brackets(true, cx),
             Command::GoToLine => {
                 self.go_to_input = Some(String::new());
                 cx.notify();
@@ -1088,6 +1092,7 @@ struct Frame {
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
     selection: Vec<Bounds<Pixels>>,
+    brackets: [Option<Bounds<Pixels>>; 2],
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
@@ -1138,6 +1143,28 @@ impl Editor {
         // Only the cells that fit on screen are copied, shaped and measured,
         // so the cost of a frame does not grow with line length.
         let max_cells = layout.cells_in(width.as_f32());
+        let visible = layout.visible_lines();
+        let brackets = self.bracket_offsets().map_or([None; 2], |offsets| {
+            offsets.map(|offset| {
+                let at = buffer.offset_to_point(offset);
+                if !visible.contains(&at.line) {
+                    return None;
+                }
+                let chars = line_chars(&buffer, at.line);
+                let start = rope.line_to_char(at.line);
+                let span = layout.selection_span(
+                    chars,
+                    start,
+                    buffer.line_len(at.line),
+                    &(offset..offset + 1),
+                    max_cells,
+                )?;
+                Some(Bounds::new(
+                    origin + point(px(span.start), px(layout.line_y(at.line))),
+                    size(px(span.end - span.start), line_height),
+                ))
+            })
+        });
 
         let theme = syntax_theme(window.appearance());
 
@@ -1248,6 +1275,7 @@ impl Editor {
             inlay_hints,
             problems,
             selection: selection_rects,
+            brackets,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
                 let x = layout.caret_x(
@@ -1300,6 +1328,7 @@ fn paint(
         inlay_hints,
         problems,
         selection,
+        brackets,
         find_hits,
         caret,
         caret_row,
@@ -1318,6 +1347,11 @@ fn paint(
         }
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
+        }
+        for mut rect in brackets.into_iter().flatten() {
+            rect.origin.y += rect.size.height - px(2.);
+            rect.size.height = px(2.);
+            window.paint_quad(fill(rect, rgb(0x548af7)));
         }
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
@@ -1518,6 +1552,7 @@ impl Render for Editor {
                         let colors = EditorColors::for_appearance(window.appearance());
                         entity.update(cx, |editor, cx| {
                             editor.bounds = bounds;
+                            editor.sync_brackets(false, cx);
                             editor.sync_highlights(cx);
                             let layout = editor.layout();
                             editor.sync_find_viewport(
@@ -1781,6 +1816,7 @@ mod tests {
                 "cmd-g",
                 "shift-cmd-g",
                 "alt-cmd-l",
+                "ctrl-m",
             ])
             .collect();
         for entry in REGISTRY {
@@ -2113,6 +2149,33 @@ mod tests {
         assert_eq!(kind_in(&editor, cx, 0, "'x'"), Some(TokenKind::String));
         assert_eq!(kind_in(&editor, cx, 1, "let"), Some(TokenKind::Keyword));
         assert_eq!(kind_in(&editor, cx, 1, "\"y\""), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn matching_brace_uses_the_current_syntax_and_unicode_offsets(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "const café = { item: '}' };";
+        let start = text.chars().position(|ch| ch == '{').unwrap();
+        let end = text[..text.rfind('}').unwrap()].chars().count();
+        let literal = text.chars().position(|ch| ch == '}').unwrap();
+        let (editor, cx) = open_ts(cx, text);
+        run_highlights(&editor, cx);
+        select(&editor, start, start, cx);
+        cx.simulate_keystrokes("ctrl-m");
+        cx.run_until_parked();
+        assert_eq!(state(&editor, cx), (text.to_owned(), end, end));
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.bracket_offsets()),
+            Some([end, start])
+        );
+        select(&editor, literal, literal, cx);
+        cx.simulate_keystrokes("ctrl-m");
+        cx.run_until_parked();
+        assert_eq!(state(&editor, cx), (text.to_owned(), literal, literal));
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.bracket_offsets()),
+            None
+        );
     }
 
     #[gpui_kit::test]
