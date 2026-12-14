@@ -27,6 +27,8 @@ pub enum Command {
     ExtendSelection,
     ShrinkSelection,
     MatchingBrace,
+    Collapse,
+    Expand,
     GoToLine,
     OpenFind(bool),
     FindNext(bool),
@@ -115,6 +117,8 @@ registry! {
     ExtendSelection, "alt-up", Command::ExtendSelection;
     ShrinkSelection, "alt-down", Command::ShrinkSelection;
     MoveToMatchingBrace, "ctrl-m", Command::MatchingBrace;
+    CollapseRegion, "cmd--", Command::Collapse;
+    ExpandRegion, "cmd-+", Command::Expand;
     GoToLine, "cmd-l", Command::GoToLine;
     Find, "cmd-f", Command::OpenFind(false);
     Replace, "cmd-r", Command::OpenFind(true);

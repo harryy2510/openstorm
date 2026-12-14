@@ -276,7 +276,7 @@ impl Editor {
         let Some(matches) = bar.matches.clone() else {
             return;
         };
-        let lines = layout.visible_lines();
+        let lines = self.folds.source_range(layout.visible_lines());
         if bar.view_task.is_some()
             || bar
                 .viewport

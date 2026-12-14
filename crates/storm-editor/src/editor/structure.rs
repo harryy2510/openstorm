@@ -3,13 +3,13 @@ use storm_buffer::Rope;
 
 use super::Editor;
 
-struct Location {
-    source: Rope,
-    caret: usize,
+pub(super) struct Location {
+    pub(super) source: Rope,
+    pub(super) caret: usize,
 }
 
 impl Location {
-    fn is_current(&self, source: &Rope, caret: usize) -> bool {
+    pub(super) fn is_current(&self, source: &Rope, caret: usize) -> bool {
         self.caret == caret && self.source.is_instance(source)
     }
 }
