@@ -14,8 +14,15 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{
     Config, Osc52, RenderableCursor, Term, TermMode, viewport_to_point,
 };
-use alacritty_terminal::tty::{self, Options, Pty, Shell};
+use alacritty_terminal::tty::{self, Options, Shell};
 use async_channel::{Receiver, Sender, bounded};
+
+#[cfg(unix)]
+mod shutdown;
+#[cfg(not(unix))]
+use alacritty_terminal::tty::Pty as SessionPty;
+#[cfg(unix)]
+use shutdown::SessionPty;
 
 pub(crate) const HISTORY_LINES: usize = 10_000;
 
@@ -63,7 +70,7 @@ impl EventListener for TerminalEvents {
     }
 }
 
-type Reader = JoinHandle<(EventLoop<Pty, TerminalEvents>, State)>;
+type Reader = JoinHandle<(EventLoop<SessionPty, TerminalEvents>, State)>;
 
 pub(crate) struct Session {
     term: Arc<FairMutex<Term<TerminalEvents>>>,
@@ -128,6 +135,8 @@ impl Session {
             .into(),
         };
         let pty = tty::new(&options, size.into(), 0)?;
+        #[cfg(unix)]
+        let pty = SessionPty::new(pty);
         let (events, receiver) = bounded(32);
         let events = TerminalEvents(events);
         let config = Config {
@@ -319,6 +328,20 @@ mod tests {
     #[test]
     fn dropping_the_session_releases_the_reader() {
         let (session, _events) = open();
+        let term = Arc::downgrade(&session.term);
+        drop(session);
+        await_condition(|| term.upgrade().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_releases_a_shell_that_ignores_hangup() {
+        let (session, _events) = open();
+        // Escaping the R keeps the echoed shell command from satisfying the probe.
+        session.write(b"trap '' HUP; printf '\\122EADY\\n'; read ignored; exit\n".to_vec());
+        await_condition(|| {
+            grid_text(&session).is_some_and(|text| text.lines().any(|line| line.trim() == "READY"))
+        });
         let term = Arc::downgrade(&session.term);
         drop(session);
         await_condition(|| term.upgrade().is_none());
