@@ -8922,6 +8922,8 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "gpui-kit",
+ "polling",
+ "rustix",
  "storm-editor",
  "storm-ui",
 ]
