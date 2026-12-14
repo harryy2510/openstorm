@@ -57,7 +57,9 @@ Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that bui
 
 Logic that needs no GPU (layout math, hit-testing, selection geometry, argument parsing) goes in plain functions with plain unit tests, so it runs everywhere, including machines that cannot build GPUI.
 
-For the native TypeScript smoke test (storm-lsp), set `OPENSTORM_TYPESCRIPT7` to an absolute path to the unpacked platform package's `lib/tsc`, then run `cargo test --locked -p storm-lsp typescript_7_initializes_hovers_and_shuts_down -- --ignored`. Linux CI fetches Microsoft's 7.0.2 native package and verifies SHA-512 before running it. Launch with `--lsp --stdio` and omit params for `shutdown` and `exit`. A status of 1 after the acknowledged shutdown is normal for that binary. The standard tests use a stdio fixture peer.
+For the native TypeScript smoke tests (storm-lsp), set `OPENSTORM_TYPESCRIPT7` to an absolute path to the unpacked platform package's `lib/tsc`, then run `cargo test --locked -p storm-lsp typescript_7_ -- --ignored`. Linux CI fetches Microsoft's 7.0.2 native package and verifies SHA-512 before running it. Launch with `--lsp --stdio` and omit params for `shutdown` and `exit`. A status of 1 after the acknowledged shutdown is normal for that binary. The standard tests use a stdio fixture peer.
+
+The deterministic GPUI executor cannot wait for an external child or watcher thread. Test shared document state and split behavior in the app, wire protocol against the child in storm-lsp, and watcher delivery in the analysis integration fixture.
 
 ## Worst-case inputs
 

@@ -351,14 +351,14 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 Git reads and run configurations can start independently of the M2 language work. T48 and T53 are the first tasks. T57 closes M3 once the preceding milestone and all M3 gate evidence are ready.
 
 ### T48 Git worktree status
-- status: todo
+- status: done
 - needs: T17
 - crates: storm-git
 - scope: use gix to discover the repository and read branch and staged, unstaged, untracked and conflicted status. Support repositories opened from a subdirectory or a linked worktree.
 - done when: fixtures exercise all status classes, rename and deletion entries, detached HEAD, non-Unicode paths and cancellation during a large scan.
 
 ### T49 Diff models
-- status: todo
+- status: done
 - needs: T48
 - crates: storm-git
 - scope: compute staged and unstaged hunks from Git blobs and working text off the UI thread, with limits for binary or large inputs.
@@ -386,7 +386,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: tests cover merge parents, truncated history, missing commits, unsaved edits and selecting the correct author line through scrolling.
 
 ### T53 Run configurations and discovery
-- status: todo
+- status: done
 - needs: T24
 - crates: storm-run, storm-workspace
 - scope: discover package scripts, supported package managers and Node files, and store explicit cwd and argument selections in project settings.
