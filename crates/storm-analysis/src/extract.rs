@@ -3,7 +3,10 @@
 use std::{collections::BTreeSet, path::Path};
 
 use oxc_allocator::Allocator;
-use oxc_ast::AstKind;
+use oxc_ast::{
+    AstKind,
+    ast::{FunctionType, TSType},
+};
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -54,7 +57,8 @@ pub fn extract_expression(
         .iter()
         .find(|node| node.span() == selection && expression(node.kind()))
         .ok_or("Select one complete expression.")?;
-    let (insertion, annotation) = insertion_point(&semantic, selected)?;
+    let (insertion, annotation) =
+        insertion_point(&semantic, selected, source_type.is_typescript())?;
     let annotation = annotation.map_or("", |span| span.source_text(source));
 
     if nodes.iter().any(|node| match node.kind() {
@@ -149,6 +153,7 @@ fn expression(kind: AstKind<'_>) -> bool {
 fn insertion_point(
     semantic: &Semantic<'_>,
     selected: &AstNode<'_>,
+    typescript: bool,
 ) -> Result<(u32, Option<Span>), &'static str> {
     let nodes = semantic.nodes();
     let mut current = selected.span();
@@ -172,9 +177,13 @@ fn insertion_point(
                 whole_expression = false;
             }
             AstKind::ParenthesizedExpression(_) => {}
-            AstKind::ReturnStatement(_)
-            | AstKind::ExpressionStatement(_)
-            | AstKind::ThrowStatement(_) => {
+            AstKind::ReturnStatement(_) => {
+                if typescript && whole_expression {
+                    annotation = return_annotation(semantic, id)?;
+                }
+                statement = Some(parent.span().start);
+            }
+            AstKind::ExpressionStatement(_) | AstKind::ThrowStatement(_) => {
                 statement = Some(parent.span().start);
             }
             AstKind::VariableDeclarator(declaration)
@@ -214,6 +223,38 @@ fn insertion_point(
         current = parent.span();
     }
     Err(CONTROL_FLOW)
+}
+
+fn return_annotation(
+    semantic: &Semantic<'_>,
+    statement: oxc_syntax::node::NodeId,
+) -> Result<Option<Span>, &'static str> {
+    let Some((annotation, special, inferred_context)) = semantic
+        .nodes()
+        .ancestors_enumerated(statement)
+        .find_map(|(_, node)| match node.kind() {
+            AstKind::Function(function) => Some((
+                function.return_type.as_deref(),
+                function.r#async || function.generator,
+                function.r#type == FunctionType::FunctionExpression,
+            )),
+            AstKind::ArrowFunctionExpression(arrow) => {
+                Some((arrow.return_type.as_deref(), arrow.r#async, true))
+            }
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    match annotation {
+        Some(annotation)
+            if !special && !matches!(annotation.type_annotation, TSType::TSTypePredicate(_)) =>
+        {
+            Ok(Some(annotation.span))
+        }
+        None if !inferred_context && !special => Ok(None),
+        _ => Err("The return expression's contextual type cannot be preserved."),
+    }
 }
 
 fn function(
@@ -365,5 +406,37 @@ mod tests {
             extract(source, selection, ExtractKind::Function).unwrap(),
             "const part = (): {kind: \"ok\"} => (({kind: \"ok\"}));\nconst value: {kind: \"ok\"} = part();"
         );
+    }
+
+    #[test]
+    fn preserves_annotated_return_types_without_copying_predicate_or_async_types() {
+        let source = r#"function getValue(): { kind: "ok" } { return {kind: "ok"}; }"#;
+        let selection = r#"{kind: "ok"}"#;
+        for (kind, expected) in [
+            (
+                ExtractKind::Variable,
+                r#"function getValue(): { kind: "ok" } { const part: { kind: "ok" } = ({kind: "ok"}); return part; }"#,
+            ),
+            (
+                ExtractKind::Function,
+                r#"function getValue(): { kind: "ok" } { const part = (): { kind: "ok" } => ({kind: "ok"}); return part(); }"#,
+            ),
+        ] {
+            assert_eq!(extract(source, selection, kind).unwrap(), expected);
+        }
+        for source in [
+            "async function getValue(): Promise<number> { return 1; }",
+            "const getValue: () => number = () => { return 1; };",
+            "function isString(value: unknown): value is string { return typeof value === 'string'; }",
+        ] {
+            let expression = source
+                .split_once("return ")
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .0;
+            assert!(extract(source, expression, ExtractKind::Variable).is_err());
+        }
     }
 }
