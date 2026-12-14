@@ -1565,12 +1565,37 @@ mod tests {
         assert!(cx.windows().is_empty());
     }
 
-    /// A fresh project directory under the system temp dir.
+    /// A fresh project directory with the same canonical path the app will use.
     pub(super) fn temp_project(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("openstorm-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        dir.canonicalize().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn a_symlink_and_its_target_share_one_project_window(cx: &mut TestAppContext) {
+        let fixture = temp_project("linked-project");
+        let project = fixture.join("source");
+        let link = fixture.join("link");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        cx.update(init);
+        let first = cx.update(|cx| open(Some(link), cx));
+        cx.run_until_parked();
+        let first = first.await.unwrap();
+        first
+            .update(cx, |view, _, _| {
+                assert_eq!(view.tree().unwrap().root(), project)
+            })
+            .unwrap();
+        let second = cx.update(|cx| open(Some(project.clone()), cx));
+        cx.run_until_parked();
+        second.await.unwrap();
+        assert_eq!(cx.windows().len(), 1);
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     fn tree_names(view: &MainWindow) -> Vec<String> {
