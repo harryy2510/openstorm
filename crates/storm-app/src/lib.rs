@@ -17,7 +17,7 @@ use gpui_kit::{
     WindowOptions, actions, div, px, rgb, size, uniform_list,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
-use storm_editor::Editor;
+use storm_editor::{Editor, TextChanged};
 use storm_ui::{Dock, Slot};
 use storm_workspace::{
     ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
@@ -529,7 +529,7 @@ pub struct MainWindow {
     editors: HashMap<PathBuf, Entity<Editor>>,
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
-    observers: HashMap<PathBuf, Subscription>,
+    observers: HashMap<PathBuf, (Subscription, Option<Subscription>)>,
     /// Focus the active editor on the next render.
     focus_editor: bool,
     /// Remove the window on the next render. Set by code that has no
@@ -749,13 +749,19 @@ impl MainWindow {
     fn watch_editor(&mut self, path: PathBuf, editor: &Entity<Editor>, cx: &mut Context<Self>) {
         let key = path.clone();
         let observer = cx.observe(editor, move |this, _, cx| this.editor_changed(&key, cx));
-        self.observers.insert(path, observer);
+        let language = self.language.handles(&path).then(|| {
+            editor.update(cx, |editor, _| editor.enable_text_changes());
+            let key = path.clone();
+            cx.subscribe(editor, move |this, _, change, cx| {
+                this.sync_language(&key, matches!(change, TextChanged::Reload), cx);
+            })
+        });
+        self.observers.insert(path, (observer, language));
     }
 
     /// An editor changed: update its tab's modified state, and finish what
     /// waited for a save.
     fn editor_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.sync_language(path, false, cx);
         let (modified, failed) = match self.editors.get(path) {
             Some(editor) => {
                 let editor = editor.read(cx);
@@ -1107,12 +1113,7 @@ impl MainWindow {
                 }
                 let conflict = match result {
                     Ok(Some(buffer)) => {
-                        let reloaded =
-                            editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx));
-                        if reloaded {
-                            this.sync_language(&path, true, cx);
-                        }
-                        !reloaded
+                        !editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx))
                     }
                     Ok(None) => false,
                     Err(_) => true,

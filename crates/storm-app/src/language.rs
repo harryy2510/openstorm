@@ -36,14 +36,16 @@ pub(super) struct ProjectLanguage {
 
 impl ProjectLanguage {
     pub(super) fn configured(root: Option<&Path>) -> Self {
-        let configuration =
-            root.zip(std::env::var_os("OPENSTORM_TYPESCRIPT7"))
-                .map(|(root, executable)| {
-                    Arc::new(Configuration {
-                        root: root.to_path_buf(),
-                        executable: PathBuf::from(executable),
-                    })
-                });
+        let configuration = root
+            .and_then(|root| {
+                std::env::var_os("OPENSTORM_TYPESCRIPT7").map(|executable| (root, executable))
+            })
+            .map(|(root, executable)| {
+                Arc::new(Configuration {
+                    root: root.to_path_buf(),
+                    executable: PathBuf::from(executable),
+                })
+            });
         Self {
             configuration,
             ..Self::default()
@@ -60,15 +62,14 @@ impl ProjectLanguage {
         }
     }
 
-    fn sync_ready(&mut self, path: &Path, version: u64, force: bool) -> bool {
-        if !self
-            .configuration
+    pub(super) fn handles(&self, path: &Path) -> bool {
+        self.configuration
             .as_ref()
             .is_some_and(|config| path.starts_with(&config.root))
-            || !storm_analysis::is_supported(path)
-        {
-            return false;
-        }
+            && storm_analysis::is_supported(path)
+    }
+
+    fn sync_ready(&mut self, path: &Path, version: u64, force: bool) -> bool {
         let previous = self.versions.insert(path.to_path_buf(), version);
         force || previous != Some(version)
     }
@@ -76,6 +77,9 @@ impl ProjectLanguage {
 
 impl MainWindow {
     pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
+        if !self.language.handles(path) {
+            return;
+        }
         let Some(editor) = self.editors.get(path) else {
             return;
         };
@@ -199,6 +203,33 @@ mod tests {
                 assert_eq!(view.language.pending.len(), 1);
                 assert!(view.language.pending.remove(&file).unwrap().is_some());
                 view.language.versions[&file]
+            })
+            .unwrap();
+        std::fs::write(&file, "const updated = '🚀';").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.editors[&file].update(cx, |editor, cx| {
+                    editor.select_to(3, false, cx);
+                    editor.scroll_by(80., cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.language.pending.is_empty());
+                let replacement = storm_buffer::Buffer::load(&file).unwrap();
+                assert_eq!(replacement.version(), initial_version);
+                view.editors[&file].update(cx, |editor, cx| {
+                    assert!(editor.reload_from_disk(replacement, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                let update = view.language.pending.remove(&file).unwrap().unwrap();
+                assert_eq!(update.text(), "const updated = '🚀';");
             })
             .unwrap();
         cx.dispatch_action(SplitVertically);
