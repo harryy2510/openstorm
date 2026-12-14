@@ -17,13 +17,15 @@ use gpui_kit::{
     WindowOptions, actions, div, px, rgb, size, uniform_list,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
-use storm_editor::Editor;
+use storm_editor::{Editor, TextChanged};
 use storm_ui::{Dock, Slot};
 use storm_workspace::{
     ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
 };
 
+mod analysis_index;
 mod editor_panes;
+mod language;
 pub mod perf;
 mod project_find;
 mod project_replace;
@@ -365,7 +367,7 @@ pub fn open(
         cx.background_spawn(async move {
             let path = std::path::absolute(path)?;
             if path.is_dir() {
-                return Ok(Opened::Folder(path));
+                return path.canonicalize().map(Opened::Folder);
             }
             Buffer::load(&path)
                 .map(|buffer| Opened::File(path.clone(), buffer))
@@ -420,6 +422,20 @@ fn open_window(
     root: Option<PathBuf>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<WindowHandle<MainWindow>>> {
+    if let Some(root) = root.as_deref() {
+        for handle in open_windows(cx) {
+            let reused = handle.update(cx, |view, window, _| {
+                if view.tree().is_some_and(|tree| tree.root() == root) {
+                    window.activate_window();
+                    return true;
+                }
+                false
+            });
+            if reused.unwrap_or(false) {
+                return Task::ready(Ok(handle));
+            }
+        }
+    }
     let title = file
         .as_ref()
         .map(|(path, _)| path)
@@ -491,6 +507,8 @@ impl Theme {
 
 /// The root view of a main window.
 pub struct MainWindow {
+    analysis: analysis_index::AnalysisIndex,
+    language: language::ProjectLanguage,
     format_on_save: bool,
     search: ProjectSearch,
     project_find: Option<(Entity<ProjectFind>, Subscription)>,
@@ -511,7 +529,7 @@ pub struct MainWindow {
     editors: HashMap<PathBuf, Entity<Editor>>,
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
-    observers: HashMap<PathBuf, Subscription>,
+    observers: HashMap<PathBuf, (Subscription, Option<Subscription>)>,
     /// Focus the active editor on the next render.
     focus_editor: bool,
     /// Remove the window on the next render. Set by code that has no
@@ -549,6 +567,7 @@ impl MainWindow {
         });
         // The window's watches end with it.
         let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
+            this.language.stop(cx);
             if let Some(watcher) = cx.try_global::<AppWatcher>() {
                 for (path, recursive) in std::mem::take(&mut this.watched) {
                     let _ = watcher.0.send(WatchRequest::Remove(path, recursive));
@@ -556,6 +575,8 @@ impl MainWindow {
             }
         });
         let mut this = Self {
+            analysis: analysis_index::AnalysisIndex::default(),
+            language: language::ProjectLanguage::configured(root.as_deref()),
             format_on_save: false,
             search: ProjectSearch::default(),
             project_find: None,
@@ -717,6 +738,8 @@ impl MainWindow {
             .expect("pane exists")
             .open(path.clone());
         self.search.opened(&path);
+        self.start_analysis(&path, cx);
+        self.sync_language(&path, false, cx);
         self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
@@ -726,7 +749,14 @@ impl MainWindow {
     fn watch_editor(&mut self, path: PathBuf, editor: &Entity<Editor>, cx: &mut Context<Self>) {
         let key = path.clone();
         let observer = cx.observe(editor, move |this, _, cx| this.editor_changed(&key, cx));
-        self.observers.insert(path, observer);
+        let language = self.language.handles(&path).then(|| {
+            editor.update(cx, |editor, _| editor.enable_text_changes());
+            let key = path.clone();
+            cx.subscribe(editor, move |this, _, change, cx| {
+                this.sync_language(&key, matches!(change, TextChanged::Reload), cx);
+            })
+        });
+        self.observers.insert(path, (observer, language));
     }
 
     /// An editor changed: update its tab's modified state, and finish what
@@ -918,6 +948,7 @@ impl MainWindow {
             }
         }
         if !self.panes.all_tabs().any(|tabs| tabs.contains(&path)) {
+            self.close_language_document(&path, cx);
             self.observers.remove(&path);
             self.reloading.remove(&path);
             self.closing_after_save.remove(&path);
@@ -1017,6 +1048,7 @@ impl MainWindow {
             find.update(cx, |find, cx| find.files_changed(changes, cx));
         }
         self.update_index_for_changes(changes, cx);
+        self.update_analysis_for_changes(changes, cx);
         let mut refresh = HashSet::new();
         for change in changes {
             if change.kind != ChangeKind::Modified
@@ -1534,12 +1566,37 @@ mod tests {
         assert!(cx.windows().is_empty());
     }
 
-    /// A fresh project directory under the system temp dir.
+    /// A fresh project directory with the same canonical path the app will use.
     pub(super) fn temp_project(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("openstorm-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        dir.canonicalize().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn a_symlink_and_its_target_share_one_project_window(cx: &mut TestAppContext) {
+        let fixture = temp_project("linked-project");
+        let project = fixture.join("source");
+        let link = fixture.join("link");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        cx.update(init);
+        let first = cx.update(|cx| open(Some(link), cx));
+        cx.run_until_parked();
+        let first = first.await.unwrap();
+        first
+            .update(cx, |view, _, _| {
+                assert_eq!(view.tree().unwrap().root(), project)
+            })
+            .unwrap();
+        let second = cx.update(|cx| open(Some(project.clone()), cx));
+        cx.run_until_parked();
+        second.await.unwrap();
+        assert_eq!(cx.windows().len(), 1);
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     fn tree_names(view: &MainWindow) -> Vec<String> {

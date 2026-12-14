@@ -10,6 +10,14 @@ use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, NameSpan,
 };
 
+mod project;
+
+pub use project::{IndexError, ProjectIndex, ResolvedImport};
+
+pub fn is_supported(path: &Path) -> bool {
+    SourceType::from_path(path).is_ok()
+}
+
 /// UTF-8 byte offsets into the analyzed source.
 pub type ByteRange = Range<u32>;
 

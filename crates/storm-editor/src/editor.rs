@@ -151,9 +151,18 @@ struct DocumentChanges;
 
 impl EventEmitter<(EntityId, DocumentChange)> for DocumentChanges {}
 
+#[derive(Clone, Copy)]
+pub enum TextChanged {
+    Edit,
+    Reload,
+}
+
+impl EventEmitter<TextChanged> for Editor {}
+
 /// A text editor over one buffer: caret, selection and vertical scrolling.
 pub struct Editor {
     buffer: Rc<RefCell<Buffer>>,
+    emit_text_changes: bool,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -208,6 +217,7 @@ impl Editor {
         let highlighter = path.as_deref().and_then(Highlighter::for_path);
         Self {
             buffer,
+            emit_text_changes: false,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -274,6 +284,7 @@ impl Editor {
     }
 
     fn publish_document(&self, change: DocumentChange, cx: &mut Context<Self>) {
+        self.emit_text_change(change, cx);
         if let Some(changes) = &self.document_changes {
             let source = cx.entity_id();
             changes.update(cx, |_, cx| cx.emit((source, change)));
@@ -281,6 +292,7 @@ impl Editor {
     }
 
     fn document_changed(&mut self, change: DocumentChange, cx: &mut Context<Self>) {
+        self.emit_text_change(change, cx);
         match change {
             DocumentChange::Edit(edit) => {
                 self.head = move_offset(self.head, edit.start, edit.end, edit.inserted);
@@ -310,6 +322,20 @@ impl Editor {
         self.restart_find(cx);
         self.cancel_edited_format();
         cx.notify();
+    }
+
+    pub fn enable_text_changes(&mut self) {
+        self.emit_text_changes = true;
+    }
+
+    fn emit_text_change(&self, change: DocumentChange, cx: &mut Context<Self>) {
+        if self.emit_text_changes {
+            match change {
+                DocumentChange::Edit(_) => cx.emit(TextChanged::Edit),
+                DocumentChange::Reload => cx.emit(TextChanged::Reload),
+                DocumentChange::Save => {}
+            }
+        }
     }
 
     /// Sets or clears the function called after each paint. Without one, painting does no

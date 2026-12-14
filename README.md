@@ -8,4 +8,6 @@ Status: pre-alpha. See [SPEC.md](SPEC.md) for the design and [TASKS.md](TASKS.md
 
 The code is built by agents under the rules in [CLAUDE.md](CLAUDE.md) (also [AGENTS.md](AGENTS.md)). [docs/HANDOFF.md](docs/HANDOFF.md) has the current state and how to run the loop.
 
+For development, `OPENSTORM_TYPESCRIPT7` can point to the native TypeScript 7 executable. OpenStorm starts the server when a project first opens a TypeScript or JavaScript file. Split views share the same server and unsaved document state.
+
 OpenStorm is not affiliated with, endorsed by or sponsored by JetBrains s.r.o. WebStorm and IntelliJ IDEA are trademarks of JetBrains s.r.o.

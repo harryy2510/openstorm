@@ -115,6 +115,11 @@ impl Snapshot {
         self.version
     }
 
+    /// Materialize the text for a background analysis consumer.
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
     /// Writes to a temporary file beside the target, syncs it, then renames it
     /// over the target. Existing symlinks to files are saved through.
     /// This performs blocking I/O and belongs on a background executor.
@@ -239,6 +244,11 @@ impl Buffer {
     /// a new group even inside a still-nested `start_group`/`end_group` pair.
     pub fn snapshot(&mut self) -> Snapshot {
         self.start_new_group = true;
+        self.text_snapshot()
+    }
+
+    /// Capture the current text without changing undo grouping.
+    pub fn text_snapshot(&self) -> Snapshot {
         Snapshot {
             rope: self.rope.clone(),
             bom: self.bom,

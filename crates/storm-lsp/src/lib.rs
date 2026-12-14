@@ -1,6 +1,7 @@
 //! TypeScript language server transport. Run session operations off the UI thread.
 
 mod frame;
+mod project;
 
 use std::{
     collections::HashMap,
@@ -18,6 +19,7 @@ use std::{
 
 pub use lsp_types;
 use lsp_types::{notification::Notification, request::Request};
+pub use project::{DocumentRequest, ProjectSession};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,6 +34,7 @@ pub enum Error {
     Closed,
     Busy,
     Timeout,
+    Stale,
 }
 
 impl From<io::Error> for Error {
@@ -55,6 +58,7 @@ impl std::fmt::Display for Error {
             Self::Closed => formatter.write_str("language server closed"),
             Self::Busy => formatter.write_str("language server queue is full"),
             Self::Timeout => formatter.write_str("language server request timed out"),
+            Self::Stale => formatter.write_str("language server document changed"),
         }
     }
 }
@@ -298,12 +302,35 @@ impl<T: serde::de::DeserializeOwned> Pending<T> {
 
 impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
+        self.cancellation().cancel(Error::Closed);
+    }
+}
+
+impl<T> Pending<T> {
+    fn cancellation(&self) -> Cancellation {
+        Cancellation {
+            id: self.id,
+            state: Arc::clone(&self.state),
+            out: self.out.clone(),
+        }
+    }
+}
+
+struct Cancellation {
+    id: u64,
+    state: SharedState,
+    out: std::sync::Weak<SyncSender<String>>,
+}
+
+impl Cancellation {
+    fn cancel(&self, reason: Error) {
         if self
             .state
             .lock()
             .expect("LSP state lock")
             .pending
             .remove(&self.id)
+            .map(|sender| sender.try_send(Err(reason)))
             .is_some()
             && let Some(out) = self.out.upgrade()
         {

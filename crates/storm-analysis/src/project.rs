@@ -1,0 +1,410 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use ignore::WalkBuilder;
+use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_span::SourceType;
+use salsa::{DatabaseImpl, Setter};
+use storm_workspace::{ChangeKind, FileChange, is_excluded_dir, is_excluded_path};
+
+use crate::{Binding, FileFacts, Name, analyze};
+
+const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[salsa::input]
+struct SourceFile {
+    #[returns(ref)]
+    path: PathBuf,
+    #[returns(ref)]
+    text: String,
+}
+
+#[salsa::tracked]
+fn file_facts(db: &dyn salsa::Database, file: SourceFile) -> Arc<FileFacts> {
+    Arc::new(analyze(file.path(db), file.text(db)).unwrap_or_default())
+}
+
+#[derive(Debug)]
+pub enum IndexError {
+    Io(io::Error),
+    Cancelled,
+}
+
+impl From<io::Error> for IndexError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::Cancelled => formatter.write_str("analysis cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for IndexError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedImport {
+    pub specifier: Name,
+    pub target: PathBuf,
+}
+
+/// One project index, owned by a background worker.
+pub struct ProjectIndex {
+    watched_root: PathBuf,
+    root: PathBuf,
+    db: DatabaseImpl,
+    resolver: Resolver,
+    files: BTreeMap<PathBuf, SourceFile>,
+    outgoing: BTreeMap<PathBuf, Vec<ResolvedImport>>,
+    incoming: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    file_revisions: BTreeMap<PathBuf, u64>,
+    revision: u64,
+}
+
+impl ProjectIndex {
+    pub fn build(root: &Path, cancelled: &AtomicBool) -> Result<Self, IndexError> {
+        check_cancelled(cancelled)?;
+        let watched_root = root.to_path_buf();
+        let root = root.canonicalize()?;
+        let paths = source_paths(&root, cancelled)?;
+        let mut index = Self {
+            watched_root,
+            root,
+            db: DatabaseImpl::default(),
+            resolver: Resolver::new(resolve_options()),
+            files: BTreeMap::new(),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            file_revisions: BTreeMap::new(),
+            revision: 0,
+        };
+        for path in paths {
+            check_cancelled(cancelled)?;
+            if let Some(text) = read_source(&path)? {
+                let input = SourceFile::new(&index.db, path.clone(), text);
+                index.files.insert(path, input);
+            }
+        }
+        let paths: Vec<_> = index.files.keys().cloned().collect();
+        for path in paths {
+            check_cancelled(cancelled)?;
+            index.refresh_imports(&path);
+        }
+        check_cancelled(cancelled)?;
+        Ok(index)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Changes when a file or one of its transitive imports changes.
+    pub fn file_revision(&self, path: &Path) -> Option<u64> {
+        let path = self.index_path(path)?;
+        self.files
+            .contains_key(&path)
+            .then(|| self.file_revisions.get(&path).copied().unwrap_or_default())
+    }
+
+    pub fn facts(&self, path: &Path) -> Option<Arc<FileFacts>> {
+        self.files
+            .get(&self.index_path(path)?)
+            .map(|file| file_facts(&self.db, *file))
+            .cloned()
+    }
+
+    /// Search project-owned declarations without walking dependencies on disk.
+    pub fn symbols(&self, name: &str) -> Vec<(PathBuf, Binding)> {
+        self.files
+            .iter()
+            .flat_map(|(path, file)| {
+                let facts = file_facts(&self.db, *file);
+                facts
+                    .bindings
+                    .iter()
+                    .filter(|binding| binding.name.text == name)
+                    .map(|binding| (path.clone(), binding.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub fn imports(&self, path: &Path) -> &[ResolvedImport] {
+        self.index_path(path)
+            .and_then(|path| self.outgoing.get(&path))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn dependents(&self, path: &Path) -> impl Iterator<Item = &Path> {
+        self.index_path(path)
+            .and_then(|path| self.incoming.get(&path))
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+    }
+
+    /// Gather a batch before mutating state so a cancelled read never publishes
+    /// a half-applied batch. Resolution is refreshed after the files are loaded.
+    pub fn apply_changes(
+        &mut self,
+        changes: &[FileChange],
+        cancelled: &AtomicBool,
+    ) -> Result<u64, IndexError> {
+        let mut changed_files = BTreeSet::new();
+        let mut rescan = false;
+        let mut topology_changed = false;
+        for change in changes {
+            check_cancelled(cancelled)?;
+            let Some(path) = self.index_path(&change.path) else {
+                continue;
+            };
+            if is_excluded_path(&path, std::slice::from_ref(&self.root)) {
+                continue;
+            }
+            if path.extension().is_some_and(|ext| ext == "json") {
+                topology_changed = true;
+            }
+            // Directory renames and ignore changes may arrive without events for their children.
+            if path
+                .file_name()
+                .is_some_and(|name| name == ".gitignore" || name == ".ignore")
+                || (change.kind != ChangeKind::Modified && !self.files.contains_key(&path))
+                || (change.kind == ChangeKind::Removed
+                    && self
+                        .files
+                        .keys()
+                        .any(|file| file.starts_with(&path) && file != &path))
+            {
+                rescan = true;
+            }
+            if SourceType::from_path(&path).is_ok() {
+                changed_files.insert(path);
+            }
+        }
+
+        let mut updates = BTreeMap::new();
+        if rescan {
+            let allowed = source_paths(&self.root, cancelled)?;
+            updates.extend(
+                self.files
+                    .keys()
+                    .filter(|path| !allowed.contains(*path))
+                    .map(|path| (path.clone(), None)),
+            );
+            changed_files.retain(|path| allowed.contains(path));
+            changed_files.extend(
+                allowed
+                    .into_iter()
+                    .filter(|path| !self.files.contains_key(path)),
+            );
+        }
+        for path in changed_files {
+            check_cancelled(cancelled)?;
+            let text = read_source(&path)?;
+            let previous = self.files.get(&path);
+            if previous.map(|file| file.text(&self.db)) == text.as_ref() {
+                continue;
+            }
+            updates.insert(path, text);
+        }
+        topology_changed |= updates
+            .iter()
+            .any(|(path, text)| self.files.contains_key(path) != text.is_some());
+        check_cancelled(cancelled)?;
+        if updates.is_empty() && !topology_changed {
+            return Ok(self.revision);
+        }
+
+        let mut affected = BTreeSet::new();
+        if !topology_changed {
+            let mut visit: Vec<_> = updates.keys().cloned().collect();
+            while let Some(path) = visit.pop() {
+                if affected.insert(path.clone())
+                    && let Some(importers) = self.incoming.get(&path)
+                {
+                    visit.extend(importers.iter().cloned());
+                }
+            }
+        }
+        for (path, text) in &mut updates {
+            match (self.files.get(path).copied(), text.take()) {
+                (Some(file), Some(text)) => {
+                    file.set_text(&mut self.db).to(text);
+                }
+                (None, Some(text)) => {
+                    let file = SourceFile::new(&self.db, path.clone(), text);
+                    self.files.insert(path.clone(), file);
+                }
+                (_, None) => {
+                    self.files.remove(path);
+                    self.file_revisions.remove(path);
+                }
+            }
+        }
+        if topology_changed {
+            self.resolver.clear_cache();
+            self.outgoing.clear();
+            self.incoming.clear();
+            let paths: Vec<_> = self.files.keys().cloned().collect();
+            for path in paths {
+                self.refresh_imports(&path);
+            }
+        } else {
+            for path in updates.keys() {
+                self.refresh_imports(path);
+            }
+        }
+        self.revision += 1;
+        if topology_changed {
+            self.file_revisions
+                .extend(self.files.keys().cloned().map(|path| (path, self.revision)));
+        } else {
+            self.file_revisions
+                .extend(affected.into_iter().map(|path| (path, self.revision)));
+        }
+        Ok(self.revision)
+    }
+
+    fn index_path(&self, path: &Path) -> Option<PathBuf> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(&self.watched_root))
+            .ok()?;
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| self.root.join(relative))
+    }
+
+    fn refresh_imports(&mut self, path: &Path) {
+        for old in self.outgoing.remove(path).into_iter().flatten() {
+            if let Some(incoming) = self.incoming.get_mut(&old.target) {
+                incoming.remove(path);
+                if incoming.is_empty() {
+                    self.incoming.remove(&old.target);
+                }
+            }
+        }
+        let Some(facts) = self.facts(path) else {
+            return;
+        };
+        let imports: Vec<_> = facts
+            .requests
+            .iter()
+            .filter_map(|request| {
+                let specifier = request.specifier.text.as_str();
+                let resolution = if matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("ts" | "tsx" | "mts" | "cts")
+                ) {
+                    self.resolver
+                        .resolve_dts(path, specifier)
+                        .or_else(|_| self.resolver.resolve_file(path, specifier))
+                } else {
+                    self.resolver.resolve_file(path, specifier)
+                }
+                .ok()?;
+                let target = resolution.path().to_path_buf();
+                self.incoming
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(path.to_path_buf());
+                Some(ResolvedImport {
+                    specifier: request.specifier.clone(),
+                    target,
+                })
+            })
+            .collect();
+        if !imports.is_empty() {
+            self.outgoing.insert(path.to_path_buf(), imports);
+        }
+    }
+}
+
+fn source_paths(root: &Path, cancelled: &AtomicBool) -> Result<BTreeSet<PathBuf>, IndexError> {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !is_excluded_dir(entry.file_name())
+        });
+    let mut paths = BTreeSet::new();
+    for entry in builder.build() {
+        check_cancelled(cancelled)?;
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_some_and(|kind| kind.is_file())
+            && SourceType::from_path(entry.path()).is_ok()
+        {
+            paths.insert(entry.into_path());
+        }
+    }
+    Ok(paths)
+}
+
+fn resolve_options() -> ResolveOptions {
+    ResolveOptions {
+        tsconfig: Some(TsconfigDiscovery::Auto),
+        extensions: [
+            ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        extension_alias: [
+            (".js", [".ts", ".tsx", ".js"]),
+            (".mjs", [".mts", ".d.mts", ".mjs"]),
+            (".cjs", [".cts", ".d.cts", ".cjs"]),
+        ]
+        .into_iter()
+        .map(|(from, to)| (from.to_owned(), to.map(str::to_owned).into()))
+        .collect(),
+        condition_names: ["types", "import", "require", "node"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        ..ResolveOptions::default()
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), IndexError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(IndexError::Cancelled);
+    }
+    Ok(())
+}
+
+fn read_source(path: &Path) -> io::Result<Option<String>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    match File::open(path).and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
+    {
+        Ok(size) if size as u64 <= MAX_SOURCE_BYTES => Ok(String::from_utf8(bytes).ok()),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}

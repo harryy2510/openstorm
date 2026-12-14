@@ -1,0 +1,270 @@
+use std::{
+    ffi::OsStr,
+    fs,
+    path::Path,
+    process::{Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use storm_git::{
+    ContentDiff, DiffLayer, DiffSelection, Error, Head, Hunk, Status, diff_file, worktree_status,
+};
+
+fn git(path: &Path, args: &[&OsStr]) -> Output {
+    Command::new("git")
+        .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=OpenStorm",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run(path: &Path, args: &[&str]) {
+    let args: Vec<_> = args.iter().map(OsStr::new).collect();
+    let output = git(path, &args);
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn initialize(path: &Path) {
+    run(path, &["init", "-b", "main"]);
+    for (name, body) in [
+        ("double.txt", "before"),
+        ("move.txt", "move me"),
+        ("gone.txt", "delete me"),
+    ] {
+        fs::write(path.join(name), body).unwrap();
+    }
+    run(path, &["add", "."]);
+    run(path, &["commit", "-m", "root"]);
+}
+
+#[test]
+fn staged_and_unstaged_diffs_read_distinct_versions() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    fs::write(root.join("double.txt"), "staged\r\nkeep\n").unwrap();
+    run(root, &["add", "double.txt"]);
+    fs::write(root.join("double.txt"), "stage two\r\nkeep\n").unwrap();
+    run(root, &["mv", "move.txt", "moved.txt"]);
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    fs::write(root.join("new.txt"), "new").unwrap();
+
+    let read = |layer, path: &str, source: Option<&str>| {
+        diff_file(
+            root,
+            layer,
+            Path::new(path),
+            source.map(Path::new),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let ContentDiff::Text(staged) = read(DiffLayer::Staged, "double.txt", None) else {
+        panic!("expected a staged text diff");
+    };
+    assert_eq!(staged.before.as_deref(), Some("before"));
+    assert_eq!(staged.after.as_deref(), Some("staged\r\nkeep\n"));
+    assert_eq!(
+        staged.hunks,
+        [Hunk {
+            before: 0..1,
+            after: 0..2
+        }]
+    );
+    let ContentDiff::Text(unstaged) = read(DiffLayer::Unstaged, "double.txt", None) else {
+        panic!("expected an unstaged text diff");
+    };
+    assert_eq!(unstaged.before, staged.after);
+    assert_eq!(unstaged.after.as_deref(), Some("stage two\r\nkeep\n"));
+    assert_eq!(
+        unstaged.hunks,
+        [Hunk {
+            before: 0..1,
+            after: 0..1
+        }]
+    );
+    let ContentDiff::Text(rename) = read(DiffLayer::Staged, "moved.txt", Some("move.txt")) else {
+        panic!("expected a rename diff");
+    };
+    assert_eq!(rename.before.as_deref(), Some("move me"));
+    assert_eq!(rename.before, rename.after);
+    assert!(rename.hunks.is_empty());
+    let ContentDiff::Text(deleted) = read(DiffLayer::Unstaged, "gone.txt", None) else {
+        panic!("expected a deleted text diff");
+    };
+    assert_eq!(deleted.before.as_deref(), Some("delete me"));
+    assert!(deleted.after.is_none());
+    let ContentDiff::Text(added) = read(DiffLayer::Unstaged, "new.txt", None) else {
+        panic!("expected an added text diff");
+    };
+    assert!(added.before.is_none());
+    assert_eq!(added.after.as_deref(), Some("new"));
+    fs::write(root.join("new.txt"), b"binary\0content").unwrap();
+    assert_eq!(
+        read(DiffLayer::Unstaged, "new.txt", None),
+        ContentDiff::Binary
+    );
+    fs::write(root.join("new.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(
+        read(DiffLayer::Unstaged, "new.txt", None),
+        ContentDiff::TooLarge
+    );
+}
+
+#[test]
+fn saving_either_side_drops_the_old_diff_and_rejects_late_results() {
+    let mut selection = DiffSelection::default();
+    let old = selection.select("right.ts".into(), Some("left.ts".into()));
+    assert!(selection.publish(&old, ContentDiff::Unsupported));
+    assert!(!selection.invalidate(Path::new("other.ts")));
+    assert!(selection.result().is_some());
+    assert!(selection.invalidate(Path::new("left.ts")));
+    assert!(old.load(Ordering::Acquire));
+    assert!(selection.result().is_none());
+    let new = selection.select("right.ts".into(), None);
+    assert!(!selection.publish(&old, ContentDiff::Unsupported));
+    assert!(selection.publish(&new, ContentDiff::TooLarge));
+    assert_eq!(selection.result(), Some(&ContentDiff::TooLarge));
+}
+
+#[test]
+fn reports_both_dirty_layers_rename_deletion_and_exact_path_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("double.txt"), "staged edit").unwrap();
+    run(root, &["add", "double.txt"]);
+    fs::write(root.join("double.txt"), "unstaged edit after staging").unwrap();
+    fs::write(root.join("added.txt"), "new staged file").unwrap();
+    run(root, &["add", "added.txt"]);
+    run(root, &["mv", "move.txt", "sub/moved.txt"]);
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    fs::write(root.join("sub/untracked.ts"), "let x = 1;").unwrap();
+    let unicode = Path::new("sub/café-😀.ts");
+    fs::write(root.join(unicode), "export {};").unwrap();
+    // APFS rejects invalid UTF-8 before a worktree scan can see it.
+    #[cfg(target_os = "linux")]
+    let non_utf8 = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = Path::new(OsStr::from_bytes(b"bad-\xff.ts"));
+        fs::write(root.join(name), "export {};").unwrap();
+        name
+    };
+
+    let status = worktree_status(&root.join("sub"), Arc::default()).unwrap();
+    assert_eq!(
+        status.root.canonicalize().unwrap(),
+        root.canonicalize().unwrap()
+    );
+    assert_eq!(status.head, Head::Branch("main".into()));
+    assert_eq!(
+        status.paths[Path::new("double.txt")].staged,
+        Some(Status::Modified)
+    );
+    assert_eq!(
+        status.paths[Path::new("double.txt")].unstaged,
+        Some(Status::Modified)
+    );
+    assert_eq!(
+        status.paths[Path::new("added.txt")].staged,
+        Some(Status::Added)
+    );
+    assert_eq!(
+        status.paths[Path::new("gone.txt")].unstaged,
+        Some(Status::Deleted)
+    );
+    assert_eq!(
+        status.paths[Path::new("sub/moved.txt")].staged,
+        Some(Status::RenamedFrom("move.txt".into()))
+    );
+    assert_eq!(
+        status.paths[Path::new("sub/untracked.ts")].unstaged,
+        Some(Status::Untracked)
+    );
+    assert_eq!(status.paths[unicode].unstaged, Some(Status::Untracked));
+    #[cfg(target_os = "linux")]
+    assert_eq!(status.paths[non_utf8].unstaged, Some(Status::Untracked));
+}
+
+#[test]
+fn detached_linked_worktree_uses_its_own_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    initialize(&root);
+    let other = directory.path().join("worktree");
+    let output = git(
+        &root,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--detach"),
+            other.as_os_str(),
+        ],
+    );
+    assert!(output.status.success());
+    fs::write(
+        other.join("double.txt"),
+        "only changed in the linked worktree",
+    )
+    .unwrap();
+    let status = worktree_status(&other, Arc::default()).unwrap();
+    assert!(matches!(status.head, Head::Detached(_)));
+    assert_eq!(
+        status.paths[Path::new("double.txt")].unstaged,
+        Some(Status::Modified)
+    );
+    assert!(
+        worktree_status(&root, Arc::default())
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+}
+
+#[test]
+fn unresolved_merges_and_cancelled_scans_are_visible() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    run(root, &["checkout", "-b", "other"]);
+    fs::write(root.join("double.txt"), "other\n").unwrap();
+    run(root, &["commit", "-am", "other branch"]);
+    run(root, &["checkout", "main"]);
+    fs::write(root.join("double.txt"), "main\n").unwrap();
+    run(root, &["commit", "-am", "main branch"]);
+    assert!(
+        !git(root, &[OsStr::new("merge"), OsStr::new("other")])
+            .status
+            .success()
+    );
+    let status = worktree_status(root, Arc::default()).unwrap();
+    assert_eq!(
+        status.paths[Path::new("double.txt")].unstaged,
+        Some(Status::Conflict)
+    );
+    assert!(matches!(
+        worktree_status(root, Arc::new(AtomicBool::new(true))),
+        Err(Error::Cancelled)
+    ));
+}
