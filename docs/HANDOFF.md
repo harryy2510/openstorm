@@ -31,7 +31,7 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 
 ## M1 manual pass
 
-Download [OpenStorm for Apple silicon](https://github.com/harryy2510/openstorm/releases/download/nightly/OpenStorm-macos-arm64.zip) and unzip it. The [Nightly release notes](https://github.com/harryy2510/openstorm/releases/tag/nightly) name the build commit and include the steps for opening the unsigned app.
+Download [OpenStorm for Apple silicon](https://github.com/harryy2510/openstorm/releases/download/nightly/OpenStorm-macos-arm64.zip) and unzip it. The [Nightly release notes](https://github.com/harryy2510/openstorm/releases/tag/nightly) name the build commit and explain the first launch.
 
 Use the main Nightly on one real TypeScript or React project for a normal workday. Open files with Search Everywhere, edit and move lines using the IntelliJ bindings, save a formatted change, find and replace inside an editor, open a project-wide search result, preview a replacement across files and save it, edit the same file in both splits, and run a package script in the terminal. Note the project, the Nightly commit and any task that sends you back to WebStorm.
 

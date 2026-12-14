@@ -10,10 +10,11 @@ permissions:
 
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   macos:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,34 +25,9 @@ jobs:
       - name: Lock file is current
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo build --locked --release --bin openstorm
-      - name: Package OpenStorm.app (unsigned)
-        run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          APP=build/OpenStorm.app
-          if [ -z "$VERSION" ]; then
-            echo "empty version read from Cargo.toml" >&2
-            exit 1
-          fi
-          mkdir -p "$APP/Contents/MacOS" dist
-          cp target/release/openstorm "$APP/Contents/MacOS/openstorm"
-          sed "s/@VERSION@/$VERSION/g" crates/storm-app/macos/Info.plist > "$APP/Contents/Info.plist"
-          plutil -lint "$APP/Contents/Info.plist"
-          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")
-          if [ "$BUNDLE_ID" != "io.github.harryy2510.openstorm" ]; then
-            echo "unexpected CFBundleIdentifier: $BUNDLE_ID" >&2
-            exit 1
-          fi
-          ditto -c -k --keepParent "$APP" dist/OpenStorm-macos-arm64.zip
+      - name: Package and verify OpenStorm.app
+        run: bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
       - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete nightly --yes --cleanup-tag || true
-          cat > notes.md <<'NOTES'
-          Built from ${{ github.sha }}. This build is unsigned. After unzipping, move OpenStorm.app to /Applications and run:
-
-          ```
-          xattr -dr com.apple.quarantine /Applications/OpenStorm.app
-          ```
-          NOTES
-          gh release create nightly dist/* --prerelease --title "Nightly" --notes-file notes.md --target ${{ github.sha }}
+        run: bash scripts/release/publish-nightly.sh dist/OpenStorm-macos-arm64.zip

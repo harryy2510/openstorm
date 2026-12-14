@@ -418,6 +418,31 @@ impl Buffer {
         !self.undo.is_empty()
     }
 
+    /// True if the current version is the result of the next undo group.
+    pub fn can_undo_version(&self, version: u64) -> bool {
+        self.version == version && self.undo.back().is_some_and(|group| group.after == version)
+    }
+
+    /// Check that all replacements fit together in one undo group.
+    pub fn replacements_fit_history(&self, edits: &[(Range<usize>, String)]) -> bool {
+        let mut bytes = 0usize;
+        let mut end = 0;
+        for (range, text) in edits {
+            if range.start < end || range.start > range.end || range.end > self.len_chars() {
+                return false;
+            }
+            end = range.end;
+            bytes = bytes
+                .saturating_add(size_of::<Edit>())
+                .saturating_add(self.rope.slice(range.clone()).len_bytes())
+                .saturating_add(text.len());
+            if bytes > UNDO_BYTE_LIMIT {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }

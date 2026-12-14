@@ -18,7 +18,8 @@ use storm_search::{Cancel, FileEvent, FileIndex, Match, Snapshot};
 use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
-use super::{EditorLocation, MainWindow, editor_panes};
+use super::completion::{Candidate, CompletionOrigin};
+use super::{MainWindow, editor_panes, navigation::Destination};
 
 actions!(
     openstorm,
@@ -57,6 +58,11 @@ pub(super) enum Mode {
     Symbols,
     Structure,
     Run,
+    Usages,
+    Completion,
+    Rename,
+    Refactor,
+    QuickFix,
 }
 
 impl Mode {
@@ -70,6 +76,8 @@ enum Target {
     Symbol(PathBuf, storm_analysis::Name),
     Action(&'static str),
     Run(storm_run::Configuration),
+    Usage(Destination),
+    Completion(CompletionOrigin, Candidate),
 }
 
 struct Popup {
@@ -81,6 +89,8 @@ struct Popup {
     query_task: Option<Task<()>>,
     runs: Option<Arc<Vec<storm_run::Configuration>>>,
     run_scan: Option<(Arc<AtomicBool>, Task<()>)>,
+    usages: Vec<Destination>,
+    completions: Option<(CompletionOrigin, Vec<Candidate>)>,
 }
 
 impl Drop for Popup {
@@ -251,6 +261,9 @@ impl MainWindow {
     }
 
     pub(super) fn open_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refactor_picker_is_open() {
+            self.dismiss_refactor_preview();
+        }
         self.project_find = None;
         let theme = storm_ui::Theme::from_appearance(window.appearance());
         let picker = cx.new(|cx| {
@@ -260,9 +273,19 @@ impl MainWindow {
                 Mode::Symbols => "Go to Symbol",
                 Mode::Structure => "File Structure",
                 Mode::Run => "Choose Run Configuration",
+                Mode::Usages => "Find Usages",
+                Mode::Completion => "Complete Code",
+                Mode::Rename => "Enter the new name and press Return",
+                Mode::Refactor => "Refactor Preview",
+                Mode::QuickFix => "Choose an intention or quick fix",
                 _ => "Type to search",
             };
-            Picker::new(theme, cx).with_placeholder(placeholder)
+            let picker = Picker::new(theme, cx).with_placeholder(placeholder);
+            if mode == Mode::Rename {
+                picker.input_only()
+            } else {
+                picker
+            }
         });
         let subscription =
             cx.subscribe_in(&picker, window, |view, _, event, window, cx| match event {
@@ -280,6 +303,8 @@ impl MainWindow {
             query_task: None,
             runs: None,
             run_scan: None,
+            usages: Vec::new(),
+            completions: None,
         });
         window.focus(&focus, cx);
         if mode == Mode::Run {
@@ -289,16 +314,94 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(super) fn show_usages(
+        &mut self,
+        destinations: Vec<Destination>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_search(Mode::Usages, window, cx);
+        if let Some(popup) = &mut self.search.popup {
+            popup.usages = destinations;
+        }
+        self.refresh_search(cx);
+    }
+
+    pub(super) fn show_completion_items(
+        &mut self,
+        origin: CompletionOrigin,
+        candidates: Vec<Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_search(Mode::Completion, window, cx);
+        if let Some(popup) = &mut self.search.popup {
+            popup.completions = Some((origin, candidates));
+        }
+        self.refresh_search(cx);
+    }
+
     pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refactor_picker_is_open() {
+            self.dismiss_refactor_preview();
+        }
         self.search.popup = None;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn set_refactor_rows(
+        &mut self,
+        rows: Vec<PickerItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(popup) = self
+            .search
+            .popup
+            .as_ref()
+            .filter(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
+        else {
+            return false;
+        };
+        popup
+            .picker
+            .update(cx, |picker, cx| picker.set_items(rows, cx));
+        true
+    }
+
+    pub(super) fn refactor_preview_is_open(&self) -> bool {
+        self.search
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.mode == Mode::Refactor)
+    }
+
+    fn refactor_picker_is_open(&self) -> bool {
+        self.search
+            .popup
+            .as_ref()
+            .is_some_and(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
     }
 
     fn confirm_search(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if popup.mode == Mode::Rename {
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            self.build_rename_preview(query, window, cx);
+            return;
+        }
+        if popup.mode == Mode::Refactor {
+            if index == 0 {
+                self.confirm_refactor_preview(window, cx);
+            }
+            return;
+        }
+        if popup.mode == Mode::QuickFix {
+            self.choose_quick_fix(index, window, cx);
+            return;
+        }
         if index >= popup.targets.len() {
             return;
         }
@@ -307,9 +410,13 @@ impl MainWindow {
         match target {
             Target::File(path) => self.open_file(path, cx),
             Target::Symbol(path, name) => {
-                self.open_file_at_location(path, Some(EditorLocation::Symbol(name)), cx);
+                self.visit_destination(Destination::symbol(path, name), cx);
             }
             Target::Run(configuration) => self.start_run(configuration, window, cx),
+            Target::Usage(destination) => self.visit_destination(destination, cx),
+            Target::Completion(origin, completion) => {
+                self.accept_completion(origin, completion, cx)
+            }
             Target::Action(name) => {
                 if let Some(action) = search_actions()
                     .into_iter()
@@ -343,6 +450,58 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if mode == Mode::Rename {
+            popup.picker.update(cx, |picker, cx| {
+                picker.set_items(vec![PickerItem::new("Preview rename")], cx);
+            });
+            return;
+        }
+        if matches!(mode, Mode::Refactor | Mode::QuickFix) {
+            return;
+        }
+        if mode == Mode::Completion {
+            if let Some((origin, candidates)) = &popup.completions {
+                let (items, targets) = candidates
+                    .iter()
+                    .filter(|candidate| candidate.matches(&query))
+                    .map(|candidate| {
+                        let label = candidate.source().map_or_else(
+                            || candidate.label().to_owned(),
+                            |source| format!("{} · {source}", candidate.label()),
+                        );
+                        (
+                            PickerItem::new(label),
+                            Target::Completion(origin.clone(), candidate.clone()),
+                        )
+                    })
+                    .unzip();
+                popup.targets = targets;
+                popup
+                    .picker
+                    .update(cx, |picker, cx| picker.set_items(items, cx));
+            }
+            return;
+        }
+        if mode == Mode::Usages {
+            let query = query.to_lowercase();
+            let (items, targets) = popup
+                .usages
+                .iter()
+                .filter_map(|destination| {
+                    let label = destination.label(self.search.root.as_deref());
+                    label
+                        .to_lowercase()
+                        .contains(&query)
+                        .then(|| (PickerItem::new(label), Target::Usage(destination.clone())))
+                })
+                .take(MAX_RESULTS)
+                .unzip();
+            popup.targets = targets;
+            popup
+                .picker
+                .update(cx, |picker, cx| picker.set_items(items, cx));
+            return;
+        }
         popup.cancel.cancel();
         let cancel = Cancel::new();
         popup.cancel = cancel.clone();
@@ -560,6 +719,12 @@ fn search_actions() -> Vec<Box<dyn gpui_kit::Action>> {
         .into_iter()
         .chain(super::key_bindings())
         .chain(super::run_panel::key_bindings())
+        .chain(super::navigation::key_bindings())
+        .chain(super::completion::key_bindings())
+        .chain(super::type_information::key_bindings())
+        .chain(super::problems::key_bindings())
+        .chain(super::refactor::key_bindings())
+        .chain(super::quick_fixes::key_bindings())
         .map(|binding| binding.action().boxed_clone())
         .chain(editor_panes::actions())
         .collect()

@@ -52,6 +52,21 @@ jobs:
           tar -xzf "$scratch/typescript.tgz" -C "$scratch"
           OPENSTORM_TYPESCRIPT7="$scratch/package/lib/tsc" cargo test --locked -p storm-lsp \
             typescript_7_ -- --ignored
+          OPENSTORM_TYPESCRIPT7="$scratch/package/lib/tsc" cargo test --locked -p storm-app \
+            native_typescript_ -- --ignored
+      - name: Native type-aware lint smoke test
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          curl --fail --silent --show-error --location \
+            'https://registry.npmjs.org/@oxlint-tsgolint/linux-x64/-/linux-x64-7.0.2008.tgz' \
+            --output "$scratch/tsgolint.tgz"
+          printf '%s  %s\n' \
+            'edbcb86eea79ac5f6aee2d7d1baccf0d7832c018b7b4507a8c6cde7e873f05f95e352d10fde95e6290f64832e6b17ccdda11690eb7c0b24c7b1f45a752d29bb5' \
+            "$scratch/tsgolint.tgz" | sha512sum -c
+          tar -xzf "$scratch/tsgolint.tgz" -C "$scratch"
+          OXLINT_TSGOLINT_PATH="$scratch/package/tsgolint" cargo test --locked -p storm-analysis \
+            tsgolint_reports -- --ignored
       - name: Node for the pinned JavaScript adapter
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -95,6 +110,8 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release --bin openstorm --bin storm-perf
+      - name: Verify the Mac Nightly bundle
+        run: bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
       # T9: the perf gate (D15). This VM is not the reference MacBook, so SPEC budgets are only
       # shown here; the gate fails when the PR is slower than main measured side by side on this
       # same VM, from main's last macos-binaries artifact. See .claude/skills/perf/SKILL.md.

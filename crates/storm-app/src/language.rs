@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,12 +10,44 @@ use std::{
 
 use gpui_kit::{App, AppContext as _, Context, Task};
 use storm_buffer::Snapshot;
-use storm_lsp::ProjectSession;
+use storm_lsp::{
+    DocumentRequest, ProjectSession,
+    lsp_types::{PositionEncodingKind, TextDocumentPositionParams, request::Request},
+};
 
 use crate::MainWindow;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_QUEUED_REQUESTS: usize = 8;
+
+type LanguageJob = Box<dyn FnOnce(&mut ProjectSession) + Send>;
+type Started<T> = Result<(DocumentRequest<T>, PositionEncodingKind), storm_lsp::Error>;
+
+#[cfg(any(target_os = "macos", test))]
+fn bundled_typescript(executable: &Path) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || bundle.extension()? != "app"
+    {
+        return None;
+    }
+    let language_server = contents.join("Resources/typescript/lib/tsc");
+    language_server.is_file().then_some(language_server)
+}
+
+fn typescript_executable() -> Option<PathBuf> {
+    if let Some(executable) = std::env::var_os("OPENSTORM_TYPESCRIPT7") {
+        return Some(PathBuf::from(executable));
+    }
+    #[cfg(target_os = "macos")]
+    return bundled_typescript(&std::env::current_exe().ok()?);
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 
 struct Configuration {
     root: PathBuf,
@@ -31,21 +63,18 @@ pub(super) struct ProjectLanguage {
     running: Option<Task<()>>,
     versions: HashMap<PathBuf, u64>,
     pending: BTreeMap<PathBuf, Option<Snapshot>>,
+    requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
 }
 
 impl ProjectLanguage {
     pub(super) fn configured(root: Option<&Path>) -> Self {
-        let configuration = root
-            .and_then(|root| {
-                std::env::var_os("OPENSTORM_TYPESCRIPT7").map(|executable| (root, executable))
-            })
-            .map(|(root, executable)| {
-                Arc::new(Configuration {
-                    root: root.to_path_buf(),
-                    executable: PathBuf::from(executable),
-                })
-            });
+        let configuration = root.and_then(|root| {
+            Some(Arc::new(Configuration {
+                root: root.to_path_buf(),
+                executable: typescript_executable()?,
+            }))
+        });
         Self {
             configuration,
             ..Self::default()
@@ -76,6 +105,50 @@ impl ProjectLanguage {
 }
 
 impl MainWindow {
+    pub(super) fn request_language<R: Request>(
+        &mut self,
+        path: PathBuf,
+        byte: usize,
+        params: impl FnOnce(TextDocumentPositionParams) -> R::Params + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<Started<R::Result>>>
+    where
+        R::Result: Send + 'static,
+    {
+        self.request_language_document(
+            path,
+            move |session, path| session.request_at::<R>(path, byte, params),
+            cx,
+        )
+    }
+
+    pub(super) fn request_language_document<T: Send + 'static>(
+        &mut self,
+        path: PathBuf,
+        request: impl FnOnce(&mut ProjectSession, &Path) -> Result<DocumentRequest<T>, storm_lsp::Error>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<Started<T>>> {
+        self.sync_language(&path, true, cx);
+        if !self.language.versions.contains_key(&path) {
+            return None;
+        }
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        if self.language.requests.len() == MAX_QUEUED_REQUESTS {
+            self.language.requests.pop_front();
+        }
+        self.language.requests.push_back(Box::new(move |session| {
+            if !sender.is_canceled() {
+                let encoding = session.position_encoding().clone();
+                let reply = request(session, &path).map(|request| (request, encoding));
+                let _ = sender.send(reply);
+            }
+        }));
+        self.run_language(cx);
+        Some(receiver)
+    }
+
     pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
         if !self.language.handles(path) {
             return;
@@ -113,6 +186,7 @@ impl MainWindow {
         };
         let current = self.language.server.take();
         let changes = std::mem::take(&mut self.language.pending);
+        let requests = std::mem::take(&mut self.language.requests);
         let stopped = Arc::clone(&self.language.stopped);
         let work = cx.background_spawn(async move {
             let mut session = match current {
@@ -143,6 +217,9 @@ impl MainWindow {
                 let _ = session.shutdown(IO_TIMEOUT);
                 return Ok(None);
             }
+            for request in requests {
+                request(&mut session);
+            }
             Ok::<_, storm_lsp::Error>(Some(session))
         });
         self.language.running = Some(cx.spawn(async move |entity, cx| {
@@ -157,7 +234,7 @@ impl MainWindow {
                             view.language.versions.clear();
                         }
                     }
-                    if !view.language.pending.is_empty() {
+                    if !view.language.pending.is_empty() || !view.language.requests.is_empty() {
                         view.run_language(cx);
                     }
                 })
@@ -171,6 +248,20 @@ mod tests {
     use super::*;
     use crate::{editor_panes::SplitVertically, init, open, tests::temp_project};
     use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn bundled_typescript_resolves_only_inside_the_app() {
+        let project = temp_project("bundled-typescript");
+        let contents = project.join("OpenStorm.app/Contents");
+        let executable = contents.join("MacOS/openstorm");
+        let typescript = contents.join("Resources/typescript/lib/tsc");
+        assert_eq!(bundled_typescript(&executable), None);
+        std::fs::create_dir_all(typescript.parent().unwrap()).unwrap();
+        std::fs::write(&typescript, "fixture").unwrap();
+        assert_eq!(bundled_typescript(&executable), Some(typescript));
+        assert_eq!(bundled_typescript(&contents.join("bin/openstorm")), None);
+        std::fs::remove_dir_all(project).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn one_language_document_is_shared_until_the_last_split_closes(cx: &mut TestAppContext) {

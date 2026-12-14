@@ -13,7 +13,8 @@ use lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DocumentDiagnosticReportResult, InitializeParams, Position, PositionEncodingKind, Range,
     ServerCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier,
     notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument},
     request::Request,
 };
@@ -96,9 +97,21 @@ impl ProjectSession {
         let root = url::Url::from_directory_path(root).map_err(|()| invalid_path())?;
         let params: InitializeParams = serde_json::from_value(json!({
             "rootUri": root.as_str(),
+            "initializationOptions": {"userPreferences": {"inlayHints": {
+                "variableTypes": {"enabled": true},
+                "parameterNames": {"enabled": "literals"}
+            }}},
             "capabilities": {
                 "general": {"positionEncodings": ["utf-16"]},
-                "textDocument": {"diagnostic": {"dynamicRegistration": false}}
+                "textDocument": {
+                    "diagnostic": {"dynamicRegistration": false},
+                    "codeAction": {"codeActionLiteralSupport": {
+                        "codeActionKind": {"valueSet": ["quickfix"]}
+                    }},
+                    "completion": {"completionItem": {
+                        "resolveSupport": {"properties": ["detail", "documentation", "additionalTextEdits"]}
+                    }}
+                }
             }
         }))?;
         let capabilities = session.initialize(params, timeout)?.capabilities;
@@ -231,6 +244,23 @@ impl ProjectSession {
 
     pub fn drain_notifications(&self) -> impl Iterator<Item = crate::ServerNotification> + '_ {
         self.session.notifications().try_iter()
+    }
+
+    pub fn request_at<R: Request>(
+        &mut self,
+        path: &Path,
+        byte: usize,
+        params: impl FnOnce(TextDocumentPositionParams) -> R::Params,
+    ) -> Result<DocumentRequest<R::Result>, Error> {
+        let document = self.documents.get(path).ok_or(Error::Stale)?;
+        let prefix = document.text.get(..byte).ok_or(Error::Stale)?;
+        let position = position(prefix, &self.encoding);
+        self.request::<R>(path, |uri| {
+            params(TextDocumentPositionParams::new(
+                TextDocumentIdentifier::new(uri),
+                position,
+            ))
+        })
     }
 
     pub fn diagnostics(
@@ -464,6 +494,75 @@ mod tests {
         session.sync(&path, before.replace("'bad'", "1")).unwrap();
         assert!(diagnostics(&mut session, &path).is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        session.shutdown(LIMIT).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned TypeScript 7 native executable"]
+    fn typescript_7_returns_hover_signature_and_inlay_labels() {
+        use lsp_types::{
+            HoverParams, InlayHint, InlayHintLabel, InlayHintParams, SignatureHelpParams,
+            request::{HoverRequest, InlayHintRequest, SignatureHelpRequest},
+        };
+
+        let executable = std::env::var_os("OPENSTORM_TYPESCRIPT7").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("example.ts");
+        let source = "function title(text: string) { return text; }\nconst first = title('🚀');\n";
+        std::fs::write(&path, source).unwrap();
+        let mut session =
+            ProjectSession::start(Path::new(&executable), project.path(), LIMIT).unwrap();
+        session.sync(&path, source.into()).unwrap();
+        let call = source.rfind("title(").unwrap();
+        let hover = session
+            .request_at::<HoverRequest>(&path, call, |position| HoverParams {
+                text_document_position_params: position,
+                work_done_progress_params: Default::default(),
+            })
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap()
+            .unwrap();
+        assert!(format!("{:?}", hover.contents).contains("title"));
+        let signature = session
+            .request_at::<SignatureHelpRequest>(&path, call + "title(".len(), |position| {
+                SignatureHelpParams {
+                    text_document_position_params: position,
+                    work_done_progress_params: Default::default(),
+                    context: None,
+                }
+            })
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap()
+            .unwrap();
+        assert!(signature.signatures[0].label.contains("text: string"));
+        let hints = session
+            .request::<InlayHintRequest>(&path, |uri| InlayHintParams {
+                text_document: TextDocumentIdentifier::new(uri),
+                range: Range::new(Position::new(0, 0), Position::new(2, 0)),
+                work_done_progress_params: Default::default(),
+            })
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap()
+            .unwrap();
+        let label = |hint: &InlayHint| match &hint.label {
+            InlayHintLabel::String(text) => text.clone(),
+            InlayHintLabel::LabelParts(parts) => {
+                parts.iter().map(|part| part.value.as_str()).collect()
+            }
+        };
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.position.line == 1 && label(hint) == "text:")
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.position.line == 1 && label(hint) == ": string")
+        );
         session.shutdown(LIMIT).unwrap();
     }
 }

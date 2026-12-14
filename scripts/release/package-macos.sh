@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+binary=${1:?Pass the path to the OpenStorm binary}
+archive=${2:?Pass the output path for the Mac ZIP}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+app="$scratch/OpenStorm.app"
+
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
+  printf 'Invalid workspace version: %s\n' "$version" >&2
+  exit 1
+fi
+
+mkdir -p "$app/Contents/MacOS" "$(dirname "$archive")"
+cp "$binary" "$app/Contents/MacOS/openstorm"
+bash "$here/bundle-typescript-macos.sh" "$app" "${@:3}"
+sed "s/@VERSION@/$version/g" "$root/crates/storm-app/macos/Info.plist" > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = io.github.harryy2510.openstorm
+
+# The Mach-O linker's signature covers the executable only. Seal the finished app bundle.
+codesign --force --sign - "$app"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$scratch/OpenStorm-macos-arm64.zip"
+ditto -x -k "$scratch/OpenStorm-macos-arm64.zip" "$scratch/unpacked"
+codesign --verify --deep --strict --verbose=2 "$scratch/unpacked/OpenStorm.app"
+mv "$scratch/OpenStorm-macos-arm64.zip" "$archive"
