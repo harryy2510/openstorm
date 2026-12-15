@@ -23,7 +23,7 @@ const LONG: usize = 4096;
 fn write_fixture(mut out: impl Write, bytes: usize, single: bool) -> io::Result<()> {
     let mut block = vec![b'a'; BLOCK];
     if !single {
-        for row in block.chunks_exact_mut(ROW) {
+        for row in block.as_chunks_mut::<ROW>().0 {
             row.fill(b' ');
             let code = b"const label = 'openstorm';";
             row[..code.len()].copy_from_slice(code);
@@ -101,6 +101,9 @@ fn session(events: &[Value], expected: Case) -> io::Result<Reading> {
     let [result, end] = events else {
         return Err(io::Error::other("expected one large result and one end"));
     };
+    if !result.is_object() {
+        return Err(io::Error::other("expected a large result object"));
+    }
     let reading: Reading = serde_json::from_value(result.clone())?;
     let (row, left, caret) = (reading.row, reading.left, reading.caret);
     let moved = match expected.action {
@@ -293,6 +296,26 @@ mod tests {
             sessions[5][0]["samples_us"][0] = bad;
             assert!(report(&sessions, false).is_err());
         }
+    }
+
+    #[test]
+    fn positional_results_fail_in_show_and_gate() {
+        let mut sessions = complete();
+        sessions[5][0] = json!([
+            "large",
+            "horizontal",
+            SINGLE,
+            1,
+            false,
+            ATTEMPTS,
+            0,
+            0,
+            DISTANCE,
+            0,
+            vec![100; ATTEMPTS],
+        ]);
+        assert!(report(&sessions, false).is_err());
+        assert!(report(&sessions, true).is_err());
     }
 
     #[test]
