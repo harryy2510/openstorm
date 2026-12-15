@@ -327,11 +327,7 @@ impl Editor {
         self.emit_text_change(change, cx);
         match change {
             DocumentChange::Edit(edit) => {
-                self.head = move_offset(self.head, edit.start, edit.end, edit.inserted);
-                self.anchor = move_offset(self.anchor, edit.start, edit.end, edit.inserted);
-                for cursor in &mut self.secondary {
-                    cursor.shift(edit.start, edit.end, edit.inserted);
-                }
+                self.shift_cursors(edit.start, edit.end, edit.inserted);
                 self.folds.edit(edit.syntax);
                 if let Some(highlighter) = &mut self.highlighter {
                     highlighter.record_edit(edit.syntax);
@@ -2667,7 +2663,7 @@ mod tests {
         cx.update(|window, cx| {
             let editor = editor.read(cx);
             let y = editor.bounds.origin.y + px(editor.layout().line_y(2));
-            let y = y.scale(window.scale_factor());
+            let y = window.pixel_snap(y).scale(window.scale_factor());
             let quads = window.painted_quads();
             let markers = |color| {
                 let bg = gpui_kit::solid_background(rgb(color));
@@ -2703,6 +2699,39 @@ mod tests {
         assert_eq!(state(&editor, cx).0, text);
         cx.simulate_keystrokes("shift-cmd-z");
         assert_eq!(state(&editor, cx).0, changed);
+    }
+
+    #[gpui_kit::test]
+    fn deleting_in_a_split_merges_carets_before_typing(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "ab", None);
+        let other = editor.update(cx, |editor, cx| editor.split(cx));
+        editor.update(cx, |editor, cx| editor.toggle_caret(1, cx));
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.caret(), 1);
+            assert_eq!(editor.secondary[0].head, 0);
+        });
+        other.update(cx, |other, cx| other.replace(0..1, "", cx));
+        cx.run_until_parked();
+        assert_eq!(state(&editor, cx), ("b".into(), 0, 0));
+        editor.read_with(cx, |editor, _| assert!(editor.secondary.is_empty()));
+        cx.simulate_input("x");
+        assert_eq!(state(&editor, cx).0, "xb");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(&editor, cx).0, "b");
+    }
+
+    #[gpui_kit::test]
+    fn split_edit_keeps_the_backward_primary_selection(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "abcdef", None);
+        let other = editor.update(cx, |editor, cx| editor.split(cx));
+        editor.update(cx, |editor, cx| editor.toggle_caret(4, cx));
+        select(&editor, 4, 2, cx);
+        other.update(cx, |other, cx| other.replace(0..2, "", cx));
+        cx.run_until_parked();
+        assert_eq!(state(&editor, cx), ("cdef".into(), 2, 0));
+        editor.read_with(cx, |editor, _| assert!(editor.secondary.is_empty()));
     }
 
     #[gpui_kit::test]

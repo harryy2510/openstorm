@@ -32,7 +32,7 @@ impl Cursor {
         }
     }
 
-    pub(super) fn shift(&mut self, start: usize, end: usize, inserted: usize) {
+    fn shift(&mut self, start: usize, end: usize, inserted: usize) {
         self.anchor = move_offset(self.anchor, start, end, inserted);
         self.head = move_offset(self.head, start, end, inserted);
         self.goal = None;
@@ -93,6 +93,23 @@ impl Editor {
                 self.secondary.push(cursor);
             }
         }
+    }
+
+    pub(super) fn shift_cursors(&mut self, start: usize, end: usize, inserted: usize) {
+        if self.secondary.is_empty() {
+            self.head = move_offset(self.head, start, end, inserted);
+            self.anchor = move_offset(self.anchor, start, end, inserted);
+            return;
+        }
+        // A deletion in another split can move distinct carets to the same offset.
+        let cursors = self
+            .all_cursors()
+            .map(|(mut cursor, primary)| {
+                cursor.shift(start, end, inserted);
+                (cursor, primary)
+            })
+            .collect();
+        self.install_cursors(cursors);
     }
 
     pub(super) fn toggle_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
