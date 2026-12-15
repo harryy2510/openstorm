@@ -51,3 +51,8 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 - `Buffer::snapshot` (`crates/storm-buffer/src/lib.rs:240`) clones the rope root and captures a version before the background save. Ropey 1.6.1 documents constant-time, thread-safe cloning in `src/rope.rs:67-76`. Mark the captured version saved after the rename succeeds.
 - `Buffer::record` (`crates/storm-buffer/src/lib.rs:346`) checks the history cap before copying edit text and uses `Rope::from(slice)` to share retained deleted text. Ropey 1.6.1 implements that conversion in logarithmic time (`src/rope.rs:1849-1889`). Undo rebuilds the seams using logarithmic `split_off` and `append` (`src/rope.rs:551-564`).
+
+## Active window scroll and search
+
+- Ropey 1.6.1 `src/rope.rs:731-746,1064` permits a one-past-end line for byte offsets. Bound the visible byte range before using `lines_at`. Its iterator walks the entire line (`src/iter.rs:1219-1233`), so keep indexed access for very long lines.
+- grep-searcher 0.1.18 `src/searcher/mod.rs:819-846` can search a short byte slice directly. Restrict this to complete inputs within the file size limit and the binary scan prefix (`src/searcher/glue.rs:117-127`, `src/line_buffer.rs:6`). Stream a short read together with the unread tail.
