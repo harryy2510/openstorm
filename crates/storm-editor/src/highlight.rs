@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use storm_buffer::{Rope, RopeSlice};
 use storm_syntax::{
-    HighlightSpan, Language, Point, SyntaxError, SyntaxTree, TextEdit, TextSource, TokenKind,
+    HighlightSpan, Language, Point, SyntaxError, SyntaxStructure, SyntaxTree, TextEdit, TextSource,
+    TokenKind,
 };
 
 use crate::layout::{MAX_ZERO_WIDTH_RUN, advance};
@@ -128,17 +129,56 @@ fn shift_window(window: Range<usize>, edit: &TextEdit) -> Range<usize> {
 /// The byte range the visible lines need, and the larger range a job highlights so a short
 /// scroll stays inside it. Both start at the visible lines and are capped in length.
 fn wanted(rope: &Rope, visible: Range<usize>) -> (Range<usize>, Range<usize>) {
+    wanted_with_budget(rope, visible, MAX_WINDOW_BYTES)
+}
+
+fn wanted_with_budget(
+    rope: &Rope,
+    visible: Range<usize>,
+    budget: usize,
+) -> (Range<usize>, Range<usize>) {
     let lines = rope.len_lines();
     let first_visible = visible.start.min(lines);
     let end_visible = visible.end.clamp(first_visible, lines);
     let start = rope.line_to_byte(first_visible);
-    let limit = start + MAX_WINDOW_BYTES;
+    let limit = start + budget;
     let need = start..rope.line_to_byte(end_visible).min(limit);
     let margin = (end_visible - first_visible).max(MIN_MARGIN_LINES);
     let first = first_visible.saturating_sub(margin);
     let last = (end_visible + margin).min(lines);
     let window = rope.line_to_byte(first)..rope.line_to_byte(last).min(limit);
     (need, window)
+}
+
+enum Windows {
+    One(Range<usize>),
+    Disjoint(Vec<Range<usize>>),
+}
+
+impl Windows {
+    fn ranges(&self) -> &[Range<usize>] {
+        match self {
+            Self::One(range) => std::slice::from_ref(range),
+            Self::Disjoint(ranges) => ranges,
+        }
+    }
+
+    fn covers(&self, wanted: &Range<usize>) -> bool {
+        self.ranges()
+            .iter()
+            .any(|range| range.start <= wanted.start && wanted.end <= range.end)
+    }
+
+    fn edit(&mut self, edit: &TextEdit) {
+        match self {
+            Self::One(range) => *range = shift_window(range.clone(), edit),
+            Self::Disjoint(ranges) => {
+                for range in ranges {
+                    *range = shift_window(range.clone(), edit);
+                }
+            }
+        }
+    }
 }
 
 /// One parse and highlight pass. It owns everything it reads, so it can run on any thread.
@@ -149,7 +189,7 @@ pub struct Job {
     full: bool,
     text: RopeText,
     version: u64,
-    window: Range<usize>,
+    window: Windows,
     /// Set by the highlighter when the text changes or it is dropped.
     cancel: Arc<AtomicBool>,
 }
@@ -158,7 +198,7 @@ pub struct Job {
 pub struct JobOutput {
     tree: Option<SyntaxTree>,
     version: u64,
-    window: Range<usize>,
+    window: Windows,
     result: Result<Vec<HighlightSpan>, SyntaxError>,
 }
 
@@ -202,7 +242,19 @@ impl Job {
             }
             tree.reparse_cancellable(&text, &cancel).map(|_| ())
         };
-        let result = parsed.map(|()| tree.highlights(&text, window.clone()));
+        let result = parsed.and_then(|()| match &window {
+            Windows::One(range) => Ok(tree.highlights(&text, range.clone())),
+            Windows::Disjoint(ranges) => {
+                let mut spans = Vec::new();
+                for range in ranges {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(SyntaxError::Cancelled);
+                    }
+                    spans.extend(tree.highlights(&text, range.clone()));
+                }
+                Ok(spans)
+            }
+        });
         JobOutput {
             tree: Some(tree),
             version,
@@ -229,7 +281,7 @@ pub struct Highlighter {
     /// Sorted, non-overlapping spans, kept in step with edits until the next result.
     spans: Vec<HighlightSpan>,
     /// The bytes `spans` is complete for.
-    covered: Range<usize>,
+    covered: Windows,
     /// Results thrown away because the text changed while they were computed.
     dropped: usize,
     /// Parses stopped early through the cancel flag (they count in `dropped` too).
@@ -257,7 +309,7 @@ impl Highlighter {
             pending: Vec::new(),
             full: true,
             spans: Vec::new(),
-            covered: 0..0,
+            covered: Windows::One(0..0),
             dropped: 0,
             cancelled: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -271,6 +323,14 @@ impl Highlighter {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// The current parsed revision, when it is available for a structural query.
+    pub fn structure(&self) -> Option<SyntaxStructure> {
+        if self.full || self.running || self.disabled || !self.pending.is_empty() {
+            return None;
+        }
+        self.tree.as_ref()?.structure()
     }
 
     /// How many times the text has changed.
@@ -318,7 +378,7 @@ impl Highlighter {
         // The job that is out is stale now: stop it.
         self.cancel.store(true, Ordering::Relaxed);
         shift_spans(&mut self.spans, &edit);
-        self.covered = shift_window(self.covered.clone(), &edit);
+        self.covered.edit(&edit);
         if self.full {
             // The tree is going to be built again, so the edit is not needed.
             return;
@@ -341,12 +401,17 @@ impl Highlighter {
         self.pending.clear();
         self.full = true;
         self.spans.clear();
-        self.covered = 0..0;
+        self.covered = Windows::One(0..0);
     }
 
     /// The job to run now, if the text has changed or the `visible` lines are outside the spans
     /// held. `None` while a job is out: its edits and any newer ones go in the next job.
     pub fn request(&mut self, rope: &Rope, visible: Range<usize>) -> Option<Job> {
+        self.request_regions(rope, &[visible])
+    }
+
+    /// Like `request`, with visible ranges on either side of folded lines.
+    pub fn request_regions(&mut self, rope: &Rope, visible: &[Range<usize>]) -> Option<Job> {
         if self.running || self.disabled {
             return None;
         }
@@ -357,8 +422,42 @@ impl Highlighter {
             self.tree = None;
             return None;
         }
-        let (need, window) = wanted(rope, visible);
-        let covered = self.covered.start <= need.start && need.end <= self.covered.end;
+        let (covered, window) = match visible {
+            [] => return None,
+            [range] => {
+                let (need, window) = wanted(rope, range.clone());
+                (self.covered.covers(&need), Windows::One(window))
+            }
+            ranges => {
+                let budget = MAX_WINDOW_BYTES.div_ceil(ranges.len());
+                let current_text = !self.full && self.pending.is_empty();
+                if current_text
+                    && ranges.iter().all(|range| {
+                        let (need, _) = wanted_with_budget(rope, range.clone(), budget);
+                        self.covered.covers(&need)
+                    })
+                {
+                    return None;
+                }
+                let mut windows: Vec<_> = ranges
+                    .iter()
+                    .map(|range| {
+                        let (need, window) = wanted_with_budget(rope, range.clone(), budget);
+                        window.start.max(need.start.saturating_sub(budget / 2))..window.end
+                    })
+                    .collect();
+                windows.sort_unstable_by_key(|range| range.start);
+                let mut merged: Vec<Range<usize>> = Vec::new();
+                for range in windows {
+                    if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end) {
+                        last.end = last.end.max(range.end);
+                    } else {
+                        merged.push(range);
+                    }
+                }
+                (false, Windows::Disjoint(merged))
+            }
+        };
         if !self.full && self.pending.is_empty() && covered {
             return None;
         }

@@ -140,6 +140,9 @@ impl Editor {
         if result.edits.is_empty() {
             return;
         }
+        // Only the primary selection is remapped. Secondary carets added even
+        // while formatting was in flight could now be beyond the end of the file.
+        self.secondary.clear();
         let remap = |point, (from, to)| {
             if point == from {
                 to
@@ -292,6 +295,61 @@ mod tests {
             editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             "// keep\nconst x={a:1};\n"
         );
+    }
+
+    #[gpui_kit::test]
+    fn shrinking_format_on_save_clears_secondary_carets(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let dir = std::env::temp_dir().join(format!("storm-shrink-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".prettierrc.json"), "{}").unwrap();
+        let path = dir.join("save.ts");
+        let (editor, cx) = open(cx, "", Some(path.clone()));
+        let source = "const                  x=1;";
+        editor.update(cx, |editor, cx| {
+            editor.set_format_on_save(true);
+            editor.replace(0..0, source, cx);
+            editor.toggle_caret(0, cx);
+            assert_eq!(editor.secondary[0].head, source.len());
+        });
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        let formatted = "const x = 1;\n";
+        assert_eq!(fs::read_to_string(path).unwrap(), formatted);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.secondary.is_empty());
+            assert_eq!(editor.caret(), 0);
+        });
+        cx.simulate_keystrokes("a");
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
+            "aconst x = 1;\n"
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
+            formatted
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn formatting_clears_carets_added_while_it_runs(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let source = "const                  x=1;";
+        let (editor, cx) = open(cx, source, Some("sample.ts".into()));
+        editor.update(cx, |editor, cx| {
+            editor.select_to(source.len(), false, cx);
+            assert!(editor.format_buffer(None, cx));
+            editor.toggle_caret(0, cx);
+            assert_eq!(editor.secondary[0].head, source.len());
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "const x = 1;\n");
+            assert!(editor.secondary.is_empty());
+            assert_eq!(editor.caret(), 0);
+        });
     }
 
     #[gpui_kit::test]

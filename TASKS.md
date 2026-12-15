@@ -457,7 +457,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: app tests verify preview and undo, preserve dirty buffers, and refuse a stale restoration after another edit.
 
 ### T62 Multi-caret, folding and brackets
-- status: todo
+- status: done
 - needs: T16, T28
 - crates: storm-editor, storm-syntax
 - scope: complete multi-caret selection and edits, syntax-driven folding and bracket matching with the IntelliJ action bindings.

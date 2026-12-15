@@ -26,7 +26,7 @@ struct Matches {
 }
 
 struct Viewport {
-    lines: Range<usize>,
+    lines: Vec<Range<usize>>,
     cells: usize,
     matches: Vec<(usize, Range<usize>)>,
 }
@@ -276,7 +276,7 @@ impl Editor {
         let Some(matches) = bar.matches.clone() else {
             return;
         };
-        let lines = layout.visible_lines();
+        let lines = self.folds.visible_source_lines(layout.visible_lines());
         if bar.view_task.is_some()
             || bar
                 .viewport
@@ -558,12 +558,12 @@ impl Editor {
 fn visible_matches(
     rope: &Rope,
     matches: &Matches,
-    lines: Range<usize>,
+    lines: Vec<Range<usize>>,
     cells: usize,
     cancel: &AtomicBool,
 ) -> Option<Viewport> {
     let mut visible = Vec::new();
-    for line in lines.clone() {
+    for line in lines.iter().cloned().flatten() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
