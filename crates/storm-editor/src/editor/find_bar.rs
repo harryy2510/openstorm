@@ -70,6 +70,7 @@ impl Editor {
         &mut self,
         command: Command,
         handle: gpui_kit::AnyWindowHandle,
+        revision: u64,
         cx: &mut Context<Self>,
     ) {
         self.find_action(command, None, cx);
@@ -79,8 +80,12 @@ impl Editor {
         let view = cx.entity();
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                // Escape may already have removed the field in this batch.
+                // A later click may have returned to this editor without
+                // closing Find. Only the last focus request can still apply.
                 let editor = view.read(cx);
+                if editor.find_focus_revision != revision {
+                    return;
+                }
                 let owner = &editor.focus_handle;
                 if owner.is_focused(window) || owner.contains_focused(window, cx) {
                     let bar = editor.find.as_ref();
@@ -695,6 +700,55 @@ mod tests {
                     assert!(!editor.buffer().is_modified());
                 });
             }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_click_after_find_keeps_focus_when_the_queue_drains(cx: &mut TestAppContext) {
+        use gpui_kit::{Keystroke, Modifiers, MouseDownEvent, PlatformInput, point, px};
+
+        cx.update(crate::init);
+        for delayed in [false, true] {
+            let (view, cx) = open(cx, "0123456789abcdefghij", None);
+            view.update(cx, |editor, _| {
+                if delayed {
+                    editor.delay_next_row(10);
+                } else {
+                    editor.test_row_step = Some(10);
+                }
+            });
+            if !delayed {
+                cx.simulate_keystrokes("down cmd-f");
+            }
+            let position = view.read_with(cx, |editor, _| {
+                editor.bounds.origin + point(px(editor.layout().column_x(2)), px(5.))
+            });
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            if delayed {
+                let handle = cx.update(|window, _| window.window_handle());
+                for key in ["down", "cmd-f"] {
+                    cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+                }
+                assert!(view.read_with(cx, |editor, _| editor.queued_find));
+            }
+            cx.update(|window, cx| {
+                let click = MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(click), cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("z");
+            cx.update(|window, cx| {
+                let editor = view.read(cx);
+                assert!(editor.focus_handle().is_focused(window));
+                assert!(editor.find.as_ref().unwrap().query.text.is_empty());
+                assert_eq!(editor.caret(), 3);
+                assert_eq!(editor.buffer().rope().to_string(), "01z23456789abcdefghij");
+            });
         }
     }
 

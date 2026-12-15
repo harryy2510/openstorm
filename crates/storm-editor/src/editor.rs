@@ -230,6 +230,15 @@ pub struct BreakpointRequested(pub u32);
 
 impl EventEmitter<BreakpointRequested> for Editor {}
 
+/// The saved test resolved in the issuing view when its click reaches the queue head.
+#[derive(Clone)]
+pub struct TestRunRequested {
+    pub line: usize,
+    pub name: SharedString,
+}
+
+impl EventEmitter<TestRunRequested> for Editor {}
+
 // Store pointer coordinates until preceding edits and scrolls have executed.
 // A hit-tested offset belongs to the old buffer and can select unrelated text.
 enum Input {
@@ -241,11 +250,10 @@ enum Input {
     Drag(gpui_kit::Point<Pixels>),
     Scroll(f64, f32),
     Breakpoint,
-    FindCommand(Command, gpui_kit::AnyWindowHandle),
+    FindCommand(Command, gpui_kit::AnyWindowHandle, u64),
     FindText(String),
     FindShortcut(String),
-    Gutter(gpui_kit::AnyWindowHandle, Box<dyn gpui_kit::Action>),
-    Resume,
+    RunTest(Rope),
 }
 
 /// A text editor over one buffer: caret, selection and vertical scrolling.
@@ -283,6 +291,7 @@ pub struct Editor {
     input: VecDeque<Input>,
     // Route keys received before the queued Find action can focus its field.
     queued_find: bool,
+    find_focus_revision: u64,
     queued_edit: bool,
     // The document owner outlives closed splits. Retain each waiting view
     // until it has applied its input. Its link back to the owner is weak.
@@ -379,6 +388,7 @@ impl Editor {
             test_row_step: None,
             input: VecDeque::new(),
             queued_find: false,
+            find_focus_revision: 0,
             queued_edit: false,
             pending_splits: Vec::new(),
             save_after_input: false,
@@ -890,14 +900,19 @@ impl Editor {
 
     /// Runs one editor action.
     pub(crate) fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = matches!(command, Command::OpenFind(_));
+        if opening || command == Command::DismissGoToLine {
+            self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
+        }
         if !self.input.is_empty() {
-            let opening = matches!(command, Command::OpenFind(_));
             let bar_action = matches!(command, Command::FindNext(_) | Command::DismissGoToLine);
             if self.queued_find || opening || (self.find.is_some() && bar_action) {
                 let closing = command == Command::DismissGoToLine;
                 self.queued_find = opening || (self.queued_find && !closing);
                 let handle = window.window_handle();
-                self.input.push_back(Input::FindCommand(command, handle));
+                let revision = self.find_focus_revision;
+                self.input
+                    .push_back(Input::FindCommand(command, handle, revision));
             } else {
                 self.queue_input(Input::Command(command), cx);
             }
@@ -972,7 +987,9 @@ impl Editor {
                 }
                 Input::Command(command) => self.editor_command(command, cx),
                 Input::Text(text) => self.type_text(&text, cx),
-                Input::FindCommand(command, handle) => self.replay_find(command, handle, cx),
+                Input::FindCommand(command, handle, revision) => {
+                    self.replay_find(command, handle, revision, cx);
+                }
                 Input::FindText(text) => {
                     self.type_find(&text, None, cx);
                 }
@@ -993,21 +1010,19 @@ impl Editor {
                 Input::Select(offset, extend) => self.select_to(offset, extend, cx),
                 Input::Click(at, extend, toggle) => self.pointer_click(at, extend, toggle, cx),
                 Input::Drag(at) => self.extend_to_pointer(at, cx),
-                Input::Resume => {}
-                Input::Gutter(handle, action) => {
-                    // The app reads this editor during dispatch. Release its borrow
-                    // first, but hold later input until the action sees this caret.
-                    self.input.push_back(Input::Resume);
-                    let focus = self.focus_handle.clone();
-                    let view = cx.weak_entity();
-                    cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if focus.is_focused(window) {
-                                focus.dispatch_action(action.as_ref(), window, cx);
-                            }
-                        });
-                        let _ = view.update(cx, Editor::drain_input);
-                    });
+                Input::RunTest(source) => {
+                    // A queued edit can invalidate a previously visible marker.
+                    // Resolve it now, before a later motion changes the caret.
+                    if self.buffer().rope().is_instance(&source)
+                        && let Some((line, name)) = self.test_at_caret()
+                    {
+                        let request = TestRunRequested { line, name };
+                        if let Some(owner) = &self.save_owner {
+                            let _ = owner.update(cx, |_, cx| cx.emit(request));
+                        } else {
+                            cx.emit(request);
+                        }
+                    }
                 }
                 Input::Scroll(y, x) => {
                     self.scroll_by(y, cx);
@@ -1618,6 +1633,7 @@ impl Editor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.queued_find = false;
+        self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
         self.selecting = false;
         self.autoscroll = None;
         let (x, y) = self.local(event.position);
@@ -1639,7 +1655,12 @@ impl Editor {
         }
         if self.test_gutter_hit(&layout, x, y) {
             self.pointer_click(event.position, false, false, cx);
-            self.dispatch_gutter(Box::new(actions::RunCurrentTest), window, cx);
+            if self.input.is_empty() {
+                window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+            } else {
+                let source = self.buffer().rope().clone();
+                self.input.push_back(Input::RunTest(source));
+            }
             return;
         }
         if layout.fold_marker_span().contains(&x) && self.folds.begins_after(line) {
@@ -1651,20 +1672,6 @@ impl Editor {
         self.selecting = !toggle;
         self.pointer = event.position;
         self.pointer_click(event.position, event.modifiers.shift, toggle, cx);
-    }
-
-    fn dispatch_gutter(
-        &mut self,
-        action: Box<dyn gpui_kit::Action>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.input.is_empty() {
-            window.dispatch_action(action, cx);
-        } else {
-            let handle = window.window_handle();
-            self.input.push_back(Input::Gutter(handle, action));
-        }
     }
 
     fn pointer_offset(&self, at: gpui_kit::Point<Pixels>) -> usize {
@@ -4731,6 +4738,42 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn queued_test_click_rejects_an_earlier_edit(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let text = "0123456789\ntest('it', fn)";
+            let view = cx.new(|cx| Editor::new(Buffer::new(text), None, cx));
+            cx.subscribe(&view, |_, _: &TestRunRequested, _| {
+                panic!("a stale test marker was launched");
+            })
+            .detach();
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                let source = editor.buffer().rope().clone();
+                let lines = Arc::new(BTreeMap::from([(1, "it".into())]));
+                editor.set_test_lines(source, lines, cx);
+                editor.delay_next_row(10);
+                editor.move_caret(Motion::Down, true, cx);
+                editor.type_text("b", cx);
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(editor.layout().gutter_width() + 1.), px(25.)),
+                    ..Default::default()
+                };
+                editor.mouse_down(&click, window, cx);
+                assert!(matches!(editor.input.back(), Some(Input::RunTest(_))));
+            });
+            view
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert!(editor.input.is_empty());
+            assert!(editor.buffer().is_modified());
+            assert!(editor.test_at_caret().is_none());
+        });
     }
 
     #[gpui_kit::test]

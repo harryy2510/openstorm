@@ -102,3 +102,7 @@ Workspace controls with gpui-pre 0.3.16 (T75)
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:
 
 `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers`
+
+## Deferred commands from a document
+
+For a queued gutter command, capture the document path in the owner's subscription and resolve the target row in the issuing view before later caret movement. Use `cx.defer` to release the subscription's borrow before calling `WeakEntity::update_in` on the main view. GPUI resolves the window from the entity, independent of keyboard focus (`gpui-pre` 0.3.16 `src/app/entity_map.rs:902-915`, `src/app.rs:1621-1623,2599-2607`). When focus itself is deferred, compare the input revision at dispatch and callback time. A focus check alone cannot distinguish a later click in the same editor.

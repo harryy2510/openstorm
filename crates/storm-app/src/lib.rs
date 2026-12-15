@@ -16,7 +16,7 @@ use gpui_kit::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
-use storm_editor::{BreakpointRequested, Editor, TextChanged};
+use storm_editor::{BreakpointRequested, Editor, TestRunRequested, TextChanged};
 use storm_ui::{Dock, Slot};
 use storm_workspace::{
     ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
@@ -678,7 +678,7 @@ pub struct MainWindow {
     editors: HashMap<PathBuf, Entity<Editor>>,
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
-    observers: HashMap<PathBuf, (Subscription, Option<Subscription>, Subscription)>,
+    observers: HashMap<PathBuf, Vec<Subscription>>,
     /// Also watch split carets, which are independent of their document owner.
     split_breadcrumb_observers: HashMap<PaneId, HashMap<PathBuf, Subscription>>,
     /// Focus the active editor on the next render.
@@ -950,7 +950,19 @@ impl MainWindow {
         let breakpoint = cx.subscribe(editor, move |this, _, event: &BreakpointRequested, cx| {
             this.toggle_line_at(key.clone(), event.0, cx);
         });
-        let subscriptions = (observer, language, breakpoint);
+        let key = path.clone();
+        let run = cx.subscribe(editor, move |_, _, event: &TestRunRequested, cx| {
+            let view = cx.weak_entity();
+            let file = key.clone();
+            let test = event.clone();
+            cx.defer(move |cx| {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.run_test_at(&file, test.line, test.name, window, cx);
+                });
+            });
+        });
+        let mut subscriptions = vec![observer, breakpoint, run];
+        subscriptions.extend(language);
         self.observers.insert(path, subscriptions);
     }
 
