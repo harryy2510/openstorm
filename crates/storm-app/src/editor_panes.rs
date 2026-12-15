@@ -194,28 +194,32 @@ impl MainWindow {
 
     fn render_breadcrumb(&self, pane: PaneId, cx: &Context<Self>) -> Option<Div> {
         let path = self.panes.tabs(pane)?.active_path()?;
-        if !storm_analysis::is_supported(path) {
-            return None;
-        }
-        let file = path.file_name()?.to_string_lossy();
-        let label = match self.breadcrumb_symbol(pane, cx) {
-            Some(symbol) => format!("{file} › {symbol}"),
-            None => file.into_owned(),
-        };
+        let colors = self.chrome_colors();
+        let root = self.tree().map(|tree| tree.root());
+        let symbol = self.breadcrumb_symbol(pane, cx);
+        let label = super::workspace_chrome::breadcrumb(root, path, symbol.as_deref())?;
         Some(
             div()
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .text_xs()
-                .text_color(self.theme.foreground())
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .flex_none()
+                .h(px(26.))
+                .px(px(14.))
+                .text_size(px(12.))
+                .line_height(px(25.))
+                .text_color(colors.muted)
+                .bg(colors.background)
+                .border_b_1()
+                .border_color(colors.border)
+                .truncate()
                 .child(label),
         )
     }
 
-    pub(super) fn render_pane_layout(&self, layout: &PaneLayout, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_pane_layout(
+        &self,
+        layout: &PaneLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match layout {
             PaneLayout::Leaf(pane) => {
                 let pane = *pane;
@@ -223,15 +227,16 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .capture_any_mouse_down(cx.listener(move |view, _, _, cx| {
-                        if view.panes.focus(pane) {
-                            cx.notify();
-                        }
-                    }))
-                    .child(self.render_tabs(pane, cx))
+                    .child(self.render_tabs(pane, window, cx))
                     .children(self.render_breadcrumb(pane, cx))
                     .child(
                         div()
+                            .debug_selector(|| "pane-editor".to_owned())
+                            .capture_any_mouse_down(cx.listener(move |view, _, _, cx| {
+                                if view.panes.focus(pane) {
+                                    cx.notify();
+                                }
+                            }))
                             .min_h_0()
                             .flex_1()
                             .children(self.pane_editor(pane).cloned()),
@@ -255,14 +260,14 @@ impl MainWindow {
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .child(self.render_pane_layout(first, cx)),
+                            .child(self.render_pane_layout(first, window, cx)),
                     )
                     .child(
                         div()
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .child(self.render_pane_layout(second, cx)),
+                            .child(self.render_pane_layout(second, window, cx)),
                     )
             }
         }
@@ -275,6 +280,48 @@ mod tests {
 
     use super::*;
     use crate::{init, open, tests::temp_project};
+
+    #[gpui_kit::test]
+    async fn root_file_editor_stays_put_across_symbol_and_dirty_changes(cx: &mut TestAppContext) {
+        let root = temp_project("root-breadcrumb");
+        let path = root.join("index.ts");
+        let source = "\nexport function build() {}\n";
+        std::fs::write(&path, source).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        window
+            .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("pane-editor").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(view.breadcrumb_symbol(view.panes.active(), cx), None);
+                view.editor().unwrap().update(cx, |editor, cx| {
+                    editor.select_to(source.find("build").unwrap(), false, cx);
+                });
+                assert_eq!(
+                    view.breadcrumb_symbol(view.panes.active(), cx).as_deref(),
+                    Some("build")
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("pane-editor"), Some(bounds));
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.tabs().is_modified(&path));
+                assert_eq!(view.breadcrumb_symbol(view.panes.active(), cx), None);
+            })
+            .unwrap();
+        assert_eq!(cx.debug_bounds("pane-editor"), Some(bounds));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn split_views_share_document_history_but_keep_their_own_focus_and_tabs(

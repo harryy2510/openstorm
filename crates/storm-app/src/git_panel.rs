@@ -472,6 +472,7 @@ impl MainWindow {
         if dock.read(cx).state().panel(Slot::Bottom) == Some(PANEL) {
             dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
             self.focus_active(window, cx);
+            cx.notify();
             return;
         }
         if self.git.panel.is_none() {

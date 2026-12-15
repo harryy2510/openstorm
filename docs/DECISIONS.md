@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D21 Native workspace navigation (2026-12-15)
+
+- The project tree and tabs inherited a larger type size than the code. Their backgrounds blended into the editor and most tool windows were only discoverable through menus or shortcuts.
+- Use 13 px navigation text, 24 px tree rows, a 36 px tab and project header, and a 30 px tool bar below the work area. Reuse shared theme colors and draw original icons inline. Keep the native window frame and the user's editor font.
+- Hiding Project retains its state. The file format comes from the active editor's stored metadata. No extra editor subscription or timer is needed.
+
 ## D19 User preferences across windows (2026-12-15)
 
 - Store editor settings in a single user TOML file under the macOS Application Support directory or the XDG configuration directory. Open it in a normal editor tab with a template of available shortcuts. Saving applies the latest valid revision to every window.
