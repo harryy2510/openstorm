@@ -64,6 +64,7 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 ## Active window scroll and search
 
+- GPUI 0.3.16 `src/window.rs:5601-5648` looks up raster bounds and atlas tiles in `paint_glyph`. The Apple backend expands even empty bounds (`gpui-pre-apple/src/text_system.rs:441-453`). Measure the bundled font’s space once with `typographic_bounds` and `layout_line` (`gpui-pre/src/text_system.rs:387,865`). Skip only that font and glyph pair at paint time, preserving shaped positions and syntax color traversal (`crates/storm-editor/src/editor/ink.rs`).
 - Ropey 1.6.1 `src/rope.rs:731-746,1064` permits a one-past-end line for byte offsets. Bound the visible byte range before using `lines_at`. Its iterator walks the entire line (`src/iter.rs:1219-1233`), so keep indexed access for very long lines.
 - grep-searcher 0.1.18 `src/searcher/mod.rs:819-846` can search a short byte slice directly. Restrict this to complete inputs within the file size limit and the binary scan prefix (`src/searcher/glue.rs:117-127`, `src/line_buffer.rs:6`). Stream a short read together with the unread tail.
 - For syntax margins, use Ropey 1.6.1 indexed line boundaries (`src/rope.rs:638-655,731-746`). At a byte ceiling use the start of its row. At a positive floor use the row after the byte just before it. This keeps complete rows even inside UTF-8 and CRLF (`str_indices` 0.4.4 `src/lines_crlf.rs:33-41`). `byte_to_char` alone rounds down inside a scalar (`src/rope.rs:619-636`).
