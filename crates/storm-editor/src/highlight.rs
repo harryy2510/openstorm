@@ -126,28 +126,38 @@ fn shift_window(window: Range<usize>, edit: &TextEdit) -> Range<usize> {
     if start < end { start..end } else { 0..0 }
 }
 
-/// The byte range the visible lines need, and the larger range a job highlights so a short
-/// scroll stays inside it. Both start at the visible lines and are capped in length.
-fn wanted(rope: &Rope, visible: Range<usize>) -> (Range<usize>, Range<usize>) {
-    wanted_with_budget(rope, visible, MAX_WINDOW_BYTES)
+/// Measure complete rows by index, without visiting their text.
+fn visible_bytes(rope: &Rope, visible: &Range<usize>) -> Range<usize> {
+    let first = visible.start.min(rope.len_lines());
+    let last = visible.end.clamp(first, rope.len_lines());
+    rope.line_to_byte(first)..rope.line_to_byte(last)
 }
 
-fn wanted_with_budget(
+/// Spend only the spare bytes on margins. Round inward to whole lines so a
+/// query never starts or ends inside a giant row, UTF-8 scalar or CRLF.
+fn with_margin(
     rope: &Rope,
-    visible: Range<usize>,
-    budget: usize,
-) -> (Range<usize>, Range<usize>) {
-    let lines = rope.len_lines();
-    let first_visible = visible.start.min(lines);
-    let end_visible = visible.end.clamp(first_visible, lines);
-    let start = rope.line_to_byte(first_visible);
-    let limit = start + budget;
-    let need = start..rope.line_to_byte(end_visible).min(limit);
-    let margin = (end_visible - first_visible).max(MIN_MARGIN_LINES);
-    let first = first_visible.saturating_sub(margin);
-    let last = (end_visible + margin).min(lines);
-    let window = rope.line_to_byte(first)..rope.line_to_byte(last).min(limit);
-    (need, window)
+    visible: &Range<usize>,
+    need: Range<usize>,
+    spare: usize,
+) -> Range<usize> {
+    let first = visible.start.min(rope.len_lines());
+    let last = visible.end.clamp(first, rope.len_lines());
+    let margin = (last - first).max(MIN_MARGIN_LINES);
+    let mut start = rope.line_to_byte(first.saturating_sub(margin));
+    let mut end = rope.line_to_byte((last + margin).min(rope.len_lines()));
+    if end - start > need.len() + spare {
+        let above = (need.start - start).min(spare / 2);
+        let ceiling = need.end + (spare - above);
+        if end > ceiling {
+            end = rope.line_to_byte(rope.byte_to_line(ceiling));
+        }
+        let floor = need.start.saturating_sub(spare - (end - need.end));
+        if start < floor {
+            start = rope.line_to_byte(rope.byte_to_line(floor - 1) + 1);
+        }
+    }
+    start..end
 }
 
 enum Windows {
@@ -422,29 +432,34 @@ impl Highlighter {
             self.tree = None;
             return None;
         }
-        let (covered, window) = match visible {
+        let current = !self.full && self.pending.is_empty();
+        let window = match visible {
             [] => return None,
             [range] => {
-                let (need, window) = wanted(rope, range.clone());
-                (self.covered.covers(&need), Windows::One(window))
-            }
-            ranges => {
-                let budget = MAX_WINDOW_BYTES.div_ceil(ranges.len());
-                let current_text = !self.full && self.pending.is_empty();
-                if current_text
-                    && ranges.iter().all(|range| {
-                        let (need, _) = wanted_with_budget(rope, range.clone(), budget);
-                        self.covered.covers(&need)
-                    })
-                {
+                let need = visible_bytes(rope, range);
+                let spare = MAX_WINDOW_BYTES.checked_sub(need.len())?;
+                if current && self.covered.covers(&need) {
                     return None;
                 }
+                Windows::One(with_margin(rope, range, need, spare))
+            }
+            ranges => {
+                // Check the whole viewport before allocating windows or taking
+                // the tree and queued edits. Folds can leave uneven regions.
+                let mut spare = MAX_WINDOW_BYTES;
+                let mut covered = current;
+                for range in ranges {
+                    let need = visible_bytes(rope, range);
+                    spare = spare.checked_sub(need.len())?;
+                    covered = covered && self.covered.covers(&need);
+                }
+                if covered {
+                    return None;
+                }
+                let share = spare / ranges.len();
                 let mut windows: Vec<_> = ranges
                     .iter()
-                    .map(|range| {
-                        let (need, window) = wanted_with_budget(rope, range.clone(), budget);
-                        window.start.max(need.start.saturating_sub(budget / 2))..window.end
-                    })
+                    .map(|range| with_margin(rope, range, visible_bytes(rope, range), share))
                     .collect();
                 windows.sort_unstable_by_key(|range| range.start);
                 let mut merged: Vec<Range<usize>> = Vec::new();
@@ -455,12 +470,9 @@ impl Highlighter {
                         merged.push(range);
                     }
                 }
-                (false, Windows::Disjoint(merged))
+                Windows::Disjoint(merged)
             }
         };
-        if !self.full && self.pending.is_empty() && covered {
-            return None;
-        }
         self.running = true;
         self.cancel = Arc::new(AtomicBool::new(false));
         Some(Job {
@@ -701,6 +713,12 @@ mod tests {
 
     #[test]
     fn wanted_adds_a_margin_and_caps_the_length() {
+        let wanted = |rope: &Rope, visible: Range<usize>| {
+            let need = visible_bytes(rope, &visible);
+            let spare = MAX_WINDOW_BYTES - need.len();
+            let window = with_margin(rope, &visible, need.clone(), spare);
+            (need, window)
+        };
         let text = "0123456789\n".repeat(1000);
         let rope = Rope::from_str(&text);
         let (need, window) = wanted(&rope, 100..110);
@@ -715,11 +733,14 @@ mod tests {
         assert_eq!(need.end, text.len());
         assert_eq!(window.end, text.len());
 
-        // One huge line is capped, and the window still holds what is needed.
-        let long = Rope::from_str(&"x".repeat(2 * MAX_WINDOW_BYTES));
+        // A row at the cap fits exactly. One byte more defers the job.
+        let mut long = Rope::from_str(&"x".repeat(MAX_WINDOW_BYTES));
         let (need, window) = wanted(&long, 0..1);
         assert_eq!(need, 0..MAX_WINDOW_BYTES);
         assert_eq!(window, 0..MAX_WINDOW_BYTES);
+        long.insert(0, "x");
+        let mut highlighter = Highlighter::new(Language::JavaScript);
+        assert!(highlighter.request(&long, 0..1).is_none());
     }
 
     #[test]
@@ -874,6 +895,103 @@ mod tests {
         let mut highlighter = Highlighter::new(Language::JavaScript);
         assert!(highlighter.request(&rope, 0..10).is_none());
         assert!(!highlighter.is_running());
+    }
+
+    #[test]
+    fn oversized_viewport_preserves_the_tree_window_and_pending_edits() {
+        let middle = "x".repeat(5 * 1024 * 1024 - 8);
+        let text = format!("let a = 1;\r\n//{middle}🦀\r\nlet b = 2;");
+        let mut rope = Rope::from_str(&text);
+        let mut highlighter = Highlighter::new(Language::JavaScript);
+        let top = 0..rope.line_to_byte(1);
+        let bottom = rope.line_to_byte(2)..rope.len_bytes();
+        assert_eq!(bottom.start - top.end, 5 * 1024 * 1024);
+        assert!(highlighter.request(&rope, 1..2).is_none());
+        assert!(highlighter.request(&rope, 0..3).is_none());
+        assert!(!highlighter.is_running());
+
+        assert!(settle(&mut highlighter, &rope, 0..1));
+        for row in [0, 2, 0, 2, 0] {
+            let visible = row..row + 1;
+            let expected = if row == 0 { &top } else { &bottom };
+            if let Some(job) = highlighter.request(&rope, visible.clone()) {
+                assert!(!job.full);
+                assert!(job.edits.is_empty());
+                assert!(highlighter.finish(job.run()));
+            }
+            let spans = highlighter.spans().to_vec();
+            assert!(!spans.is_empty());
+            assert!(highlighter.request(&rope, 1..2).is_none());
+            assert!(highlighter.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+            assert_eq!(highlighter.covered.ranges(), std::slice::from_ref(expected));
+            assert_eq!(highlighter.spans(), spans);
+            assert!(highlighter.request(&rope, visible).is_none());
+        }
+
+        let prefix = "// é\r\n";
+        let first = text_edit(&rope, 0..0, prefix);
+        highlighter.record_edit(first);
+        rope.insert(0, prefix);
+        assert!(highlighter.request(&rope, 2..3).is_none());
+        let at = rope.line_to_char(1) + 8;
+        let second = text_edit(&rope, at..at + 1, "'界'");
+        highlighter.record_edit(second);
+        rope.remove(at..at + 1);
+        rope.insert(at, "'界'");
+        assert_eq!(second.start_byte, prefix.len() + 8);
+        assert_eq!(second.start, Point::new(1, 8));
+        assert_eq!(second.new_end, Point::new(1, 13));
+        let shifted = highlighter.spans().to_vec();
+        assert!(!shifted.is_empty());
+        for _ in 0..3 {
+            assert!(highlighter.request_regions(&rope, &[0..1, 2..3]).is_none());
+            assert_eq!(highlighter.spans(), shifted);
+            assert!(highlighter.request(&rope, 2..3).is_none());
+            assert_eq!(highlighter.pending, [first, second]);
+            assert!(!highlighter.is_running());
+        }
+        let job = highlighter.request(&rope, 1..2).unwrap();
+        assert!(!job.full);
+        assert!(job.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+        assert_eq!(job.edits, [first, second]);
+        assert!(highlighter.finish(job.run()));
+        let line = line_at(&highlighter, &rope, 1);
+        assert_eq!(kind_of(&line, "'界'"), Some(TokenKind::String));
+        assert!(highlighter.request(&rope, 1..2).is_none());
+    }
+
+    #[test]
+    fn margins_round_inward_across_utf8_and_crlf() {
+        let rope = Rope::from_str("é🦀\r\nx\r\né🦀\r\n");
+        let center = 8..11;
+        for spare in 0..8 {
+            let above = with_margin(&rope, &(2..3), 11..19, spare);
+            let below = with_margin(&rope, &(0..1), 0..8, spare);
+            assert_eq!(above.start, if spare < 3 { 11 } else { 8 });
+            assert_eq!(below.end, if spare < 3 { 8 } else { 11 });
+            let window = with_margin(&rope, &(1..2), center.clone(), spare);
+            assert_eq!(window, center);
+        }
+    }
+
+    #[test]
+    fn folded_windows_share_one_budget_even_with_uneven_rows() {
+        let wide = "x".repeat(MAX_WINDOW_BYTES - 6);
+        let mut rope = Rope::from_str(&format!("{wide}\r\nhidden\r\né\r\n"));
+        let mut highlighter = Highlighter::new(Language::JavaScript);
+        let visible = [0..1, 2..3];
+        let job = highlighter.request_regions(&rope, &visible).unwrap();
+        let windows = job.window.ranges();
+        let first = 0..rope.line_to_byte(1);
+        let last = rope.line_to_byte(2)..rope.len_bytes();
+        assert_eq!(windows, &[first, last]);
+        let total: usize = windows.iter().map(|range| range.len()).sum();
+        assert_eq!(total, MAX_WINDOW_BYTES);
+
+        rope.insert(0, "x");
+        let mut fresh = Highlighter::new(Language::JavaScript);
+        assert!(fresh.request_regions(&rope, &visible).is_none());
+        assert!(!fresh.is_running());
     }
 
     #[test]

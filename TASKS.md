@@ -494,7 +494,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: report tests distinguish baseline and candidate samples and catch missing or malformed measurements. CI preserves diagnostic data on a failed comparison and a planted idle CPU regression still fails the gate.
 
 ### T72 Bounded syntax windows
-- status: todo
+- status: done
 - needs: T62
 - crates: storm-editor
 - scope: cap syntax work in highlight.rs for oversized visible lines and margins. Keep the tree, edits and cached spans usable on return. Leave horizontal geometry to T74.
