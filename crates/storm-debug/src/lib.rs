@@ -354,6 +354,99 @@ mod tests {
         assert!(matches!(adapter.receive(TIMEOUT), Err(Error::Closed)));
     }
 
+    fn next_message(adapter: &mut Session, deadline: Instant, phase: &str) -> Message {
+        let message = adapter
+            .receive(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("{phase}: {error}, {:?}", adapter.pending));
+        match &message.kind {
+            MessageKind::Response { success: false, .. } => panic!("{phase}: {message:?}"),
+            MessageKind::Event { event, .. } if event == "terminated" || event == "exited" => {
+                panic!("{phase}: premature exit: {message:?}");
+            }
+            MessageKind::Request { command, .. } if command != "attachedChildSession" => {
+                adapter.respond(&message, false, json!({})).unwrap();
+            }
+            _ => {}
+        }
+        message
+    }
+
+    fn initialize(adapter: &mut Session, session: Option<&str>, deadline: Instant) {
+        let request = adapter.initialize(session).unwrap();
+        let mut capabilities = false;
+        let mut initialized = false;
+        while !(capabilities && initialized) {
+            let message = next_message(adapter, deadline, "initialization");
+            match message.kind {
+                MessageKind::Response {
+                    request_seq, body, ..
+                } if request_seq == request => {
+                    assert_eq!(body["supportsConfigurationDoneRequest"], true);
+                    capabilities = true;
+                }
+                MessageKind::Event { event, .. } if event == "initialized" => {
+                    assert_eq!(message.session.as_deref(), session);
+                    initialized = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn stop_node_child(adapter: &mut Session, program: &Path) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        let config = loop {
+            let message = next_message(adapter, deadline, "child announcement");
+            if let MessageKind::Request { command, arguments } = message.kind
+                && command == "attachedChildSession"
+            {
+                break arguments["config"].clone();
+            }
+        };
+        let worker = config["sessionId"]
+            .as_str()
+            .expect("child session ID")
+            .to_owned();
+        let id = Some(worker.as_str());
+        initialize(adapter, id, deadline);
+        adapter.request(id, "attach", config).unwrap();
+
+        // js-debug installs stopOnEntry asynchronously. Its launch blocker waits
+        // for configured breakpoints, and attach itself waits for configurationDone.
+        let breakpoint = adapter
+            .request(
+                id,
+                "setBreakpoints",
+                json!({"source": {"path": program}, "breakpoints": [{"line": 1}]}),
+            )
+            .unwrap();
+        while adapter.pending.contains_key(&breakpoint) {
+            next_message(adapter, deadline, "entry breakpoint");
+        }
+        adapter.request(id, "configurationDone", json!({})).unwrap();
+        loop {
+            let message = next_message(adapter, deadline, "child stop");
+            if let MessageKind::Event { event, body } = message.kind
+                && event == "stopped"
+            {
+                assert_eq!(message.session.as_deref(), id);
+                assert!(body["threadId"].is_number());
+                return worker;
+            }
+        }
+    }
+
+    #[test]
+    fn child_waits_for_both_initialize_signals_and_the_entry_breakpoint() {
+        for order in ["event-first", "response-first"] {
+            let mut command = Command::new("python3");
+            command.args(["-u", "-c", include_str!("mock_adapter.py"), order]);
+            let mut adapter = Session::spawn(&mut command).unwrap();
+            let worker = stop_node_child(&mut adapter, Path::new("fixture.js"));
+            assert_eq!(worker, "worker");
+        }
+    }
+
     #[test]
     #[ignore = "requires the pinned js-debug stdio bundle and a local Node debugger socket"]
     fn js_debug_initializes_routes_a_node_child_and_disconnects() {
@@ -366,31 +459,8 @@ mod tests {
         let mut adapter = Session::start(Path::new("node"), &bundle, project.path()).unwrap();
         let storage = adapter._storage.as_ref().unwrap().path().to_path_buf();
 
-        let root = adapter.initialize(None).unwrap();
-        let mut capabilities = false;
-        let mut initialized = false;
-        let deadline = Instant::now() + TIMEOUT;
-        while !(capabilities && initialized) {
-            let message = adapter
-                .receive(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            match message.kind {
-                MessageKind::Response {
-                    request_seq,
-                    success,
-                    body,
-                    ..
-                } if request_seq == root => {
-                    assert!(success);
-                    assert_eq!(body["supportsConfigurationDoneRequest"], true);
-                    capabilities = true;
-                }
-                MessageKind::Event { event, .. } if event == "initialized" => initialized = true,
-                _ => {}
-            }
-        }
-
-        let launch = adapter
+        initialize(&mut adapter, None, Instant::now() + TIMEOUT);
+        adapter
             .request(
                 None,
                 "launch",
@@ -407,49 +477,11 @@ mod tests {
         adapter
             .request(None, "configurationDone", json!({}))
             .unwrap();
-        let mut worker = None;
-        let deadline = Instant::now() + TIMEOUT;
-        let stopped = loop {
-            let message = adapter
-                .receive(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            match message.kind {
-                MessageKind::Response {
-                    request_seq,
-                    success,
-                    body,
-                    ..
-                } if request_seq == launch => {
-                    assert!(success, "{body}");
-                }
-                MessageKind::Request { command, arguments }
-                    if command == "attachedChildSession" =>
-                {
-                    let config = arguments["config"].clone();
-                    let id = config["sessionId"].as_str().expect("child session ID");
-                    adapter.initialize(Some(id)).unwrap();
-                    adapter.request(Some(id), "attach", config.clone()).unwrap();
-                    worker = Some(id.to_owned());
-                }
-                MessageKind::Event { event, .. } if event == "initialized" => {
-                    let id = message.session.as_deref().expect("child initialized");
-                    assert_eq!(Some(id), worker.as_deref());
-                    adapter
-                        .request(Some(id), "configurationDone", json!({}))
-                        .unwrap();
-                }
-                MessageKind::Event { event, body } if event == "stopped" => {
-                    assert_eq!(message.session, worker);
-                    break body;
-                }
-                _ => {}
-            }
-        };
-        assert!(stopped["threadId"].is_number());
+        let worker = stop_node_child(&mut adapter, &program);
 
         let arguments = json!({"terminateDebuggee": true});
         let worker = adapter
-            .request(worker.as_deref(), "disconnect", arguments.clone())
+            .request(Some(&worker), "disconnect", arguments.clone())
             .unwrap();
         let root = adapter.request(None, "disconnect", arguments).unwrap();
         let mut closed_worker = false;
