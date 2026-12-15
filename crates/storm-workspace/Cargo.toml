@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 ignore = "0.4.35"
 notify = "9.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
+toml = "1.2.3"
 
 [lints]
 workspace = true

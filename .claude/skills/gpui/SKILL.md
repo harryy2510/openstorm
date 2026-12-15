@@ -74,6 +74,10 @@ Verified by T51 against `gpui-pre` 0.3.16 `src/`
 
 - Use `cx.subscribe_in(&panel, window, callback)` for panel events that need to focus another view or open a prompt. The callback receives the owning window before the context (`app/context.rs:336`). `window.prompt(level, title, detail, &["OK"], cx)` returns a receiver for the selected answer (`window.rs:7642`).
 
+Verified by T64 with gpui-pre 0.3.16
+
+- For editable shortcuts, save the original bindings once. Use `KeyBinding::load` with the original context predicate to validate replacement keys (`src/keymap/binding.rs:51-99,137`). Reject empty sequences first because parsing splits on whitespace. Rebuild the app keymap with `clear_key_bindings` and `bind_keys` (`src/app.rs:2995-3004`), then refresh the menus.
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:

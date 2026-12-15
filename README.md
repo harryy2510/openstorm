@@ -10,4 +10,6 @@ The code is built by agents under the rules in [CLAUDE.md](CLAUDE.md) (also [AGE
 
 The Mac Nightly bundles the native TypeScript 7 language server. For development, `OPENSTORM_TYPESCRIPT7` can point to a native TypeScript 7 executable. OpenStorm starts the server when a project first opens a TypeScript or JavaScript file. Split views share the same server and unsaved document state.
 
+Press Cmd+, to open Preferences. Save the TOML file to apply your theme, monospace font and shortcuts across all windows. The file includes commented examples. Use **OpenStorm → Reload Preferences** after editing it outside the app.
+
 OpenStorm is not affiliated with, endorsed by or sponsored by JetBrains s.r.o. WebStorm and IntelliJ IDEA are trademarks of JetBrains s.r.o.

@@ -33,6 +33,7 @@ mod language;
 mod local_history;
 mod navigation;
 pub mod perf;
+mod preferences;
 mod problems;
 mod project_find;
 mod project_replace;
@@ -118,7 +119,11 @@ fn key_bindings() -> Vec<KeyBinding> {
 /// The menu bar. On macOS the first menu is the application menu.
 pub fn app_menus() -> Vec<Menu> {
     vec![
-        Menu::new(APP_NAME).items([MenuItem::action("Quit OpenStorm", Quit)]),
+        Menu::new(APP_NAME).items([
+            MenuItem::action("Preferences…", preferences::OpenPreferences),
+            MenuItem::action("Reload Preferences", preferences::ReloadPreferences),
+            MenuItem::action("Quit OpenStorm", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("Open File or Folder…", OpenFileOrFolder),
             MenuItem::action("Save All", SaveAll),
@@ -170,6 +175,7 @@ pub fn init(cx: &mut App) {
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
     cx.on_action(|_: &OpenFileOrFolder, cx| cx.defer(choose_path));
+    preferences::init(cx);
     cx.set_menus(app_menus());
 }
 
@@ -725,7 +731,9 @@ impl MainWindow {
             run: None,
             git: git_panel::ProjectGit::default(),
             focus_handle: cx.focus_handle(),
-            theme: Theme::from_appearance(window.appearance()),
+            theme: Theme::from_appearance(
+                storm_ui::Theme::effective(window.appearance(), cx).appearance(),
+            ),
             tree: root.clone().map(ProjectTree::new),
             rows: Vec::new(),
             tree_scroll: UniformListScrollHandle::new(),
@@ -806,7 +814,7 @@ impl MainWindow {
     fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> Entity<Dock> {
         self.dock
             .get_or_insert_with(|| {
-                let theme = storm_ui::Theme::from_appearance(window.appearance());
+                let theme = storm_ui::Theme::effective(window.appearance(), cx);
                 cx.new(|_| Dock::new(theme))
             })
             .clone()
@@ -877,6 +885,7 @@ impl MainWindow {
             editor
         });
         self.attach_local_history(&path, &editor, cx);
+        preferences::observe_save(&path, &editor, cx);
         self.watch_editor(path.clone(), &editor, cx);
         self.editors.insert(path.clone(), editor.clone());
         self.pane_editors
@@ -1461,16 +1470,15 @@ impl MainWindow {
     }
 
     fn set_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
-        let theme = Theme::from_appearance(appearance);
+        let shared_theme = storm_ui::Theme::effective(appearance, cx);
+        let theme = Theme::from_appearance(shared_theme.appearance());
         if theme != self.theme {
             self.theme = theme;
             if let Some(picker) = self.search.picker() {
-                let theme = storm_ui::Theme::from_appearance(appearance);
-                picker.update(cx, |picker, cx| picker.set_theme(theme, cx));
+                picker.update(cx, |picker, cx| picker.set_theme(shared_theme, cx));
             }
             if let Some((find, _)) = &self.project_find {
-                let theme = storm_ui::Theme::from_appearance(appearance);
-                find.update(cx, |find, cx| find.set_theme(theme, cx));
+                find.update(cx, |find, cx| find.set_theme(shared_theme, cx));
             }
             cx.notify();
         }
@@ -1486,8 +1494,8 @@ impl MainWindow {
         self.tree.is_none() && self.editors.is_empty() && self.dock.is_none()
     }
 
-    fn render_launcher(appearance: WindowAppearance) -> Div {
-        let colors = storm_ui::Theme::from_appearance(appearance).colors();
+    fn render_launcher(theme: storm_ui::Theme) -> Div {
+        let colors = theme.colors();
         div()
             .size_full()
             .flex()
@@ -1524,10 +1532,10 @@ impl Render for MainWindow {
         }
         let tree_panel = self.render_tree(cx);
         let editor_area = self.render_pane_layout(self.panes.layout(), cx);
+        let theme = storm_ui::Theme::effective(window.appearance(), cx);
         let body = if self.is_launcher() {
-            Self::render_launcher(window.appearance())
+            Self::render_launcher(theme)
         } else if let Some(dock) = self.dock.as_ref() {
-            let theme = storm_ui::Theme::from_appearance(window.appearance());
             dock.update(cx, |dock, cx| {
                 dock.set_theme(theme, cx);
                 dock.render_with(editor_area, cx)
@@ -1807,6 +1815,14 @@ mod tests {
         assert_eq!(
             actions,
             [
+                (
+                    "Preferences…".to_string(),
+                    preferences::OpenPreferences.name()
+                ),
+                (
+                    "Reload Preferences".to_string(),
+                    preferences::ReloadPreferences.name()
+                ),
                 ("Quit OpenStorm".to_string(), Quit.name()),
                 ("Open File or Folder…".to_string(), OpenFileOrFolder.name()),
                 ("Save All".to_string(), SaveAll.name()),
