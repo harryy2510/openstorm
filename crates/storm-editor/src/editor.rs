@@ -2375,6 +2375,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn wrapped_click_and_down_keep_accents_with_their_base(cx: &mut TestAppContext) {
+        for marks in ["\u{301}", "\u{301}\u{323}"] {
+            let text = format!("1234\nabce{marks}x");
+            let editor = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            editor.update(cx, |editor, cx| {
+                editor.metrics.cell_width = 8.;
+                editor.metrics.line_height = 20.;
+                editor.bounds.size = size(px(editor.layout().column_x(4)), px(100.));
+                editor.wrap.enabled = true;
+                editor.sync_wrap(cx);
+            });
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| {
+                let layout = editor.layout();
+                assert_eq!(layout.line_count, 3);
+                let x = layout.text_left() + 3.75 * layout.metrics.cell_width;
+                assert_eq!(editor.hit_test_row(layout, x, 30.).0, 8);
+                editor.select_to(4, false, cx);
+                editor.move_caret(Motion::Down, false, cx);
+                assert_eq!(editor.caret(), 8);
+                editor.insert_text("!", cx);
+                let expected = format!("1234\nabc!e{marks}x");
+                assert_eq!(editor.buffer().rope().to_string(), expected);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn wrapped_hit_testing_and_vertical_selection_share_an_undoable_range(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let text = format!("{}\r\nnext", "a".repeat(4096));

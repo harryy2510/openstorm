@@ -99,3 +99,7 @@ For a real shell that must ignore hangup before the test drops its session, pass
 ## Window notifications while typing
 
 Use `window.entity(cx)` and keep an `App::observe` subscription on the root view (`gpui-pre` 0.3.16 `src/window.rs:8439`, `src/app.rs:1578`). Reset a flag between simulated inputs. Check both the updates that must fire and the ones that should stay inside the editor. Verify the saved text too, so dropped input cannot pass as a performance improvement.
+
+## Wrapped row edges
+
+Use a four-cell first line and a wrapped second line ending its first row with a base character and combining marks. Check both a click at cell 3.75 and Down from the end of the first line. `Rope::chars_at(end).reversed()` starts immediately before the boundary (`ropey` 1.6.1 `src/rope.rs:1032`, `src/iter.rs:439`). Limit that walk to the current row and at most one base plus `MAX_ZERO_WIDTH_RUN` marks.

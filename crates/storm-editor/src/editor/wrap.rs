@@ -361,9 +361,20 @@ impl Row {
 
     pub(super) fn offset_at_cell(&self, buffer: &Buffer, cell: f32) -> usize {
         let column = crate::layout::char_column(self.chars(buffer), cell);
-        // Keep a hit at the right edge on the clicked row. Its shared
-        // boundary with the next row is displayed at that row's start.
-        self.offset(buffer) + column.min(self.columns.len() - usize::from(!self.last))
+        let start = self.offset(buffer);
+        let offset = start + column;
+        if self.last || column < self.columns.len() {
+            return offset;
+        }
+        // The shared boundary belongs to the next row. Stay on this one
+        // by stepping back over the last base character and all its marks.
+        buffer
+            .rope()
+            .chars_at(offset)
+            .reversed()
+            .take(column.min(MAX_ZERO_WIDTH_RUN + 1))
+            .position(|ch| advance(0, ch) != 0)
+            .map_or(start, |back| offset - back - 1)
     }
 }
 
