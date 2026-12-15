@@ -1,5 +1,5 @@
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::ops::Bound::{Excluded, Included};
@@ -225,6 +225,20 @@ pub enum LineChange {
 
 impl EventEmitter<TextChanged> for Editor {}
 
+// Store pointer coordinates until preceding edits and scrolls have executed.
+// A hit-tested offset belongs to the old buffer and can select unrelated text.
+enum Input {
+    Command(Command),
+    ResumeMove(Motion, bool),
+    Text(String),
+    Select(usize, bool),
+    Click(gpui_kit::Point<Pixels>, bool, bool),
+    Drag(gpui_kit::Point<Pixels>),
+    Scroll(f64, f32),
+    Gutter(gpui_kit::AnyWindowHandle, Box<dyn gpui_kit::Action>),
+    Resume,
+}
+
 /// A text editor over one buffer: caret, selection and vertical scrolling.
 pub struct Editor {
     buffer: Rc<RefCell<Buffer>>,
@@ -252,6 +266,17 @@ pub struct Editor {
     left: usize,
     horizontal: horizontal::Horizontal,
     horizontal_remainder: f32,
+    // A vertical motion can require a new layout. Consume each wait once,
+    // then resume in the foreground even if the pane is no longer painted.
+    layout_wait: Option<Task<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_row_step: Option<usize>,
+    input: VecDeque<Input>,
+    queued_edit: bool,
+    // The document owner outlives closed splits. Retain each waiting view
+    // until it has applied its input. Its link back to the owner is weak.
+    pending_splits: Vec<Entity<Editor>>,
+    save_after_input: bool,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
@@ -338,6 +363,13 @@ impl Editor {
             left: 0,
             horizontal: horizontal::Horizontal::default(),
             horizontal_remainder: 0.,
+            layout_wait: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_row_step: None,
+            input: VecDeque::new(),
+            queued_edit: false,
+            pending_splits: Vec::new(),
+            save_after_input: false,
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -490,9 +522,20 @@ impl Editor {
         self.paint_probe = probe;
     }
 
-    /// Whether a save is writing.
+    /// Whether a save is writing or waiting for accepted input.
     pub fn is_saving(&self) -> bool {
-        self.saving
+        self.saving || self.save_after_input
+    }
+
+    /// Check the document owner, including edits still waiting on a split's layout.
+    pub fn has_unsaved_changes(&self, cx: &App) -> bool {
+        let queued = |view: &Entity<Editor>| view.read(cx).queued_edit;
+        let pending = self.pending_splits.iter().any(queued);
+        self.buffer.borrow().is_modified() || self.queued_edit || pending
+    }
+
+    fn waiting_for_input(&self) -> bool {
+        !self.input.is_empty() || !self.pending_splits.is_empty()
     }
 
     /// Why the last save failed, until a save succeeds.
@@ -736,7 +779,15 @@ impl Editor {
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
     pub fn reload_from_disk(&mut self, buffer: Buffer, cx: &mut Context<Self>) -> bool {
-        if self.buffer.borrow().is_modified() || self.saving {
+        if self.buffer.borrow().is_modified()
+            || self.is_saving()
+            || self.waiting_for_input()
+            || self
+                .save_owner
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some_and(|owner| owner.read(cx).waiting_for_input())
+        {
             return false;
         }
         let length = buffer.len_chars();
@@ -793,6 +844,11 @@ impl Editor {
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            let selection = Input::Select(offset, extend);
+            self.input.push_back(selection);
+            return;
+        }
         self.secondary.clear();
         self.set_head(offset, extend);
         self.selection_history.clear();
@@ -827,6 +883,115 @@ impl Editor {
             return;
         }
         if self.find_action(command, window, cx) {
+            return;
+        }
+        self.editor_command(command, cx);
+    }
+
+    fn queue_input(&mut self, input: Input, cx: &mut Context<Self>) {
+        let first = self.input.is_empty();
+        let edit = match &input {
+            Input::Text(_) => true,
+            Input::Command(command) => matches!(
+                command,
+                Command::Backspace
+                    | Command::DeleteForward
+                    | Command::DeleteLine
+                    | Command::DuplicateLine
+                    | Command::Newline
+                    | Command::Tab
+                    | Command::Outdent
+                    | Command::ToggleLineComment
+                    | Command::MoveLine(_)
+                    | Command::Undo
+                    | Command::Redo
+                    | Command::Reformat
+            ),
+            _ => false,
+        };
+        self.input.push_back(input);
+        if !first && (!edit || self.queued_edit) {
+            return;
+        }
+        self.queued_edit |= edit;
+        if let Some(owner) = &self.save_owner {
+            let view = cx.entity();
+            let _ = owner.update(cx, |owner, cx| {
+                if !owner.pending_splits.contains(&view) {
+                    owner.pending_splits.push(view);
+                }
+                cx.notify();
+            });
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn finish_input(&mut self, cx: &mut Context<Self>) {
+        if !self.waiting_for_input() && std::mem::take(&mut self.save_after_input) {
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
+    fn drain_input(&mut self, cx: &mut Context<Self>) {
+        if self.input.is_empty() {
+            return;
+        }
+        let mut input = std::mem::take(&mut self.input);
+        while let Some(next) = input.pop_front() {
+            match next {
+                Input::ResumeMove(motion, select) => self.apply_motion(motion, select, cx),
+                Input::Command(command) if self.go_to_input.is_some() => {
+                    self.run_go_to_command(command, cx);
+                }
+                Input::Command(command) => self.editor_command(command, cx),
+                Input::Text(text) => self.type_text(&text, cx),
+                Input::Select(offset, extend) => self.select_to(offset, extend, cx),
+                Input::Click(at, extend, toggle) => self.pointer_click(at, extend, toggle, cx),
+                Input::Drag(at) => self.extend_to_pointer(at, cx),
+                Input::Resume => {}
+                Input::Gutter(handle, action) => {
+                    // The app reads this editor during dispatch. Release its borrow
+                    // first, but hold later input until the action sees this caret.
+                    self.input.push_back(Input::Resume);
+                    let focus = self.focus_handle.clone();
+                    let view = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if focus.is_focused(window) {
+                                focus.dispatch_action(action.as_ref(), window, cx);
+                            }
+                        });
+                        let _ = view.update(cx, Editor::drain_input);
+                    });
+                }
+                Input::Scroll(y, x) => {
+                    self.scroll_by(y, cx);
+                    self.scroll_horizontal(x, cx);
+                }
+            }
+            // A second motion after another edit may need a new map.
+            if !self.input.is_empty() {
+                self.input.append(&mut input);
+                return;
+            }
+        }
+        self.queued_edit = false;
+        if let Some(owner) = &self.save_owner {
+            let id = cx.entity_id();
+            let _ = owner.update(cx, |owner, cx| {
+                owner.pending_splits.retain(|view| view.entity_id() != id);
+                owner.finish_input(cx);
+            });
+        } else {
+            self.finish_input(cx);
+        }
+    }
+
+    fn editor_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            self.queue_input(Input::Command(command), cx);
             return;
         }
         match command {
@@ -982,7 +1147,34 @@ impl Editor {
         cx.notify();
     }
 
+    /// Provide a deterministic visual row step and a foreground layout delay.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delay_next_row(&mut self, step: usize) {
+        self.test_row_step = Some(step);
+        self.layout_wait = Some(Task::ready(()));
+    }
+
     fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
+        let command = Command::Move(motion, select);
+        if !self.input.is_empty() {
+            self.queue_input(Input::Command(command), cx);
+            return;
+        }
+        if matches!(motion, Motion::Up | Motion::Down)
+            && let Some(layout) = self.layout_wait.take()
+        {
+            self.queue_input(Input::ResumeMove(motion, select), cx);
+            cx.spawn(async move |editor, cx| {
+                layout.await;
+                let _ = editor.update(cx, Editor::drain_input);
+            })
+            .detach();
+            return;
+        }
+        self.apply_motion(motion, select, cx);
+    }
+
+    fn apply_motion(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
         if !self.secondary.is_empty() {
             self.move_secondary_cursors(motion, select, cx);
             return;
@@ -1007,6 +1199,14 @@ impl Editor {
 
     fn motion_target(&self, head: usize, goal: usize, motion: Motion) -> usize {
         let buffer = self.buffer.borrow();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(step) = self.test_row_step {
+            match motion {
+                Motion::Down => return (head + step).min(buffer.len_chars()),
+                Motion::Up => return head.saturating_sub(step),
+                _ => {}
+            }
+        }
         if matches!(motion, Motion::Up | Motion::Down) && self.folds.has_folds() {
             let line = buffer.offset_to_point(head).line;
             if let Some(display) = self.folds.display_line(line) {
@@ -1040,6 +1240,10 @@ impl Editor {
 
     /// Types `text` over the selection.
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            self.queue_input(Input::Text(text.to_owned()), cx);
+            return;
+        }
         self.replace(self.selection(), text, cx);
     }
 
@@ -1203,7 +1407,14 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if let Some(input) = &mut self.go_to_input {
+        self.type_text(text, cx);
+        cx.stop_propagation();
+    }
+
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            self.queue_input(Input::Text(text.to_owned()), cx);
+        } else if let Some(input) = &mut self.go_to_input {
             input.extend(
                 text.chars()
                     .filter(|ch| ch.is_ascii_digit() || *ch == ':')
@@ -1218,7 +1429,6 @@ impl Editor {
         } else {
             self.insert_text(text, cx);
         }
-        cx.stop_propagation();
     }
 
     /// Saves the buffer to its path on the background executor. Saves of one
@@ -1229,6 +1439,10 @@ impl Editor {
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(owner) = self.save_owner.clone() {
             owner.update(cx, Editor::save).ok();
+            return;
+        }
+        if self.waiting_for_input() {
+            self.save_after_input = true;
             return;
         }
         if self.saving || self.path_move_pending {
@@ -1304,6 +1518,10 @@ impl Editor {
     }
 
     pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            self.input.push_back(Input::Scroll(delta, 0.));
+            return;
+        }
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
@@ -1349,37 +1567,76 @@ impl Editor {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.selecting = false;
+        self.autoscroll = None;
         let (x, y) = self.local(event.position);
         let layout = self.layout();
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
         let x = x.min(self.bounds.size.width.as_f32());
-        let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
         if Layout::BREAKPOINT_LANE.contains(&x)
             && self.supports_breakpoints()
             && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
         {
-            self.select_to(offset, false, cx);
-            window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+            self.pointer_click(event.position, false, false, cx);
+            self.dispatch_gutter(Box::new(actions::ToggleBreakpoint), window, cx);
             return;
         }
         if self.test_gutter_hit(&layout, x, y) {
-            self.select_to(offset, false, cx);
-            window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+            self.pointer_click(event.position, false, false, cx);
+            self.dispatch_gutter(Box::new(actions::RunCurrentTest), window, cx);
             return;
         }
         if layout.fold_marker_span().contains(&x) && self.folds.begins_after(line) {
-            self.select_to(offset, false, cx);
-            self.unfold_scope(cx);
+            self.pointer_click(event.position, false, false, cx);
+            self.editor_command(Command::Expand, cx);
             return;
         }
-        if event.modifiers.alt && event.modifiers.shift {
-            self.toggle_caret(offset, cx);
-            return;
-        }
-        self.selecting = true;
+        let toggle = event.modifiers.alt && event.modifiers.shift;
+        self.selecting = !toggle;
         self.pointer = event.position;
-        self.select_to(offset, event.modifiers.shift, cx);
+        self.pointer_click(event.position, event.modifiers.shift, toggle, cx);
+    }
+
+    fn dispatch_gutter(
+        &mut self,
+        action: Box<dyn gpui_kit::Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input.is_empty() {
+            window.dispatch_action(action, cx);
+        } else {
+            let handle = window.window_handle();
+            self.input.push_back(Input::Gutter(handle, action));
+        }
+    }
+
+    fn pointer_offset(&self, at: gpui_kit::Point<Pixels>) -> usize {
+        let (x, y) = self.local(at);
+        let layout = self.layout();
+        let line = self.folds.source_line(layout.line_at_y(y));
+        let x = x.min(self.bounds.size.width.as_f32());
+        layout.hit_test_line(&self.buffer.borrow(), x, line)
+    }
+
+    fn pointer_click(
+        &mut self,
+        at: gpui_kit::Point<Pixels>,
+        extend: bool,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.input.is_empty() {
+            self.input.push_back(Input::Click(at, extend, toggle));
+            return;
+        }
+        let offset = self.pointer_offset(at);
+        if toggle {
+            self.toggle_caret(offset, cx);
+        } else {
+            self.select_to(offset, extend, cx);
+        }
     }
 
     /// A pointer move anywhere in the window. GPUI element listeners only
@@ -1395,7 +1652,7 @@ impl Editor {
             return;
         }
         self.pointer = event.position;
-        self.extend_to_pointer(cx);
+        self.extend_to_pointer(self.pointer, cx);
         if self.autoscroll_step() == 0. {
             self.autoscroll = None;
         } else {
@@ -1403,21 +1660,27 @@ impl Editor {
         }
     }
 
-    fn pointer_released(&mut self, event: &MouseUpEvent) {
-        if event.button == MouseButton::Left {
+    fn pointer_released(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.selecting {
             self.selecting = false;
             self.autoscroll = None;
+            if event.position != self.pointer {
+                self.extend_to_pointer(event.position, cx);
+            }
         }
     }
 
-    /// Extends the selection to the char under the pointer, which may be
-    /// above or below the editor: the line is clamped to the text.
-    fn extend_to_pointer(&mut self, cx: &mut Context<Self>) {
-        let (x, y) = self.local(self.pointer);
-        let layout = self.layout();
-        let line = self.folds.source_line(layout.line_at_y(y));
-        let x = x.min(self.bounds.size.width.as_f32());
-        let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
+    fn extend_to_pointer(&mut self, at: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            // Every press and scroll is a separate entry. Never merge past it.
+            if let Some(Input::Drag(last)) = self.input.back_mut() {
+                *last = at;
+            } else {
+                self.input.push_back(Input::Drag(at));
+            }
+            return;
+        }
+        let offset = self.pointer_offset(at);
         self.set_head(offset, true);
         self.goal_column = None;
         cx.notify();
@@ -1457,14 +1720,20 @@ impl Editor {
             return false;
         }
         self.scroll_by(delta, cx);
-        self.extend_to_pointer(cx);
+        self.extend_to_pointer(self.pointer, cx);
         true
     }
 
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.metrics.line_height));
-        self.scroll_by(-f64::from(delta.y.as_f32()), cx);
-        self.scroll_horizontal(-delta.x.as_f32(), cx);
+        let y = -f64::from(delta.y.as_f32());
+        let x = -delta.x.as_f32();
+        if self.input.is_empty() {
+            self.scroll_by(y, cx);
+            self.scroll_horizontal(x, cx);
+        } else {
+            self.input.push_back(Input::Scroll(y, x));
+        }
     }
 
     /// Measures the active font and keeps the first visible row when it changes.
@@ -1824,7 +2093,7 @@ fn paint(
     let editor = entity.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture {
-            editor.update(cx, |editor, _| editor.pointer_released(event));
+            editor.update(cx, |editor, cx| editor.pointer_released(event, cx));
         }
     });
     let Frame {
@@ -4326,6 +4595,228 @@ mod tests {
         assert_eq!(autoscroll_delta(-100., 100., 20.), -25.);
         assert_eq!(autoscroll_delta(104., 100., 20.), 5.);
         assert_eq!(autoscroll_delta(1000., 100., 20.), 80.);
+    }
+
+    fn drag_event(position: gpui_kit::Point<Pixels>) -> MouseMoveEvent {
+        MouseMoveEvent {
+            pressed_button: Some(MouseButton::Left),
+            position,
+            ..Default::default()
+        }
+    }
+
+    fn release_event(position: gpui_kit::Point<Pixels>) -> MouseUpEvent {
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            ..Default::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn delayed_drag_and_typing_match_immediate_input(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        let cx = cx.add_empty_window();
+        for delayed in [false, true] {
+            for type_first in [false, true] {
+                let view = cx.update(|window, cx| {
+                    let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+                    view.update(cx, |editor, cx| {
+                        narrow_view(editor);
+                        if delayed {
+                            editor.delay_next_row(10);
+                        } else {
+                            editor.test_row_step = Some(10);
+                        }
+                        let layout = editor.layout();
+                        let at = |col| point(px(layout.column_x(col)), px(5.));
+                        editor.move_caret(Motion::Down, type_first, cx);
+                        if type_first {
+                            editor.type_text("b", cx);
+                        }
+                        let press = MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at(2),
+                            ..Default::default()
+                        };
+                        editor.mouse_down(&press, window, cx);
+                        for n in 0..4096 {
+                            editor.pointer_moved(&drag_event(at(3 + n % 4)), cx);
+                        }
+                        // The release is the only event at cell seven.
+                        editor.pointer_released(&release_event(at(7)), cx);
+                        if !type_first {
+                            editor.type_text("b", cx);
+                        }
+                        if delayed {
+                            assert_eq!(editor.caret(), 0);
+                            assert_eq!(editor.input.len(), 4);
+                            assert!(!editor.buffer().is_modified());
+                        } else {
+                            assert!(editor.input.is_empty());
+                            assert!(editor.buffer().is_modified());
+                        }
+                    });
+                    view
+                });
+                cx.run_until_parked();
+                view.update(cx, |editor, cx| {
+                    let expected = if type_first {
+                        assert_eq!(editor.selection(), 2..7);
+                        assert_eq!(editor.caret(), 7);
+                        format!("b{}", &text[10..])
+                    } else {
+                        assert_eq!(editor.selection(), 3..3);
+                        format!("xxb{}", &text[7..])
+                    };
+                    assert_eq!(editor.buffer().rope().to_string(), expected);
+                    editor.editor_command(Command::Undo, cx);
+                    assert_eq!(editor.buffer().rope().to_string(), text);
+                    assert_eq!(editor.caret(), if type_first { 10 } else { 7 });
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_gutter_click_uses_the_edited_line_before_later_text(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let path = Some(PathBuf::from("a.ts"));
+            let view = cx.new(|cx| Editor::new(Buffer::new("0123456789\nsecond"), path, cx));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.delay_next_row(10);
+                editor.move_caret(Motion::Down, true, cx);
+                editor.type_text("b", cx);
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(8.), px(25.)),
+                    ..Default::default()
+                };
+                editor.mouse_down(&click, window, cx);
+                assert!(matches!(editor.input.back(), Some(Input::Gutter(..))));
+                editor.type_text("c", cx);
+            });
+            view
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "b\ncsecond");
+            assert!(editor.input.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn queued_autoscroll_stops_on_release_or_lost_button(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let text = "0123456789\n".repeat(100);
+        for release in [false, true] {
+            let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.delay_next_row(10);
+                editor.move_caret(Motion::Down, false, cx);
+                let x = px(editor.layout().column_x(2));
+                editor.selecting = true;
+                editor.pointer_click(point(x, px(5.)), false, false, cx);
+                let below = point(x, px(180.));
+                editor.pointer_moved(&drag_event(below), cx);
+                assert!(editor.autoscroll.is_some());
+                assert!(editor.autoscroll_tick(cx));
+                assert_eq!(editor.scroll_top(), 0.);
+                if release {
+                    editor.pointer_released(&release_event(below), cx);
+                } else {
+                    editor.pointer_moved(&MouseMoveEvent::default(), cx);
+                }
+                assert!(editor.autoscroll.is_none());
+                assert!(!editor.autoscroll_tick(cx));
+            });
+            cx.run_until_parked();
+            executor.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert_eq!(editor.scroll_top(), 20.);
+                assert_eq!(editor.selection(), 2..112);
+                assert!(!editor.selecting);
+                assert!(editor.input.is_empty());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_drag_cannot_cross_an_edit_or_another_press(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| Editor::new(Buffer::new("0123456789abcdefghij"), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            let layout = editor.layout();
+            let at = |col| point(px(layout.column_x(col)), px(5.));
+            editor.delay_next_row(10);
+            editor.move_caret(Motion::Down, false, cx);
+            editor.pointer_click(at(2), false, false, cx);
+            editor.extend_to_pointer(at(5), cx);
+            editor.type_text("a", cx);
+            editor.extend_to_pointer(at(7), cx);
+            editor.pointer_click(at(4), false, false, cx);
+            editor.extend_to_pointer(at(6), cx);
+            editor.type_text("b", cx);
+            editor.pointer_click(at(1), true, true, cx);
+            assert!(editor.secondary.is_empty());
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "01a5b89abcdefghij");
+            assert_eq!(editor.caret(), 1);
+            assert_eq!(editor.secondary.len(), 1);
+            assert_eq!(editor.secondary[0].head, 5);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_split_keeps_queued_edits_through_reflow_and_save(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        let path = temp_path("pending-split.txt");
+        std::fs::write(&path, &text).unwrap();
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), Some(path.clone()), cx));
+        let child = owner.update(cx, Editor::split);
+        let sibling = owner.update(cx, Editor::split);
+        child.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.delay_next_row(10);
+            editor.move_caret(Motion::Down, true, cx);
+            editor.type_text("b", cx);
+            // Request a second layout without ever painting this view again.
+            editor.delay_next_row(10);
+            editor.move_caret(Motion::Down, true, cx);
+            editor.type_text("c", cx);
+            assert!(!editor.buffer().is_modified());
+        });
+        for view in [&owner, &sibling] {
+            view.update(cx, |editor, cx| {
+                assert!(!editor.reload_from_disk(Buffer::new("important"), cx));
+            });
+        }
+        owner.update(cx, |editor, cx| {
+            assert!(editor.has_unsaved_changes(cx));
+            editor.save(cx);
+            assert!(editor.is_saving());
+        });
+        drop(child);
+        cx.run_until_parked();
+        let expected = format!("bc{}", &text[20..]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        owner.update(cx, |editor, cx| {
+            assert_eq!(editor.buffer().rope().to_string(), expected);
+            assert!(editor.pending_splits.is_empty());
+            assert!(!editor.has_unsaved_changes(cx));
+            assert!(editor.reload_from_disk(Buffer::new("important"), cx));
+        });
+        cx.run_until_parked();
+        sibling.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "important");
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui_kit::test]

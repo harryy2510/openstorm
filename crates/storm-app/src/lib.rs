@@ -308,7 +308,7 @@ fn quit(cx: &mut App) {
     }
     let dirty_window = open_windows(cx).into_iter().find(|handle| {
         handle
-            .update(cx, |view, _, _| view.panes.has_modified())
+            .update(cx, |view, _, cx| view.has_unsaved_changes(cx))
             .unwrap_or(false)
     });
     let Some(handle) = dirty_window else {
@@ -352,12 +352,17 @@ fn finish_quit(cx: &mut App) {
     let mut dirty = false;
     for handle in open_windows(cx) {
         let status = handle.update(cx, |view, _, cx| {
-            view.panes
-                .modified_paths()
-                .into_iter()
-                .fold((false, false), |(_, stopped), path| {
-                    (true, stopped || !view.editors[path].read(cx).is_saving())
-                })
+            let mut modified = false;
+            for editor in view.editors.values() {
+                let editor = editor.read(cx);
+                if editor.has_unsaved_changes(cx) {
+                    if !editor.is_saving() {
+                        return (true, true);
+                    }
+                    modified = true;
+                }
+            }
+            (modified, false)
         });
         if let Ok((modified, stopped)) = status {
             if stopped {
@@ -950,7 +955,10 @@ impl MainWindow {
         let (modified, failed) = match self.editors.get(path) {
             Some(editor) => {
                 let editor = editor.read(cx);
-                (editor.buffer().is_modified(), editor.save_error().is_some())
+                (
+                    editor.has_unsaved_changes(cx),
+                    editor.save_error().is_some(),
+                )
             }
             None => return,
         };
@@ -971,7 +979,7 @@ impl MainWindow {
             self.closing_after_save.remove(path);
             self.close_after_save = false;
         }
-        if self.close_after_save && !self.panes.has_modified() {
+        if self.close_after_save && !self.has_unsaved_changes(cx) {
             self.close_after_save = false;
             self.close_requested = true;
             cx.notify();
@@ -1154,9 +1162,18 @@ impl MainWindow {
         cx.notify();
     }
 
+    // A close or Save All can arrive before tab observers see the latest input.
+    fn has_unsaved_changes(&self, cx: &App) -> bool {
+        self.editors
+            .values()
+            .any(|editor| editor.read(cx).has_unsaved_changes(cx))
+    }
+
     fn save_modified(&mut self, cx: &mut Context<Self>) {
-        for path in self.panes.modified_paths() {
-            self.editors[path].update(cx, Editor::save);
+        for editor in self.editors.values() {
+            if editor.read(cx).has_unsaved_changes(cx) {
+                editor.update(cx, Editor::save);
+            }
         }
     }
 
@@ -1217,7 +1234,7 @@ impl MainWindow {
             .filter(|tabs| tabs.contains(&path))
             .count()
             > 1;
-        if tabs.is_modified(&path) && !has_other_view {
+        if !has_other_view && self.editors[&path].read(cx).has_unsaved_changes(cx) {
             self.prompt_save(Some((pane, path)), window, cx);
         } else if self.editors.len() == 1 && !has_other_view {
             window.remove_window();
@@ -1232,7 +1249,7 @@ impl MainWindow {
         if self.file_move_pending() {
             return true;
         }
-        if self.panes.has_modified() {
+        if self.has_unsaved_changes(cx) {
             self.prompt_save(None, window, cx);
             true
         } else {
@@ -1268,15 +1285,15 @@ impl MainWindow {
                 match (answer, path) {
                     (Some(0), Some((pane, path)))
                         if this
-                            .panes
-                            .tabs(pane)
-                            .is_some_and(|tabs| tabs.is_modified(&path)) =>
+                            .editors
+                            .get(&path)
+                            .is_some_and(|editor| editor.read(cx).has_unsaved_changes(cx)) =>
                     {
                         this.closing_after_save.insert(path.clone(), pane);
                         this.editors[&path].update(cx, Editor::save);
                     }
                     (Some(0 | 1), Some((pane, path))) => this.close_path(pane, path, cx),
-                    (Some(0), None) if this.panes.has_modified() => {
+                    (Some(0), None) if this.has_unsaved_changes(cx) => {
                         this.close_after_save = true;
                         this.save_modified(cx);
                     }
@@ -1332,7 +1349,7 @@ impl MainWindow {
             return;
         }
         let moved_disk = self.moved_disk_text(path);
-        if editor.read(cx).buffer().is_modified() && moved_disk.is_none() {
+        if editor.read(cx).has_unsaved_changes(cx) && moved_disk.is_none() {
             self.panes.set_conflict(path, true);
             cx.notify();
             return;
@@ -2222,6 +2239,101 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "cmd-w");
         assert!(cx.windows().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn queue_delayed_replacement(window: WindowHandle<MainWindow>, cx: &mut TestAppContext) {
+        window
+            .update(cx, |view, _, cx| {
+                let editor = view.editor().unwrap();
+                editor.update(cx, |editor, _| editor.delay_next_row(10));
+            })
+            .unwrap();
+        for key in ["shift-down", "b"] {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse(key).unwrap());
+        }
+        window
+            .update(cx, |view, _, cx| {
+                let owner = view.editors.values().next().unwrap().read(cx);
+                assert!(owner.has_unsaved_changes(cx));
+                assert!(!owner.buffer().is_modified());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_split_preserves_its_pending_replacement(cx: &mut TestAppContext) {
+        let root = temp_project("pending-split-close");
+        let path = root.join("a.txt");
+        let text = "x".repeat(4096);
+        std::fs::write(&path, &text).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.dispatch_action(window.into(), SplitVertically);
+        queue_delayed_replacement(window, cx);
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-w").unwrap());
+        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.panes.all_tabs().count(), 1);
+                let editor = view.editor().unwrap().read(cx);
+                let result = editor.buffer().rope().to_string();
+                assert_eq!(result, format!("b{}", &text[10..]));
+                assert!(view.tabs().is_modified(&path));
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn quit_prompts_and_saves_pending_split_input(cx: &mut TestAppContext) {
+        let root = temp_project("pending-quit");
+        let path = root.join("a.txt");
+        let text = "x".repeat(4096);
+        std::fs::write(&path, &text).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.dispatch_action(window.into(), SplitVertically);
+        queue_delayed_replacement(window, cx);
+        cx.update(quit);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let disk = std::fs::read_to_string(path).unwrap();
+        assert_eq!(disk, format!("b{}", &text[10..]));
+        assert!(cx.read(|cx| cx.try_global::<QuitState>() == Some(&QuitState::Idle)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn last_tab_prompts_for_queued_input_before_save_or_discard(cx: &mut TestAppContext) {
+        cx.update(init);
+        for save in [true, false] {
+            let root = temp_project("pending-last-close");
+            let path = root.join("a.txt");
+            let text = "x".repeat(4096);
+            std::fs::write(&path, &text).unwrap();
+            let task = cx.update(|cx| open(Some(path.clone()), cx));
+            cx.run_until_parked();
+            let window = task.await.unwrap();
+            queue_delayed_replacement(window, cx);
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-w").unwrap());
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer(if save { "Save" } else { "Don't Save" });
+            cx.run_until_parked();
+            assert!(cx.windows().is_empty());
+            let disk = std::fs::read_to_string(path).unwrap();
+            if save {
+                assert_eq!(disk, format!("b{}", &text[10..]));
+            } else {
+                assert_eq!(disk, text);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[gpui_kit::test]

@@ -545,7 +545,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: retain the row mapping and storage tests from #56. Check round trips at boundaries, folds, CRLF, tabs, wide glyphs and combining marks, including a narrow view with over 128k breaks. Check constant storage for a uniform 5 MiB line, bounded buffer counts and disposal on dense tabbed rows, cancellation and equivalence of patched and rebuilt maps.
 
 ### T79 Keep keyboard and pointer input in order during layout changes
-- status: todo
+- status: done
 - needs: T59, T64, T77
 - crates: storm-editor, storm-app
 - scope: serialize pending actions, text, clicks, drag extensions, release and autoscroll in the editor. Coalesce redundant pointer moves without losing the final endpoint or crossing another action. Protect queued edits across panes, reload, close, save and quit. Exercise the pending path with a controlled layout delay in headless tests, keeping ordinary input immediate. Apply the [multiline tuple fix](https://github.com/harryy2510/openstorm/actions/runs/49561802298/job/152603557760) in storm-app and pass Linux formatting.
