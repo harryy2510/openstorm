@@ -1692,7 +1692,8 @@ fn paint(
             let y = px(layout.line_y(line));
             if test {
                 let step = px(layout.metrics.cell_width / 6.);
-                let origin = bounds.origin + point(px(layout.gutter_width()), y + line_height * 0.5);
+                let origin =
+                    bounds.origin + point(px(layout.gutter_width()), y + line_height * 0.5);
                 for column in 0..5 {
                     let half_height = px((5 - column) as f32 * 0.9);
                     let marker = Bounds::new(
