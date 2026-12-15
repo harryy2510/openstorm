@@ -1483,7 +1483,9 @@ impl Editor {
 
     fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         // Text already queued for the document must not enter a newer prompt.
-        if !self.replaying && let Some(input) = &mut self.go_to_input {
+        if !self.replaying
+            && let Some(input) = &mut self.go_to_input
+        {
             input.extend(
                 text.chars()
                     .filter(|ch| ch.is_ascii_digit() || *ch == ':')
