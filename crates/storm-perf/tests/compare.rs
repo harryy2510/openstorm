@@ -1,0 +1,86 @@
+use std::fs;
+use std::process::Command;
+
+use storm_perf::{METRICS, Report, median};
+
+// Paired macOS run 49465797978. Hold unrelated metrics constant to isolate the verdict.
+fn report(cold: [f64; 3], find: [f64; 3]) -> Report {
+    let mut report = Report::new();
+    for metric in METRICS {
+        report.metrics.insert(metric.name.into(), 0.);
+    }
+    for (name, samples) in [
+        ("analysis_index_cold_ms", cold),
+        ("find_in_files_first_ms", find),
+    ] {
+        report.metrics.insert(name.into(), median(&samples).unwrap());
+        report.samples.insert(name.into(), samples.to_vec());
+    }
+    report
+}
+
+fn compare(name: &str, base: Report, now: Report, expected_exit: i32) -> String {
+    let dir = std::env::temp_dir().join(format!("storm-perf-{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.json"), serde_json::to_vec(&base).unwrap()).unwrap();
+    fs::write(dir.join("now.json"), serde_json::to_vec(&now).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_storm-perf"))
+        .current_dir(&dir)
+        .args([
+            "compare",
+            "--baseline",
+            "main.json",
+            "--report",
+            "now.json",
+            "--budgets",
+            "show",
+            "--summary",
+            "summary.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+    let summary = fs::read_to_string(dir.join("summary.md")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    summary
+}
+
+#[test]
+fn cold_index_failure_explains_only_the_regressed_sessions_and_exits_one() {
+    let base = report([264.509, 233.389, 262.924], [55.626, 55.764, 62.136]);
+    let now = report([366.336, 291.008, 297.043], [123.088, 65.46, 118.941]);
+    let summary = compare("cold-failure", base, now, 1);
+    let heading = "\n\n**analysis_index_cold_ms sessions (ms)**";
+    let (table, details) = summary.split_once(heading).unwrap();
+    assert!(table.contains(
+        "| analysis_index_cold_ms | 2000.00ms | 262.92ms | 297.04ms | +13.0% | REGRESSED |"
+    ));
+    assert!(table.contains("| analysis_saved_file_ms |"));
+    assert_eq!(table.matches("REGRESSED").count(), 1);
+    assert!(details.contains("Main [264.509, 233.389, 262.924]"));
+    assert!(details.contains("Candidate [366.336, 291.008, 297.043]"));
+    assert!(details.contains("291.008 ms exceeded slowest main 264.509 ms by 26.499 ms"));
+    assert!(details.contains("5% threshold (13.225 ms) and the 25 ms floor"));
+    assert!(!summary.contains("find_in_files_first_ms sessions"));
+}
+
+#[test]
+fn one_find_session_within_the_floor_prevents_a_regression() {
+    let cold = [264.509, 233.389, 262.924];
+    let base = report(cold, [55.626, 55.764, 62.136]);
+    let now = report(cold, [123.088, 65.46, 118.941]);
+    let summary = compare("find-pass", base, now, 0);
+    assert!(summary.contains("| find_in_files_first_ms |"));
+    assert!(!summary.contains("sessions (ms)"));
+}
+
+#[test]
+fn aggregate_regression_without_baseline_samples_still_fails_without_session_claims() {
+    let find = [55.626, 55.764, 62.136];
+    let mut base = report([264.509, 233.389, 262.924], find);
+    base.samples.clear();
+    let now = report([366.336, 291.008, 297.043], find);
+    let summary = compare("aggregate-failure", base, now, 1);
+    assert!(summary.contains("| +13.0% | REGRESSED |"));
+    assert!(!summary.contains("sessions (ms)"));
+}
