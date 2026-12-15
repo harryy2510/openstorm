@@ -77,6 +77,10 @@ Verified by T59 with gpui-pre 0.3.16:
 
 - Input-only prompts have no selected result. Submit nonblank text on Return even when the row count is zero. Keep the row check for search results (`crates/storm-ui/src/picker.rs:219`). Exercise both the prompt and the consuming action in a window test.
 
+Verified by T51 against `gpui-pre` 0.3.16 `src/`
+
+- Use `cx.subscribe_in(&panel, window, callback)` for panel events that need to focus another view or open a prompt. The callback receives the owning window before the context (`app/context.rs:336`). `window.prompt(level, title, detail, &["OK"], cx)` returns a receiver for the selected answer (`window.rs:7642`).
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:

@@ -11,17 +11,17 @@ use std::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, MouseButton, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription,
     Task, UniformListScrollHandle, Window, actions, div, px, rgb, uniform_list,
 };
 use storm_buffer::{Buffer, Rope};
 use storm_editor::LineChange;
-use storm_git::{Changes, ContentDiff, DiffLayer, Head, Status, WorktreeStatus};
+use storm_git::{Changes, ContentDiff, DiffLayer, Head, Status, WorktreeAction, WorktreeStatus};
 use storm_ui::Slot;
 use storm_workspace::FileChange;
 
-use crate::MainWindow;
+use crate::{MainWindow, search_picker::Mode};
 
 pub(super) mod diff_rows;
 
@@ -29,6 +29,31 @@ const PANEL: &str = "git";
 const SCAN_DELAY: Duration = Duration::from_millis(240);
 
 actions!(openstorm, [ToggleGit, RefreshGit]);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GitText {
+    Commit,
+    CreateBranch,
+    SwitchBranch,
+}
+
+impl GitText {
+    pub(super) fn placeholder(self) -> &'static str {
+        match self {
+            Self::Commit => "Commit message for staged changes",
+            Self::CreateBranch => "New branch name",
+            Self::SwitchBranch => "Local branch to switch to",
+        }
+    }
+
+    fn action(self, input: String) -> WorktreeAction {
+        match self {
+            Self::Commit => WorktreeAction::Commit(input),
+            Self::CreateBranch => WorktreeAction::CreateBranch(input),
+            Self::SwitchBranch => WorktreeAction::SwitchBranch(input),
+        }
+    }
+}
 
 pub(super) fn key_bindings() -> Vec<KeyBinding> {
     vec![KeyBinding::new(
@@ -98,9 +123,15 @@ pub(super) struct ProjectGit {
     selected: Option<Target>,
     diff_request: Option<PendingGit>,
     gutter_requests: BTreeMap<PathBuf, PendingGit>,
+    action: Option<Task<()>>,
+    action_output: Option<(bool, String)>,
 }
 
 impl ProjectGit {
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.status.as_ref().map(|status| status.root.as_path())
+    }
+
     pub(super) fn path_style(&self, path: &Path) -> Option<(&'static str, u32)> {
         let snapshot = self.status.as_ref()?;
         let changes = snapshot
@@ -122,6 +153,7 @@ struct ChangeRow {
 struct ChangeList {
     branch: String,
     rows: Vec<ChangeRow>,
+    has_staged: bool,
 }
 
 impl ChangeList {
@@ -131,10 +163,12 @@ impl ChangeList {
             Head::Detached(commit) => format!("Detached at {}", &commit.to_string()[..8]),
         };
         let mut rows = Vec::new();
+        let mut has_staged = false;
         for (path, changes) in &status.paths {
             if cancelled.load(Ordering::Relaxed) {
                 return Self::default();
             }
+            has_staged |= changes.staged.is_some();
             for layer in [DiffLayer::Staged, DiffLayer::Unstaged] {
                 if let Some(value) = change_for(changes, layer) {
                     let target = Target::new(path, layer, value);
@@ -150,7 +184,11 @@ impl ChangeList {
                 }
             }
         }
-        Self { branch, rows }
+        Self {
+            branch,
+            rows,
+            has_staged,
+        }
     }
 }
 
@@ -162,6 +200,10 @@ struct GitPanel {
     diff_rows: Vec<diff_rows::Row>,
     changes_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
+    repo_loaded: bool,
+    busy: bool,
+    last_success: Option<bool>,
+    has_staged: bool,
 }
 
 impl GitPanel {
@@ -174,10 +216,15 @@ impl GitPanel {
             diff_rows: Vec::new(),
             changes_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
+            repo_loaded: false,
+            busy: false,
+            last_success: None,
+            has_staged: false,
         }
     }
 
     fn set_status(&mut self, status: Option<&WorktreeStatus>, error: Option<&str>, scanning: bool) {
+        self.repo_loaded = status.is_some() && !scanning;
         if self.selected.is_none() {
             self.notice = match (status, error, scanning) {
                 (_, _, true) => "Reading Git status…".into(),
@@ -194,17 +241,35 @@ impl GitPanel {
         self.notice = "Loading diff…".into();
         self.diff_rows.clear();
     }
+
+    fn button(label: &'static str, action: PanelAction, enabled: bool, cx: &Context<Self>) -> Div {
+        div()
+            .text_xs()
+            .child(label)
+            .when(!enabled, |item| item.opacity(0.5))
+            .when(enabled, |item| {
+                item.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| cx.emit(action.clone())),
+                )
+            })
+    }
 }
 
+#[derive(Clone)]
 enum PanelAction {
     Select(Target),
     Refresh,
+    StageSelected,
+    Input(GitText),
+    ShowOutput,
 }
 
 impl EventEmitter<PanelAction> for GitPanel {}
 
 impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_act = self.repo_loaded && !self.busy;
         let files = uniform_list(
             "git-changes",
             self.changes.len(),
@@ -280,16 +345,47 @@ impl Render for GitPanel {
                     .gap_3()
                     .child("Git")
                     .child(self.branch.clone())
-                    .child(
-                        div()
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.emit(PanelAction::Refresh)),
-                            )
-                            .child("Refresh"),
-                    ),
+                    .child(Self::button(
+                        "Refresh",
+                        PanelAction::Refresh,
+                        !self.busy,
+                        cx,
+                    ))
+                    .children(self.selected.as_ref().map(|target| {
+                        let label = if target.layer == DiffLayer::Staged {
+                            "Unstage"
+                        } else {
+                            "Stage"
+                        };
+                        Self::button(label, PanelAction::StageSelected, can_act, cx)
+                    }))
+                    .child(Self::button(
+                        "Commit Staged",
+                        PanelAction::Input(GitText::Commit),
+                        can_act && self.has_staged,
+                        cx,
+                    ))
+                    .child(Self::button(
+                        "New Branch",
+                        PanelAction::Input(GitText::CreateBranch),
+                        can_act,
+                        cx,
+                    ))
+                    .child(Self::button(
+                        "Switch Branch",
+                        PanelAction::Input(GitText::SwitchBranch),
+                        can_act,
+                        cx,
+                    ))
+                    .children(self.last_success.map(|success| {
+                        let label = if success {
+                            "Git output"
+                        } else {
+                            "Git action failed"
+                        };
+                        Self::button(label, PanelAction::ShowOutput, true, cx)
+                    }))
+                    .when(self.busy, |item| item.child("Running Git…")),
             )
             .child(
                 div()
@@ -343,10 +439,29 @@ impl MainWindow {
         }
         if self.git.panel.is_none() {
             let panel = cx.new(|_| GitPanel::new());
-            let actions = cx.subscribe(&panel, |this, _, action, cx| match action {
-                PanelAction::Refresh => this.scan_git(cx),
-                PanelAction::Select(target) => this.select_git_diff(Some(target.clone()), cx),
-            });
+            let actions =
+                cx.subscribe_in(&panel, window, |this, _, action, window, cx| match action {
+                    PanelAction::Refresh => this.scan_git(cx),
+                    PanelAction::Select(target) => this.select_git_diff(Some(target.clone()), cx),
+                    PanelAction::StageSelected => this.stage_selected(cx),
+                    PanelAction::Input(kind) => this.open_search(Mode::GitText(*kind), window, cx),
+                    PanelAction::ShowOutput => {
+                        if let Some((success, detail)) = &this.git.action_output {
+                            let title = if *success {
+                                "Git output"
+                            } else {
+                                "Git action failed"
+                            };
+                            drop(window.prompt(
+                                gpui_kit::PromptLevel::Info,
+                                title,
+                                Some(detail),
+                                &["OK"],
+                                cx,
+                            ));
+                        }
+                    }
+                });
             dock.update(cx, |dock, _| dock.add_panel(PANEL, panel.clone()));
             self.git.panel = Some((panel, actions));
         }
@@ -404,6 +519,10 @@ impl MainWindow {
                     Err(storm_git::Error::NotRepository) => (None, None, None),
                     Err(error) => (None, None, Some(format!("Git status unavailable: {error}"))),
                 };
+                // Relative paths can also exist in a newly discovered parent repository.
+                if this.git.root() != status.as_ref().map(|next| next.root.as_path()) {
+                    this.git.selected = None;
+                }
                 this.git.status = status;
                 this.git.error = error;
                 if let Some((panel, _)) = &this.git.panel {
@@ -411,6 +530,7 @@ impl MainWindow {
                         let changes = changes.unwrap_or_default();
                         panel.branch = changes.branch;
                         panel.changes = changes.rows;
+                        panel.has_staged = changes.has_staged;
                     });
                 }
                 let selection = this.git.selected.as_ref().and_then(|target| {
@@ -442,9 +562,99 @@ impl MainWindow {
                     self.git.error.as_deref(),
                     self.git.scan.is_some(),
                 );
+                panel.busy = self.git.action.is_some();
+                panel.last_success = self.git.action_output.as_ref().map(|output| output.0);
                 cx.notify();
             });
         }
+    }
+
+    fn stage_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.git.selected.as_ref() else {
+            return;
+        };
+        let mut paths = vec![target.path.clone()];
+        if let Some(source) = &target.source
+            && self
+                .git
+                .status
+                .as_ref()
+                .and_then(|status| status.paths.get(&target.path))
+                .and_then(|changes| change_for(changes, target.layer))
+                == Some(&Status::RenamedFrom(source.clone()))
+        {
+            paths.push(source.clone());
+        }
+        let action = match target.layer {
+            DiffLayer::Staged => WorktreeAction::Unstage(paths),
+            DiffLayer::Unstaged => WorktreeAction::Stage(paths),
+        };
+        self.run_git_action(action, cx);
+    }
+
+    pub(super) fn confirm_git_text(
+        &mut self,
+        kind: GitText,
+        input: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // A watcher refresh can start while the user is entering a message.
+        // Keep the text open until the action can use the refreshed status.
+        if self.git.scan.is_some() || self.git.action.is_some() || self.git.status.is_none() {
+            return false;
+        }
+        self.run_git_action(kind.action(input), cx);
+        true
+    }
+
+    fn run_git_action(&mut self, action: WorktreeAction, cx: &mut Context<Self>) {
+        if self.git.action.is_some() || self.git.scan.is_some() {
+            return;
+        }
+        let Some(root) = self.git.status.as_ref().map(|status| status.root.clone()) else {
+            return;
+        };
+        let switches = matches!(action, WorktreeAction::SwitchBranch(_));
+        if switches
+            && (self.panes.has_modified()
+                || self
+                    .editors
+                    .values()
+                    .any(|editor| editor.read(cx).is_saving()))
+        {
+            self.git.action_output = Some((
+                false,
+                "Save editor changes before switching branches.".into(),
+            ));
+            self.sync_git_panel(cx);
+            return;
+        }
+        self.git.action_output = None;
+        let worker = cx
+            .background_executor()
+            .spawn(async move { storm_git::act(&root, action) });
+        self.git.action = Some(cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            this.update(cx, |this, cx| {
+                this.git.action = None;
+                let output = match result {
+                    Ok(output) => {
+                        if switches && output.status.success() {
+                            let paths: Vec<_> = this.editors.keys().cloned().collect();
+                            for path in paths {
+                                this.reload_path(&path, cx);
+                            }
+                        }
+                        (output.status.success(), output.detail())
+                    }
+                    Err(error) => (false, error.to_string()),
+                };
+                this.git.action_output = Some(output);
+                this.scan_git(cx);
+            })
+            .ok();
+        }));
+        self.sync_git_panel(cx);
     }
 
     fn select_git_diff(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
@@ -647,6 +857,97 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_pending_commit_cannot_follow_a_refresh_into_the_parent(cx: &mut TestAppContext) {
+        let parent = crate::tests::temp_project("git-prompt-root");
+        let nested = parent.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            output.stdout
+        };
+        for dir in [&parent, &nested] {
+            git(dir, &["init", "-b", "main"]);
+            git(dir, &["config", "user.name", "OpenStorm"]);
+            git(dir, &["config", "user.email", "fixture@example.test"]);
+            git(dir, &["config", "commit.gpgsign", "false"]);
+            git(dir, &["config", "core.hooksPath", ".git/test-hooks"]);
+            git(dir, &["commit", "--allow-empty", "-m", "initial"]);
+            fs::write(dir.join("same.txt"), "staged").unwrap();
+            git(dir, &["add", "--", "same.txt"]);
+        }
+        let head = git(&parent, &["rev-parse", "HEAD"]);
+        let index = git(&parent, &["ls-files", "--stage"]);
+        let executor = cx.executor();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(nested.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_git(&ToggleGit, window, cx);
+                assert!(view.git.scan.is_some());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.git.root(), Some(nested.as_path()));
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                let target = panel.read(cx).changes[0].target.clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::Select(target));
+                    cx.emit(PanelAction::Input(GitText::Commit));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "s a v e");
+        fs::rename(nested.join(".git"), parent.join("saved-git")).unwrap();
+        let path = nested.join("same.txt");
+        fs::write(&path, "updated").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.git.selected.is_some());
+                let change = FileChange {
+                    path,
+                    kind: ChangeKind::Modified,
+                };
+                view.apply_changes(&[change], cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.git.scan.is_none());
+                assert_eq!(view.git.root(), Some(parent.as_path()));
+                assert!(view.git.selected.is_none());
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert!(panel.has_staged);
+                assert!(panel.selected.is_none());
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().unwrap();
+        assert_eq!(message, "The Git repository changed");
+        cx.simulate_prompt_answer("OK");
+        assert_eq!(git(&parent, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&parent, &["ls-files", "--stage"]), index);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn external_worktree_edits_update_the_gutter_and_selected_versions(
         cx: &mut TestAppContext,
     ) {
@@ -739,6 +1040,57 @@ mod tests {
             })
             .unwrap();
 
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| cx.emit(PanelAction::StageSelected));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.git.action_output.as_ref().unwrap().0);
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                let target = panel.read(cx).changes[0].target.clone();
+                assert_eq!(target.columns(), ("HEAD", "Index"));
+                panel.update(cx, |_, cx| cx.emit(PanelAction::Select(target)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| cx.emit(PanelAction::StageSelected));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.git.action_output.as_ref().unwrap().0);
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                assert_eq!(
+                    panel.read(cx).changes[0].target.columns(),
+                    ("Index", "Working tree")
+                );
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::Input(GitText::CreateBranch))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("t o p i c enter");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, _| {
+                assert!(view.git.action_output.as_ref().unwrap().0);
+            })
+            .unwrap();
+        git(&["show-ref", "--verify", "refs/heads/topic"]);
+
         fs::write(&path, "original\nkept\n").unwrap();
         window
             .update(&mut cx, |view, _, cx| view.apply_changes(&[change], cx))
@@ -756,6 +1108,48 @@ mod tests {
                 assert_eq!(panel.notice, "No changes");
             })
             .unwrap();
+        git(&["config", "user.name", "OpenStorm"]);
+        git(&["config", "user.email", "fixture@example.test"]);
+        git(&["config", "core.hooksPath", ".git/test-hooks"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("new.txt"), "on topic").unwrap();
+        git(&["add", "--", "new.txt"]);
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::Input(GitText::SwitchBranch))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("t o p i c enter");
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                assert_eq!(panel.read(cx).branch, "topic");
+                assert!(panel.read(cx).has_staged);
+                panel.update(cx, |_, cx| cx.emit(PanelAction::Input(GitText::Commit)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f i r s t enter");
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.git.action_output.as_ref().unwrap().0);
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert_eq!(panel.branch, "topic");
+                assert!(!panel.has_staged);
+                assert!(panel.changes.is_empty());
+            })
+            .unwrap();
+        git(&["show", "topic:new.txt"]);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -471,6 +471,18 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn input_only_confirms_nonempty_text_without_a_result_row(cx: &mut TestAppContext) {
+        let (picker, cx, events) = open_picker(cx);
+        picker.update(cx, |picker, _| picker.show_results = false);
+        cx.simulate_keystrokes("enter");
+        assert!(events.borrow().is_empty());
+        cx.simulate_keystrokes("t enter");
+        let events = events.borrow();
+        assert_eq!(events[0], PickerEvent::QueryChanged("t".into()));
+        assert_eq!(events[1], PickerEvent::Confirmed(0));
+    }
+
+    #[gpui_kit::test]
     async fn escape_dismisses(cx: &mut TestAppContext) {
         let (_picker, cx, events) = open_picker(cx);
 
