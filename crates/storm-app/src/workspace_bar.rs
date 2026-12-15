@@ -1,7 +1,7 @@
 //! Window-level controls. A hidden tree keeps its listing, scroll handle and project services.
 
 use gpui_kit::{
-    Context, Div, FontWeight, InteractiveElement as _, ParentElement as _,
+    Context, Div, FontWeight, InteractiveElement as _, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px, svg,
 };
 use storm_buffer::{Buffer, LineEnding};
@@ -92,6 +92,11 @@ impl MainWindow {
                     .text_color(ink)
                     .cursor_pointer()
                     .hover(|style| style.bg(colors.selection))
+                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                        if matches!(tool, Tool::Project) {
+                            window.prevent_default();
+                        }
+                    })
                     .child(svg().data(data).size(px(15.)).text_color(ink))
                     .child(label);
                 let button = if active {

@@ -184,6 +184,7 @@ impl MainWindow {
                 let selected = active == Some(path.as_path());
                 let is_dir = row.entry.is_dir;
                 let mut item = div()
+                    .w_full()
                     .h(px(Self::ROW_HEIGHT))
                     .flex()
                     .items_center()
@@ -282,6 +283,7 @@ impl MainWindow {
                 .justify_center()
                 .rounded(px(4.))
                 .hover(|style| style.bg(colors.divider))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.close_named_tab(pane, close.clone(), window, cx);
@@ -360,7 +362,7 @@ mod tests {
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::{init, open, tests::temp_project};
+    use crate::{NextSplitter, SplitVertically, init, open, tests::temp_project};
 
     #[test]
     fn breadcrumbs_keep_project_context_without_repeating_a_lone_filename() {
@@ -407,10 +409,13 @@ mod tests {
             .update(cx, |view, window, cx| {
                 assert!(view.search.picker().is_some());
                 view.close_search(window, cx);
-                view.open_file(first.clone(), cx);
             })
             .unwrap();
         cx.run_until_parked();
+        // The entire first row must respond, even well past the end of "a.ts".
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_click(gpui_kit::point(px(195.), px(48.)), Modifiers::default());
+        visual.run_until_parked();
         cx.simulate_keystrokes(window.into(), "x");
         window
             .update(cx, |view, _, cx| view.open_file(second.clone(), cx))
@@ -426,13 +431,52 @@ mod tests {
                 assert_eq!(view.tabs().active_path(), Some(second.as_path()));
             })
             .unwrap();
+        let type_in_second = |cx: &mut TestAppContext, expected: &str| {
+            cx.simulate_keystrokes(window.into(), "z");
+            cx.run_until_parked();
+            window
+                .update(cx, |view, window, cx| {
+                    assert_eq!(view.tabs().active_path(), Some(second.as_path()));
+                    let editor = view.editor().unwrap().read(cx);
+                    assert!(editor.focus_handle().is_focused(window));
+                    assert_eq!(editor.buffer().rope().to_string(), expected);
+                })
+                .unwrap();
+        };
+        type_in_second(cx, "zb");
+        click(cx, "Project");
+        type_in_second(cx, "zzb");
+        click(cx, "Project");
+        type_in_second(cx, "zzzb");
         click(cx, "close-tab-0");
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
         window
-            .update(cx, |view, _, _| assert_eq!(view.tabs().paths(), &[second]))
+            .update(cx, |view, _, _| {
+                assert_eq!(view.tabs().paths(), std::slice::from_ref(&second));
+            })
             .unwrap();
-        assert_eq!(std::fs::read_to_string(first).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a");
+
+        // Only the right pane has a second tab. Canceling its close must leave
+        // the original pane selected and the original editor receiving input.
+        let left = window.update(cx, |view, _, _| view.panes.active()).unwrap();
+        cx.dispatch_action(window.into(), SplitVertically);
+        window
+            .update(cx, |view, _, cx| view.open_file(first.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "x");
+        cx.dispatch_action(window.into(), NextSplitter);
+        cx.run_until_parked();
+        click(cx, "close-tab-1");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert_eq!(view.panes.active(), left))
+            .unwrap();
+        type_in_second(cx, "zzzzb");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

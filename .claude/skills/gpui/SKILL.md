@@ -95,6 +95,7 @@ Workspace controls with gpui-pre 0.3.16 (T75)
 - Use `svg().data(bytes).size(px(16.)).text_color(ink)` for a small inline mask. The element hashes its bytes for the sprite key and requires a text color to paint (`src/elements/svg.rs:56-65,181-194`).
 - Keep a separate `ScrollHandle` per pane with `Window::use_keyed_state` (`src/window.rs:5076`). On activation call `scroll_to_item` once. The horizontal scroll region adjusts its offset in prepaint (`src/elements/div.rs:1575,1595,4450-4516`). Repeating that request on every redraw overrides manual scrolling.
 - For a headless pointer test, use `debug_selector`, then `VisualTestContext::debug_bounds` and `simulate_click` at the center (`src/app/test_context.rs:1012,1063`). The Linux workflow also captures the native workspace on Xvfb with a synthetic project in both themes.
+- A parent with `track_focus` takes focus on mouse down during bubbling (`src/elements/div.rs:2885-2899`). On a child that should preserve keyboard focus, call `window.prevent_default()` in `on_mouse_down` (`src/window.rs:4010`). Stopping the later click alone is too late. Test the next keystroke as well as the selected tab.
 
 ## Linux build
 

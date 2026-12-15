@@ -227,16 +227,16 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .capture_any_mouse_down(cx.listener(move |view, _, _, cx| {
-                        if view.panes.focus(pane) {
-                            cx.notify();
-                        }
-                    }))
                     .child(self.render_tabs(pane, window, cx))
                     .children(self.render_breadcrumb(pane, cx))
                     .child(
                         div()
                             .debug_selector(|| "pane-editor".to_owned())
+                            .capture_any_mouse_down(cx.listener(move |view, _, _, cx| {
+                                if view.panes.focus(pane) {
+                                    cx.notify();
+                                }
+                            }))
                             .min_h_0()
                             .flex_1()
                             .children(self.pane_editor(pane).cloned()),

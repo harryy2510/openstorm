@@ -12,12 +12,15 @@ cleanup() {
 trap cleanup EXIT
 export XDG_CONFIG_HOME="$scratch/config"
 project="$scratch/orbit"
-mkdir -p "$XDG_CONFIG_HOME/openstorm" "$project"/{src,tests,docs} workspace-images
+mkdir -p "$XDG_CONFIG_HOME/openstorm" "$project"/{src,tests,docs,tools} workspace-images
 printf '%s\n' '{"name":"orbit","private":true}' > "$project/package.json"
 printf '%s\n' '# Orbit' > "$project/README.md"
 printf '%s\n' '{"compilerOptions":{"strict":true}}' > "$project/tsconfig.json"
 printf '%s\n' 'export * from "./schedule";' > "$project/src/index.ts"
 printf '%s\n' 'body { margin: 0; }' > "$project/src/app.css"
+printf '%s\n' 'export const version = "1.0";' > "$project/src/version.ts"
+printf '%s\n' 'node_modules/' > "$project/.gitignore"
+printf '%s\n' 'export default {};' > "$project/vite.config.ts"
 cat > "$project/src/schedule.ts" <<'TS'
 export interface Flight {
   id: string;
@@ -48,7 +51,7 @@ for theme in dark light; do
   sleep 2
   # The tree starts below a 36px header. Expand src, open three files ending on schedule.ts.
   for y in 72 96 120 144; do
-    xdotool mousemove --window "$id" 80 "$y" click 1
+    xdotool mousemove --window "$id" 50 "$y" click 1
     sleep 0.6
   done
   xdotool mousemove --window "$id" 700 480
