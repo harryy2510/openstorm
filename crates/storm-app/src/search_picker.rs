@@ -66,6 +66,7 @@ pub(super) enum Mode {
     Rename,
     Refactor,
     QuickFix,
+    DebugText(crate::debug_panel::DebugText),
 }
 
 impl Mode {
@@ -320,10 +321,11 @@ impl MainWindow {
                 Mode::Rename => "Enter the new name and press Return",
                 Mode::Refactor => "Refactor Preview",
                 Mode::QuickFix => "Choose an intention or quick fix",
+                Mode::DebugText(kind) => kind.placeholder(),
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if matches!(mode, Mode::Rename | Mode::MovePath) {
+            if matches!(mode, Mode::Rename | Mode::MovePath | Mode::DebugText(_)) {
                 picker.input_only()
             } else {
                 picker
@@ -429,6 +431,14 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
+        if let Mode::DebugText(kind) = popup.mode {
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            if !query.is_empty() {
+                self.close_search(window, cx);
+                self.confirm_debug_text(kind, query, window, cx);
+            }
+            return;
+        }
         if popup.mode == Mode::MovePath {
             let query = popup.picker.read(cx).query().trim().to_owned();
             self.build_move_preview(&query, window, cx);
@@ -506,7 +516,7 @@ impl MainWindow {
             });
             return;
         }
-        if matches!(mode, Mode::Refactor | Mode::QuickFix) {
+        if matches!(mode, Mode::Refactor | Mode::QuickFix | Mode::DebugText(_)) {
             return;
         }
         if mode == Mode::Completion {

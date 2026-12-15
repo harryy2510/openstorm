@@ -432,7 +432,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: protocol fixtures cover responses, events, adapter requests and multiple session IDs. The pinned real adapter initializes and terminates over stdio.
 
 ### T59 Node and Chrome debugging
-- status: todo
+- status: done
 - needs: T58, T54
 - crates: storm-debug, storm-app, storm-editor, storm-ui
 - scope: wire debug launch for Node and Chrome through js-debug, breakpoint gutters, step controls, variables, watches and console output.

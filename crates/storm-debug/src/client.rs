@@ -1,0 +1,1155 @@
+//! Owns the active js-debug launch and drives the root and attached child sessions.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{Error, Message, MessageKind, Session};
+
+pub const MAX_SOURCES: usize = 32;
+pub const MAX_BREAKPOINTS: usize = 256;
+const MAX_TARGETS: usize = 16;
+const MAX_ROWS: usize = 100;
+pub const MAX_WATCHES: usize = 16;
+const MAX_CONSOLE_LINES: usize = 1000;
+const MAX_TEXT: usize = 1024;
+const POLL: Duration = Duration::from_millis(40);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub type Breakpoints = BTreeMap<PathBuf, BTreeSet<u32>>;
+
+#[derive(Clone, Debug)]
+pub enum DebugLaunch {
+    Node {
+        program: PathBuf,
+        arguments: Vec<String>,
+    },
+    Chrome {
+        url: String,
+        executable: Option<PathBuf>,
+        arguments: Vec<String>,
+    },
+}
+
+impl DebugLaunch {
+    fn arguments(&self, project: &Path, node: &Path) -> io::Result<Value> {
+        let project = protocol_path(project)?;
+        Ok(match self {
+            Self::Node { program, arguments } => json!({
+                "type": "pwa-node", "request": "launch", "cwd": project, "program": protocol_path(program)?,
+                "args": arguments, "console": "internalConsole", "__workspaceFolder": project,
+                "pauseForSourceMap": true, "stopOnEntry": true, "runtimeExecutable": protocol_path(node)?
+            }),
+            Self::Chrome {
+                url,
+                executable,
+                arguments,
+            } => json!({
+                "type": "pwa-chrome", "request": "launch", "cwd": project, "webRoot": project,
+                "url": url, "runtimeExecutable": executable.as_deref().map(protocol_path).transpose()?, "runtimeArgs": arguments,
+                "userDataDir": true, "cleanUp": "wholeBrowser", "__workspaceFolder": project
+            }),
+        })
+    }
+}
+
+fn protocol_path(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JavaScript debugging requires UTF-8 paths",
+        )
+    })
+}
+
+#[derive(Clone, Debug)]
+pub enum DebugCommand {
+    SetBreakpoints(Breakpoints),
+    Resume,
+    StepOver,
+    StepInto,
+    StepOut,
+    Watch(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DebugStatus {
+    #[default]
+    Starting,
+    Running,
+    Paused,
+    Stopped,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SourceFrame {
+    id: u64,
+    pub name: String,
+    #[serde(default)]
+    source: Source,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl SourceFrame {
+    pub fn path(&self) -> Option<&Path> {
+        self.source.path.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Source {
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValueRow {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DebugState {
+    pub revision: u64,
+    pub pause_revision: u64,
+    pub status: DebugStatus,
+    pub frames: Vec<SourceFrame>,
+    pub variables: Vec<ValueRow>,
+    pub watches: Vec<ValueRow>,
+    pub console: VecDeque<Arc<str>>,
+}
+
+/// A debug launch owns its debuggee until Stop or the project closes.
+pub struct DebugSession {
+    commands: mpsc::SyncSender<DebugCommand>,
+    settings: Arc<Mutex<Settings>>,
+    stop: mpsc::SyncSender<()>,
+    changed: async_channel::Receiver<()>,
+    state: Arc<Mutex<DebugState>>,
+}
+
+#[derive(Default)]
+struct Settings {
+    breakpoints: Option<Breakpoints>,
+    watches: Option<Vec<String>>,
+}
+
+impl DebugSession {
+    pub fn start(
+        node: PathBuf,
+        adapter: PathBuf,
+        project: PathBuf,
+        launch: DebugLaunch,
+        breakpoints: Breakpoints,
+    ) -> io::Result<Self> {
+        let arguments = launch.arguments(&project, &node)?;
+        let state = Arc::new(Mutex::new(DebugState::default()));
+        let (commands, inbox) = mpsc::sync_channel(16);
+        let settings = Arc::new(Mutex::new(Settings::default()));
+        let inbox_settings = Arc::clone(&settings);
+        let (stop, stop_signal) = mpsc::sync_channel(1);
+        let (changed, notifications) = async_channel::bounded(1);
+        let publish = Publish {
+            state: state.clone(),
+            changed,
+        };
+        thread::Builder::new()
+            .name("openstorm-debug".into())
+            .spawn(move || {
+                let result = if matches!(stop_signal.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    Session::start(&node, &adapter, &project).and_then(|mut adapter| {
+                        let mut client =
+                            Client::new(&mut adapter, &publish, arguments, breakpoints);
+                        let result = client.run(inbox, inbox_settings, stop_signal);
+                        client.disconnect();
+                        result
+                    })
+                } else {
+                    Ok(())
+                };
+                publish.update(|state| {
+                    state.status = result.map_or_else(
+                        |error| DebugStatus::Failed(error.to_string()),
+                        |()| DebugStatus::Stopped,
+                    );
+                    state.frames.clear();
+                    state.variables.clear();
+                    state.watches.clear();
+                });
+            })?;
+        Ok(Self {
+            commands,
+            settings,
+            stop,
+            changed: notifications,
+            state,
+        })
+    }
+
+    pub fn send(&self, command: DebugCommand) -> Result<(), Error> {
+        match command {
+            DebugCommand::SetBreakpoints(breakpoints) => {
+                self.settings
+                    .lock()
+                    .expect("debug settings lock")
+                    .breakpoints = Some(breakpoints);
+            }
+            DebugCommand::Watch(watches) => {
+                self.settings.lock().expect("debug settings lock").watches = Some(watches);
+            }
+            command => self
+                .commands
+                .try_send(command)
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(_) => Error::Busy,
+                    mpsc::TrySendError::Disconnected(_) => Error::Closed,
+                })?,
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.try_send(());
+    }
+
+    pub fn notifications(&self) -> async_channel::Receiver<()> {
+        self.changed.clone()
+    }
+
+    pub fn changes_since(&self, revision: Option<u64>) -> Option<DebugState> {
+        let state = self.state.lock().expect("debug state lock");
+        (revision != Some(state.revision)).then(|| state.clone())
+    }
+}
+
+impl Drop for DebugSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Publish {
+    state: Arc<Mutex<DebugState>>,
+    changed: async_channel::Sender<()>,
+}
+
+impl Publish {
+    fn update(&self, update: impl FnOnce(&mut DebugState)) {
+        let mut state = self.state.lock().expect("debug state lock");
+        update(&mut state);
+        state.revision += 1;
+        let _ = self.changed.try_send(());
+    }
+
+    fn console(&self, output: &str) {
+        self.update(|state| {
+            for line in output.lines().take(MAX_ROWS) {
+                if state.console.len() == MAX_CONSOLE_LINES {
+                    state.console.pop_front();
+                }
+                state.console.push_back(shorten(line).into());
+            }
+        });
+    }
+}
+
+fn shorten(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_TEXT)]
+}
+
+#[derive(Default)]
+struct Target {
+    initialized: bool,
+    capabilities: bool,
+    attach: Option<Value>,
+    configured: bool,
+    configuration_sent: bool,
+    ready: bool,
+    breakpoints_in_flight: bool,
+    breakpoints: Breakpoints,
+}
+
+struct Pause {
+    target: Option<String>,
+    thread: u64,
+    frame: Option<u64>,
+    revision: u64,
+}
+
+enum Reply {
+    Initialize,
+    Launch,
+    ConfigurationDone,
+    Breakpoints,
+    Step,
+    Stack(u64),
+    Scopes(u64),
+    Variables(u64),
+    Watch {
+        pause: u64,
+        watch: u64,
+        expression: String,
+    },
+}
+
+struct Client<'a> {
+    adapter: &'a mut Session,
+    publish: &'a Publish,
+    launch: Value,
+    targets: HashMap<Option<String>, Target>,
+    replies: HashMap<u64, Reply>,
+    breakpoints: Breakpoints,
+    pause: Option<Pause>,
+    pause_revision: u64,
+    watch_revision: u64,
+    watches: Vec<String>,
+    ended: bool,
+}
+
+impl<'a> Client<'a> {
+    fn new(
+        adapter: &'a mut Session,
+        publish: &'a Publish,
+        launch: Value,
+        breakpoints: Breakpoints,
+    ) -> Self {
+        Self {
+            adapter,
+            publish,
+            launch,
+            targets: HashMap::new(),
+            replies: HashMap::new(),
+            breakpoints: bound_breakpoints(breakpoints),
+            pause: None,
+            pause_revision: 0,
+            watch_revision: 0,
+            watches: Vec::new(),
+            ended: false,
+        }
+    }
+
+    fn run(
+        &mut self,
+        commands: mpsc::Receiver<DebugCommand>,
+        settings: Arc<Mutex<Settings>>,
+        stop: mpsc::Receiver<()>,
+    ) -> Result<(), Error> {
+        self.initialize(None, None)?;
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let mut step = None;
+        while !self.ended && matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            if self.targets.get(&None).is_none_or(|target| !target.ready)
+                && Instant::now() > deadline
+            {
+                return Err(Error::Timeout);
+            }
+            let Settings {
+                breakpoints,
+                watches,
+            } = std::mem::take(&mut *settings.lock().expect("debug settings lock"));
+            for command in breakpoints
+                .map(DebugCommand::SetBreakpoints)
+                .into_iter()
+                .chain(watches.map(DebugCommand::Watch))
+            {
+                if let Err(error) = self.command(command) {
+                    self.publish.console(&error.to_string());
+                }
+            }
+            if step.is_none() {
+                step = commands
+                    .try_recv()
+                    .ok()
+                    .zip(self.pause.as_ref().map(|pause| pause.revision));
+            }
+            if step
+                .as_ref()
+                .is_some_and(|(_, revision)| !self.is_paused(*revision))
+            {
+                step = None;
+            }
+            let setting_breakpoints = self
+                .pause
+                .as_ref()
+                .and_then(|pause| self.targets.get(&pause.target))
+                .is_some_and(|target| target.breakpoints_in_flight);
+            if !setting_breakpoints
+                && let Some((command, _)) = step.take()
+                && let Err(error) = self.command(command)
+            {
+                self.publish.console(&error.to_string());
+            }
+            match self.adapter.receive(POLL) {
+                Ok(message) => self.message(message)?,
+                Err(Error::Timeout) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize(&mut self, target: Option<String>, attach: Option<Value>) -> Result<(), Error> {
+        if self.targets.contains_key(&target) {
+            return Ok(());
+        }
+        if self.targets.len() >= MAX_TARGETS {
+            return Err(Error::Protocol("too many JavaScript debug targets"));
+        }
+        let seq = self.adapter.initialize(target.as_deref())?;
+        self.replies.insert(seq, Reply::Initialize);
+        self.targets.insert(
+            target,
+            Target {
+                attach,
+                ..Target::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        target: Option<&str>,
+        command: &str,
+        body: Value,
+        reply: Reply,
+    ) -> Result<(), Error> {
+        let seq = self.adapter.request(target, command, body)?;
+        self.replies.insert(seq, reply);
+        Ok(())
+    }
+
+    fn configure(&mut self, session: Option<String>) -> Result<(), Error> {
+        let Some(target) = self.targets.get_mut(&session) else {
+            return Ok(());
+        };
+        if !(target.initialized && target.capabilities) || target.configured {
+            return Ok(());
+        }
+        let (command, configuration) = target.attach.take().map_or_else(
+            || ("launch", self.launch.clone()),
+            |config| ("attach", config),
+        );
+        let id = session.as_deref();
+        self.request(id, command, configuration, Reply::Launch)?;
+        let target = self
+            .targets
+            .get_mut(&session)
+            .expect("target was registered");
+        target.configured = true;
+        self.update_breakpoints(&session)
+    }
+
+    fn update_breakpoints(&mut self, session: &Option<String>) -> Result<(), Error> {
+        let Some(target) = self.targets.get_mut(session) else {
+            return Ok(());
+        };
+        if !target.configured || target.breakpoints_in_flight {
+            return Ok(());
+        }
+        let removed = target
+            .breakpoints
+            .keys()
+            .find(|path| !self.breakpoints.contains_key(*path));
+        let changed = self
+            .breakpoints
+            .iter()
+            .find(|(path, lines)| target.breakpoints.get(*path) != Some(*lines));
+        let id = session.as_deref();
+        if let Some((path, lines)) = removed
+            .map(|path| (path, BTreeSet::new()))
+            .or_else(|| changed.map(|(path, lines)| (path, lines.clone())))
+        {
+            let seq = set_breakpoints(self.adapter, id, path, &lines)?;
+            self.replies.insert(seq, Reply::Breakpoints);
+            target.breakpoints_in_flight = true;
+            if lines.is_empty() {
+                let path = path.clone();
+                target.breakpoints.remove(&path);
+            } else {
+                target.breakpoints.insert(path.clone(), lines);
+            }
+        } else if !target.configuration_sent {
+            target.configuration_sent = true;
+            self.request(id, "configurationDone", json!({}), Reply::ConfigurationDone)?;
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, message: Message) -> Result<(), Error> {
+        let session = message.session.clone();
+        match message.kind {
+            MessageKind::Request {
+                ref command,
+                ref arguments,
+            } if command == "attachedChildSession" => {
+                let config = arguments["config"].clone();
+                let id = config["sessionId"]
+                    .as_str()
+                    .ok_or(Error::Protocol("JavaScript debug child has no session ID"))?
+                    .to_owned();
+                self.initialize(Some(id), Some(config))?;
+            }
+            MessageKind::Request { .. } => self.adapter.respond(&message, false, json!({}))?,
+            MessageKind::Event { event, body } => self.event(session, &event, body)?,
+            MessageKind::Response {
+                request_seq,
+                success,
+                message,
+                body,
+                ..
+            } => {
+                let reply = self.replies.remove(&request_seq);
+                if matches!(reply, Some(Reply::Breakpoints)) {
+                    if let Some(target) = self.targets.get_mut(&session) {
+                        target.breakpoints_in_flight = false;
+                    }
+                    self.update_breakpoints(&session)?;
+                }
+                if success {
+                    self.response(session, reply, body)?;
+                } else {
+                    let error = message
+                        .or_else(|| {
+                            body.pointer("/error/format")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "JavaScript debug adapter rejected the request".into());
+                    if matches!(
+                        reply,
+                        Some(Reply::Initialize | Reply::Launch | Reply::ConfigurationDone)
+                    ) {
+                        return Err(io::Error::other(error).into());
+                    }
+                    if let Some(Reply::Watch {
+                        pause,
+                        watch,
+                        expression,
+                    }) = reply
+                        && self.is_paused(pause)
+                        && watch == self.watch_revision
+                    {
+                        self.publish.update(|state| {
+                            state.watches.push(ValueRow {
+                                name: expression,
+                                value: shorten(&error).into(),
+                            })
+                        });
+                    } else {
+                        self.publish.console(&error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, session: Option<String>, event: &str, body: Value) -> Result<(), Error> {
+        match event {
+            "initialized" => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.initialized = true;
+                }
+                self.configure(session)?;
+            }
+            "output" => {
+                if body["category"].as_str() != Some("telemetry")
+                    && let Some(output) = body["output"].as_str()
+                {
+                    self.publish.console(output);
+                }
+            }
+            "stopped" => {
+                let Some(thread) = body["threadId"].as_u64() else {
+                    return Ok(());
+                };
+                // js-debug binds mapped Node breakpoints before its initial entry stop.
+                // Resume that internal stop while preserving user breakpoints and steps.
+                if self.launch["type"] == "pwa-node"
+                    && body["reason"] == "entry"
+                    && array(&body, "hitBreakpointIds").next().is_none()
+                {
+                    return self.request(
+                        session.as_deref(),
+                        "continue",
+                        json!({"threadId": thread}),
+                        Reply::Step,
+                    );
+                }
+                self.pause_revision += 1;
+                let revision = self.pause_revision;
+                self.pause = Some(Pause {
+                    target: session.clone(),
+                    thread,
+                    frame: None,
+                    revision,
+                });
+                self.publish.update(|state| {
+                    state.status = DebugStatus::Paused;
+                    state.pause_revision = revision;
+                    state.frames.clear();
+                    state.variables.clear();
+                    state.watches.clear();
+                });
+                self.request(
+                    session.as_deref(),
+                    "stackTrace",
+                    json!({"threadId": thread, "levels": MAX_ROWS}),
+                    Reply::Stack(revision),
+                )?;
+            }
+            "continued"
+                if self
+                    .pause
+                    .as_ref()
+                    .is_some_and(|pause| pause.target == session) =>
+            {
+                self.running()
+            }
+            "terminated" | "exited" if session.is_none() => self.ended = true,
+            "terminated" => {
+                self.targets.remove(&session);
+                if self
+                    .pause
+                    .as_ref()
+                    .is_some_and(|pause| pause.target == session)
+                {
+                    self.running();
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn response(
+        &mut self,
+        session: Option<String>,
+        reply: Option<Reply>,
+        body: Value,
+    ) -> Result<(), Error> {
+        match reply {
+            Some(Reply::Initialize) => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.capabilities = true;
+                }
+                self.configure(session)?;
+            }
+            Some(Reply::ConfigurationDone) => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.ready = true;
+                }
+            }
+            Some(Reply::Launch) if self.pause.is_none() => self.running(),
+            Some(Reply::Step) => (),
+            Some(Reply::Stack(revision)) if self.is_paused(revision) => {
+                let frames: Vec<SourceFrame> = array(&body, "stackFrames")
+                    .take(MAX_ROWS)
+                    .filter_map(|row| SourceFrame::deserialize(row).ok())
+                    .collect();
+                let frame = frames.first().map(|frame| frame.id);
+                self.pause.as_mut().expect("checked paused").frame = frame;
+                self.publish.update(|state| state.frames = frames);
+                if let Some(frame) = frame {
+                    self.request(
+                        session.as_deref(),
+                        "scopes",
+                        json!({"frameId": frame}),
+                        Reply::Scopes(revision),
+                    )?;
+                    self.evaluate_watches()?;
+                }
+            }
+            Some(Reply::Scopes(revision)) if self.is_paused(revision) => {
+                for reference in array(&body, "scopes")
+                    .filter(|scope| scope["expensive"] != true)
+                    .filter_map(|scope| scope["variablesReference"].as_u64())
+                    .filter(|reference| *reference > 0)
+                    .take(4)
+                {
+                    self.request(
+                        session.as_deref(),
+                        "variables",
+                        json!({"variablesReference": reference, "count": MAX_ROWS}),
+                        Reply::Variables(revision),
+                    )?;
+                }
+            }
+            Some(Reply::Variables(revision)) if self.is_paused(revision) => {
+                self.publish.update(|state| {
+                    state.variables.extend(
+                        array(&body, "variables")
+                            .take(MAX_ROWS.saturating_sub(state.variables.len()))
+                            .filter_map(|row| {
+                                Some(ValueRow {
+                                    name: shorten(row["name"].as_str()?).into(),
+                                    value: shorten(row["value"].as_str()?).into(),
+                                })
+                            }),
+                    );
+                })
+            }
+            Some(Reply::Watch {
+                pause,
+                watch,
+                expression,
+            }) if self.is_paused(pause) && watch == self.watch_revision => {
+                self.publish.update(|state| {
+                    if let Some(result) = body["result"].as_str() {
+                        state.watches.push(ValueRow {
+                            name: expression,
+                            value: shorten(result).into(),
+                        });
+                    }
+                })
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn is_paused(&self, revision: u64) -> bool {
+        self.pause
+            .as_ref()
+            .is_some_and(|pause| pause.revision == revision)
+    }
+
+    fn running(&mut self) {
+        self.pause = None;
+        self.publish.update(|state| {
+            state.status = DebugStatus::Running;
+            state.frames.clear();
+            state.variables.clear();
+            state.watches.clear();
+        });
+    }
+
+    fn evaluate_watches(&mut self) -> Result<(), Error> {
+        let Some(pause) = &self.pause else {
+            return Ok(());
+        };
+        let Some(frame) = pause.frame else {
+            return Ok(());
+        };
+        let target = pause.target.clone();
+        let revision = pause.revision;
+        self.watch_revision += 1;
+        let watch = self.watch_revision;
+        self.publish.update(|state| state.watches.clear());
+        for expression in self.watches.clone() {
+            self.request(
+                target.as_deref(),
+                "evaluate",
+                json!({"frameId": frame, "expression": expression, "context": "watch"}),
+                Reply::Watch {
+                    pause: revision,
+                    watch,
+                    expression,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: DebugCommand) -> Result<(), Error> {
+        let command = match command {
+            DebugCommand::SetBreakpoints(replacement) => {
+                self.breakpoints = bound_breakpoints(replacement);
+                let sessions: Vec<_> = self.targets.keys().cloned().collect();
+                for session in sessions {
+                    self.update_breakpoints(&session)?;
+                }
+                return Ok(());
+            }
+            DebugCommand::Watch(watches) => {
+                self.watches = watches
+                    .into_iter()
+                    .filter(|expression| {
+                        !expression.trim().is_empty() && expression.len() <= MAX_TEXT
+                    })
+                    .take(MAX_WATCHES)
+                    .collect();
+                return self.evaluate_watches();
+            }
+            DebugCommand::Resume => "continue",
+            DebugCommand::StepOver => "next",
+            DebugCommand::StepInto => "stepIn",
+            DebugCommand::StepOut => "stepOut",
+        };
+        if let Some(pause) = &self.pause {
+            let (target, thread) = (pause.target.clone(), pause.thread);
+            self.request(
+                target.as_deref(),
+                command,
+                json!({"threadId": thread}),
+                Reply::Step,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        let mut pending = BTreeSet::new();
+        let targets = self
+            .targets
+            .keys()
+            .filter_map(|session| session.as_deref())
+            .map(Some)
+            .chain([None]);
+        for target in targets {
+            if let Ok(seq) =
+                self.adapter
+                    .request(target, "disconnect", json!({"terminateDebuggee": true}))
+            {
+                pending.insert(seq);
+            }
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !pending.is_empty() {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                break;
+            }
+            match self.adapter.receive(timeout) {
+                Ok(Message {
+                    kind: MessageKind::Response { request_seq, .. },
+                    ..
+                }) => {
+                    pending.remove(&request_seq);
+                }
+                Ok(_) => (),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn bound_breakpoints(breakpoints: Breakpoints) -> Breakpoints {
+    let mut bounded = Breakpoints::new();
+    let mut remaining = MAX_BREAKPOINTS;
+    for (path, mut lines) in breakpoints {
+        if bounded.len() == MAX_SOURCES || remaining == 0 {
+            break;
+        }
+        lines.remove(&0);
+        if lines.is_empty() {
+            continue;
+        }
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        let target = bounded.entry(path).or_default();
+        let before = target.len();
+        for line in lines {
+            if target.insert(line) && target.len() - before == remaining {
+                break;
+            }
+        }
+        remaining -= target.len() - before;
+    }
+    bounded
+}
+
+fn set_breakpoints(
+    adapter: &mut Session,
+    session: Option<&str>,
+    path: &Path,
+    lines: &BTreeSet<u32>,
+) -> Result<u64, Error> {
+    let path = protocol_path(path)?;
+    let breakpoints: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
+    adapter.request(
+        session,
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": breakpoints}),
+    )
+}
+
+fn array<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
+    body[field].as_array().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs,
+        io::{Read, Write},
+        net::TcpListener,
+        process::Command,
+    };
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_unicode_debug_paths_before_spawning() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"bad-\xff.js"));
+        let project = Path::new("/project");
+        let node = Path::new("node");
+        let target = DebugLaunch::Node {
+            program: invalid.into(),
+            arguments: vec![],
+        };
+        assert!(matches!(
+            DebugSession::start(node.into(), "adapter".into(), project.into(), target, Breakpoints::new()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        let browser = DebugLaunch::Chrome {
+            url: "http://localhost/".into(),
+            executable: Some(invalid.into()),
+            arguments: vec![],
+        };
+        assert!(browser.arguments(project, node).is_err());
+        assert!(browser.arguments(invalid, node).is_err());
+        assert!(protocol_path(invalid).is_err());
+    }
+
+    fn wait<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(result) = check() {
+                return Some(result);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn snapshot(session: &DebugSession, predicate: impl Fn(&DebugState) -> bool) -> DebugState {
+        wait(|| {
+            let state = session.changes_since(None).unwrap();
+            assert!(!matches!(state.status, DebugStatus::Failed(_)), "{state:?}");
+            predicate(&state).then_some(state)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for debug state: {:?}",
+                session.changes_since(None)
+            )
+        })
+    }
+
+    fn launch(project: &Path, target: DebugLaunch) -> DebugSession {
+        let adapter = env::var_os("OPENSTORM_JS_DEBUG").expect("pinned flatSessionLauncher.js");
+        let source = project.join("fixture.ts");
+        DebugSession::start(
+            "node".into(),
+            adapter.into(),
+            project.to_path_buf(),
+            target,
+            [(source, BTreeSet::from([3]))].into(),
+        )
+        .unwrap()
+    }
+
+    fn writes_fixture_source_map(project: &Path, javascript: &str, typescript: &str) {
+        fs::write(project.join("fixture.ts"), typescript).unwrap();
+        fs::write(
+            project.join("fixture.js"),
+            format!("{javascript}\n//# sourceMappingURL=fixture.js.map\n"),
+        )
+        .unwrap();
+        fs::write(project.join("fixture.js.map"), json!({
+            "version": 3, "file": "fixture.js", "sources": ["fixture.ts"], "sourcesContent": [typescript],
+            "names": [], "mappings": "AAAA;AACA;AACA;AACA;AACA;AACA"
+        }).to_string()).unwrap();
+    }
+
+    fn exercises_pause_and_step(session: &DebugSession, expected: &Path) {
+        session
+            .send(DebugCommand::Watch(vec!["answer + 1".into()]))
+            .unwrap();
+        let stopped = snapshot(session, |state| {
+            state.frames.first().is_some_and(|frame| frame.line == 3)
+        });
+        assert_eq!(stopped.frames[0].path(), Some(expected), "{stopped:?}");
+        let variables = snapshot(session, |state| {
+            state
+                .variables
+                .iter()
+                .any(|variable| variable.name == "answer")
+        });
+        assert!(
+            variables
+                .variables
+                .iter()
+                .any(|variable| variable.name == "answer" && variable.value == "40"),
+            "{variables:?}"
+        );
+        let watches = snapshot(session, |state| {
+            state.watches.iter().any(|watch| watch.value == "41")
+        });
+        assert_eq!(watches.watches[0].name, "answer + 1");
+        session.send(DebugCommand::StepOver).unwrap();
+        let stepped = snapshot(session, |state| {
+            state.frames.first().is_some_and(|frame| frame.line == 4)
+        });
+        assert_eq!(stepped.frames[0].path(), Some(expected), "{stepped:?}");
+        snapshot(session, |state| {
+            state.watches.iter().any(|watch| watch.value == "43")
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the pinned js-debug stdio bundle and a local Node debugger socket"]
+    fn js_debug_steps_through_mapped_node_source_and_drops_the_debuggee() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        let pidfile = project.join("pid.txt");
+        let first = format!(
+            "require('node:fs').writeFileSync({}, String(process.pid));",
+            json!(pidfile)
+        );
+        let code = format!(
+            "{first}\nlet answer = 40;\nanswer += 2;\nconsole.log('fixture answer', answer);\nsetInterval(() => {{}}, 1000);"
+        );
+        writes_fixture_source_map(
+            &project,
+            &code,
+            &code.replace("let answer", "let answer: number"),
+        );
+        let session = launch(
+            &project,
+            DebugLaunch::Node {
+                program: project.join("fixture.js"),
+                arguments: Vec::new(),
+            },
+        );
+        exercises_pause_and_step(&session, &project.join("fixture.ts"));
+        session.send(DebugCommand::Resume).unwrap();
+        snapshot(&session, |state| {
+            state
+                .console
+                .iter()
+                .any(|line| line.contains("fixture answer 42"))
+        });
+        let pid = fs::read_to_string(pidfile).unwrap();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(alive());
+        drop(session);
+        wait(|| (!alive()).then_some(()))
+            .expect("closing the project should stop its Node process");
+    }
+
+    #[test]
+    #[ignore = "requires the pinned js-debug stdio bundle, Chrome, and local sockets"]
+    fn js_debug_steps_through_mapped_chrome_source_and_closes_its_browser() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        fs::write(
+            project.join("index.html"),
+            "<!doctype html><script src=\"/fixture.js\"></script>",
+        )
+        .unwrap();
+        let code = "function run() {\nlet answer = 40;\nanswer += 2;\nconsole.log('fixture answer', answer);\n}\nrun();";
+        writes_fixture_source_map(
+            &project,
+            code,
+            &code.replace("let answer", "let answer: number"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (stop, closed) = mpsc::sync_channel(1);
+        let root = project.clone();
+        let server = thread::spawn(move || {
+            while matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let Ok(len) = stream.read(&mut request) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&request[..len]);
+                let (name, content_type) = match request.split_whitespace().nth(1) {
+                    Some("/") => ("index.html", "text/html"),
+                    Some("/fixture.js") => ("fixture.js", "text/javascript"),
+                    Some("/fixture.js.map") => ("fixture.js.map", "application/json"),
+                    _ => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        continue;
+                    }
+                };
+                let response = fs::read(root.join(name)).unwrap();
+                if write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n", response.len()).is_ok() { let _ = stream.write_all(&response); }
+            }
+        });
+        let marker = format!("--openstorm-fixture={}", project.display());
+        let executable = env::var_os("OPENSTORM_CHROME").map(PathBuf::from);
+        let mut arguments = vec![marker.clone()];
+        if env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_some() {
+            // js-debug waits for the initial page before navigating. Xvfb has no
+            // desktop keyring or user to dismiss a first-profile prompt.
+            arguments.push("--ozone-platform=x11".into());
+            arguments.push("--enable-automation".into());
+            arguments.push("--disable-search-engine-choice-screen".into());
+            arguments.push("--password-store=basic".into());
+            arguments.push("--enable-logging".into());
+        } else {
+            arguments.push("--headless".into());
+        }
+        let session = launch(
+            &project,
+            DebugLaunch::Chrome {
+                url,
+                executable,
+                arguments,
+            },
+        );
+        exercises_pause_and_step(&session, &project.join("fixture.ts"));
+        session.send(DebugCommand::Resume).unwrap();
+        snapshot(&session, |state| {
+            state
+                .console
+                .iter()
+                .any(|line| line.contains("fixture answer 42"))
+        });
+        let alive = || {
+            let processes = Command::new("ps")
+                .args(["-ax", "-o", "command="])
+                .output()
+                .unwrap()
+                .stdout;
+            String::from_utf8_lossy(&processes)
+                .lines()
+                .any(|line| line.split_whitespace().any(|arg| arg == marker))
+        };
+        assert!(alive());
+        session.stop();
+        snapshot(&session, |state| state.status == DebugStatus::Stopped);
+        wait(|| (!alive()).then_some(())).expect("Stop should close its Chrome process");
+        let _ = stop.send(());
+        server.join().unwrap();
+    }
+}

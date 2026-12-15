@@ -26,6 +26,7 @@ use storm_workspace::{
 
 mod analysis_index;
 mod completion;
+mod debug_panel;
 mod editor_panes;
 mod file_move;
 mod git_panel;
@@ -138,6 +139,17 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Show Run Tool Window", run_panel::ToggleRun),
             MenuItem::action("Rerun", run_panel::Rerun),
             MenuItem::action("Stop", run_panel::StopRun),
+            MenuItem::separator(),
+            MenuItem::action("Debug Current File", debug_panel::DebugCurrentFile),
+            MenuItem::action("Debug in Chrome…", debug_panel::DebugChrome),
+            MenuItem::action("Show Debug Tool Window", debug_panel::ShowDebugger),
+            MenuItem::action("Toggle Breakpoint", storm_editor::actions::ToggleBreakpoint),
+            MenuItem::action("Continue Debugging", debug_panel::DebugContinue),
+            MenuItem::action("Step Over", debug_panel::DebugStepOver),
+            MenuItem::action("Step Into", debug_panel::DebugStepInto),
+            MenuItem::action("Step Out", debug_panel::DebugStepOut),
+            MenuItem::action("Stop Debugging", debug_panel::StopDebugging),
+            MenuItem::action("Add Watch…", debug_panel::AddDebugWatch),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Close Window", CloseWindow),
@@ -166,6 +178,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(project_find::key_bindings());
     cx.bind_keys(terminal_panel::key_bindings());
     cx.bind_keys(run_panel::key_bindings());
+    cx.bind_keys(debug_panel::key_bindings());
     // Deferred: the action may run while the focused window is updating, and
     // `quit` updates windows.
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
@@ -636,6 +649,7 @@ pub struct MainWindow {
     terminal: Option<Entity<TerminalPanel>>,
     run: Option<(Entity<run_panel::RunPanel>, Subscription)>,
     git: git_panel::ProjectGit,
+    debug: debug_panel::ProjectDebug,
     focus_handle: FocusHandle,
     theme: Theme,
     /// The project tree, when a folder was opened.
@@ -724,6 +738,7 @@ impl MainWindow {
             terminal: None,
             run: None,
             git: git_panel::ProjectGit::default(),
+            debug: debug_panel::ProjectDebug::default(),
             focus_handle: cx.focus_handle(),
             theme: Theme::from_appearance(window.appearance()),
             tree: root.clone().map(ProjectTree::new),
@@ -897,6 +912,7 @@ impl MainWindow {
         self.sync_language(&path, false, cx);
         self.queue_problems(&path, cx);
         self.git_gutter(&path, cx);
+        self.debug_gutter(&path, cx);
         self.focus_editor |= pane == self.panes.active();
         cx.notify();
     }
@@ -1592,6 +1608,24 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::toggle_run))
             .on_action(cx.listener(Self::stop_run))
             .on_action(cx.listener(Self::rerun))
+            .on_action(cx.listener(Self::debug_current_file))
+            .on_action(cx.listener(Self::debug_chrome))
+            .on_action(cx.listener(Self::show_debugger))
+            .on_action(cx.listener(Self::toggle_breakpoint))
+            .on_action(cx.listener(Self::add_debug_watch))
+            .on_action(cx.listener(Self::stop_debugging))
+            .on_action(cx.listener(|this, _: &debug_panel::DebugContinue, _, cx| {
+                this.debug_step(storm_debug::DebugCommand::Resume, cx);
+            }))
+            .on_action(cx.listener(|this, _: &debug_panel::DebugStepOver, _, cx| {
+                this.debug_step(storm_debug::DebugCommand::StepOver, cx);
+            }))
+            .on_action(cx.listener(|this, _: &debug_panel::DebugStepInto, _, cx| {
+                this.debug_step(storm_debug::DebugCommand::StepInto, cx);
+            }))
+            .on_action(cx.listener(|this, _: &debug_panel::DebugStepOut, _, cx| {
+                this.debug_step(storm_debug::DebugCommand::StepOut, cx);
+            }))
             .on_action(cx.listener(|this, _: &LeaveTerminal, window, cx| {
                 this.focus_active(window, cx);
             }))
@@ -1834,6 +1868,34 @@ mod tests {
                 ),
                 ("Rerun".to_string(), run_panel::Rerun.name()),
                 ("Stop".to_string(), run_panel::StopRun.name()),
+                (
+                    "Debug Current File".to_string(),
+                    debug_panel::DebugCurrentFile.name()
+                ),
+                (
+                    "Debug in Chrome…".to_string(),
+                    debug_panel::DebugChrome.name()
+                ),
+                (
+                    "Show Debug Tool Window".to_string(),
+                    debug_panel::ShowDebugger.name()
+                ),
+                (
+                    "Toggle Breakpoint".to_string(),
+                    storm_editor::actions::ToggleBreakpoint.name()
+                ),
+                (
+                    "Continue Debugging".to_string(),
+                    debug_panel::DebugContinue.name()
+                ),
+                ("Step Over".to_string(), debug_panel::DebugStepOver.name()),
+                ("Step Into".to_string(), debug_panel::DebugStepInto.name()),
+                ("Step Out".to_string(), debug_panel::DebugStepOut.name()),
+                (
+                    "Stop Debugging".to_string(),
+                    debug_panel::StopDebugging.name()
+                ),
+                ("Add Watch…".to_string(), debug_panel::AddDebugWatch.name()),
                 ("Close Window".to_string(), CloseWindow.name()),
                 ("Split Right".to_string(), SplitVertically.name()),
                 ("Split Down".to_string(), SplitHorizontally.name()),

@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storm_lsp::frame;
 
+mod client;
+
+pub use client::{
+    Breakpoints, DebugCommand, DebugLaunch, DebugSession, DebugState, DebugStatus, MAX_BREAKPOINTS,
+    MAX_SOURCES, MAX_WATCHES, SourceFrame, ValueRow,
+};
+
 const QUEUE_LIMIT: usize = 32;
 const REQUEST_LIMIT: usize = 64;
 

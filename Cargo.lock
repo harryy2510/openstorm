@@ -8797,6 +8797,7 @@ dependencies = [
  "rustix",
  "storm-analysis",
  "storm-buffer",
+ "storm-debug",
  "storm-editor",
  "storm-git",
  "storm-history",
@@ -8806,6 +8807,8 @@ dependencies = [
  "storm-terminal",
  "storm-ui",
  "storm-workspace",
+ "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -8820,6 +8823,7 @@ dependencies = [
 name = "storm-debug"
 version = "0.0.1"
 dependencies = [
+ "async-channel",
  "serde",
  "serde_json",
  "storm-lsp",

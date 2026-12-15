@@ -1,7 +1,8 @@
 use std::cell::{Ref, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
+use std::ops::Bound::{Excluded, Included};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -176,6 +177,7 @@ pub struct Editor {
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
     changed_lines: Option<(Rope, Arc<BTreeMap<usize, LineChange>>)>,
     test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
+    breakpoints: Option<Arc<BTreeSet<u32>>>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -237,6 +239,7 @@ impl Editor {
             problem_lines: None,
             changed_lines: None,
             test_lines: None,
+            breakpoints: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -291,6 +294,7 @@ impl Editor {
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
+            view.breakpoints = self.breakpoints.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -508,6 +512,20 @@ impl Editor {
             .get(&line)
             .cloned()
             .map(|name| (line, name))
+    }
+
+    pub fn supports_breakpoints(&self) -> bool {
+        matches!(
+            self.path.as_deref().and_then(Language::from_path),
+            Some(Language::JavaScript | Language::TypeScript | Language::Tsx)
+        )
+    }
+
+    pub fn set_breakpoints(&mut self, lines: Option<Arc<BTreeSet<u32>>>, cx: &mut Context<Self>) {
+        if self.breakpoints != lines {
+            self.breakpoints = lines;
+            cx.notify();
+        }
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -1097,6 +1115,14 @@ impl Editor {
         let (x, y) = self.local(event.position);
         let layout = self.layout();
         let offset = layout.hit_test(&self.buffer.borrow(), x, y);
+        if (6.0..14.0).contains(&x) && self.supports_breakpoints() {
+            let line = layout.line_at_y(y);
+            if (layout.line_y(line)..layout.line_y(line + 1)).contains(&y) {
+                self.select_to(offset, false, cx);
+                window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+                return;
+            }
+        }
         if self.test_gutter_hit(layout, x, y) {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
@@ -1217,6 +1243,7 @@ struct Frame {
     problems: Vec<(Bounds<Pixels>, bool)>,
     changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
     tests: Option<Arc<BTreeMap<usize, SharedString>>>,
+    breakpoints: Option<Arc<BTreeSet<u32>>>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1288,7 +1315,7 @@ impl Editor {
                     line_height
                 };
                 changed_lines.push((
-                    Bounds::new(origin + point(px(7.), y), size(px(3.), height)),
+                    Bounds::new(origin + point(px(0.), y), size(px(3.), height)),
                     change,
                 ));
             }
@@ -1301,7 +1328,7 @@ impl Editor {
             if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
                 problems.push((
                     Bounds::new(
-                        origin + point(px(2.), px(layout.line_y(line)) + line_height * 0.3),
+                        origin + point(px(3.), px(layout.line_y(line)) + line_height * 0.3),
                         size(px(3.), line_height * 0.4),
                     ),
                     error,
@@ -1400,6 +1427,7 @@ impl Editor {
             problems,
             changed_lines,
             tests: self.current_test_lines().cloned(),
+            breakpoints: self.breakpoints.clone(),
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1454,6 +1482,7 @@ fn paint(
         problems,
         changed_lines,
         tests,
+        breakpoints,
         selection,
         find_hits,
         caret,
@@ -1485,6 +1514,18 @@ fn paint(
                 LineChange::Deleted => 0xe14f55,
             };
             window.paint_quad(fill(marker, rgb(color)));
+        }
+        if let Some(markers) = breakpoints {
+            // DAP lines are one-based. Visit only breakpoints within the viewport.
+            let visible = layout.visible_lines();
+            let first = u32::try_from(visible.start).unwrap_or(u32::MAX);
+            let last = u32::try_from(visible.end).unwrap_or(u32::MAX);
+            for &line in markers.range((Excluded(first), Included(last))) {
+                let y = px(layout.line_y(line as usize - 1)) + line_height * 0.5;
+                let origin = bounds.origin + point(px(6.), y - px(3.5));
+                let marker = Bounds::new(origin, size(px(7.), px(7.)));
+                window.paint_quad(fill(marker, rgb(0xe14f55)).corner_radii(px(3.5)));
+            }
         }
         if let Some(markers) = tests {
             let step = px(layout.metrics.cell_width / 6.);
@@ -2337,6 +2378,30 @@ mod tests {
             assert_eq!(rows(499..503), ["// co", "xxxxx", "end", ""]);
             assert_eq!(rows(501..503), ["end", ""]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn only_visible_one_based_breakpoints_paint_gutter_markers(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        let count = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                let red = gpui_kit::solid_background(rgb(0xe14f55));
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background == red)
+                    .count()
+            })
+        };
+        assert_eq!(count(cx), 0);
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([1, 401]))), cx);
+        });
+        assert_eq!(count(cx), 1);
+        editor.update(cx, |editor, cx| editor.set_breakpoints(None, cx));
+        assert_eq!(count(cx), 0);
     }
 
     #[gpui_kit::test]

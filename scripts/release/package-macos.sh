@@ -18,6 +18,12 @@ fi
 mkdir -p "$app/Contents/MacOS" "$(dirname "$archive")"
 cp "$binary" "$app/Contents/MacOS/openstorm"
 bash "$here/bundle-typescript-macos.sh" "$app" "${@:3}"
+debugger=${OPENSTORM_JS_DEBUG_BUNDLE:?Pass the built js-debug bundle directory}
+test -s "$debugger/LICENSE"
+test -s "$debugger/src/flatSessionLauncher.js"
+mkdir -p "$app/Contents/Resources/js-debug"
+cp -R "$debugger/." "$app/Contents/Resources/js-debug/"
+rm -f "$app/Contents/Resources/js-debug/src/"win32-app-container-tokens.*.node
 sed "s/@VERSION@/$version/g" "$root/crates/storm-app/macos/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = io.github.harryy2510.openstorm
