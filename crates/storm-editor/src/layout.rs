@@ -14,7 +14,6 @@ use std::sync::Arc;
 use storm_buffer::{Buffer, Point, RopeSlice};
 use unicode_width::UnicodeWidthChar as _;
 
-#[cfg(test)]
 pub(crate) mod wrap;
 
 /// Fewest digits the gutter makes room for, so it does not jump while a

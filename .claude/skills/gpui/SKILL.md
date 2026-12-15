@@ -38,6 +38,8 @@ Verified by T50 against `gpui-pre` 0.3.16 `src/`
 - In headless tests, let drawing settle with `cx.run_until_parked()`, then inspect `window.painted_quads()` inside `window.update`. This reads the latest rendered scene, including each quad's background and scaled bounds. Compare widths with `px(width).scale(window.scale_factor())` (`window.rs:3504,3751`, `scene.rs:866`, `geometry.rs:2927`).
 - T62: For exact painted quad origins, use `window.pixel_snap(y).scale(window.scale_factor())`. `paint_quad` snaps each edge to the nearest device pixel with ties toward zero (`window.rs:3838,3954,5422`, `util.rs:140`).
 
+- T80: For exact Find rectangles, compare the whole list of matching quad bounds against `Bounds::from_corners` with each edge snapped and scaled separately (`gpui-pre` 0.3.16, `src/window.rs:3504,3954,5422`, `src/geometry.rs:822`). Snapping the width independently can differ by one pixel. Keep EOF outside the viewport when testing a multiline `$` at a physical break. Regex 1.13.2 matches before LF by default and before CR with `(?mR)$` (`src/lib.rs:577-578,862-870`).
+
 Verified by T3 (paths under `gpui-pre` 0.3.16 `src/`):
 
 - Custom painting without a new element type: `canvas(prepaint, paint)` (elements/canvas.rs:10). `prepaint(bounds, window, cx) -> T` runs first and may shape text; `paint(bounds, T, window, cx)` gets its result. Add `.size_full()` so it fills its parent.

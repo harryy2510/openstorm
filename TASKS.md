@@ -574,7 +574,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: retain every T79 regression from #59. Run the T81 button cases with a delayed Down and no executor drain between movement, field click, typing and button click. Check [the exact replacement results](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7741022814), undo and saved bytes. Check that Backspace in a refocused field leaves selected document text intact, Escape routes the next key to the editor and a later click wins over deferred focus.
 
 ### T80 Integrate visual soft wrap with ordered input
-- status: todo
+- status: done
 - needs: T78, T83
 - crates: storm-editor, storm-app, docs, .claude/skills
 - scope: integrate the [per-pane wrap toggle and tests from #56](https://github.com/harryy2510/openstorm/tree/a302cf7f9f2efaf7eaa40aff81ab246d19dda825) with the compact map and ordered input. Run cancellable reflow off the UI thread, reject stale results and preserve T77 when wrap is off.

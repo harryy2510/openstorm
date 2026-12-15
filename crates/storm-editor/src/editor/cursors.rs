@@ -71,6 +71,13 @@ fn normalize(cursors: &mut Vec<(Cursor, bool)>) {
 }
 
 impl Editor {
+    pub(super) fn clear_vertical_goals(&mut self) {
+        self.goal_column = None;
+        for cursor in &mut self.secondary {
+            cursor.goal = None;
+        }
+    }
+
     fn all_cursors(&self) -> impl Iterator<Item = (Cursor, bool)> + '_ {
         let primary = Cursor {
             anchor: self.anchor,
@@ -215,7 +222,7 @@ impl Editor {
                 let selection = cursor.range();
                 let goal = cursor
                     .goal
-                    .unwrap_or_else(|| buffer.offset_to_point(cursor.head).column);
+                    .unwrap_or_else(|| self.vertical_goal(&buffer, cursor.head));
                 let head = match motion {
                     Motion::Left if !select && !selection.is_empty() => selection.start,
                     Motion::Right if !select && !selection.is_empty() => selection.end,

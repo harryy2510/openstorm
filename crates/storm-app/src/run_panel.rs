@@ -698,12 +698,26 @@ printf 'survived\n' >escaped
 
     #[gpui_kit::test]
     async fn delayed_test_gutter_runs_only_the_clicked_file_and_line(cx: &mut TestAppContext) {
+        run_queued_test(cx, false).await;
+    }
+
+    #[gpui_kit::test]
+    async fn reflow_keeps_the_clicked_test_in_its_original_file(cx: &mut TestAppContext) {
+        run_queued_test(cx, true).await;
+    }
+
+    async fn run_queued_test(cx: &mut TestAppContext, wrap: bool) {
         use gpui_kit::{Keystroke, Modifiers, MouseDownEvent, PlatformInput, point};
 
         use crate::{NextSplitter, SplitVertically};
 
         cx.executor().allow_parking();
-        let root = crate::tests::temp_project("pending-vitest");
+        let project = if wrap {
+            "wrapped-vitest"
+        } else {
+            "pending-vitest"
+        };
+        let root = crate::tests::temp_project(project);
         let first = root.join("a.test.ts");
         let second = root.join("b.test.ts");
         let source = "// 0123456789\ntest('first', () => {});\ntest('last', () => {});";
@@ -754,7 +768,14 @@ printf 'survived\n' >escaped
             origin + point(px(layout.gutter_width() + 1.), px(layout.line_y(1) + 2.))
         });
         visual.simulate_mouse_move(position, None, Modifiers::default());
-        left.update(cx, |editor, _| editor.delay_next_row(10));
+        left.update(cx, |editor, cx| {
+            if wrap {
+                editor.set_soft_wrap(true, cx);
+                assert!(!editor.layout_ready());
+            } else {
+                editor.delay_next_row(10);
+            }
+        });
         cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
         visual.update(|window, cx| {
             let click = MouseDownEvent {
