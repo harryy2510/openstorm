@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use gpui_kit::{Context, Task};
-use storm_buffer::Point;
 use storm_syntax::TextEdit;
 
 use super::{Editor, structure::Location};
@@ -216,18 +215,10 @@ impl Editor {
                     editor.folds.request.is_none()
                         && location.is_current(buffer.rope(), editor.head)
                 }) {
-                    let line = buffer.offset_to_point(editor.head).line;
-                    let caret = hidden.contains(&line).then(|| {
-                        let anchor = hidden.start - 1;
-                        buffer.point_to_offset(Point::new(anchor, buffer.line_len(anchor)))
-                    });
                     drop(buffer);
+                    editor.prepare_fold_cursors(&hidden);
                     editor.folds.collapse(hidden);
-                    if let Some(caret) = caret {
-                        editor.select_to(caret, false, cx);
-                    } else {
-                        editor.reveal_caret();
-                    }
+                    editor.reveal_caret();
                 }
                 cx.notify();
             });

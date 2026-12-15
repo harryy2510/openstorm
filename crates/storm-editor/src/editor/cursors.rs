@@ -95,6 +95,35 @@ impl Editor {
         }
     }
 
+    pub(super) fn prepare_fold_cursors(&mut self, hidden: &Range<usize>) {
+        let buffer = self.buffer.borrow();
+        let start = buffer.point_to_offset(Point::new(hidden.start, 0));
+        let end = buffer.point_to_offset(Point::new(hidden.end, 0));
+        // Both endpoints are carets. A selection can also span the entire fold.
+        let visible = |range: Range<usize>| range.end < start || range.start >= end;
+        self.secondary.retain(|cursor| visible(cursor.range()));
+        self.selection_history.clear();
+        if visible(self.selection()) {
+            return;
+        }
+        if (start..end).contains(&self.head) {
+            let line = hidden.start - 1;
+            self.head = buffer.point_to_offset(Point::new(line, buffer.line_len(line)));
+        }
+        self.anchor = self.head;
+        self.goal_column = None;
+        // The header may already have a caret or selection. Promote it intact.
+        if let Some(index) = self.secondary.iter().position(|cursor| {
+            let range = cursor.range();
+            (range.start..=range.end).contains(&self.head)
+        }) {
+            let cursor = self.secondary.remove(index);
+            self.anchor = cursor.anchor;
+            self.head = cursor.head;
+            self.goal_column = cursor.goal;
+        }
+    }
+
     pub(super) fn shift_cursors(&mut self, start: usize, end: usize, inserted: usize) {
         if self.secondary.is_empty() {
             self.head = move_offset(self.head, start, end, inserted);

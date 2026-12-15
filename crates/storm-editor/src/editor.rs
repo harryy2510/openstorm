@@ -2639,6 +2639,53 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn folding_drops_a_hidden_secondary_before_typing(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "function f() {\n  run();\n}\n";
+        let (editor, cx) = open_ts(cx, text);
+        run_highlights(&editor, cx);
+        let body = text.find("run").unwrap();
+        let header = text.find('{').unwrap() + 1;
+        select(&editor, body, body, cx);
+        editor.update(cx, |editor, cx| editor.toggle_caret(header, cx));
+        editor.read_with(cx, |editor, _| assert_eq!(editor.secondary[0].head, body));
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.folds.display_line(1), None);
+            assert_eq!(editor.caret(), header);
+            assert!(editor.secondary.is_empty());
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(state(&editor, cx).0, "function f() {x\n  run();\n}\n");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(&editor, cx).0, text);
+    }
+
+    #[gpui_kit::test]
+    fn folding_preserves_visible_backward_selections(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "abc();\nfunction f() {\n  run();\n}\n";
+        let (editor, cx) = open_ts(cx, text);
+        run_highlights(&editor, cx);
+        let body = text.find("run").unwrap();
+        let header = text.find('{').unwrap() + 1;
+        select(&editor, 3, 0, cx);
+        editor.update(cx, |editor, cx| editor.toggle_caret(header, cx));
+        select(&editor, header, header - 1, cx);
+        editor.update(cx, |editor, cx| editor.toggle_caret(body, cx));
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.folds.display_line(2), None);
+            assert_eq!((editor.anchor, editor.head), (header, header - 1));
+            assert_eq!(editor.secondary.len(), 1);
+            let other = editor.secondary[0];
+            assert_eq!((other.anchor, other.head), (3, 0));
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_large_fold_keeps_visible_text_below_it_highlighted(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let body = "  // A line hidden inside a large fold.\n".repeat(10_000);
