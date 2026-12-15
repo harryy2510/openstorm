@@ -501,7 +501,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: tests cover a 5 MiB row between short rows, repeated viewport changes, UTF-8 boundaries, CRLF and pending edits. Verify no oversized parse starts and returning applies the edits incrementally.
 
 ### T73 Shared edit delivery
-- status: todo
+- status: done
 - needs: T62
 - crates: storm-editor
 - scope: update split views in editor.rs from ordered shared edits. Apply cursor, fold and syntax deltas in order and refresh layout and search once for the current snapshot. Avoid retaining a rope version per edit in large groups.

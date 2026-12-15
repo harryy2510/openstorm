@@ -101,3 +101,7 @@ For a real shell that must ignore hangup before the test drops its session, pass
 ## Window notifications while typing
 
 Use `window.entity(cx)` and keep an `App::observe` subscription on the root view (`gpui-pre` 0.3.16 `src/window.rs:8439`, `src/app.rs:1578`). Reset a flag between simulated inputs. Check both the updates that must fire and the ones that should stay inside the editor. Verify the saved text too, so dropped input cannot pass as a performance improvement.
+
+## Split editor delivery
+
+Queue changes in one entity update. GPUI 0.3.16 appends each emitted event to the effect queue (`src/app/context.rs:739-752`) and drains from the front (`src/app.rs:2404-2410`). Keep the receiving split off screen with a positive viewport height and call `run_highlights` explicitly. Check shifted spans before the next parse can replace them. Use edits that give different results in reverse order, as in `queued_split_edits_shift_carets_folds_and_cached_syntax_in_order` in `crates/storm-editor/src/editor.rs`.
