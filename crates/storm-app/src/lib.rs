@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{
-    App, AppContext as _, BorrowAppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global,
-    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _,
+    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _,
     PathPromptOptions, PromptLevel, Render, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance,
     WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
@@ -246,41 +246,12 @@ fn choose_path(cx: &mut App) {
     .detach();
 }
 
-/// The open main windows, so app-level work (quit, file events) can reach
-/// them. A window that has closed is dropped the next time it is reached.
-#[derive(Default)]
-struct Windows(Vec<WindowHandle<MainWindow>>);
-
-impl Global for Windows {}
-
-fn register_window(handle: WindowHandle<MainWindow>, cx: &mut App) {
-    if !cx.has_global::<Windows>() {
-        cx.set_global(Windows::default());
-    }
-    cx.update_global::<Windows, _>(|windows, _| windows.0.push(handle));
-}
-
-/// The open windows, minus the ones that have closed. A window is open
-/// while the app lists it; asking it to update would fail for a window that
-/// is in the middle of an update.
-fn open_windows(cx: &mut App) -> Vec<WindowHandle<MainWindow>> {
-    if !cx.has_global::<Windows>() {
-        return Vec::new();
-    }
-    let live: Vec<_> = cx
-        .windows()
-        .iter()
-        .map(|window| window.window_id())
-        .collect();
-    let open: Vec<_> = cx
-        .global::<Windows>()
-        .0
-        .iter()
-        .copied()
-        .filter(|handle| live.contains(&handle.window_id()))
-        .collect();
-    cx.update_global::<Windows, _>(|windows, _| windows.0.clone_from(&open));
-    open
+/// Gets the live main windows for app-wide work such as file events and quit.
+fn open_windows(cx: &App) -> Vec<WindowHandle<MainWindow>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<MainWindow>())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,14 +559,9 @@ fn open_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         perf::on_window_open(window);
         cx.new(|cx| MainWindow::new(file, root, window, cx))
-    });
-    cx.spawn(async move |cx| {
-        let handle = opened.await?;
-        cx.update(|cx| register_window(handle, cx));
-        Ok(handle)
     })
 }
 

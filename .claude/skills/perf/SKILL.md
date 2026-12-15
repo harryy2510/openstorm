@@ -33,11 +33,15 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 
-## Five-project session (T45)
+## Five-project session (T45, T65)
 
 When a PR changes project activation, analysis indexing, the language server lifecycle or the project fixture, the Mac CI job runs `storm-perf projects --app <bundle>/Contents/MacOS/openstorm --out perf-projects.json --budgets show` after the paired measurements. The app resolves the packaged TypeScript server in `crates/storm-app/src/language.rs:28`. For an unpackaged app, provide `--typescript <native-tsc>`.
 
-The fixture (`crates/storm-perf/src/projects.rs:18`) opens five 5,000-file projects. It measures the app's RSS after each open, checks that only one child remains after the five-minute grace period and samples inactive CPU for 60 seconds. Look for `perf-projects.json` and `projects.log` in the `perf-report` artifact. The reference Mac uses the default `--budgets gate` for the incremental RSS limit. The child count and session timeouts are enforced in either mode.
+The fixture opens five 5,000-file projects and measures app RSS after each open. After the five-minute grace period it expects one server. It samples focused CPU, switches focus, sends a simulated memory warning, reopens the first project and samples inactive CPU. Each CPU sample lasts 60 seconds by default. A focus change invalidates the sample. The harness requires distinct replacement servers after pressure and reopening, and no tracked servers after the last window closes while the app stays alive. Counts, focus and timeouts are enforced in both modes.
+
+`crates/storm-app/src/perf/projects.rs:56` reports the PID from the project’s own LSP session. `crates/storm-perf/src/projects.rs:41` checks the process table for direct children and all previously reported PIDs, including reparented servers. The app acknowledges the final cleanup measurement before it exits. `gpui-pre` 0.3.16 exposes live window handles in `src/app.rs:1714`, typed handles in `src/window.rs:8505` and activation subscriptions in `src/app/context.rs:410`. Only the fixture requests explicit quit (`src/app.rs:2358`).
+
+Read `perf-projects.json` and `projects.log` in the `perf-report` artifact alongside the same revision’s paired startup, typing, scroll, index and search report. The reference Mac uses `--budgets gate` for focused idle CPU below 0.5%, empty window RSS below 150 MiB and each project increment below 60 MiB. Inspect inactive CPU against SPEC’s approximate zero target. The Linux pinned-adapter step must run `js_debug_ui_closing_a_project_reaps_its_tools` twice within the test, with a live terminal shell, Run session, Node target and adapter.
 
 ## Recording in a PR
 

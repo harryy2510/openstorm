@@ -135,3 +135,7 @@ For shared edits, compare the receiving pane’s first source column and fractio
 To catch gutter retargeting on resize, put different test names on consecutive source lines. Change the mounted view’s wrap width from 40 to 20 cells and dispatch clicks before parking. Inspect the document events and final caret, then click the same locations on the resulting continuation (`crates/storm-editor/src/editor.rs`, `gutter_actions_keep_the_painted_source_through_resize`). `Rope::is_instance` compares snapshot roots in O(1) (`ropey` 1.6.1 `src/rope.rs:1195`). Verify vertical goals both with and without a break elsewhere in the document.
 
 To distinguish saved character and cell goals, move two carets onto tabs before toggling wrap or changing width. Cell three snaps to cell four at character one. Queue Down before parking and check both destinations, the edited text and a single undo (`crates/storm-editor/src/editor.rs`, `wrap_changes_reset_vertical_goals_for_every_caret`). `simulate_click` forwards the modifiers on both events (`gpui-pre` 0.3.16 `src/app/test_context.rs:1012-1026`).
+
+## Project teardown
+
+Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.

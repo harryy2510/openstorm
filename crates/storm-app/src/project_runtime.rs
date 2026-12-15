@@ -30,7 +30,7 @@ pub(super) fn init(cx: &mut App) {
     cx.set_global(monitor);
 }
 
-fn on_memory_pressure(cx: &mut App) {
+pub(super) fn on_memory_pressure(cx: &mut App) {
     for window in crate::open_windows(cx) {
         let _ = window.update(cx, |view, _, cx| view.shed_background_resources(cx));
     }
@@ -154,12 +154,45 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, sync::mpsc};
 
     use gpui_kit::TestAppContext;
     use storm_workspace::{ChangeKind, FileChange};
 
     use super::*;
+    use crate::{AppWatcher, WatchRequest};
+
+    #[gpui_kit::test]
+    async fn closing_and_reopening_a_project_releases_its_watch(cx: &mut TestAppContext) {
+        let project = crate::tests::temp_project("reopen-project");
+        let root = project.canonicalize().unwrap();
+        let (sender, requests) = mpsc::channel();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            cx.set_global(AppWatcher(sender));
+        });
+
+        for _ in 0..3 {
+            let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let window = open.await.unwrap();
+            let added = requests.try_recv().unwrap();
+            assert!(matches!(added, WatchRequest::Add(path, true) if path == root));
+            cx.update(|cx| assert_eq!(crate::open_windows(cx).len(), 1));
+
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            let removed = requests.try_recv().unwrap();
+            assert!(matches!(removed, WatchRequest::Remove(path, true) if path == root));
+            let extra = requests.try_recv();
+            assert!(matches!(extra, Err(mpsc::TryRecvError::Empty)));
+            cx.update(|cx| assert!(crate::open_windows(cx).is_empty()));
+        }
+        fs::remove_dir_all(project).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn five_projects_defer_background_indexes_and_rebuild_after_pressure(

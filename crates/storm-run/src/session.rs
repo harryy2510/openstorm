@@ -91,6 +91,9 @@ fn run(
     // Both streams use one pipe, so their writes arrive in order.
     let (reader, writer) = io::pipe()?;
     fcntl_setfl(&reader, OFlags::NONBLOCK)?;
+    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Ok(RunStatus::Stopped);
+    }
     let mut child = Command::new(invocation.executable)
         .current_dir(invocation.cwd)
         .args(invocation.arguments)
@@ -234,5 +237,33 @@ impl SourceLocation {
         let line = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
         let path = cwd.join(parts.next()?).canonicalize().ok()?;
         (path.starts_with(root) && path.is_file()).then_some(Self { path, line, column })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_or_drop_before_start_skips_the_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        for send_stop in [true, false] {
+            let (stop, signal) = mpsc::sync_channel(1);
+            if send_stop {
+                stop.send(()).unwrap();
+            }
+            drop(stop);
+            let (notify, _changed) = async_channel::bounded(1);
+            let state = Mutex::new(RunOutput::default());
+            let invocation = Invocation {
+                executable: root.path().join("does-not-exist"),
+                cwd: root.path().to_owned(),
+                arguments: vec![],
+            };
+            assert_eq!(
+                run(invocation, &signal, &state, &notify).unwrap(),
+                RunStatus::Stopped
+            );
+        }
     }
 }

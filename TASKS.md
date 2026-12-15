@@ -588,9 +588,9 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: tests reject missing, malformed or short sessions. Each case records 1,000 typing and 1,000 scrolling attempts with actual movement and paint. The paired gate including idle CPU passes, and the fixtures meet SPEC input and paint limits with reference evidence where D15 requires it.
 
 ### T65 Project lifecycle under sustained use
-- status: todo
+- status: done
 - needs: T45, T56, T59, T61, T64, T71
-- crates: storm-app, storm-analysis, storm-debug, storm-lsp, storm-run, storm-perf
+- crates: storm-app, storm-analysis, storm-debug, storm-lsp, storm-run, storm-workspace (watch teardown), storm-perf
 - scope: validate five projects, switching focus, memory pressure and repeated open and close, including user run and debug sessions.
 - done when: lifecycle tests demonstrate no leaked background servers, watchers, terminal or debug processes. Mac sessions cover active and inactive CPU, startup, typing, scroll, index, search and per-project RSS.
 
