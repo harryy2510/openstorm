@@ -30,10 +30,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: GPUI system packages
+      - name: GPUI and debugger system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -88,7 +88,11 @@ jobs:
           export OPENSTORM_CHROME
           "$OPENSTORM_CHROME" --version
           CHROME_LOG_FILE="$scratch/chrome.log" OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
-            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored || {
+            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a dbus-run-session -- bash -ec '
+              dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus.ListNames
+              exec cargo test --locked -p storm-debug js_debug_ -- --ignored
+            ' || {
               status=$?
               if [[ -f "$scratch/chrome.log" ]]; then tail -n 40 "$scratch/chrome.log"; fi
               exit "$status"
