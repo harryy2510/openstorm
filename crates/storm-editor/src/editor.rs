@@ -242,6 +242,12 @@ pub struct TestRunRequested {
 
 impl EventEmitter<TestRunRequested> for Editor {}
 
+enum GutterAction {
+    Breakpoint,
+    RunTest,
+    Expand,
+}
+
 // Store pointer coordinates until preceding edits and scrolls have executed.
 // A hit-tested offset belongs to the old buffer and can select unrelated text.
 enum Input {
@@ -257,8 +263,7 @@ enum Input {
     Click(gpui_kit::Point<Pixels>, bool, bool),
     Drag(gpui_kit::Point<Pixels>),
     Scroll(f64, f32),
-    Breakpoint,
-    RunTest(Rope),
+    Gutter(GutterAction, Rope, usize, gpui_kit::Point<Pixels>),
 }
 
 /// A text editor over one buffer: caret, selection and vertical scrolling.
@@ -304,7 +309,7 @@ pub struct Editor {
     // until it has applied its input. Its link back to the owner is weak.
     pending_splits: Vec<Entity<Editor>>,
     save_after_input: bool,
-    /// The char column that up and down aim for, kept across a run of them.
+    /// Up and down retain a cell column with wrap on, a char column otherwise.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
     go_to_input: Option<String>,
@@ -1011,34 +1016,12 @@ impl Editor {
                 Input::GoTo(line, column) => self.jump_to_line(line, column, cx),
                 Input::Command(command) => self.editor_command(command, cx),
                 Input::Text(text) => self.type_text(&text, cx),
-                Input::Breakpoint => {
-                    let line = self.buffer.borrow().offset_to_point(self.head).line + 1;
-                    if let Ok(line) = u32::try_from(line) {
-                        let request = BreakpointRequested(line);
-                        if let Some(owner) = &self.save_owner {
-                            let _ = owner.update(cx, |_, cx| cx.emit(request));
-                        } else {
-                            cx.emit(request);
-                        }
-                    }
+                Input::Gutter(action, source, offset, at) => {
+                    self.replay_gutter(action, source, offset, at, cx);
                 }
                 Input::Select(offset, extend) => self.select_to(offset, extend, cx),
                 Input::Click(at, extend, toggle) => self.pointer_click(at, extend, toggle, cx),
                 Input::Drag(at) => self.extend_to_pointer(at, cx),
-                Input::RunTest(source) => {
-                    // A queued edit can invalidate a previously visible marker.
-                    // Resolve it now, before a later motion changes the caret.
-                    if self.buffer().rope().is_instance(&source)
-                        && let Some((line, name)) = self.test_at_caret()
-                    {
-                        let request = TestRunRequested { line, name };
-                        if let Some(owner) = &self.save_owner {
-                            let _ = owner.update(cx, |_, cx| cx.emit(request));
-                        } else {
-                            cx.emit(request);
-                        }
-                    }
-                }
                 Input::Scroll(y, x) => {
                     self.scroll_by(y, cx);
                     self.scroll_horizontal(x, cx);
@@ -1318,17 +1301,18 @@ impl Editor {
 
     fn vertical_goal(&self, buffer: &Buffer, head: usize) -> usize {
         let point = buffer.offset_to_point(head);
-        if self.wrap_map(buffer).is_some_and(WrapMap::has_breaks)
-            && let Some(display) = self.display_row(buffer, point)
-        {
-            let row = self.visual_row(buffer, display);
-            return display_column(
-                row.chars(buffer),
-                point.column.saturating_sub(row.columns.start),
-                self.layout().cells_in(self.bounds.size.width.as_f32()),
-            );
+        if self.wrap_map(buffer).is_none() {
+            return point.column;
         }
-        point.column
+        let Some(display) = self.display_row(buffer, point) else {
+            return point.column;
+        };
+        let row = self.visual_row(buffer, display);
+        display_column(
+            row.chars(buffer),
+            point.column.saturating_sub(row.columns.start),
+            self.layout().cells_in(self.bounds.size.width.as_f32()),
+        )
     }
 
     fn motion_target(&self, head: usize, goal: usize, motion: Motion) -> usize {
@@ -1341,7 +1325,7 @@ impl Editor {
                 _ => {}
             }
         }
-        let wrapped = self.wrap_map(&buffer).is_some_and(WrapMap::has_breaks);
+        let wrapped = self.wrap_map(&buffer).is_some();
         if matches!(motion, Motion::Up | Motion::Down) && (wrapped || self.folds.has_folds()) {
             let at = buffer.offset_to_point(head);
             if let Some(display) = self.display_row(&buffer, at) {
@@ -1787,40 +1771,100 @@ impl Editor {
         self.autoscroll = None;
         let (x, y) = self.local(event.position);
         let layout = self.layout();
-        let (_, line, first) = self.hit_test_row(&layout, x, y);
+        let (offset, line, first) = self.hit_test_row(&layout, x, y);
         let display = layout.line_at_y(y);
-        if first
-            && Layout::BREAKPOINT_LANE.contains(&x)
-            && self.supports_breakpoints()
-            && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
-        {
-            self.pointer_click(event.position, false, false, cx);
-            if !self.should_queue_input() {
-                window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
-            } else {
-                self.queue_input(Input::Breakpoint, cx);
-            }
-            return;
-        }
-        if self.test_gutter_hit(&layout, x, y) {
-            self.pointer_click(event.position, false, false, cx);
-            if !self.should_queue_input() {
-                window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
-            } else {
+        let in_row = first && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y);
+        let breakpoint = in_row && Layout::BREAKPOINT_LANE.contains(&x);
+        let fold = in_row && layout.fold_marker_span().contains(&x);
+        let action = if breakpoint && self.supports_breakpoints() {
+            Some(GutterAction::Breakpoint)
+        } else if self.test_gutter_hit(&layout, x, y) {
+            Some(GutterAction::RunTest)
+        } else if fold && self.folds.begins_after(line) {
+            Some(GutterAction::Expand)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            if self.should_queue_input() || self.wait_for_wrap(cx) {
                 let source = self.buffer().rope().clone();
-                self.queue_input(Input::RunTest(source), cx);
+                let click = Input::Gutter(action, source, offset, event.position);
+                self.queue_input(click, cx);
+                return;
             }
-            return;
-        }
-        if first && layout.fold_marker_span().contains(&x) && self.folds.begins_after(line) {
-            self.pointer_click(event.position, false, false, cx);
-            self.editor_command(Command::Expand, cx);
+            self.select_to(offset, false, cx);
+            match action {
+                GutterAction::Breakpoint => {
+                    window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+                }
+                GutterAction::RunTest => {
+                    window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+                }
+                GutterAction::Expand => self.editor_command(Command::Expand, cx),
+            }
             return;
         }
         let toggle = event.modifiers.alt && event.modifiers.shift;
         self.selecting = !toggle;
         self.pointer = event.position;
         self.pointer_click(event.position, event.modifiers.shift, toggle, cx);
+    }
+
+    fn replay_gutter(
+        &mut self,
+        action: GutterAction,
+        source: Rope,
+        offset: usize,
+        at: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wait_for_wrap(cx) {
+            self.queue_input(Input::Gutter(action, source, offset, at), cx);
+            return;
+        }
+        // Reflow moves the painted marker, but its source offset stays valid.
+        // After an edit only a breakpoint can target the newly hit row.
+        let unchanged = self.buffer().rope().is_instance(&source);
+        if unchanged {
+            self.select_to(offset, false, cx);
+        } else {
+            let (x, y) = self.local(at);
+            let layout = self.layout();
+            let (offset, _, first) = self.hit_test_row(&layout, x, y);
+            let row = layout.line_at_y(y);
+            self.select_to(offset, false, cx);
+            if !matches!(action, GutterAction::Breakpoint)
+                || !first
+                || !(layout.line_y(row)..layout.line_y(row + 1)).contains(&y)
+            {
+                return;
+            }
+        }
+        let line = self.buffer().offset_to_point(self.head).line;
+        match action {
+            GutterAction::Breakpoint => {
+                if let Ok(line) = u32::try_from(line + 1) {
+                    let request = BreakpointRequested(line);
+                    if let Some(owner) = &self.save_owner {
+                        let _ = owner.update(cx, |_, cx| cx.emit(request));
+                    } else {
+                        cx.emit(request);
+                    }
+                }
+            }
+            GutterAction::RunTest => {
+                if let Some((line, name)) = self.test_at_caret() {
+                    let request = TestRunRequested { line, name };
+                    if let Some(owner) = &self.save_owner {
+                        let _ = owner.update(cx, |_, cx| cx.emit(request));
+                    } else {
+                        cx.emit(request);
+                    }
+                }
+            }
+            GutterAction::Expand if self.folds.begins_after(line) => self.unfold_scope(cx),
+            GutterAction::Expand => {}
+        }
     }
 
     fn pointer_offset(&self, at: gpui_kit::Point<Pixels>) -> usize {
@@ -4429,6 +4473,35 @@ mod tests {
 
     #[gpui_kit::test]
     fn wrapped_click_and_down_keep_accents_with_their_base(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for suffix in ["", "\n0123456789abcdef"] {
+            let text = format!("1234\nabce\u{301}x{suffix}");
+            let (view, cx) = open(cx, &text, None);
+            view.update(cx, |editor, cx| {
+                editor.wrap.test_width = Some(10);
+                editor.set_soft_wrap(true, cx);
+            });
+            cx.run_until_parked();
+            let at = view.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                let layout = editor.layout();
+                assert_eq!(layout.line_count, if suffix.is_empty() { 2 } else { 4 });
+                editor.bounds.origin + point(px(layout.column_x(4)), px(layout.line_y(1) + 2.))
+            });
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            let clicked = view.read_with(cx, |editor, _| editor.caret());
+            assert_eq!(clicked, 10);
+            select(&view, 4, 4, cx);
+            cx.simulate_keystrokes("down");
+            assert_eq!(state(&view, cx), (text.clone(), clicked, clicked));
+            cx.simulate_input("!");
+            let expected = format!("1234\nabce\u{301}!x{suffix}");
+            assert_eq!(state(&view, cx), (expected, clicked + 1, clicked + 1));
+            cx.simulate_keystrokes("cmd-z");
+            assert_eq!(state(&view, cx), (text, clicked, clicked));
+        }
         for marks in ["\u{301}", "\u{301}\u{323}"] {
             let text = format!("1234\nabce{marks}x");
             let editor = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
@@ -5645,6 +5718,96 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn gutter_actions_keep_the_painted_source_through_resize(cx: &mut TestAppContext) {
+        use gpui_kit::PlatformInput;
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.on_action::<actions::RunCurrentTest>(|_, _| panic!("unexpected test action"));
+            cx.on_action::<actions::ToggleBreakpoint>(|_, _| panic!("unexpected breakpoint"));
+        });
+        let text = "test('first', () => {});\ntest('second', () => {\n  run();\n});\n";
+        let second = text.find("test('second'").unwrap();
+        let body = text.find("run").unwrap();
+        let (view, cx) = open_ts(cx, text);
+        run_highlights(&view, cx);
+        select(&view, body, body, cx);
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let runs = events.clone();
+            cx.subscribe(&view, move |_, event: &TestRunRequested, _| {
+                let label = format!("test {} {}", event.line, event.name);
+                runs.borrow_mut().push(label);
+            })
+            .detach();
+            let toggles = events.clone();
+            cx.subscribe(&view, move |_, event: &BreakpointRequested, _| {
+                toggles.borrow_mut().push(format!("breakpoint {}", event.0));
+            })
+            .detach();
+            view.update(cx, |editor, cx| {
+                assert!(editor.folds.begins_after(1));
+                let source = editor.buffer().rope().clone();
+                let names = BTreeMap::from([(0, "first".into()), (1, "second".into())]);
+                editor.set_test_lines(source, Arc::new(names), cx);
+                editor.wrap.test_width = Some(40);
+                editor.set_soft_wrap(true, cx);
+            });
+        });
+        cx.run_until_parked();
+        let (origin, layout) = view.read_with(cx, |editor, _| {
+            assert!(editor.layout_ready());
+            assert_eq!(editor.visual_row(&editor.buffer(), 1).line, 1);
+            (editor.bounds.origin, editor.layout())
+        });
+        let at = |x, row| origin + point(px(x), px(layout.line_y(row) + 2.));
+        let run = layout.gutter_width() + 1.;
+        let fold = layout.fold_marker_span().start + 1.;
+        cx.simulate_mouse_move(at(run, 1), None, Modifiers::none());
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.wrap.test_width = Some(20);
+                editor.sync_wrap(cx);
+                assert!(!editor.layout_ready());
+            });
+            for position in [at(run, 0), at(run, 1), at(8., 1), at(fold, 1)] {
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(click), cx);
+                window.dispatch_event(PlatformInput::MouseUp(release_event(position)), cx);
+            }
+            assert!(events.borrow().is_empty());
+            assert!(!view.read(cx).input.is_empty());
+        });
+        cx.run_until_parked();
+        let expected = ["test 0 first", "test 1 second", "breakpoint 2"];
+        assert_eq!(*events.borrow(), expected);
+        view.read_with(cx, |editor, _| {
+            assert!(editor.input.is_empty());
+            assert!(editor.layout_ready());
+            assert_eq!(editor.selection(), second..second);
+            assert_eq!(editor.folds.display_line(2), Some(2));
+            let continuation = editor.visual_row(&editor.buffer(), 1);
+            assert_eq!(continuation.line, 0);
+            assert_eq!(continuation.columns.start, 20);
+        });
+        for x in [run, 8., fold] {
+            let position = at(x, 1);
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            assert_eq!(state(&view, cx), (text.to_owned(), 20, 20));
+        }
+        assert_eq!(*events.borrow(), expected);
+    }
+
+    #[gpui_kit::test]
     fn queued_test_click_rejects_an_earlier_edit(cx: &mut TestAppContext) {
         stale_gutter_click(cx, false);
         stale_gutter_click(cx, true);
@@ -5677,7 +5840,10 @@ mod tests {
                     ..Default::default()
                 };
                 editor.mouse_down(&click, window, cx);
-                assert!(matches!(editor.input.back(), Some(Input::RunTest(_))));
+                assert!(matches!(
+                    editor.input.back(),
+                    Some(Input::Gutter(GutterAction::RunTest, ..))
+                ));
             });
             view
         });
@@ -5706,7 +5872,10 @@ mod tests {
                     ..Default::default()
                 };
                 editor.mouse_down(&click, window, cx);
-                assert!(matches!(editor.input.back(), Some(Input::Breakpoint)));
+                assert!(matches!(
+                    editor.input.back(),
+                    Some(Input::Gutter(GutterAction::Breakpoint, ..))
+                ));
                 editor.type_text("c", cx);
             });
             view
