@@ -1,4 +1,4 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{borrow::Cow, path::Path, sync::atomic::AtomicBool};
 
 use gix::{ObjectId, bstr::ByteSlice as _};
 
@@ -108,12 +108,27 @@ fn unsupported_text(text: &str) -> bool {
     text.len() > MAX_COMPARISON_BYTES || exceeds_line_limit(text) || text.contains('\0')
 }
 
+// Git may check out an LF blob as CRLF. Compare only line content and
+// newline presence for blame, without invoking any repository filters.
+fn blame_text(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn matching_line(committed: &str, edited: &str, line: usize) -> Option<usize> {
     if line >= edited.lines().count() {
         return None;
     }
+    if committed == edited {
+        return Some(line);
+    }
+    let committed = blame_text(committed);
+    let edited = blame_text(edited);
     let mut unchanged_start = (0, 0);
-    for hunk in text_hunks(committed, edited) {
+    for hunk in text_hunks(&committed, &edited) {
         if line < hunk.after.start as usize {
             break;
         }

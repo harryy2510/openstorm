@@ -169,6 +169,47 @@ fn history_pages_remain_pinned_after_head_moves() {
 }
 
 #[test]
+fn blame_preserves_lf_authorship_in_a_crlf_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    let path = Path::new("lines.ts");
+    fs::write(root.join(".gitattributes"), "*.ts text eol=crlf\n").unwrap();
+    fs::write(root.join(path), "alpha\nbeta\ngamma\n").unwrap();
+    run(root, &["add", ".gitattributes", "lines.ts"]);
+    run(root, &["commit", "-m", "original lines"]);
+    fs::remove_file(root.join(path)).unwrap();
+    run(root, &["checkout", "--", "lines.ts"]);
+    run(root, &["diff", "--exit-code"]);
+    let blob = git(root, &["show".as_ref(), "HEAD:lines.ts".as_ref()]);
+    assert_eq!(blob.stdout, b"alpha\nbeta\ngamma\n");
+    let checkout = fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(checkout, "alpha\r\nbeta\r\ngamma\r\n");
+
+    let cancel = AtomicBool::new(false);
+    let edited = "new\r\nalpha\r\nbeta edited\r\ngamma\r\n";
+    for (text, line, original) in [(checkout.as_str(), 1, 1), (edited, 1, 0), (edited, 3, 2)] {
+        let blame = blame_line(root, path, text, line, &cancel).unwrap();
+        let LineBlame::Committed {
+            commit,
+            source_line,
+        } = blame
+        else {
+            panic!("expected a committed line, got {blame:?}");
+        };
+        assert_eq!(commit.author, "OpenStorm");
+        assert_eq!(commit.subject, "original lines");
+        assert_eq!(source_line, original);
+    }
+    for line in [0, 2] {
+        assert!(matches!(
+            blame_line(root, path, edited, line, &cancel).unwrap(),
+            LineBlame::Uncommitted
+        ));
+    }
+}
+
+#[test]
 fn blame_maps_unchanged_lines_through_unsaved_edits() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
