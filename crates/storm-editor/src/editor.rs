@@ -116,6 +116,25 @@ pub struct Painted {
 /// uses it to time a keystroke or a scroll step to the frame that shows it.
 pub type PaintProbe = Rc<dyn Fn(Painted)>;
 
+/// State captured with the shaped rows, never read back from a later editor update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaintedView {
+    pub version: u64,
+    pub bytes: usize,
+    pub lines: usize,
+    pub caret: usize,
+    pub before_caret: Option<char>,
+    pub caret_visible: bool,
+    pub row: usize,
+    pub left: usize,
+    pub wrap: bool,
+    pub has_breaks: bool,
+    pub ready: bool,
+}
+
+/// The large-file harness installs a separate callback for each input attempt.
+pub type ViewProbe = Rc<dyn Fn(PaintedView)>;
+
 /// Editor colors of the JetBrains light and dark themes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorColors {
@@ -345,6 +364,7 @@ pub struct Editor {
     brackets: structure::Brackets,
     folds: fold::Folds,
     paint_probe: Option<PaintProbe>,
+    view_probe: Option<ViewProbe>,
 }
 
 #[cfg(test)]
@@ -438,6 +458,7 @@ impl Editor {
             brackets: structure::Brackets::default(),
             folds: fold::Folds::default(),
             paint_probe: None,
+            view_probe: None,
         }
     }
 
@@ -564,6 +585,11 @@ impl Editor {
     /// extra work.
     pub fn set_paint_probe(&mut self, probe: Option<PaintProbe>) {
         self.paint_probe = probe;
+    }
+
+    /// Capture viewport evidence only for sessions that request it.
+    pub fn set_view_probe(&mut self, probe: ViewProbe) {
+        self.view_probe = Some(probe);
     }
 
     /// Whether a save is writing or waiting for accepted input.
@@ -2038,6 +2064,7 @@ struct Frame {
     secondary_carets: Vec<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
+    view: Option<(ViewProbe, PaintedView)>,
 }
 
 enum GutterMarker {
@@ -2357,7 +2384,43 @@ impl Editor {
         let caret_display = self
             .display_row(&buffer, caret)
             .filter(|line| visible.contains(line));
+        let caret_bounds = caret_display.filter(|_| focused).and_then(|display| {
+            if self.left > buffer.line_len(caret.line) {
+                return None;
+            }
+            let row = self.painted_row(&buffer, display);
+            let x = layout.for_line(caret.line).caret_x(
+                row.chars(&buffer),
+                caret.column.checked_sub(row.columns.start)?,
+                max_cells,
+            );
+            Some(Bounds::new(
+                origin + point(px(caret_x(x)), px(layout.line_y(display))),
+                size(px(CARET_WIDTH), line_height),
+            ))
+        });
         Frame {
+            view: self.view_probe.clone().map(|probe| {
+                let painted = PaintedView {
+                    version: buffer.version(),
+                    bytes: rope.len_bytes(),
+                    lines: buffer.line_count(),
+                    caret: self.head,
+                    before_caret: self.head.checked_sub(1).map(|offset| rope.char(offset)),
+                    caret_visible: caret_bounds.is_some_and(|rect| {
+                        self.left <= caret.column
+                            && rect.origin.x >= origin.x + px(layout.text_left())
+                            && rect.origin.x + rect.size.width <= origin.x + width
+                    }),
+                    row: visible.start,
+                    left: self.left,
+                    wrap: self.soft_wrap(),
+                    has_breaks: wrapped,
+                    ready: self.layout_ready()
+                        && lines.iter().any(|(_, line, _)| line.layout.width > px(0.)),
+                };
+                (probe, painted)
+            }),
             layout: layout.clone(),
             colors,
             lines,
@@ -2366,21 +2429,7 @@ impl Editor {
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
-            caret: caret_display.filter(|_| focused).and_then(|display| {
-                if self.left > buffer.line_len(caret.line) {
-                    return None;
-                }
-                let row = self.painted_row(&buffer, display);
-                let x = layout.for_line(caret.line).caret_x(
-                    row.chars(&buffer),
-                    caret.column.checked_sub(row.columns.start)?,
-                    max_cells,
-                );
-                Some(Bounds::new(
-                    origin + point(px(caret_x(x)), px(layout.line_y(display))),
-                    size(px(CARET_WIDTH), line_height),
-                ))
-            }),
+            caret: caret_bounds,
             secondary_carets,
             caret_row: caret_display.map(row),
             probe: self.paint_probe.clone().map(|probe| {
@@ -2428,6 +2477,7 @@ fn paint(
         secondary_carets,
         caret_row,
         probe,
+        mut view,
     } = frame;
     let line_height = px(layout.metrics.line_height);
     // The first line may be only partly visible: keep everything inside the
@@ -2514,14 +2564,17 @@ fn paint(
                     cx,
                 ));
             }
-            report(paint_colored(
+            if let Err(error) = paint_colored(
                 bounds.origin + point(px(layout.text_left()), y),
                 line_height,
                 &text,
                 colors.text,
                 window,
                 cx,
-            ));
+            ) {
+                view = None;
+                report(Err(error));
+            }
         }
         for (position, hint) in inlay_hints {
             report(hint.paint(
@@ -2541,6 +2594,9 @@ fn paint(
         }
     });
     if let Some((probe, painted)) = probe {
+        probe(painted);
+    }
+    if let Some((probe, painted)) = view {
         probe(painted);
     }
 }
@@ -4885,6 +4941,58 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
         })
+    }
+
+    #[gpui_kit::test]
+    fn view_probe_excludes_a_caret_beyond_the_right_edge(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, &"a".repeat(4096), None);
+        let painted = Rc::new(std::cell::Cell::new(PaintedView::default()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_view_probe(Rc::new(move |frame| seen.set(frame)));
+            // Simulate an edit whose horizontal reveal has not happened yet.
+            editor.head = 4096;
+            editor.anchor = editor.head;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(painted.get().caret, 4096);
+        assert!(!painted.get().caret_visible);
+    }
+
+    #[gpui_kit::test]
+    fn view_probe_follows_dense_reflow_and_a_painted_scroll(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "abcdefghij\tABCDEFGHIJ\n".repeat(600);
+        let (editor, cx) = open(cx, &text, None);
+        let painted = Rc::new(std::cell::Cell::new(PaintedView::default()));
+        let seen = painted.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_view_probe(Rc::new(move |frame| seen.set(frame)));
+            editor.wrap.test_width = Some(10);
+            editor.set_soft_wrap(true, cx);
+        });
+        cx.run_until_parked();
+        let first = painted.get();
+        assert!(first.ready && first.wrap && first.has_breaks);
+        assert_eq!(first.bytes, text.len());
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        let typed = painted.get();
+        assert!(typed.ready && typed.caret_visible);
+        assert_eq!(typed.before_caret, Some('x'));
+        assert_eq!(typed.version, first.version + 1);
+        assert_eq!(typed.bytes, first.bytes + 1);
+        editor.update(cx, |editor, cx| {
+            let height = f64::from(editor.layout().metrics.line_height);
+            editor.scroll_by(8. * height, cx);
+        });
+        cx.run_until_parked();
+        let scrolled = painted.get();
+        assert!(scrolled.ready && scrolled.has_breaks);
+        assert_eq!((scrolled.row, scrolled.left), (8, 0));
+        assert_eq!(scrolled.version, typed.version);
     }
 
     #[gpui_kit::test]

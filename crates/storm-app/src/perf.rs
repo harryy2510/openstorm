@@ -23,6 +23,7 @@ use storm_editor::{Editor, Painted};
 
 use crate::MainWindow;
 
+mod large;
 mod projects;
 mod search;
 mod tool_workload;
@@ -115,11 +116,14 @@ pub enum Session {
     ToolType,
     /// Scroll the same workload with the side-by-side diff visible.
     ToolScroll,
+    /// Type or scroll in a large plain-text fixture.
+    Large,
 }
 
 impl Session {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "large" => Some(Self::Large),
             "startup" => Some(Self::Startup),
             "open" => Some(Self::Open),
             "type" => Some(Self::Type),
@@ -223,6 +227,7 @@ pub(crate) fn on_window_open(window: &mut Window) {
 pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     match session {
         Session::Startup => return,
+        Session::Large => return large::run(handle, cx),
         Session::Search | Session::FindInFiles => return search::run(session, handle, cx),
         Session::ToolType | Session::ToolScroll => return tool_workload::run(session, handle, cx),
         _ => {}
@@ -314,6 +319,7 @@ impl Driver {
         }
         match self.session {
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
+            Session::Large => Step::Done,
             Session::Type | Session::ToolType => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
@@ -328,6 +334,7 @@ impl Driver {
 
     fn report(&self) -> String {
         let event = match self.session {
+            Session::Large => "done",
             Session::Type | Session::ToolType => "keystrokes",
             Session::Scroll | Session::ToolScroll => "scroll",
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
@@ -391,6 +398,7 @@ mod tests {
     #[test]
     fn sessions_parse_from_their_names() {
         assert_eq!(Session::parse("startup"), Some(Session::Startup));
+        assert_eq!(Session::parse("large"), Some(Session::Large));
         assert_eq!(Session::parse("open"), Some(Session::Open));
         assert_eq!(Session::parse("type"), Some(Session::Type));
         assert_eq!(Session::parse("scroll"), Some(Session::Scroll));

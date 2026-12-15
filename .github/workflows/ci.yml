@@ -213,6 +213,8 @@ jobs:
           node-version: '24.24.0'
       - name: Editor under Git and Run load
         run: target/release/storm-perf tools --app target/release/openstorm --out perf-tools.json --work target/perf-tools --budgets show
+      - name: Large-file typing and scrolling with wrap off and on
+        run: target/release/storm-perf large --app target/release/openstorm --out perf-large.json --work target/perf-large --budgets show
       # With no main to compare against, prove the gate still catches a slowdown: the same app
       # with 3 ms of injected main-thread work per frame must fail.
       - name: Perf gate self-check
@@ -264,6 +266,7 @@ jobs:
             target/perf-search-self/**/*.log
             target/perf-analysis-self/**/*.log
             target/perf-tools/**/*.log
+            target/perf-large/**/*.log
           if-no-files-found: ignore
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).

@@ -15,7 +15,7 @@ use gpui_kit::App;
 
 pub use editor::{
     BreakpointRequested, Editor, EditorColors, EditorFont, FONT_FAMILY, LineChange, PaintProbe,
-    Painted, TestRunRequested, TextChanged,
+    Painted, PaintedView, TestRunRequested, TextChanged, ViewProbe,
 };
 
 /// JetBrains Mono Regular, SIL Open Font License 1.1 (see assets/fonts/OFL.txt).

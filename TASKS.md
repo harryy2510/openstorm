@@ -581,9 +581,9 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: meet every T70 criterion above and retain all #56 regressions. Repeat the T83 field and button tests with real reflow. Repeat both [drag sequences](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738192396) while narrowing a real wrapped view from 20 to 10 cells before reflow completes. Verify text, selection, undo, reload and close. Check both split anchors and fractional scroll through shared edits, visible carets on resize and exact-fit final rows, Find after unfolding, manual scroll overrides, gutter alignment and idle frames.
 
 ### T71 Large-file input and paint evidence
-- status: todo
+- status: done
 - needs: T69, T80
-- crates: storm-app, storm-perf, .github/workflows
+- crates: storm-app, storm-editor (frame probe), storm-perf, .github/workflows
 - scope: exercise real typing and scrolling with wrap off and on for a 100 MiB file and a 5 MiB single line. Measure horizontal movement on an unwrapped single line. Preserve the existing paired and Git and Run workloads.
 - done when: tests reject missing, malformed or short sessions. Each case records 1,000 typing and 1,000 scrolling attempts with actual movement and paint. The paired gate including idle CPU passes, and the fixtures meet SPEC input and paint limits with reference evidence where D15 requires it.
 

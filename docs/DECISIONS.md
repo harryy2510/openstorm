@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D23 Large-file paint evidence (2026-12-15)
+
+- Use separate plain-text processes for typing and scrolling in each fixture and wrap mode. Oversized files may never get syntax colors. Start after a ready paint with actual row breaks when wrapping is on.
+- Require 1,000 insertions or 1,000 eight-cell or eight-row moves. A delayed change counts as missed once. Keep its timer running through layout until the matching revision and viewport paint. Reject incomplete sessions even on the hosted Mac.
+- Keep the paired comparison, idle check and Git and Run workload separate. The hosted run shows absolute timings. The D15 reference gate requires typing p99 below 8 ms, zero misses and no scroll frame over 1/120 s.
+
 ## D22 Soft wrap belongs to each editor view (2026-12-15)
 
 - Alt+Z toggles visual wrapping for one pane. A split inherits the initial mode and can change it independently. With wrapping off, even minified lines use the horizontal viewport.
