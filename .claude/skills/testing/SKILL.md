@@ -119,3 +119,7 @@ Wait for both the child initialize response and its initialized event, in either
 ## Deferred gutter clicks
 
 For a mounted click between queued keys, move the pointer before delaying input. Then use `VisualTestContext::update` with `window.dispatch_event(PlatformInput::MouseDown(click), cx)` inside it (`gpui-pre` 0.3.16, `src/app/test_context.rs:897`, `src/window.rs:6545`). `simulate_event` drains the executor immediately (`src/app/test_context.rs:1107`). Subscribe to the issuing document with `App::subscribe` (`src/app.rs:1660`), switch panes before draining, then assert the event count, resolved line and actual debug state.
+
+## Focused fields during delayed movement
+
+For Find and Replace, get the field center with `debug_bounds` and move the pointer there before queuing the movement. Dispatch `MouseDown` and `MouseUp` in one window update to fire `on_click` without draining the executor (`gpui-pre` 0.3.16 `src/elements/div.rs:3204-3243`). Use `dispatch_keystroke` for the individual keys (`src/app/test_context.rs:682-687`). Check the input is still waiting before draining. An editor action can match inside `EditorPrompt` via the ancestor context (`src/keymap/context.rs:257-279`, `src/window.rs:7114-7134`), so check both the focused field and document after Backspace and Escape.

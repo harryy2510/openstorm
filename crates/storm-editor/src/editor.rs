@@ -37,7 +37,7 @@ mod reformat;
 mod rows;
 mod structure;
 
-use find_bar::FindBar;
+use find_bar::{FindBar, FindTarget};
 use reformat::Formatting;
 use rows::RowEdit;
 
@@ -251,6 +251,7 @@ enum Input {
     Scroll(f64, f32),
     Breakpoint,
     FindCommand(Command, gpui_kit::AnyWindowHandle, u64),
+    FindField(find_bar::Field),
     FindText(String),
     FindShortcut(String),
     RunTest(Rope),
@@ -293,8 +294,8 @@ pub struct Editor {
     // the payload in its view and avoid a strong reference back to the owner.
     input_order: Rc<RefCell<VecDeque<WeakEntity<Editor>>>>,
     replaying: bool,
-    // Route keys received before the queued Find action can focus its field.
-    queued_find: bool,
+    // A queued open or dismissal can disagree with the painted focus.
+    queued_find: FindTarget,
     find_focus_revision: u64,
     queued_edit: bool,
     // The document owner outlives closed splits. Retain each waiting view
@@ -393,7 +394,7 @@ impl Editor {
             input: VecDeque::new(),
             input_order: Rc::default(),
             replaying: false,
-            queued_find: false,
+            queued_find: FindTarget::Current,
             find_focus_revision: 0,
             queued_edit: false,
             pending_splits: Vec::new(),
@@ -913,9 +914,14 @@ impl Editor {
         }
         if self.should_queue_input() {
             let bar_action = matches!(command, Command::FindNext(_) | Command::DismissGoToLine);
-            if self.queued_find || opening || (self.find.is_some() && bar_action) {
-                let closing = command == Command::DismissGoToLine;
-                self.queued_find = opening || (self.queued_find && !closing);
+            if opening || self.find_target(window) || (bar_action && self.find_pending()) {
+                if opening {
+                    self.queued_find = FindTarget::Field;
+                } else if command == Command::DismissGoToLine {
+                    self.queued_find = FindTarget::Closed;
+                    // Release the field before replay drops its focus handle.
+                    window.focus(&self.focus_handle, cx);
+                }
                 let handle = window.window_handle();
                 let revision = self.find_focus_revision;
                 self.queue_input(Input::FindCommand(command, handle, revision), cx);
@@ -1005,6 +1011,7 @@ impl Editor {
                 Input::FindCommand(command, handle, revision) => {
                     self.replay_find(command, handle, revision, cx);
                 }
+                Input::FindField(field) => self.select_find_field(field, cx),
                 Input::FindText(text) => {
                     self.type_find(&text, None, cx);
                 }
@@ -1067,7 +1074,7 @@ impl Editor {
                 break;
             }
         }
-        self.queued_find = false;
+        self.queued_find = FindTarget::Current;
         self.queued_edit = false;
         if let Some(owner) = &self.save_owner {
             let id = cx.entity_id();
@@ -1482,12 +1489,14 @@ impl Editor {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         let key = &keystroke.key;
-        if modifiers.platform && self.queued_find && matches!(key.as_str(), "a" | "v") {
+        let waiting = self.should_queue_input();
+        let in_find = waiting && self.find_target(window);
+        if modifiers.platform && in_find && matches!(key.as_str(), "a" | "v") {
             self.queue_input(Input::FindShortcut(key.clone()), cx);
             cx.stop_propagation();
             return;
         }
-        if modifiers.platform && self.find_input_shortcut(key, Some(window), cx) {
+        if modifiers.platform && !waiting && self.find_input_shortcut(key, Some(window), cx) {
             cx.stop_propagation();
             return;
         }
@@ -1500,9 +1509,9 @@ impl Editor {
         if text.is_empty() || text.chars().any(char::is_control) {
             return;
         }
-        if self.queued_find {
+        if in_find {
             self.queue_input(Input::FindText(text.to_owned()), cx);
-        } else if !self.type_find(text, Some(window), cx) {
+        } else if waiting || !self.type_find(text, Some(window), cx) {
             self.type_text(text, cx);
         }
         cx.stop_propagation();
@@ -1664,7 +1673,9 @@ impl Editor {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.queued_find = false;
+        if self.should_queue_input() && self.find_pending() {
+            self.queued_find = FindTarget::Editor;
+        }
         self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
         self.selecting = false;
         self.autoscroll = None;
@@ -1772,9 +1783,7 @@ impl Editor {
                 .borrow()
                 .back()
                 .is_some_and(|view| view.entity_id() == cx.entity_id());
-            if same_view
-                && let Some(Input::Drag(last)) = self.input.back_mut()
-            {
+            if same_view && let Some(Input::Drag(last)) = self.input.back_mut() {
                 *last = at;
             } else {
                 self.queue_input(Input::Drag(at), cx);
