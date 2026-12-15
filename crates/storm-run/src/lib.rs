@@ -60,6 +60,10 @@ pub enum Target {
     Node {
         file: PathBuf,
     },
+    Vitest {
+        file: PathBuf,
+        line: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,11 @@ struct Manifest {
     manager: Option<String>,
     #[serde(default)]
     scripts: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct VitestManifest {
+    version: String,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
@@ -273,6 +282,7 @@ impl Configuration {
         }
         match &self.target {
             Target::Node { file } if is_node_file(file) => checked_relative(file),
+            Target::Vitest { file, line } if *line > 0 => checked_relative(file),
             Target::PackageScript { script, .. } if valid_script(script) => Ok(()),
             _ => Err(invalid("Invalid run target")),
         }
@@ -281,7 +291,7 @@ impl Configuration {
     pub fn invocation(&self, root: &Path, search_path: &OsStr) -> io::Result<Invocation> {
         self.validate()?;
         let root = root.canonicalize()?;
-        let cwd = within(&root, &self.cwd)?;
+        let mut cwd = within(&root, &self.cwd)?;
         if !cwd.is_dir() {
             return Err(invalid("The run working directory must be a directory"));
         }
@@ -308,6 +318,27 @@ impl Configuration {
                 }
                 ("node", vec![file.into_os_string()])
             }
+            Target::Vitest { file, line } => {
+                let file = within(&root, file)?;
+                if !file.is_file() || !file.starts_with(&cwd) {
+                    return Err(invalid("The Vitest file must be inside the run directory"));
+                }
+                let package = file
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|path| path.starts_with(&cwd))
+                    .find(|path| path.join("package.json").is_file());
+                if let Some(package) = package {
+                    cwd = package.to_path_buf();
+                }
+                let runner = vitest_runner(&root, &cwd)?;
+                let mut selection = file.into_os_string();
+                selection.push(format!(":{line}"));
+                (
+                    "node",
+                    vec![runner.into_os_string(), OsString::from("run"), selection],
+                )
+            }
         };
         arguments.extend(self.arguments.iter().map(OsString::from));
         let executable = path_executable(program, search_path).ok_or_else(|| {
@@ -322,6 +353,35 @@ impl Configuration {
             arguments,
         })
     }
+}
+
+fn vitest_runner(root: &Path, cwd: &Path) -> io::Result<PathBuf> {
+    let runner = cwd
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+        .map(|path| path.join("node_modules/vitest/vitest.mjs"))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Install Vitest in this project to run its tests",
+            )
+        })?;
+    let runner = within(root, runner.strip_prefix(root).map_err(io::Error::other)?)?;
+    let package = runner
+        .parent()
+        .ok_or_else(|| invalid("Missing Vitest package"))?;
+    let manifest: VitestManifest = read_json(&package.join("package.json"))?;
+    if !manifest
+        .version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+    {
+        return Err(invalid("Running a test by line requires Vitest 3 or later"));
+    }
+    Ok(runner)
 }
 
 pub fn path_executable(program: &str, search_path: &OsStr) -> Option<PathBuf> {

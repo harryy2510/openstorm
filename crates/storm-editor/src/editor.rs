@@ -187,6 +187,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
     breakpoints: Option<Arc<BTreeSet<u32>>>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
@@ -251,6 +252,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            test_lines: None,
             breakpoints: None,
             document_changes: None,
             document_subscription: None,
@@ -308,6 +310,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.test_lines = self.test_lines.clone();
             view.breakpoints = self.breakpoints.clone();
             view.subscribe_document(&changes, cx);
             view
@@ -479,6 +482,33 @@ impl Editor {
             .rope()
             .is_instance(source)
             .then_some(lines)
+    }
+
+    pub fn set_test_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, SharedString>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.test_lines.is_none() && lines.is_empty() {
+            return;
+        }
+        self.test_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    fn current_test_lines(&self) -> Option<&Arc<BTreeMap<usize, SharedString>>> {
+        let (source, lines) = self.test_lines.as_ref()?;
+        let buffer = self.buffer.borrow();
+        (!buffer.is_modified() && buffer.rope().is_instance(source)).then_some(lines)
+    }
+
+    pub fn test_at_caret(&self) -> Option<(usize, SharedString)> {
+        let line = self.buffer.borrow().offset_to_point(self.head).line;
+        self.current_test_lines()?
+            .get(&line)
+            .cloned()
+            .map(|name| (line, name))
     }
 
     pub fn supports_breakpoints(&self) -> bool {
@@ -948,20 +978,33 @@ impl Editor {
         }
     }
 
-    /// One line ready to shape, clipped to `max_cells`, with its syntax colors.
+    /// Look up the first byte once. Adjacent rows share a byte boundary, even
+    /// when a line is clipped or ends in CRLF. Only style visible cells.
+    fn styled_rows<'a>(
+        &'a self,
+        rope: &'a Rope,
+        visible: Range<usize>,
+        max_cells: usize,
+    ) -> impl Iterator<Item = (usize, StyledLine)> + 'a {
+        let mut byte = rope.line_to_byte(visible.start);
+        visible.map(move |line| {
+            let slice = rope.line(line);
+            let start = byte;
+            byte += slice.len_bytes();
+            let spans = match &self.highlighter {
+                Some(highlighter) => highlighter.spans_for(start..byte),
+                None => &[],
+            };
+            let chars = slice.chars().take_while(|&ch| !matches!(ch, '\r' | '\n'));
+            (line, style_line(chars, start, spans, max_cells))
+        })
+    }
+
+    #[cfg(test)]
     fn styled_line(&self, line: usize, max_cells: usize) -> StyledLine {
         let buffer = self.buffer.borrow();
-        let chars = line_chars(&buffer, line);
-        match &self.highlighter {
-            Some(highlighter) => {
-                let buffer = self.buffer.borrow();
-                let rope = buffer.rope();
-                let start = rope.line_to_byte(line);
-                let spans = highlighter.spans_for(start..start + rope.line(line).len_bytes());
-                style_line(chars, start, spans, max_cells)
-            }
-            None => style_line(chars, 0, &[], max_cells),
-        }
+        let mut rows = self.styled_rows(buffer.rope(), line..line + 1, max_cells);
+        rows.next().unwrap().1
     }
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -1115,6 +1158,18 @@ impl Editor {
         (local.x.as_f32(), local.y.as_f32())
     }
 
+    // Use the gap between the numbered gutter and the text. Breakpoints and
+    // fold controls occupy the gutter itself. Reject blank space below EOF.
+    fn test_gutter_hit(&self, layout: Layout, x: f32, y: f32) -> bool {
+        let display = layout.line_at_y(y);
+        let line = self.folds.source_line(display);
+        (layout.gutter_width()..layout.text_left()).contains(&x)
+            && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
+            && self
+                .current_test_lines()
+                .is_some_and(|lines| lines.contains_key(&line))
+    }
+
     fn fold_marker_span(layout: Layout) -> Range<f32> {
         layout.gutter_width() - layout.metrics.cell_width..layout.gutter_width()
     }
@@ -1125,6 +1180,11 @@ impl Editor {
         let layout = self.layout();
         let line = self.folds.source_line(layout.line_at_y(y));
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
+        if self.test_gutter_hit(layout, x, y) {
+            self.select_to(offset, false, cx);
+            window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+            return;
+        }
         if (5.0..14.0).contains(&x) && self.supports_breakpoints() {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
@@ -1261,7 +1321,7 @@ impl Editor {
 struct Frame {
     layout: Layout,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, ShapedLine)>,
+    lines: Vec<(usize, ColoredLine, ShapedLine, bool)>,
     folded_markers: Vec<gpui_kit::Point<Pixels>>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
@@ -1316,7 +1376,7 @@ impl Editor {
         let buffer = self.buffer.borrow();
         let rope = buffer.rope();
         let selection = self.selection();
-        let caret = self.buffer.borrow().offset_to_point(self.head);
+        let caret = buffer.offset_to_point(self.head);
         // Only the cells that fit on screen are copied, shaped and measured,
         // so the cost of a frame does not grow with line length.
         let max_cells = layout.cells_in(width.as_f32());
@@ -1359,11 +1419,18 @@ impl Editor {
         let mut hits = self.find_visible().peekable();
         let folded = self.folds.has_folds();
         let has_selection = !selection.is_empty() || !self.secondary.is_empty();
+        let markers = self.current_test_lines();
+        let mut plain = self.styled_rows(rope, visible.clone(), max_cells);
+        let ranges = folded.then(|| self.folds.visible_source_lines(visible.clone()));
+        let mut folded_rows = ranges
+            .into_iter()
+            .flatten()
+            .flat_map(|range| self.styled_rows(rope, range, max_cells));
         for display in visible.clone() {
-            let line = if folded {
-                self.folds.source_line(display)
+            let (line, styled) = if folded {
+                folded_rows.next().unwrap()
             } else {
-                display
+                plain.next().unwrap()
             };
             let y = px(layout.line_y(display));
             if self.breakpoints.as_ref().is_some_and(|lines| {
@@ -1392,7 +1459,7 @@ impl Editor {
                     error,
                 ));
             }
-            let StyledLine { text, runs } = self.styled_line(line, max_cells);
+            let StyledLine { text, runs } = styled;
             let line_colors = runs
                 .into_iter()
                 .map(|(bytes, kind)| {
@@ -1430,7 +1497,8 @@ impl Editor {
                 &[run(number_len, colors.line_number)],
                 None,
             );
-            lines.push((display, shaped, number));
+            let test = markers.is_some_and(|lines| lines.contains_key(&line));
+            lines.push((display, shaped, number, test));
 
             // Plain scrolling needs no character offsets for selection or find overlays.
             // The primary caret is positioned separately below, at most once per frame.
@@ -1445,8 +1513,7 @@ impl Editor {
                 }
                 let span = if range.is_empty() {
                     let column = range.start.saturating_sub(start);
-                    let x =
-                        layout.caret_x(line_chars(&self.buffer.borrow(), line), column, max_cells);
+                    let x = layout.caret_x(line_chars(&buffer, line), column, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
                     layout.selection_span(
@@ -1621,8 +1688,20 @@ fn paint(
             window.paint_quad(fill(marker, rgb(0xe14f55)).corner_radii(px(3.5)));
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
-        for (line, text, number) in lines {
+        for (line, text, number, test) in lines {
             let y = px(layout.line_y(line));
+            if test {
+                let step = px(layout.metrics.cell_width / 6.);
+                let origin = bounds.origin + point(px(layout.gutter_width()), y + line_height * 0.5);
+                for column in 0..5 {
+                    let half_height = px((5 - column) as f32 * 0.9);
+                    let marker = Bounds::new(
+                        origin + point(step * column as f32, -half_height),
+                        size(step, half_height * 2.),
+                    );
+                    window.paint_quad(fill(marker, rgb(0x5ca86b)));
+                }
+            }
             let number_x = px(gutter_right) - number.width();
             report(number.paint(
                 bounds.origin + point(number_x, y),
@@ -1871,6 +1950,26 @@ mod tests {
 
     use crate::actions::REGISTRY;
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn vitest_gutter_only_targets_a_saved_declaration_row(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::new(Buffer::new("// file\ntest('it', fn)"), None, cx));
+        editor.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let lines = Arc::new(BTreeMap::from([(1, "it".into())]));
+            editor.set_test_lines(source.clone(), lines, cx);
+            let layout = editor.layout();
+            let x = layout.gutter_width() + 1.;
+            let y = layout.line_y(1) + 1.;
+            assert!(editor.test_gutter_hit(layout, x, y));
+            assert!(!editor.test_gutter_hit(layout, x, 0.));
+            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(2)));
+            assert!(!editor.test_gutter_hit(layout, x - 2., y));
+            assert!(!editor.test_gutter_hit(layout, layout.text_left(), y));
+            editor.apply_replacements(&source, vec![(0..0, "\n".into())], cx);
+            assert!(!editor.test_gutter_hit(layout, x, y));
+        });
+    }
 
     #[gpui_kit::test]
     fn type_card_and_hints_follow_the_document_snapshot(cx: &mut TestAppContext) {
@@ -2408,6 +2507,48 @@ mod tests {
             frames,
             "a cleared probe is not called"
         );
+    }
+
+    #[gpui_kit::test]
+    fn styled_rows_keep_byte_offsets_after_unicode_and_crlf(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "// skip\r\nconst a = '🦀';\r\nlet b = 2;\n");
+        run_highlights(&editor, cx);
+        editor.read_with(cx, |editor, _| {
+            let buffer = editor.buffer();
+            let mut rows = editor.styled_rows(buffer.rope(), 1..3, 200);
+            let (_, first) = rows.next().unwrap();
+            assert_eq!(first.text, "const a = '🦀';");
+            let (_, second) = rows.next().unwrap();
+            assert_eq!(second.text, "let b = 2;");
+            assert_eq!(second.kind_at(0), Some(TokenKind::Keyword));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn only_visible_saved_tests_paint_gutter_markers(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        let count = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                let green = gpui_kit::solid_background(rgb(0x5ca86b));
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background == green)
+                    .count()
+            })
+        };
+        assert_eq!(count(cx), 0);
+        editor.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let lines = BTreeMap::from([(0, "first".into()), (400, "last".into())]);
+            editor.set_test_lines(source, Arc::new(lines), cx);
+        });
+        assert_eq!(count(cx), 5);
+        cx.simulate_input("x");
+        assert_eq!(count(cx), 0);
     }
 
     #[gpui_kit::test]
