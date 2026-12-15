@@ -906,8 +906,15 @@ impl Editor {
         max_cells: usize,
     ) -> impl Iterator<Item = (usize, StyledLine)> + 'a {
         let mut byte = rope.line_to_byte(visible.start);
+        // A sequential cursor avoids a tree descent per row, but Ropey's cursor
+        // walks every byte in a line. Keep indexed access for minified files.
+        let end = rope.line_to_byte(visible.end);
+        let mut rows = (end - byte <= 16 * 1024).then(|| rope.lines_at(visible.start));
         visible.map(move |line| {
-            let slice = rope.line(line);
+            let slice = match &mut rows {
+                Some(rows) => rows.next().expect("visible lines are inside the rope"),
+                None => rope.line(line),
+            };
             let start = byte;
             byte += slice.len_bytes();
             let spans = match &self.highlighter {
@@ -2309,6 +2316,26 @@ mod tests {
             let (_, second) = rows.next().unwrap();
             assert_eq!(second.text, "let b = 2;");
             assert_eq!(second.kind_at(0), Some(TokenKind::Keyword));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_across_chunks_keeps_the_clipped_and_final_rows(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let prefix = "// comment\r\n".repeat(500);
+        let text = format!("{prefix}{}\r\nend\n", "x".repeat(32 * 1024));
+        let (editor, cx) = open_ts(cx, &text);
+        editor.read_with(cx, |editor, _| {
+            let buffer = editor.buffer();
+            let rows = |range| {
+                editor
+                    .styled_rows(buffer.rope(), range, 5)
+                    .map(|(_, styled)| styled.text)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(400..500), vec!["// co"; 100]);
+            assert_eq!(rows(499..503), ["// co", "xxxxx", "end", ""]);
+            assert_eq!(rows(501..503), ["end", ""]);
         });
     }
 

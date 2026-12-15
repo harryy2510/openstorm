@@ -217,6 +217,25 @@ pub fn diff_commit_file(
     compare_content(before.text(), after.text(), cancel)
 }
 
+/// Compare editor snapshots off the UI thread, using the same limits as Git diffs.
+pub fn compare_text_versions(
+    before: String,
+    after: String,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
+    check_cancelled(cancel)?;
+    let bounded = |text: String| {
+        if text.len() > MAX_COMPARISON_BYTES || exceeds_line_limit(&text) {
+            Err(ContentDiff::TooLarge)
+        } else if text.contains('\0') {
+            Err(ContentDiff::Binary)
+        } else {
+            Ok(Some(text))
+        }
+    };
+    compare_content(bounded(before), bounded(after), cancel)
+}
+
 fn compare_content(
     before: std::result::Result<Option<String>, ContentDiff>,
     after: std::result::Result<Option<String>, ContentDiff>,
@@ -306,4 +325,32 @@ fn worktree_file(root: &Path, path: &Path) -> io::Result<Content> {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_comparison_detects_line_endings_and_obeys_limits_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let compare = |text: &str| compare_text_versions("a\n".into(), text.into(), &cancel);
+        for text in ["a\r\n", "a"] {
+            let ContentDiff::Text(diff) = compare(text).unwrap() else {
+                panic!("expected a text comparison");
+            };
+            assert_eq!(diff.hunks.len(), 1);
+        }
+        assert_eq!(compare("a\0b").unwrap(), ContentDiff::Binary);
+        assert_eq!(
+            compare(&"a".repeat(MAX_COMPARISON_BYTES + 1)).unwrap(),
+            ContentDiff::TooLarge
+        );
+        assert_eq!(
+            compare(&"\n".repeat(MAX_LINES + 1)).unwrap(),
+            ContentDiff::TooLarge
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(compare("b"), Err(Error::Cancelled)));
+    }
 }

@@ -4,8 +4,8 @@ mod diff;
 mod history;
 
 pub use diff::{
-    ContentDiff, DiffLayer, DiffSelection, Hunk, MAX_COMPARISON_BYTES, TextDiff, diff_commit_file,
-    diff_file,
+    ContentDiff, DiffLayer, DiffSelection, Hunk, MAX_COMPARISON_BYTES, TextDiff,
+    compare_text_versions, diff_commit_file, diff_file,
 };
 pub use history::{CommitSummary, HistoryCursor, HistoryPage, LineBlame, blame_line, history_page};
 

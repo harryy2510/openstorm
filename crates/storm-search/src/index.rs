@@ -124,38 +124,65 @@ impl FileIndex {
     /// outside the root, under a default exclusion or ignored by `.gitignore` are skipped.
     /// Like the initial scan, this reads the filesystem on a background executor.
     pub fn apply(&mut self, root: &Path, event: &FileEvent) -> usize {
-        match event {
-            FileEvent::Created(path) => {
-                let Some(relative) = relative_to(root, path) else {
-                    return 0;
-                };
-                let Ok(meta) = fs::symlink_metadata(path) else {
-                    return 0;
-                };
-                if meta.is_file() {
-                    let Some(parent) = path.parent() else {
-                        return 0;
-                    };
-                    let listed = walk(root, parent, Some(1), &Cancel::new())
-                        .is_ok_and(|files| files.contains(&relative));
-                    usize::from(listed && self.insert(relative))
-                } else if meta.is_dir() && !path.file_name().is_some_and(is_excluded_dir) {
-                    let Ok(found) = walk(root, path, None, &Cancel::new()) else {
-                        return 0;
-                    };
-                    found
-                        .into_iter()
-                        .map(|file| usize::from(self.insert(file)))
-                        .sum::<usize>()
-                } else {
-                    0
-                }
-            }
-            FileEvent::Removed(path) => match relative_to(root, path) {
-                Some(relative) => self.remove(&relative),
-                None => 0,
-            },
+        self.apply_with_cancel(root, event, &Cancel::new())
+            .unwrap_or_default()
+    }
+
+    /// Apply to a worker's private index. Discard it on interruption, since a directory
+    /// may have been partly inserted. A vanished or unreadable path is still skipped.
+    pub fn apply_with_cancel(
+        &mut self,
+        root: &Path,
+        event: &FileEvent,
+        cancel: &Cancel,
+    ) -> io::Result<usize> {
+        let path = match event {
+            FileEvent::Created(path) | FileEvent::Removed(path) => path,
+        };
+        let Some(relative) = relative_to(root, path) else {
+            return Ok(0);
+        };
+        if matches!(event, FileEvent::Removed(_)) {
+            return Ok(self.remove(&relative));
         }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(0);
+        };
+        let (start, depth) = if meta.is_file() {
+            let Some(parent) = path.parent() else {
+                return Ok(0);
+            };
+            (parent, Some(1))
+        } else if meta.is_dir() && !path.file_name().is_some_and(is_excluded_dir) {
+            (path.as_path(), None)
+        } else {
+            return Ok(0);
+        };
+        let files = match walk(root, start, depth, cancel) {
+            Ok(files) => files,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(_) => return Ok(0),
+        };
+        if meta.is_file() {
+            let listed = files.contains(&relative);
+            return Ok(usize::from(listed && self.insert(relative)));
+        }
+        self.insert_files(files, cancel)
+    }
+
+    fn insert_files(
+        &mut self,
+        files: impl IntoIterator<Item = PathBuf>,
+        cancel: &Cancel,
+    ) -> io::Result<usize> {
+        let mut changed = 0;
+        for file in files {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            changed += usize::from(self.insert(file));
+        }
+        Ok(changed)
     }
 
     fn position(&self, relative: &Path) -> Result<usize, usize> {
@@ -379,6 +406,31 @@ mod tests {
 
         assert_eq!(changed, 2);
         assert_eq!(listed(&index), ["a-b/z.ts", "a.ts"]);
+    }
+
+    #[test]
+    fn directory_events_propagate_walk_and_insertion_cancellation() {
+        let dir = TempDir::new("event-interrupted");
+        // An empty directory isolates the walk. No insertion can mask a missed cancel.
+        fs::create_dir(dir.path().join("new")).unwrap();
+        let event = FileEvent::Created(dir.path().join("new"));
+        let mut index = FileIndex::default();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let result = index.apply_with_cancel(dir.path(), &event, &cancel);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(index.is_empty());
+
+        let cancel = Cancel::new();
+        let files = ["new/one.ts", "new/two.ts"].into_iter().map(|file| {
+            if file == "new/two.ts" {
+                cancel.cancel();
+            }
+            PathBuf::from(file)
+        });
+        let result = index.insert_files(files, &cancel);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(listed(&index), ["new/one.ts"]);
     }
 
     #[test]

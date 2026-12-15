@@ -24,6 +24,10 @@ storm-terminal = { path = "../storm-terminal" }
 storm-ui = { path = "../storm-ui" }
 storm-workspace = { path = "../storm-workspace" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 
