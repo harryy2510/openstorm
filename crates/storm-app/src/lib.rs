@@ -34,6 +34,7 @@ pub mod perf;
 mod problems;
 mod project_find;
 mod project_replace;
+mod project_runtime;
 mod quick_fixes;
 mod refactor;
 mod run_panel;
@@ -146,6 +147,7 @@ pub fn init(cx: &mut App) {
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
+    project_runtime::init(cx);
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(completion::key_bindings());
@@ -609,6 +611,7 @@ pub struct MainWindow {
     refactoring: refactor::Refactoring,
     quick_fixes: Option<quick_fixes::QuickFixContext>,
     language: language::ProjectLanguage,
+    runtime: project_runtime::ProjectRuntime,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
     format_on_save: bool,
     search: ProjectSearch,
@@ -670,6 +673,9 @@ impl MainWindow {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_appearance(window.appearance(), cx);
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.project_activation_changed(window.is_window_active(), cx);
+        });
         // The window's watches end with it.
         let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
             this.language.stop(cx);
@@ -689,6 +695,7 @@ impl MainWindow {
             refactoring: refactor::Refactoring::default(),
             quick_fixes: None,
             language: language::ProjectLanguage::configured(root.as_deref()),
+            runtime: project_runtime::ProjectRuntime::new(activation),
             local_history: root
                 .as_deref()
                 .and_then(local_history::LocalHistory::configured),

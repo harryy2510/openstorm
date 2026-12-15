@@ -27,6 +27,12 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 
+## Five-project session (T45)
+
+When a PR changes project activation, analysis indexing, the language server lifecycle or the project fixture, the Mac CI job runs `storm-perf projects --app <bundle>/Contents/MacOS/openstorm --out perf-projects.json --budgets show` after the paired measurements. The app resolves the packaged TypeScript server in `crates/storm-app/src/language.rs:28`. For an unpackaged app, provide `--typescript <native-tsc>`.
+
+The fixture (`crates/storm-perf/src/projects.rs:18`) opens five 5,000-file projects. It measures the app's RSS after each open, checks that only one child remains after the five-minute grace period and samples inactive CPU for 60 seconds. Look for `perf-projects.json` and `projects.log` in the `perf-report` artifact. The reference Mac uses the default `--budgets gate` for the incremental RSS limit. The child count and session timeouts are enforced in either mode.
+
 ## Recording in a PR
 
 Add a table under "Budget impact": metric, budget, before, after, where measured ("Linux, indicative" or "macOS CI"). Before the harness exists, say which budgets the change could move and why it does not.

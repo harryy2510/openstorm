@@ -102,6 +102,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -189,6 +191,14 @@ jobs:
             echo "::error::the analysis gate should fail the 50 ms save slowdown with exit 1, got $status"; exit 1
           fi
           { echo "### Analysis self-check: the 50 ms save slowdown fails"; cat analysis-self-check.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Five-project resource session
+        if: github.event_name == 'pull_request'
+        run: |
+          # On a PR the checkout is a merge commit whose first parent is the base branch.
+          paths=$(git diff --name-only HEAD^1 HEAD -- crates/storm-app/src/{project_runtime,language,analysis_index,perf/projects}.rs crates/storm-perf/src/projects.rs)
+          if [ -z "$paths" ]; then exit 0; fi
+          ditto -x -k dist/OpenStorm-macos-arm64.zip "$RUNNER_TEMP/projects-bundle"
+          target/release/storm-perf projects --app "$RUNNER_TEMP/projects-bundle/OpenStorm.app/Contents/MacOS/openstorm" --out perf-projects.json --budgets show
       - uses: actions/upload-artifact@v4
         if: always()
         with:
