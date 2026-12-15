@@ -102,12 +102,14 @@ fn session(events: &[Value], expected: Case) -> io::Result<Reading> {
         return Err(io::Error::other("expected one large result and one end"));
     };
     let reading: Reading = serde_json::from_value(result.clone())?;
-    let position = (reading.row, reading.left, reading.caret);
+    let (row, left, caret) = (reading.row, reading.left, reading.caret);
     let moved = match expected.action {
-        "horizontal" => position == (0, DISTANCE, 0),
-        "vertical" => position == (DISTANCE, 0, 0),
-        _ if expected.wrap => reading.caret == ATTEMPTS && reading.left == 0,
-        _ => reading.caret == ATTEMPTS && reading.row == 0,
+        "horizontal" => (row, left, caret) == (0, DISTANCE, 0),
+        "vertical" => (row, left, caret) == (DISTANCE, 0, 0),
+        // Each ASCII insertion advances at most one visual row or column.
+        "type" if expected.wrap => caret == ATTEMPTS && left == 0 && row <= caret,
+        "type" => caret == ATTEMPTS && row == 0 && left <= caret,
+        _ => false,
     };
     if *end != json!({"event": "end"})
         || reading.event != "large"
@@ -124,7 +126,9 @@ fn session(events: &[Value], expected: Case) -> io::Result<Reading> {
             .iter()
             .any(|&us| us == 0 || u128::from(us) > SESSION_TIMEOUT.as_micros())
     {
-        return Err(io::Error::other(format!("invalid session for {expected:?}")));
+        return Err(io::Error::other(format!(
+            "invalid session for {expected:?}"
+        )));
     }
     Ok(reading)
 }
@@ -288,6 +292,20 @@ mod tests {
         for bad in [json!(-1), json!(0), json!(0.1), json!("1"), json!(u64::MAX)] {
             sessions[5][0]["samples_us"][0] = bad;
             assert!(report(&sessions, false).is_err());
+        }
+    }
+
+    #[test]
+    fn typing_viewports_past_the_caret_fail_in_show_and_gate() {
+        for (index, axis) in [(0, "left"), (2, "row"), (4, "left"), (6, "row")] {
+            let mut sessions = complete();
+            let result = &mut sessions[index][0];
+            assert_eq!(result["action"], "type");
+            assert_eq!(result["wrap"], axis == "row");
+            result[axis] = json!(ATTEMPTS + 1);
+            for gate in [false, true] {
+                assert!(report(&sessions, gate).is_err(), "case {index}, gate {gate}");
+            }
         }
     }
 
