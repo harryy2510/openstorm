@@ -4,10 +4,9 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 
 ## Start here
 
-1. **Tools.** `git`, bash 4.4 or newer, `jq`, and `gh` signed in as the owner account (harryy2510) with push access. Rust stable, and a C compiler (see the delivery skill for the zig wrappers on the agentes server).
+1. **Tools.** `git`, bash 4.4 or newer, `jq`, and `gh` signed in as the owner account with push access. Builds and tests run only in GitHub Actions.
 2. **Read** CLAUDE.md, this file, `.claude/skills/delivery/SKILL.md`, TASKS.md and SPEC.md.
-3. **Check the tools.** `bash scripts/agent/test.sh` should end with `0 failed`.
-4. **Run the loop** in CLAUDE.md. The agent does the work itself (D13).
+3. **Resume** open PRs and active worktrees before assigning new work. Follow CLAUDE.md (D20). The `agent-scripts` CI job verifies the gate. There is no local test or lock step.
 
 ## State
 

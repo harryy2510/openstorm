@@ -216,15 +216,15 @@ Every PR passes correctness tests on Linux and the perf gate on an Apple-silicon
 - **UI tests:** headless GPUI tests (`gpui::test`) for views, keymap dispatch and tool windows.
 - **Perf harness:** scripted sessions (cold start, open fixture, type 1,000 characters, scroll 10,000 lines, 100 Search Everywhere queries, 5 projects open) recording RSS, CPU and frame times against the main baseline.
 - **Fixtures:** a Vite React app, a pnpm monorepo, a Node API and one 50,000-file stress repo, all pinned by commit.
-- **Where it runs:** correctness on Linux (cloud agent and CI); rendering and perf regressions on a macOS runner, against main on the same runner; budgets and a manual pass on the MacBook before each milestone closes (D15).
+- **Where it runs:** correctness on Linux CI; rendering and perf regressions on a macOS runner, against main on the same runner; budgets and a manual pass on the MacBook before each milestone closes (D15).
 
 ## Delivery system
 
-The OpenStorm agent delivers continuously under D13 and D17. It works on independent tasks while CI runs and merges only through the gate. CLAUDE.md holds the loop, `.claude/agents` holds the review and implementation checklists, and `.claude/skills` holds verified procedures.
+The OpenStorm agent delivers continuously under D17 and D20. It works on independent tasks while CI runs and merges only through the gate. CLAUDE.md holds the loop, `.claude/agents` holds the review and implementation checklists, and `.claude/skills` holds verified procedures.
 
 | Checklist | Job |
 | --- | --- |
-| Orchestrator | recover delivery state, gate open PRs, prepare independent batches, merge |
+| Orchestrator | recover delivery state, gate open PRs, dispatch independent tasks, merge |
 | Implementer | builds one task in its own worktree and opens its PR |
 | Reviewer | review the exact head; post `REVIEW APPROVE <sha>` or `REVIEW CHANGES <sha>` |
 | Perf guard | checks budget-sensitive PRs; posts `PERF OK <sha>` or `PERF FAIL <sha>` |

@@ -24,6 +24,10 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
+    env:
+      # Omit dev/test debug symbols. Assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+
     steps:
       - uses: actions/checkout@v4
       - name: GPUI system packages
@@ -34,6 +38,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # PR caches are scoped to one merge ref and compete with main for space.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lock file is current
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo fmt --all --check
@@ -100,6 +107,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lock file is current
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked --workspace

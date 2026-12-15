@@ -19,15 +19,9 @@ A test exists to fail when the behavior breaks. Reviewers check this by asking w
 | Type server | pinned TypeScript 7 binary | LSP client and lifecycle | Linux CI |
 | Benchmarks | `benches/` with `harness = false`, storm-perf | budgets | macOS CI decides |
 
-## Commands (the same ones CI runs)
+## Execution
 
-```sh
-export CARGO_TARGET_DIR=<scratch>/storm-target   # delivery skill: scratch root
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings   # or -p <crate>
-cargo test --workspace                                   # or -p <crate>
-bash scripts/agent/test.sh                               # agent scripts
-```
+Write tests alongside code. GitHub Actions runs all checks in `.github/workflows/ci.yml`. Commands below describe CI fixtures only. Do not execute them locally.
 
 ## Patterns in use
 
