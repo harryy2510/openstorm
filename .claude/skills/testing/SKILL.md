@@ -55,6 +55,10 @@ For the native TypeScript smoke tests (storm-lsp), set `OPENSTORM_TYPESCRIPT7` t
 
 The deterministic GPUI executor cannot wait for an external child or watcher thread. Test shared document state and split behavior in the app, wire protocol against the child in storm-lsp, and watcher delivery in the analysis integration fixture.
 
+For a terminal keyboard test, wait for the interactive shell to print its prompt before typing. `Session::visible_text` can return an empty grid as soon as the PTY exists (`crates/storm-terminal/src/session.rs:108`). Keep the original deadline and require the exact command output on its own line.
+
+For a warning in a GPUI test, assert the message using `cx.pending_prompt()` and dismiss it with `cx.simulate_prompt_answer("OK")` (`gpui-pre` 0.3.16, `src/app/test_context.rs:434–445`).
+
 ## Worst-case inputs
 
 Cover the ones your code claims to handle:

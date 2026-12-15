@@ -128,6 +128,10 @@ pub(super) struct ProjectGit {
 }
 
 impl ProjectGit {
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.status.as_ref().map(|status| status.root.as_path())
+    }
+
     pub(super) fn path_style(&self, path: &Path) -> Option<(&'static str, u32)> {
         let snapshot = self.status.as_ref()?;
         let changes = snapshot
@@ -563,6 +567,10 @@ impl MainWindow {
                     Err(storm_git::Error::NotRepository) => (None, None, None),
                     Err(error) => (None, None, Some(format!("Git status unavailable: {error}"))),
                 };
+                // Relative paths can also exist in a newly discovered parent repository.
+                if this.git.root() != status.as_ref().map(|next| next.root.as_path()) {
+                    this.git.selected = None;
+                }
                 this.git.status = status;
                 this.git.error = error;
                 if let Some((panel, _)) = &this.git.panel {
@@ -894,6 +902,97 @@ mod tests {
             .iter()
             .filter(|quad| quad.bounds.size.width == width && quad.background == blue)
             .count()
+    }
+
+    #[gpui_kit::test]
+    async fn a_pending_commit_cannot_follow_a_refresh_into_the_parent(cx: &mut TestAppContext) {
+        let parent = crate::tests::temp_project("git-prompt-root");
+        let nested = parent.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            output.stdout
+        };
+        for dir in [&parent, &nested] {
+            git(dir, &["init", "-b", "main"]);
+            git(dir, &["config", "user.name", "OpenStorm"]);
+            git(dir, &["config", "user.email", "fixture@example.test"]);
+            git(dir, &["config", "commit.gpgsign", "false"]);
+            git(dir, &["config", "core.hooksPath", ".git/test-hooks"]);
+            git(dir, &["commit", "--allow-empty", "-m", "initial"]);
+            fs::write(dir.join("same.txt"), "staged").unwrap();
+            git(dir, &["add", "--", "same.txt"]);
+        }
+        let head = git(&parent, &["rev-parse", "HEAD"]);
+        let index = git(&parent, &["ls-files", "--stage"]);
+        let executor = cx.executor();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(nested.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_git(&ToggleGit, window, cx);
+                assert!(view.git.scan.is_some());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.git.root(), Some(nested.as_path()));
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                let target = panel.read(cx).changes[0].target.clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::Select(target));
+                    cx.emit(PanelAction::Input(GitText::Commit));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "s a v e");
+        fs::rename(nested.join(".git"), parent.join("saved-git")).unwrap();
+        let path = nested.join("same.txt");
+        fs::write(&path, "updated").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.git.selected.is_some());
+                let change = FileChange {
+                    path,
+                    kind: ChangeKind::Modified,
+                };
+                view.apply_changes(&[change], cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.git.scan.is_none());
+                assert_eq!(view.git.root(), Some(parent.as_path()));
+                assert!(view.git.selected.is_none());
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert!(panel.has_staged);
+                assert!(panel.selected.is_none());
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().unwrap();
+        assert_eq!(message, "The Git repository changed");
+        cx.simulate_prompt_answer("OK");
+        assert_eq!(git(&parent, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&parent, &["ls-files", "--stage"]), index);
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[gpui_kit::test]

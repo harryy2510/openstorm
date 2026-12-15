@@ -84,6 +84,7 @@ enum Target {
 
 struct Popup {
     mode: Mode,
+    git_root: Option<PathBuf>,
     picker: Entity<Picker>,
     _events: Subscription,
     targets: Vec<Target>,
@@ -298,8 +299,13 @@ impl MainWindow {
                 PickerEvent::Dismissed => view.close_search(window, cx),
             });
         let focus = picker.read(cx).focus_handle().clone();
+        let git_root = match mode {
+            Mode::GitText(_) => self.git.root().map(Path::to_path_buf),
+            _ => None,
+        };
         self.search.popup = Some(Popup {
             mode,
+            git_root,
             picker,
             _events: subscription,
             targets: Vec::new(),
@@ -397,6 +403,17 @@ impl MainWindow {
             return;
         }
         if let Mode::GitText(kind) = popup.mode {
+            if popup.git_root.is_none() || popup.git_root.as_deref() != self.git.root() {
+                self.close_search(window, cx);
+                drop(window.prompt(
+                    gpui_kit::PromptLevel::Warning,
+                    "The Git repository changed",
+                    Some("No action was taken. Check the Git panel and choose the action again."),
+                    &["OK"],
+                    cx,
+                ));
+                return;
+            }
             let query = popup.picker.read(cx).query().trim().to_owned();
             if !query.is_empty() && self.confirm_git_text(kind, query, cx) {
                 self.close_search(window, cx);
