@@ -183,7 +183,12 @@ impl FileWatcher {
     }
 
     pub fn unwatch(&mut self, path: &Path) -> io::Result<()> {
-        self.watcher.unwatch(path).map_err(io::Error::other)?;
+        match self.watcher.unwatch(path) {
+            // The backend can drop a watch while its directory is being removed.
+            Ok(()) => {}
+            Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
         self.roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -438,6 +443,19 @@ mod tests {
                 .any(|change| change.path == target && change.kind != ChangeKind::Removed),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn a_watch_removed_by_the_backend_can_be_reopened() {
+        let dir = TempDir::new("reopen-watch");
+        let mut watcher = FileWatcher::new(|_| {}).unwrap();
+        for _ in 0..3 {
+            watcher.watch(&dir.0, true).unwrap();
+            // Remove the native registration before the app drops its own record.
+            notify::Watcher::unwatch(&mut watcher.watcher, &dir.0).unwrap();
+            watcher.unwatch(&dir.0).unwrap();
+            assert!(watcher.roots.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

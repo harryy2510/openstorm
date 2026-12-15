@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{
-    App, AppContext as _, BorrowAppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global,
-    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _,
+    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _,
     PathPromptOptions, PromptLevel, Render, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance,
     WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
@@ -171,7 +171,6 @@ pub fn init(cx: &mut App) {
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
-    project_runtime::init(cx);
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(completion::key_bindings());
@@ -246,41 +245,12 @@ fn choose_path(cx: &mut App) {
     .detach();
 }
 
-/// The open main windows, so app-level work (quit, file events) can reach
-/// them. A window that has closed is dropped the next time it is reached.
-#[derive(Default)]
-struct Windows(Vec<WindowHandle<MainWindow>>);
-
-impl Global for Windows {}
-
-fn register_window(handle: WindowHandle<MainWindow>, cx: &mut App) {
-    if !cx.has_global::<Windows>() {
-        cx.set_global(Windows::default());
-    }
-    cx.update_global::<Windows, _>(|windows, _| windows.0.push(handle));
-}
-
-/// The open windows, minus the ones that have closed. A window is open
-/// while the app lists it; asking it to update would fail for a window that
-/// is in the middle of an update.
-fn open_windows(cx: &mut App) -> Vec<WindowHandle<MainWindow>> {
-    if !cx.has_global::<Windows>() {
-        return Vec::new();
-    }
-    let live: Vec<_> = cx
-        .windows()
-        .iter()
-        .map(|window| window.window_id())
-        .collect();
-    let open: Vec<_> = cx
-        .global::<Windows>()
-        .0
-        .iter()
-        .copied()
-        .filter(|handle| live.contains(&handle.window_id()))
-        .collect();
-    cx.update_global::<Windows, _>(|windows, _| windows.0.clone_from(&open));
-    open
+/// Gets the live main windows for app-wide work such as file events and quit.
+fn open_windows(cx: &App) -> Vec<WindowHandle<MainWindow>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<MainWindow>())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,14 +558,9 @@ fn open_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         perf::on_window_open(window);
         cx.new(|cx| MainWindow::new(file, root, window, cx))
-    });
-    cx.spawn(async move |cx| {
-        let handle = opened.await?;
-        cx.update(|cx| register_window(handle, cx));
-        Ok(handle)
     })
 }
 
@@ -780,6 +745,7 @@ impl MainWindow {
             this.add_tab(this.panes.active(), path, buffer, cx);
         }
         if let Some(root) = root {
+            this.runtime.monitor_pressure(cx);
             this.watch(root.clone(), true, cx);
             this.start_project_index(root.clone(), cx);
             this.load_dir(root, cx);
@@ -901,6 +867,7 @@ impl MainWindow {
 
     /// Adds a tab for a loaded buffer and makes it active.
     fn add_tab(&mut self, pane: PaneId, path: PathBuf, buffer: Buffer, cx: &mut Context<Self>) {
+        self.runtime.monitor_pressure(cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(buffer, Some(path.clone()), cx);
             editor.set_format_on_save(self.format_on_save);
@@ -1495,25 +1462,29 @@ impl Render for MainWindow {
             self.focus_active(window, cx);
         }
         let theme = storm_ui::Theme::effective(window.appearance(), cx);
-        let tree_panel = if self.tree_hidden {
-            None
+        let launcher = self.is_launcher();
+        let (tree_panel, body) = if launcher {
+            (None, Self::render_launcher(theme))
         } else {
-            self.render_tree(cx)
-        };
-        let editor_area = if self.tree.is_some() && self.editors.is_empty() {
-            self.project_start(theme.colors(), cx)
-        } else {
-            self.render_pane_layout(self.panes.layout(), window, cx)
-        };
-        let body = if self.is_launcher() {
-            Self::render_launcher(theme)
-        } else if let Some(dock) = self.dock.as_ref() {
-            dock.update(cx, |dock, cx| {
-                dock.set_theme(theme, cx);
-                dock.render_with(editor_area, cx)
-            })
-        } else {
-            editor_area
+            let tree_panel = if self.tree_hidden {
+                None
+            } else {
+                self.render_tree(cx)
+            };
+            let editor_area = if self.tree.is_some() && self.editors.is_empty() {
+                self.project_start(theme.colors(), cx)
+            } else {
+                self.render_pane_layout(self.panes.layout(), window, cx)
+            };
+            let body = if let Some(dock) = self.dock.as_ref() {
+                dock.update(cx, |dock, cx| {
+                    dock.set_theme(theme, cx);
+                    dock.render_with(editor_area, cx)
+                })
+            } else {
+                editor_area
+            };
+            (tree_panel, body)
         };
         div()
             .relative()
@@ -1612,7 +1583,7 @@ impl Render for MainWindow {
                     .children(tree_panel)
                     .child(div().min_w_0().flex_1().h_full().child(body)),
             )
-            .children((!self.is_launcher()).then(|| self.workspace_bar(theme.colors(), cx)))
+            .children((!launcher).then(|| self.workspace_bar(theme.colors(), cx)))
             .children(self.search.picker().cloned().map(|picker| {
                 div()
                     .absolute()

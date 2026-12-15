@@ -34,6 +34,7 @@ mod cursors;
 mod find_bar;
 mod fold;
 mod horizontal;
+mod ink;
 mod reformat;
 mod rows;
 mod structure;
@@ -344,6 +345,7 @@ pub struct Editor {
     font: EditorFont,
     /// Reset only when the font or size changes.
     measured: bool,
+    blank: Option<ink::Blank>,
     focus_handle: FocusHandle,
     saver: Saver,
     /// A save is writing. Saves of one buffer never overlap, so the saved
@@ -443,6 +445,7 @@ impl Editor {
             },
             font: EditorFont::default(),
             measured: false,
+            blank: None,
             focus_handle: cx.focus_handle(),
             saver: Rc::new(write_snapshot),
             saving: false,
@@ -2041,6 +2044,7 @@ impl Editor {
         self.measured = true;
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&font(self.font.family.clone()));
+        self.blank = ink::measure(window, &self.font, font_id);
         if let Ok(advance) = text_system.advance(font_id, px(self.font.size), 'm') {
             let cell_width = advance.width.as_f32();
             if cell_width > 0. {
@@ -2053,6 +2057,7 @@ impl Editor {
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
     layout: Layout,
+    blank: Option<ink::Blank>,
     colors: EditorColors,
     lines: Vec<(usize, ColoredLine, Option<ShapedLine>)>,
     gutter: Vec<(usize, GutterMarker)>,
@@ -2422,6 +2427,7 @@ impl Editor {
                 (probe, painted)
             }),
             layout: layout.clone(),
+            blank: self.blank,
             colors,
             lines,
             gutter,
@@ -2466,6 +2472,7 @@ fn paint(
     });
     let Frame {
         layout,
+        blank,
         colors,
         lines,
         gutter,
@@ -2569,6 +2576,7 @@ fn paint(
                 line_height,
                 &text,
                 colors.text,
+                blank,
                 window,
                 cx,
             ) {
@@ -2609,6 +2617,7 @@ fn paint_colored(
     line_height: Pixels,
     line: &ColoredLine,
     default: Hsla,
+    blank: Option<ink::Blank>,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Result<()> {
@@ -2622,8 +2631,7 @@ fn paint_colored(
     let mut colors = ColorCursor::new(&line.colors, default);
     for run in &layout.runs {
         let glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
-        for glyph in run.glyphs.iter() {
-            let color = colors.at(glyph.index);
+        for (glyph, color) in ink::painted(run, blank, &mut colors) {
             let at = point(origin.x + glyph.position.x, origin.y);
             if !Bounds::new(at, glyph_size).intersects(&mask) {
                 continue;

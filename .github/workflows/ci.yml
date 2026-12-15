@@ -34,8 +34,12 @@ jobs:
           fetch-depth: 2
       - name: GPUI and debugger system packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers
+          # All packages below come from Ubuntu. Ignore unrelated runner feeds.
+          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu"
+          sources=(-o "Dir::Etc::sourcelist=$ubuntu" -o Dir::Etc::sourceparts=/dev/null)
+          sudo apt-get "${sources[@]}" update
+          sudo apt-get "${sources[@]}" install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

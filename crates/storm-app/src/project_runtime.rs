@@ -1,7 +1,10 @@
 //! Project work follows window activation. A background window keeps its open
 //! documents, but its indexes do not consume new file events until it returns.
 
-use std::time::Duration;
+use std::{
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 use gpui_kit::{App, Context, Global, Subscription, Task};
 
@@ -16,21 +19,31 @@ struct PressureMonitor {
     _native: NativePressure,
 }
 
-impl Global for PressureMonitor {}
+// A launcher has no project resources to evict. Only windows with a folder
+// or an open document keep the shared warning subscription and native source alive.
+struct SharedPressure(Weak<PressureMonitor>);
 
-pub(super) fn init(cx: &mut App) {
-    if cx.has_global::<PressureMonitor>() {
-        return;
+impl Global for SharedPressure {}
+
+impl PressureMonitor {
+    fn acquire(cx: &mut App) -> Rc<Self> {
+        if let Some(monitor) = cx
+            .try_global::<SharedPressure>()
+            .and_then(|shared| shared.0.upgrade())
+        {
+            return monitor;
+        }
+        let monitor = Rc::new(Self {
+            _warning: cx.on_memory_warning(on_memory_pressure),
+            #[cfg(target_os = "macos")]
+            _native: NativePressure::new(cx),
+        });
+        cx.set_global(SharedPressure(Rc::downgrade(&monitor)));
+        monitor
     }
-    let monitor = PressureMonitor {
-        _warning: cx.on_memory_warning(on_memory_pressure),
-        #[cfg(target_os = "macos")]
-        _native: NativePressure::new(cx),
-    };
-    cx.set_global(monitor);
 }
 
-fn on_memory_pressure(cx: &mut App) {
+pub(super) fn on_memory_pressure(cx: &mut App) {
     for window in crate::open_windows(cx) {
         let _ = window.update(cx, |view, _, cx| view.shed_background_resources(cx));
     }
@@ -98,6 +111,7 @@ impl Drop for NativePressure {
 pub(super) struct ProjectRuntime {
     pub(super) active: bool,
     idle_language: Option<Task<()>>,
+    pressure: Option<Rc<PressureMonitor>>,
     _activation: Subscription,
 }
 
@@ -106,7 +120,14 @@ impl ProjectRuntime {
         Self {
             active: true,
             idle_language: None,
+            pressure: None,
             _activation: activation,
+        }
+    }
+
+    pub(super) fn monitor_pressure(&mut self, cx: &mut App) {
+        if self.pressure.is_none() {
+            self.pressure = Some(PressureMonitor::acquire(cx));
         }
     }
 }
@@ -143,7 +164,7 @@ impl MainWindow {
     }
 
     pub(super) fn shed_background_resources(&mut self, cx: &mut Context<Self>) {
-        if !self.runtime.active {
+        if !self.runtime.active && self.runtime.pressure.is_some() {
             self.runtime.idle_language = None;
             self.suspend_project_language(cx);
             self.evict_project_analysis(cx);
@@ -154,12 +175,82 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, sync::mpsc};
 
     use gpui_kit::TestAppContext;
     use storm_workspace::{ChangeKind, FileChange};
 
     use super::*;
+    use crate::{AppWatcher, WatchRequest};
+
+    #[gpui_kit::test]
+    async fn only_populated_windows_hold_the_pressure_monitor(cx: &mut TestAppContext) {
+        let project = crate::tests::temp_project("pressure-lifetime");
+        let path = project.join("a.txt");
+        fs::write(&path, "text").unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        });
+        let open = cx.update(|cx| crate::open(None, cx));
+        cx.run_until_parked();
+        let launcher = open.await.unwrap();
+        cx.update(|cx| assert!(!cx.has_global::<SharedPressure>()));
+
+        let open = cx.update(|cx| crate::open(Some(project.clone()), cx));
+        cx.run_until_parked();
+        let folder = open.await.unwrap();
+        let monitor = cx.update(|cx| cx.global::<SharedPressure>().0.clone());
+        assert_eq!(monitor.strong_count(), 1);
+        launcher
+            .update(cx, |view, _, cx| view.open_file(path, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(monitor.strong_count(), 2);
+        folder
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(monitor.strong_count(), 1);
+        launcher
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(monitor.strong_count(), 0);
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn closing_and_reopening_a_project_releases_its_watch(cx: &mut TestAppContext) {
+        let project = crate::tests::temp_project("reopen-project");
+        let root = project.canonicalize().unwrap();
+        let (sender, requests) = mpsc::channel();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            cx.set_global(AppWatcher(sender));
+        });
+
+        for _ in 0..3 {
+            let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let window = open.await.unwrap();
+            let added = requests.try_recv().unwrap();
+            assert!(matches!(added, WatchRequest::Add(path, true) if path == root));
+            cx.update(|cx| assert_eq!(crate::open_windows(cx).len(), 1));
+
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            let removed = requests.try_recv().unwrap();
+            assert!(matches!(removed, WatchRequest::Remove(path, true) if path == root));
+            let extra = requests.try_recv();
+            assert!(matches!(extra, Err(mpsc::TryRecvError::Empty)));
+            cx.update(|cx| assert!(crate::open_windows(cx).is_empty()));
+        }
+        fs::remove_dir_all(project).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn five_projects_defer_background_indexes_and_rebuild_after_pressure(

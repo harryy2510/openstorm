@@ -89,6 +89,11 @@ impl<T: serde::de::DeserializeOwned> DocumentRequest<T> {
 }
 
 impl ProjectSession {
+    /// Process owned by this session, for lifecycle measurements.
+    pub fn process_id(&self) -> u32 {
+        self.session.child.id()
+    }
+
     pub fn start(executable: &Path, root: &Path, timeout: Duration) -> Result<Self, Error> {
         Self::initialize(Session::start(executable, root)?, root, timeout)
     }

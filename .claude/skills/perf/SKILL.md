@@ -33,11 +33,15 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 
-## Five-project session (T45)
+## Five-project session (T45, T65)
 
 When a PR changes project activation, analysis indexing, the language server lifecycle or the project fixture, the Mac CI job runs `storm-perf projects --app <bundle>/Contents/MacOS/openstorm --out perf-projects.json --budgets show` after the paired measurements. The app resolves the packaged TypeScript server in `crates/storm-app/src/language.rs:28`. For an unpackaged app, provide `--typescript <native-tsc>`.
 
-The fixture (`crates/storm-perf/src/projects.rs:18`) opens five 5,000-file projects. It measures the app's RSS after each open, checks that only one child remains after the five-minute grace period and samples inactive CPU for 60 seconds. Look for `perf-projects.json` and `projects.log` in the `perf-report` artifact. The reference Mac uses the default `--budgets gate` for the incremental RSS limit. The child count and session timeouts are enforced in either mode.
+The fixture opens five 5,000-file projects and measures app RSS after each open. After the five-minute grace period it expects one server. It samples focused CPU, switches focus, sends a simulated memory warning, reopens the first project and samples inactive CPU. Each CPU sample lasts 60 seconds by default. A focus change invalidates the sample. The harness requires distinct replacement servers after pressure and reopening, and no tracked servers after the last window closes while the app stays alive. Counts, focus and timeouts are enforced in both modes.
+
+`crates/storm-app/src/perf/projects.rs:56` reports the PID from the project’s own LSP session. `crates/storm-perf/src/projects.rs:41` checks the process table for direct children and all previously reported PIDs, including reparented servers. The app acknowledges the final cleanup measurement before it exits. `gpui-pre` 0.3.16 exposes live window handles in `src/app.rs:1714`, typed handles in `src/window.rs:8505` and activation subscriptions in `src/app/context.rs:410`. Only the fixture requests explicit quit (`src/app.rs:2358`).
+
+Read `perf-projects.json` and `projects.log` in the `perf-report` artifact alongside the same revision’s paired startup, typing, scroll, index and search report. The reference Mac uses `--budgets gate` for focused idle CPU below 0.5%, empty window RSS below 150 MiB and each project increment below 60 MiB. Inspect inactive CPU against SPEC’s approximate zero target. The Linux pinned-adapter step must run `js_debug_ui_closing_a_project_reaps_its_tools` twice within the test, with a live terminal shell, Run session, Node target and adapter.
 
 ## Recording in a PR
 
@@ -60,6 +64,7 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 ## Active window scroll and search
 
+- GPUI 0.3.16 `src/window.rs:5601-5648` looks up raster bounds and atlas tiles in `paint_glyph`. The Apple backend expands even empty bounds (`gpui-pre-apple/src/text_system.rs:441-453`). Measure the bundled font’s space once with `typographic_bounds` and `layout_line` (`gpui-pre/src/text_system.rs:387,865`). Skip only that font and glyph pair at paint time, preserving shaped positions and syntax color traversal (`crates/storm-editor/src/editor/ink.rs`).
 - Ropey 1.6.1 `src/rope.rs:731-746,1064` permits a one-past-end line for byte offsets. Bound the visible byte range before using `lines_at`. Its iterator walks the entire line (`src/iter.rs:1219-1233`), so keep indexed access for very long lines.
 - grep-searcher 0.1.18 `src/searcher/mod.rs:819-846` can search a short byte slice directly. Restrict this to complete inputs within the file size limit and the binary scan prefix (`src/searcher/glue.rs:117-127`, `src/line_buffer.rs:6`). Stream a short read together with the unread tail.
 - For syntax margins, use Ropey 1.6.1 indexed line boundaries (`src/rope.rs:638-655,731-746`). At a byte ceiling use the start of its row. At a positive floor use the row after the byte just before it. This keeps complete rows even inside UTF-8 and CRLF (`str_indices` 0.4.4 `src/lines_crlf.rs:33-41`). `byte_to_char` alone rounds down inside a scalar (`src/rope.rs:619-636`).

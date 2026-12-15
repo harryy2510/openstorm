@@ -96,6 +96,10 @@ impl ProjectLanguage {
         self.server.is_some() || self.running.is_some() || !self.versions.is_empty()
     }
 
+    pub(super) fn server_pid(&self) -> Option<u32> {
+        self.server.as_ref().map(ProjectSession::process_id)
+    }
+
     pub(super) fn live(&self) -> bool {
         self.server.is_some()
     }

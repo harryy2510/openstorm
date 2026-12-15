@@ -82,6 +82,7 @@ git fetch origin && git show origin/main:TASKS.md
 
 ## CI facts
 
+- Linux CI uses the runner’s [Ubuntu sources](https://ubuntu.com/server/docs/how-to/software/package-management/) for both package update and install. APT reads `Dir::Etc::sourcelist` and scans `Dir::Etc::sourceparts` separately ([apt-pkg/sourcelist.cc:289-313](https://github.com/Debian/apt/blob/main/apt-pkg/sourcelist.cc#L289-L313)). Set the latter to `/dev/null` for both commands so failures on unrelated feeds cannot block the job. Keep Ubuntu’s configured signature checks.
 - Workflow `CI` (`.github/workflows/ci.yml`) has jobs `linux` (fmt, clippy, test, fixtures), `macos` (test, release build) and `agent-scripts`; all three are required by the gate. Keep full workspace coverage on every head (SPEC, Testing and perf gates). Cargo reuses fresh dependency artifacts. Both PR jobs restore registry and target caches but only main saves them. PR merge refs cannot seed sibling PRs. Linux omits dev debug symbols to reduce cache size. Release and macOS profiles stay unchanged.
 - `concurrency: cancel-in-progress` cancels the older run when a branch gets a new push. A cancelled run on an old head is not a failure; the gate only reads the head. A job cancelled at the head itself (by hand, or by a runner problem) shows up as `rerun ci`.
 - PR CI tests the head merged with main as it was when CI ran. If main has moved since, a green PR can still break main after merging; the check of main after each merge catches it.

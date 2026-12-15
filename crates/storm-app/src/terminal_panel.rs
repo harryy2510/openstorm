@@ -134,12 +134,148 @@ impl Render for TerminalPanel {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use gpui_kit::{TestAppContext, VisualTestContext};
     use storm_ui::Slot;
+
+    fn live_processes() -> BTreeSet<u32> {
+        let output = std::process::Command::new("ps")
+            .args(["-axo", "pid="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let pids: BTreeSet<_> = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert!(pids.contains(&std::process::id()));
+        pids
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "requires the pinned js-debug stdio bundle and a local Node debugger socket"]
+    async fn js_debug_ui_closing_a_project_reaps_its_tools(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let path = root.join("debug.cjs");
+        fs::write(root.join("mark"), "echo $$ > terminal.pid\n").unwrap();
+        // The pinned internalConsole launcher spawns Node directly. Capture both the
+        // target and its adapter so a reparented debuggee cannot escape detection.
+        fs::write(
+            &path,
+            r#"
+const fs = require('node:fs');
+fs.writeFileSync('adapter.pid', String(process.ppid));
+fs.writeFileSync('debug.pid', String(process.pid));
+setTimeout(() => {}, 60000);
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("run.cjs"),
+            r#"
+require('node:fs').writeFileSync('run.pid', String(process.pid));
+setTimeout(() => {}, 60000);
+"#,
+        )
+        .unwrap();
+        let markers =
+            ["terminal.pid", "run.pid", "debug.pid", "adapter.pid"].map(|name| root.join(name));
+        for _ in 0..2 {
+            let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let handle = open.await.unwrap();
+            handle
+                .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+                .unwrap();
+            cx.run_until_parked();
+            {
+                let mut visual = VisualTestContext::from_window(handle.into(), cx);
+                visual.simulate_keystrokes("alt-f12");
+                let terminal = handle
+                    .update(&mut visual, |view, _, cx| {
+                        view.terminal.as_ref().unwrap().read(cx).tabs[0].1.clone()
+                    })
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !terminal.read_with(&visual, |terminal, _| {
+                    terminal
+                        .visible_text()
+                        .is_some_and(|text| !text.trim().is_empty())
+                }) {
+                    assert!(Instant::now() < deadline, "terminal did not start");
+                    visual.run_until_parked();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                visual.simulate_keystrokes(". space . / m a r k enter");
+            }
+            handle
+                .update(cx, |view, window, cx| {
+                    assert!(view.editor().is_some());
+                    view.start_run(
+                        storm_run::Configuration {
+                            name: "Lifecycle".into(),
+                            target: storm_run::Target::Node {
+                                file: "run.cjs".into(),
+                            },
+                            arguments: vec![],
+                            cwd: Default::default(),
+                        },
+                        window,
+                        cx,
+                    );
+                    view.debug_current_file(&crate::debug_panel::DebugCurrentFile, window, cx);
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let pids = loop {
+                cx.run_until_parked();
+                let pids: BTreeSet<u32> = markers
+                    .iter()
+                    .filter_map(|file| fs::read_to_string(file).ok()?.trim().parse().ok())
+                    .collect();
+                if pids.len() == markers.len() {
+                    break pids;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "tools did not all start: {pids:?}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert!(pids.is_subset(&live_processes()));
+            // No Stop command, app quit, or explicit tab cleanup.
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                let live = live_processes();
+                if pids.is_disjoint(&live) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "tools survived close: {:?}",
+                    pids.intersection(&live)
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            for file in &markers {
+                fs::remove_file(file).unwrap();
+            }
+        }
+    }
 
     #[gpui_kit::test]
     async fn debugger_keys_reach_the_focused_terminal(cx: &mut TestAppContext) {

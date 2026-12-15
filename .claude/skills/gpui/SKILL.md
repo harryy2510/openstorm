@@ -110,6 +110,10 @@ Find focus through a document wait with gpui-pre 0.3.16 (T83)
 - `window.focus(&handle, cx)` updates the focused handle synchronously. Route the next key immediately, even when the field change must wait for layout. For a deferred open, check the last request and `owner.is_focused(window) || owner.contains_focused(window, cx)` before restoring focus (`src/window.rs:514-526,2994-3007`).
 - Set up the document with `simulate_keystrokes`, then use `dispatch_keystroke` and direct mouse events for the whole delayed sequence. The simulation helpers run until parked, which would hide an overtaking click (`src/app/test_context.rs:651-687,954-964`).
 
+Memory pressure with gpui-pre 0.3.16 (T65)
+
+- `App::on_memory_warning` returns a subscription (`src/app.rs:2051`, `src/subscription.rs:300`). Keep one shared monitor alive through windows with a folder or document. Store a weak reference in the app global (`src/app.rs:2810,2840`) so closing the last populated window releases the subscription and cancels the native source, even if a launcher remains open.
+
 ## Linux build
 
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:
