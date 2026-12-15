@@ -13,7 +13,9 @@ fn report(cold: [f64; 3], find: [f64; 3]) -> Report {
         ("analysis_index_cold_ms", cold),
         ("find_in_files_first_ms", find),
     ] {
-        report.metrics.insert(name.into(), median(&samples).unwrap());
+        report
+            .metrics
+            .insert(name.into(), median(&samples).unwrap());
         report.samples.insert(name.into(), samples.to_vec());
     }
     report
