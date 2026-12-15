@@ -180,7 +180,9 @@ impl Editor {
         match command {
             Command::OpenFind(replace) => {
                 self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
-                if self.should_queue_input() && !self.only_find_wait() {
+                // Reopening restarts the search. Keep it behind a submitted
+                // replacement even if that is the only pending document edit.
+                if self.should_queue_input() {
                     self.queued_find = FindTarget::Field;
                     let handle = window.window_handle();
                     let revision = self.find_focus_revision;
@@ -1402,6 +1404,46 @@ mod tests {
                 cx.simulate_keystrokes("escape cmd-z");
                 view.read_with(cx, |editor, _| {
                     assert_eq!(editor.buffer().rope().to_string(), original);
+                    assert!(!editor.buffer().can_undo());
+                });
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reopening_find_waits_for_replace_all_before_save(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let path = temp_path("find-reopen.txt");
+        for (shortcut, replace) in [("cmd-f", false), ("cmd-r", true)] {
+            for delayed in [false, true] {
+                std::fs::write(&path, "foo foo").unwrap();
+                let (view, cx) = open(cx, "foo foo", Some(path.clone()));
+                start_row_move(&view, cx, delayed, false);
+                click(cx, "Replace with");
+                keys(cx, "x");
+                click(cx, "Replace All");
+                keys(cx, shortcut);
+                keys(cx, "y");
+                view.update(cx, Editor::save);
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let editor = view.read(cx);
+                    let bar = editor.find.as_ref().unwrap();
+                    assert!(bar.focus.is_focused(window));
+                    assert!(bar.field == Field::Find);
+                    assert_eq!(bar.replace, replace);
+                    assert_eq!(bar.query.text, "y");
+                    assert_eq!(bar.replacement, "x");
+                    assert!(editor.input.is_empty());
+                    assert!(editor.input_order.borrow().is_empty());
+                    assert!(!editor.has_unsaved_changes(cx));
+                    assert_eq!(editor.buffer().rope().to_string(), "x x");
+                });
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "x x");
+                cx.simulate_keystrokes("escape cmd-z");
+                view.read_with(cx, |editor, _| {
+                    assert_eq!(editor.buffer().rope().to_string(), "foo foo");
                     assert!(!editor.buffer().can_undo());
                 });
             }
