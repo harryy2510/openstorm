@@ -603,7 +603,7 @@ No reference runner is registered. Before collecting evidence the owner must aut
 T47 waits for a successful private run and review of inactive CPU against SPEC's approximate zero target. T47, T57 and T66 may cite the same complete evidence only for the same measured revision and package. Record the run links, hashes, Mac model, results and each manual checklist in HANDOFF. Recheck the published candidate at T66 and repeat measurement for a replacement. Owner passes and ordered closure remain separate (D17, T67).
 
 ### T84 Verify the two published inputs
-- status: todo
+- status: done
 - needs: T9, T11
 - crates: scripts
 - scope: Add a read-only resolver under `scripts/reference/inputs` for one full main SHA in `harryy2510/openstorm`. Require successful main push runs of `ci.yml` and `nightly.yml` at that SHA, fetch CI's unexpired `macos-binaries` and the published `nightly` prerelease's `OpenStorm-macos-arm64.zip` by ID, and write a manifest with SHA, run IDs, artifact and asset IDs and verified SHA-256 digests.

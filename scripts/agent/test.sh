@@ -24,6 +24,8 @@ check() { # check <name> <expected> <actual>
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
+
 # ---------------------------------------------------------------- gate.jq
 
 base="$here/testdata/pr4.json"
