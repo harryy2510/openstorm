@@ -105,3 +105,7 @@ Use `window.entity(cx)` and keep an `App::observe` subscription on the root view
 ## Split editor delivery
 
 Queue changes in one entity update. GPUI 0.3.16 appends each emitted event to the effect queue (`src/app/context.rs:739-752`) and drains from the front (`src/app.rs:2404-2410`). Keep the receiving split off screen with a positive viewport height and call `run_highlights` explicitly. Check shifted spans before the next parse can replace them. Use edits that give different results in reverse order, as in `queued_split_edits_shift_carets_folds_and_cached_syntax_in_order` in `crates/storm-editor/src/editor.rs`.
+
+## Node child sessions
+
+Wait for both the child initialize response and its initialized event, in either order. Send attach, set the first-line breakpoint and wait for its response before configurationDone. Do not wait for attach to return first. In the pinned js-debug source, `src/binder.ts:475-500` waits on `src/adapter/debugAdapter.ts:274-279` before releasing Node. `src/adapter/threads.ts:805` starts target initialization without awaiting the async entry breakpoint in `src/targets/node/nodeLauncher.ts:265-307`. The transport fixture in `crates/storm-debug/src/lib.rs:394` uses a configured breakpoint and keeps stopOnEntry enabled. The mock adapter sends reverse requests as barriers to detect early writes without sleeps.
