@@ -204,6 +204,7 @@ pub struct Editor {
     saving: bool,
     /// Cmd+S was pressed while a save was writing: save again when it ends.
     save_again: bool,
+    path_move_pending: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
     format_on_save: bool,
@@ -258,6 +259,7 @@ impl Editor {
             saver: Rc::new(write_snapshot),
             saving: false,
             save_again: false,
+            path_move_pending: false,
             save_task: None,
             save_error: None,
             format_on_save: false,
@@ -944,7 +946,7 @@ impl Editor {
             owner.update(cx, Editor::save).ok();
             return;
         }
-        if self.saving {
+        if self.saving || self.path_move_pending {
             self.save_again = true;
             return;
         }
@@ -959,6 +961,29 @@ impl Editor {
             return;
         }
         self.start_save(path, cx);
+    }
+
+    /// Keeps a save from writing the old path while the project moves this document.
+    pub fn begin_path_move(&mut self) {
+        debug_assert!(self.save_owner.is_none() && !self.saving && !self.path_move_pending);
+        self.path_move_pending = true;
+    }
+
+    /// Preserves the shared buffer and per-pane editor state when its filename changes.
+    pub fn finish_path_move(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(path) = path {
+            self.path = Some(path);
+        }
+        if std::mem::take(&mut self.path_move_pending) && std::mem::take(&mut self.save_again) {
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn abort_path_move(&mut self, cx: &mut Context<Self>) {
+        self.path_move_pending = false;
+        self.save_again = false;
+        cx.notify();
     }
 
     fn start_save(&mut self, path: PathBuf, cx: &mut Context<Self>) {

@@ -2,7 +2,7 @@
 
 Statuses: `todo`, `done`, `blocked`. Each task lists `needs` (tasks that must be `done` on main first) and `crates` (every crate, workflow or top-level directory it edits).
 
-The orchestrator bundles 5 or 6 ready tasks into one batch branch `agent/batch-<name>` and one PR (D7), and runs their Implementers in parallel; there is no fixed cap, it sizes the number to the server. It picks `todo` tasks whose `needs` are all `done`, that have no open agent PR, no needs between them, and `crates` that overlap neither each other nor any running task or open agent PR. For a task that already has an open PR, the PR's `crates` come from `scripts/agent/gate.sh`. Needs and statuses are read from main (`git show origin/main:TASKS.md`). It prefers the task with the most tasks downstream of it. A batch PR sets every bundled task to `done`, and it merges only through the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as each milestone finishes.
+Use one ready PR per task (D20). Dispatch independent work concurrently once all prerequisites are done on main. Check open PRs and active assignments first. Coordinate file ownership inside shared crates and reconcile shared edits before merge. Each PR marks only its own task done and passes the gate in CLAUDE.md. A task becomes `blocked` after 2 failed fix attempts or 4 in all (CLAUDE.md "Fix rounds and blocked tasks"), with the reason written under it. The Planner adds M1 to M4 here as the ready queue runs low.
 
 ## M0 Foundations
 
@@ -291,8 +291,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixtures cover a local rename, an exported alias, a TypeScript member and a stale open buffer that cancels the entire operation.
 
 ### T40 Move files and optimize imports
-- status: blocked
-- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
+- status: done
 - needs: T39
 - crates: storm-analysis, storm-workspace, storm-editor, storm-app
 - scope: preview file moves with resolved import updates and make file plus text changes undoable as one operation. Optimize imports from Oxc facts while preserving side effects.
@@ -415,7 +414,7 @@ Git reads and run configurations can start independently of the M2 language work
 - needs: T50, T51, T52, T54, T55
 - crates: storm-git, storm-run, storm-app, storm-perf
 - scope: exercise Git refresh, diff and process output on a fixture while typing, scrolling and opening other windows. Bound cached diffs and captured output.
-- done when: ci and local fixtures cover burst file events and verbose output, measure budgets, and confirm closing a project releases its watchers and run sessions.
+- done when: CI fixtures cover burst file events and verbose output, measure budgets, and confirm closing a project releases its watchers and run sessions.
 
 ### T57 M3 reference gate
 - status: todo
