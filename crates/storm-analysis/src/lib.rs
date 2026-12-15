@@ -13,10 +13,12 @@ use oxc_syntax::module_record::{
 mod navigation;
 mod project;
 mod rename;
+mod vitest;
 
 pub use navigation::{NavigationSnapshot, SymbolLocation};
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
 pub use rename::{rename_binding, valid_rename_name};
+pub use vitest::TestDeclaration;
 pub mod lint;
 
 pub fn is_supported(path: &Path) -> bool {
@@ -104,6 +106,7 @@ pub struct FileFacts {
     pub requests: Vec<ModuleRequest>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
+    pub tests: Vec<TestDeclaration>,
     /// Fatal syntax errors leave the fact lists empty. Recoverable errors can retain facts.
     pub fatal_syntax_error: bool,
     /// Parse and semantic syntax diagnostic messages.
@@ -253,6 +256,7 @@ pub fn analyze(path: &Path, text: &str) -> Option<FileFacts> {
         })
         .collect();
     facts.exports.sort_by_key(|export| export.statement.start);
+    facts.tests = vitest::declarations(path, &semantic, &facts.imports);
     Some(facts)
 }
 

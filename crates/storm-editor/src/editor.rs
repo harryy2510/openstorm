@@ -167,6 +167,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -225,6 +226,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            test_lines: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -276,6 +278,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.test_lines = self.test_lines.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -440,6 +443,33 @@ impl Editor {
             .rope()
             .is_instance(source)
             .then_some(lines)
+    }
+
+    pub fn set_test_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, SharedString>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.test_lines.is_none() && lines.is_empty() {
+            return;
+        }
+        self.test_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    fn current_test_lines(&self) -> Option<&BTreeMap<usize, SharedString>> {
+        let (source, lines) = self.test_lines.as_ref()?;
+        let buffer = self.buffer.borrow();
+        (!buffer.is_modified() && buffer.rope().is_instance(source)).then_some(lines)
+    }
+
+    pub fn test_at_caret(&self) -> Option<(usize, SharedString)> {
+        let line = self.buffer.borrow().offset_to_point(self.head).line;
+        self.current_test_lines()?
+            .get(&line)
+            .cloned()
+            .map(|name| (line, name))
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -970,10 +1000,27 @@ impl Editor {
         (local.x.as_f32(), local.y.as_f32())
     }
 
+    // Use the gap between the numbered gutter and the text. Breakpoints and
+    // fold controls occupy the gutter itself. Reject blank space below EOF.
+    fn test_gutter_hit(&self, layout: Layout, x: f32, y: f32) -> bool {
+        let line = layout.line_at_y(y);
+        (layout.gutter_width()..layout.text_left()).contains(&x)
+            && (layout.line_y(line)..layout.line_y(line + 1)).contains(&y)
+            && self
+                .current_test_lines()
+                .is_some_and(|lines| lines.contains_key(&line))
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
-        let offset = self.layout().hit_test(&self.buffer.borrow(), x, y);
+        let layout = self.layout();
+        let offset = layout.hit_test(&self.buffer.borrow(), x, y);
+        if self.test_gutter_hit(layout, x, y) {
+            self.select_to(offset, false, cx);
+            window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
+            return;
+        }
         self.selecting = true;
         self.pointer = event.position;
         self.select_to(offset, event.modifiers.shift, cx);
@@ -1087,6 +1134,7 @@ struct Frame {
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
+    tests: Vec<gpui_kit::Point<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1146,6 +1194,18 @@ impl Editor {
         let hints = self.current_hints();
         let problem_lines = self.current_problem_lines();
         let mut problems = Vec::new();
+        let mut tests = Vec::new();
+        if let Some(markers) = self.current_test_lines() {
+            for (&line, _) in markers.range(layout.visible_lines()) {
+                tests.push(
+                    origin
+                        + point(
+                            px(layout.gutter_width()),
+                            px(layout.line_y(line)) + line_height * 0.5,
+                        ),
+                );
+            }
+        }
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
@@ -1247,6 +1307,7 @@ impl Editor {
             lines,
             inlay_hints,
             problems,
+            tests,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1299,6 +1360,7 @@ fn paint(
         lines,
         inlay_hints,
         problems,
+        tests,
         selection,
         find_hits,
         caret,
@@ -1322,6 +1384,17 @@ fn paint(
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
             window.paint_quad(fill(marker, color));
+        }
+        for origin in tests {
+            let step = px(layout.metrics.cell_width / 6.);
+            for column in 0..5 {
+                let half_height = px((5 - column) as f32 * 0.9);
+                let marker = Bounds::new(
+                    origin + point(step * column as f32, -half_height),
+                    size(step, half_height * 2.),
+                );
+                window.paint_quad(fill(marker, rgb(0x5ca86b)));
+            }
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {
@@ -1569,6 +1642,26 @@ mod tests {
 
     use crate::actions::REGISTRY;
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn vitest_gutter_only_targets_a_saved_declaration_row(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::new(Buffer::new("// file\ntest('it', fn)"), None, cx));
+        editor.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let lines = Arc::new(BTreeMap::from([(1, "it".into())]));
+            editor.set_test_lines(source.clone(), lines, cx);
+            let layout = editor.layout();
+            let x = layout.gutter_width() + 1.;
+            let y = layout.line_y(1) + 1.;
+            assert!(editor.test_gutter_hit(layout, x, y));
+            assert!(!editor.test_gutter_hit(layout, x, 0.));
+            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(2)));
+            assert!(!editor.test_gutter_hit(layout, x - 2., y));
+            assert!(!editor.test_gutter_hit(layout, layout.text_left(), y));
+            editor.apply_replacements(&source, vec![(0..0, "\n".into())], cx);
+            assert!(!editor.test_gutter_hit(layout, x, y));
+        });
+    }
 
     #[gpui_kit::test]
     fn type_card_and_hints_follow_the_document_snapshot(cx: &mut TestAppContext) {

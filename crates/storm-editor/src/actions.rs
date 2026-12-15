@@ -10,6 +10,8 @@ use crate::motion::Motion;
 /// The key context of the editor view. Bindings only fire inside it.
 pub const KEY_CONTEXT: &str = "Editor";
 
+actions!(editor, [RunCurrentTest]);
+
 /// What an action does to the editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
