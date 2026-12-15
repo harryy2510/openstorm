@@ -10,11 +10,15 @@ use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, NameSpan,
 };
 
+mod move_imports;
 mod navigation;
+mod optimize_imports;
 mod project;
 mod rename;
 
+pub use move_imports::ImportMoveEdits;
 pub use navigation::{NavigationSnapshot, SymbolLocation};
+pub use optimize_imports::optimize_imports;
 pub use project::{IndexError, ProjectIndex, ResolvedImport};
 pub use rename::{rename_binding, valid_rename_name};
 pub mod lint;

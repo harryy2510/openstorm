@@ -25,6 +25,49 @@ pub(super) fn actions() -> [Box<dyn Action>; 3] {
 }
 
 impl MainWindow {
+    pub(super) fn move_editor_document(
+        &mut self,
+        movement: &crate::file_move::FileMove,
+        cx: &mut Context<Self>,
+    ) {
+        let from = &movement.from;
+        let to = &movement.to;
+        self.close_language_document(from, cx);
+        self.close_problems(from, cx);
+        self.observers.remove(from);
+        let owner = self
+            .editors
+            .remove(from)
+            .expect("the source editor is open");
+        self.editors.insert(to.clone(), owner.clone());
+        self.panes.move_path(from, to);
+        let mut mirrors = Vec::new();
+        for (&pane, editors) in &mut self.pane_editors {
+            if let Some(editor) = editors.remove(from) {
+                if editor != owner {
+                    mirrors.push((pane, editor.clone()));
+                }
+                editors.insert(to.clone(), editor);
+            }
+        }
+        for (pane, editor) in mirrors {
+            if let Some(observers) = self.split_breadcrumb_observers.get_mut(&pane) {
+                observers.remove(from);
+            }
+            self.watch_split_breadcrumb(pane, to, &editor, cx);
+            editor.update(cx, |editor, cx| {
+                editor.finish_path_move(Some(to.clone()), cx)
+            });
+        }
+        self.watch_editor(to.clone(), &owner, cx);
+        owner.update(cx, |editor, cx| {
+            editor.finish_path_move(Some(to.clone()), cx)
+        });
+        self.search.opened(to);
+        self.sync_language(to, false, cx);
+        self.queue_problems(to, cx);
+    }
+
     pub(super) fn pane_editor(&self, pane: PaneId) -> Option<&Entity<Editor>> {
         let path = self.panes.tabs(pane)?.active_path()?;
         self.pane_editors.get(&pane)?.get(path)

@@ -291,8 +291,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: fixtures cover a local rename, an exported alias, a TypeScript member and a stale open buffer that cancels the entire operation.
 
 ### T40 Move files and optimize imports
-- status: blocked
-- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
+- status: done
 - needs: T39
 - crates: storm-analysis, storm-workspace, storm-editor, storm-app
 - scope: preview file moves with resolved import updates and make file plus text changes undoable as one operation. Optimize imports from Oxc facts while preserving side effects.

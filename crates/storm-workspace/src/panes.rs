@@ -151,6 +151,14 @@ impl Panes {
         self.tabs.values()
     }
 
+    /// Retargets all views of a file without changing their order or selection.
+    pub fn move_path(&mut self, from: &Path, to: &Path) {
+        debug_assert!(!self.all_tabs().any(|tabs| tabs.contains(to)));
+        for tabs in self.tabs.values_mut() {
+            tabs.move_path(from, to);
+        }
+    }
+
     pub fn focus(&mut self, pane: PaneId) -> bool {
         if self.active == pane || !self.tabs.contains_key(&pane) {
             return false;
