@@ -1,9 +1,8 @@
 use std::ops::Range;
 
 use gpui_kit::{Context, Task};
-use storm_syntax::TextEdit;
 
-use super::{Editor, structure::Location};
+use super::{Editor, RowEdit, structure::Location};
 
 struct Fold {
     hidden: Range<usize>,
@@ -139,22 +138,25 @@ impl Folds {
         matches
     }
 
-    pub(super) fn edit(&mut self, edit: TextEdit) {
+    pub(super) fn edit(&mut self, rows: RowEdit) {
         if self.ranges.is_empty() {
             return;
         }
-        let from = edit.start.row;
-        let to = edit.old_end.row;
-        let new = edit.new_end.row;
         self.ranges.retain_mut(|fold| {
-            if from > fold.hidden.end {
+            // Both anchors and every row between them must survive together.
+            if fold.hidden.end < rows.first {
                 return true;
             }
-            if to < fold.hidden.start - 1 {
-                fold.hidden = (fold.hidden.start - to + new)..(fold.hidden.end - to + new);
-                return true;
+            let header = fold.hidden.start - 1;
+            if header < rows.first {
+                return false;
             }
-            false
+            let Some(mapped) = rows.map(header) else {
+                return false;
+            };
+            let start = mapped + 1;
+            fold.hidden = start..start + fold.hidden.len();
+            true
         });
         self.reindex();
     }
@@ -223,5 +225,78 @@ impl Editor {
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use storm_buffer::Buffer;
+
+    use super::super::{DocumentChange, Editor};
+
+    #[gpui_kit::test]
+    fn queued_crlf_edits_map_both_panes_through_undo_and_redo(cx: &mut TestAppContext) {
+        let original = "a\r\nA\nB\nC\nD\nE\nF\nb\rX\nG\nH\nI\n";
+        let changed = "a\rx\nA\nB\nC\nD\nE\nF\nb\r\nG\nH\nI\n";
+        let reader = cx.new(|cx| Editor::new(Buffer::new(original), None, cx));
+        let writer = reader.update(cx, |editor, cx| editor.split(cx));
+        for pane in [&reader, &writer] {
+            pane.update(cx, |editor, _| {
+                // The first closing anchor borders the later edit. Applying
+                // the earlier edit first would shift that anchor into it.
+                editor.folds.collapse(5..6);
+                editor.folds.collapse(10..11);
+            });
+        }
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let seen = delivered.clone();
+        let _subscription = reader.update(cx, |editor, cx| {
+            let changes = editor.document_changes.as_ref().unwrap();
+            cx.subscribe(changes, move |_, _, event, _| {
+                if let DocumentChange::Edit(edit) = event.change {
+                    seen.borrow_mut().push(edit.rows);
+                }
+            })
+        });
+        writer.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let x = original.find('X').unwrap();
+            let edits = vec![(2..2, "x".into()), (x..x + 1, String::new())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+        });
+        for group in 1..=3 {
+            if group > 1 {
+                writer.update(cx, |editor, cx| editor.edit_history(group == 3, cx));
+            }
+            cx.run_until_parked();
+            let undo = group == 2;
+            let expected = if undo { original } else { changed };
+            let rows = delivered.take();
+            assert_eq!(rows.len(), 2);
+            // Each group loses a row then gains one. The total alone cannot
+            // say what happened to the intervening rows or the two CR seams.
+            assert_eq!(rows[0].map(9), Some(8));
+            assert_eq!(rows[1].map(8), Some(9));
+            assert_eq!(rows[0].map(if undo { 1 } else { 8 }), None);
+            assert_eq!(rows[1].map(if undo { 7 } else { 0 }), None);
+            for pane in [&reader, &writer] {
+                pane.read_with(cx, |editor, _| {
+                    let buffer = editor.buffer();
+                    let rope = buffer.rope();
+                    assert_eq!(rope.to_string(), expected);
+                    for marker in ['E', 'H'] {
+                        let row = rope.char_to_line(expected.find(marker).unwrap());
+                        assert!(editor.folds.begins_after(row - 1));
+                        assert_eq!(editor.folds.display_line(row), None);
+                        assert!(editor.folds.display_line(row + 1).is_some());
+                    }
+                });
+            }
+            reader.read_with(cx, |editor, _| assert_eq!(editor.shared_refreshes, group));
+        }
     }
 }
