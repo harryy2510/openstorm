@@ -10,7 +10,7 @@ use oxc_ast::{
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::identifier::is_identifier_part;
+use oxc_syntax::{identifier::is_identifier_part, operator::UnaryOperator};
 
 use crate::{ByteRange, Name, byte_range, valid_rename_name};
 
@@ -99,6 +99,14 @@ pub fn extract_expression(
         .is_some_and(is_identifier_part)
     {
         replacement.insert(0, ' ');
+    }
+    if kind == ExtractKind::Variable
+        && source[selection.end as usize..]
+            .chars()
+            .next()
+            .is_some_and(is_identifier_part)
+    {
+        replacement.push(' ');
     }
     let prefix = &source[..insertion as usize];
     let indent = prefix.rsplit('\n').next().unwrap_or_default();
@@ -280,6 +288,16 @@ fn inferred_literal(semantic: &Semantic<'_>, selected: &AstNode<'_>) -> bool {
                     return false;
                 };
                 let value = init.without_parentheses();
+                if let Expression::UnaryExpression(unary) = value {
+                    return binding.kind.is_const()
+                        && match unary.argument {
+                            Expression::NumericLiteral(_) => unary.operator.is_arithmetic(),
+                            Expression::BigIntLiteral(_) => {
+                                unary.operator == UnaryOperator::UnaryNegation
+                            }
+                            _ => false,
+                        };
+                }
                 return binding.kind.is_const()
                     && (matches!(
                         value,
@@ -450,8 +468,16 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_replacement_separate_from_a_following_operator() {
+        assert_eq!(
+            extract(r#"const ok = "x"in obj;"#, r#""x""#, ExtractKind::Variable).unwrap(),
+            "const part = (\"x\");\nconst ok = part in obj;"
+        );
+    }
+
+    #[test]
     fn keeps_inferred_const_literals_narrow_through_function_returns() {
-        for literal in ["1", "'ok'", "true", "42n", "`hello`"] {
+        for literal in ["1", "-1", "'ok'", "true", "42n", "-42n", "`hello`"] {
             let source = format!("const x = {literal}; const y: {literal} = x;");
             assert_eq!(
                 extract(&source, literal, ExtractKind::Function).unwrap(),
