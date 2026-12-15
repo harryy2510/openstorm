@@ -5,11 +5,12 @@ use std::{collections::BTreeSet, path::Path};
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{FunctionType, TSType},
+    ast::{Expression, FunctionType, TSType},
 };
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::identifier::is_identifier_part;
 
 use crate::{ByteRange, Name, byte_range, valid_rename_name};
 
@@ -76,7 +77,7 @@ pub fn extract_expression(
         return Err("An expression that uses eval cannot be extracted.");
     }
     let selected_text = selection.source_text(source);
-    let (definition, replacement) = match kind {
+    let (definition, mut replacement) = match kind {
         ExtractKind::Variable => (
             format!("const {name}{annotation} = ({selected_text});"),
             name.to_owned(),
@@ -91,6 +92,14 @@ pub fn extract_expression(
             source_type.is_typescript(),
         )?,
     };
+    // Replacing a parenthesized expression can join its new name to return or throw.
+    if source[..selection.start as usize]
+        .chars()
+        .next_back()
+        .is_some_and(is_identifier_part)
+    {
+        replacement.insert(0, ' ');
+    }
     let prefix = &source[..insertion as usize];
     let indent = prefix.rsplit('\n').next().unwrap_or_default();
     let separator = if indent.chars().all(|c| matches!(c, ' ' | '\t')) {
@@ -257,6 +266,35 @@ fn return_annotation(
     }
 }
 
+// TypeScript widens a literal inferred through an arrow return, even when the
+// original const declaration kept its literal type. Leave explicit types alone.
+fn inferred_literal(semantic: &Semantic<'_>, selected: &AstNode<'_>) -> bool {
+    for (id, parent) in semantic.nodes().ancestors_enumerated(selected.id()) {
+        match parent.kind() {
+            AstKind::ParenthesizedExpression(_) => {}
+            AstKind::VariableDeclarator(decl) => {
+                let Some(init) = &decl.init else {
+                    return false;
+                };
+                let AstKind::VariableDeclaration(binding) = semantic.nodes().parent_kind(id) else {
+                    return false;
+                };
+                let value = init.without_parentheses();
+                return binding.kind.is_const()
+                    && (matches!(
+                        value,
+                        Expression::BooleanLiteral(_)
+                            | Expression::NumericLiteral(_)
+                            | Expression::BigIntLiteral(_)
+                            | Expression::StringLiteral(_)
+                    ) || value.is_no_substitution_template());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn function(
     semantic: &Semantic<'_>,
     selected: &AstNode<'_>,
@@ -307,8 +345,10 @@ fn function(
         }
     }
     if parameters.is_empty() {
+        let narrow = typescript && annotation.is_empty() && inferred_literal(semantic, selected);
+        let assertion = if narrow { " as const" } else { "" };
         return Ok((
-            format!("const {name} = (){annotation} => ({text});"),
+            format!("const {name} = (){annotation} => ({text}){assertion};"),
             format!("{name}()"),
         ));
     }
@@ -392,6 +432,34 @@ mod tests {
             extract(source, "before() + outer", ExtractKind::Function).unwrap(),
             "const early = run();\nconst outer = 1;\nfunction run() { const part = () => (before() + outer); return part(); }"
         );
+    }
+
+    #[test]
+    fn keeps_adjacent_return_and_throw_separate_from_the_new_name() {
+        for (keyword, expression) in [("return", "(1)"), ("throw", "(error)")] {
+            let source = format!("function f(){{{keyword}{expression};}}");
+            assert_eq!(
+                extract(&source, expression, ExtractKind::Variable).unwrap(),
+                format!("function f(){{const part = ({expression}); {keyword} part;}}")
+            );
+            assert_eq!(
+                extract(&source, expression, ExtractKind::Function).unwrap(),
+                format!("function f(){{const part = () => ({expression}); {keyword} part();}}")
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_inferred_const_literals_narrow_through_function_returns() {
+        for literal in ["1", "'ok'", "true", "42n", "`hello`"] {
+            let source = format!("const x = {literal}; const y: {literal} = x;");
+            assert_eq!(
+                extract(&source, literal, ExtractKind::Function).unwrap(),
+                format!(
+                    "const part = () => ({literal}) as const;\nconst x = part(); const y: {literal} = x;"
+                )
+            );
+        }
     }
 
     #[test]
