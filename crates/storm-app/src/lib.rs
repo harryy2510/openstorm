@@ -2356,6 +2356,109 @@ mod tests {
         }
     }
 
+    fn queue_wrapped_replacement(window: WindowHandle<MainWindow>, cx: &mut TestAppContext) {
+        for key in ["alt-z", "shift-down", "b"] {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse(key).unwrap());
+        }
+        window
+            .update(cx, |view, _, cx| {
+                let owner = view.editors.values().next().unwrap().read(cx);
+                assert!(owner.has_unsaved_changes(cx));
+                assert!(!owner.buffer().is_modified());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_wrapped_split_preserves_its_pending_replacement(cx: &mut TestAppContext) {
+        let root = temp_project("wrapping-split-close");
+        let path = root.join("a.txt");
+        let text = "x".repeat(4096);
+        std::fs::write(&path, &text).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.dispatch_action(window.into(), SplitVertically);
+        cx.run_until_parked();
+        queue_wrapped_replacement(window, cx);
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-w").unwrap());
+        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.panes.all_tabs().count(), 1);
+                let editor = view.editor().unwrap().read(cx);
+                let result = editor.buffer().rope().to_string();
+                assert!(result.starts_with('b'));
+                assert!((2..text.len()).contains(&result.len()));
+                assert_eq!(&result[1..], &text[text.len() + 1 - result.len()..]);
+                assert!(view.tabs().is_modified(&path));
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn last_wrapped_tab_waits_for_save_or_discard(cx: &mut TestAppContext) {
+        cx.update(init);
+        for (save, cancel) in [(true, false), (false, false), (true, true)] {
+            let root = temp_project("wrapping-last-close");
+            let path = root.join("a.txt");
+            let text = "x".repeat(4096);
+            std::fs::write(&path, &text).unwrap();
+            let task = cx.update(|cx| open(Some(path.clone()), cx));
+            cx.run_until_parked();
+            let window = task.await.unwrap();
+            queue_wrapped_replacement(window, cx);
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-w").unwrap());
+            assert!(cx.has_pending_prompt());
+            if cancel {
+                cx.simulate_prompt_answer("Cancel");
+                cx.run_until_parked();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-w").unwrap());
+                assert!(cx.has_pending_prompt());
+            }
+            cx.simulate_prompt_answer(if save { "Save" } else { "Don't Save" });
+            cx.run_until_parked();
+            assert!(cx.windows().is_empty());
+            let disk = std::fs::read_to_string(path).unwrap();
+            if save {
+                assert!(disk.starts_with('b'));
+                assert!((2..text.len()).contains(&disk.len()));
+            } else {
+                assert_eq!(disk, text);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn quit_prompts_and_saves_wrapped_split_input(cx: &mut TestAppContext) {
+        let root = temp_project("wrapping-quit");
+        let path = root.join("a.txt");
+        let text = "x".repeat(4096);
+        std::fs::write(&path, &text).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        cx.dispatch_action(window.into(), SplitVertically);
+        cx.run_until_parked();
+        queue_wrapped_replacement(window, cx);
+        cx.update(quit);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let disk = std::fs::read_to_string(path).unwrap();
+        assert!(disk.starts_with('b'));
+        assert!((2..text.len()).contains(&disk.len()));
+        assert_eq!(&disk[1..], &text[text.len() + 1 - disk.len()..]);
+        assert!(cx.read(|cx| cx.try_global::<QuitState>() == Some(&QuitState::Idle)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui_kit::test]
     async fn dirty_tab_close_waits_for_cancel_or_discard(cx: &mut TestAppContext) {
         let root = temp_project("dirty-close");

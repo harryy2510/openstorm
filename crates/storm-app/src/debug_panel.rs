@@ -730,6 +730,15 @@ mod tests {
 
     #[gpui_kit::test]
     async fn queued_breakpoint_survives_motion_and_a_pane_switch(cx: &mut TestAppContext) {
+        queued_breakpoint(cx, false).await;
+    }
+
+    #[gpui_kit::test]
+    async fn wrapped_breakpoint_survives_motion_and_a_pane_switch(cx: &mut TestAppContext) {
+        queued_breakpoint(cx, true).await;
+    }
+
+    async fn queued_breakpoint(cx: &mut TestAppContext, wrap: bool) {
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -739,7 +748,12 @@ mod tests {
         use crate::tests::{queue_delayed_replacement, temp_project};
         use crate::{NextSplitter, SplitVertically, init, open};
 
-        let root = temp_project("pending-breakpoint");
+        let project = if wrap {
+            "wrapped-breakpoint"
+        } else {
+            "pending-breakpoint"
+        };
+        let root = temp_project(project);
         let path = root.join("a.ts");
         std::fs::write(&path, "0123456789\nsecond\nthird").unwrap();
         cx.update(init);
@@ -764,7 +778,15 @@ mod tests {
         let y = left.read_with(cx, |editor, _| editor.layout().line_y(1) + 2.);
         let position = origin + point(px(8.), px(y));
         visual.simulate_mouse_move(position, None, Modifiers::default());
-        queue_delayed_replacement(window, cx);
+        if wrap {
+            // Shift+Left excludes the newline at the start of the second row.
+            for key in ["alt-z", "shift-down", "shift-left", "b"] {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse(key).unwrap());
+            }
+            assert!(!left.read_with(cx, |editor, _| editor.layout_ready()));
+        } else {
+            queue_delayed_replacement(window, cx);
+        }
         visual.update(|window, cx| {
             let click = MouseDownEvent {
                 button: MouseButton::Left,

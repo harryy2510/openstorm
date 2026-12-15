@@ -14,9 +14,18 @@ pub(super) struct Folds {
     ranges: Vec<Fold>,
     request: Option<Location>,
     query: Option<Task<()>>,
+    generation: u64,
 }
 
 impl Folds {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn hidden_ranges(&self) -> Vec<Range<usize>> {
+        self.ranges.iter().map(|fold| fold.hidden.clone()).collect()
+    }
+
     pub(super) fn has_folds(&self) -> bool {
         !self.ranges.is_empty()
     }
@@ -91,6 +100,7 @@ impl Folds {
     }
 
     fn reindex(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         let mut hidden_before = 0;
         for fold in &mut self.ranges {
             fold.hidden_before = hidden_before;
@@ -162,7 +172,11 @@ impl Folds {
     }
 
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
     }
 }
 
@@ -180,6 +194,7 @@ impl Editor {
         self.folds.query = None;
         let line = self.buffer.borrow().offset_to_point(self.head).line;
         if self.folds.unfold(line, true) {
+            self.sync_wrap(cx);
             self.reveal_caret();
             cx.notify();
         }
@@ -220,6 +235,7 @@ impl Editor {
                     drop(buffer);
                     editor.prepare_fold_cursors(&hidden);
                     editor.folds.collapse(hidden);
+                    editor.sync_wrap(cx);
                     editor.reveal_caret();
                 }
                 cx.notify();

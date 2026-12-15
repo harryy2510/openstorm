@@ -48,8 +48,7 @@ struct Matches {
 }
 
 struct Viewport {
-    lines: Vec<Range<usize>>,
-    left: usize,
+    rows: Vec<(usize, Range<usize>)>,
     cells: usize,
     matches: Vec<(usize, Range<usize>)>,
 }
@@ -483,57 +482,83 @@ impl Editor {
         }));
     }
 
+    pub(super) fn invalidate_find_viewport(&mut self) {
+        if let Some(bar) = &mut self.find {
+            bar.viewport = None;
+            bar.view_task = None;
+        }
+    }
+
     pub(super) fn sync_find_viewport(
         &mut self,
         layout: &Layout,
         cells: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(bar) = &mut self.find else { return };
+        let Some(bar) = &self.find else { return };
         let Some(matches) = bar.matches.clone() else {
             return;
         };
         if !self.buffer.borrow().rope().is_instance(&matches.source) {
             return;
         }
-        let lines = self.folds.visible_source_lines(layout.visible_lines());
-        let left = layout.left;
+        let buffer = self.buffer.borrow();
+        let rows: Vec<_> = layout
+            .visible_lines()
+            .map(|display| {
+                let row = self.visual_row(&buffer, display);
+                let range = find_row(buffer.rope(), layout, row.line, row.columns, cells);
+                (display, range)
+            })
+            .collect();
         if bar.view_task.is_some()
             || bar
                 .viewport
                 .as_ref()
-                .is_some_and(|view| view.lines == lines && view.left == left && view.cells == cells)
+                .is_some_and(|view| view.rows == rows && view.cells == cells)
         {
             return;
         }
-        let rope = self.buffer.borrow().rope().clone();
+        let rope = buffer.rope().clone();
+        drop(buffer);
         let cancel = bar.cancel.clone();
         let view_cancel = cancel.clone();
         let source = rope.clone();
-        let layout = layout.clone();
-        let work = cx.background_executor().spawn(async move {
-            visible_matches(&rope, &matches, lines, &layout, cells, &view_cancel)
-        });
-        bar.view_task = Some(cx.spawn(async move |entity, cx| {
-            let result = work.await;
-            entity
-                .update(cx, |editor, cx| {
-                    if let Some(bar) = editor
-                        .find
-                        .as_mut()
-                        .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
-                    {
-                        bar.view_task = None;
-                        if editor.buffer.borrow().rope().is_instance(&source) {
-                            bar.viewport = result;
+        let work = cx
+            .background_executor()
+            .spawn(async move { visible_matches(&rope, &matches, rows, cells, &view_cancel) });
+        self.find.as_mut().expect("find is open").view_task =
+            Some(cx.spawn(async move |entity, cx| {
+                let result = work.await;
+                entity
+                    .update(cx, |editor, cx| {
+                        if let Some(bar) = editor
+                            .find
+                            .as_mut()
+                            .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
+                        {
+                            bar.view_task = None;
+                            if editor.buffer.borrow().rope().is_instance(&source) {
+                                bar.viewport = result;
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                })
-                .ok();
-        }));
+                    })
+                    .ok();
+            }));
     }
 
+    pub(super) fn find_hits(&self, display: usize) -> &[(usize, Range<usize>)] {
+        let Some(viewport) = self.find.as_ref().and_then(|bar| bar.viewport.as_ref()) else {
+            return &[];
+        };
+        let hits = &viewport.matches;
+        let start = hits.partition_point(|(row, _)| *row < display);
+        let end = start + hits[start..].partition_point(|(row, _)| *row == display);
+        &hits[start..end]
+    }
+
+    #[cfg(test)]
     pub(super) fn find_visible(&self) -> impl Iterator<Item = &(usize, Range<usize>)> {
         self.find
             .iter()
@@ -826,40 +851,50 @@ impl Editor {
     }
 }
 
+fn find_row(
+    rope: &Rope,
+    layout: &Layout,
+    line: usize,
+    columns: Range<usize>,
+    cells: usize,
+) -> Range<usize> {
+    let slice = rope.line(line);
+    let first = if layout.left == 0 {
+        columns.start
+    } else {
+        window_start(slice, layout.left).min(columns.end)
+    };
+    let start = rope.line_to_char(line) + first;
+    let chars = slice.chars_at(first).take(columns.end - first);
+    let end = start + char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
+    start..end
+}
+
 fn visible_matches(
     rope: &Rope,
     matches: &Matches,
-    lines: Vec<Range<usize>>,
-    layout: &Layout,
+    rows: Vec<(usize, Range<usize>)>,
     cells: usize,
     cancel: &AtomicBool,
 ) -> Option<Viewport> {
-    let left = layout.left;
     let mut visible = Vec::new();
-    for line in lines.iter().cloned().flatten() {
+    for (display, range) in &rows {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let slice = rope.line(line);
-        let first = window_start(slice, left);
-        let start = rope.line_to_char(line) + first;
-        let chars = slice.chars_at(first);
-        let column = char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
-        let end = start + column;
-        let bytes = rope.char_to_byte(start)..rope.char_to_byte(end);
+        let bytes = rope.char_to_byte(range.start)..rope.char_to_byte(range.end);
         for hit in matches
             .pattern
             .in_range(&matches.text, &matches.index, bytes)
         {
             visible.push((
-                line,
+                *display,
                 rope.byte_to_char(hit.start)..rope.byte_to_char(hit.end),
             ));
         }
     }
     Some(Viewport {
-        lines,
-        left,
+        rows,
         cells,
         matches: visible,
     })
@@ -1164,9 +1199,30 @@ mod tests {
         let layout = Layout::new(metrics, 1, 0., 20.)
             .with_left(2)
             .with_origins(&origins);
-        let lines = std::iter::once(0..1).collect();
-        let view = visible_matches(&rope, &matches, lines, &layout, 1, &cancel).unwrap();
+        let rows = vec![(0, find_row(&rope, &layout, 0, 0..4, 1))];
+        let view = visible_matches(&rope, &matches, rows, 1, &cancel).unwrap();
         assert_eq!(view.matches, [(0, 3..4)]);
+    }
+
+    fn prepare_row(
+        view: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        delayed: bool,
+        wrap: bool,
+        width: usize,
+    ) {
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.selection(), 0..0);
+            if wrap {
+                editor.wrap.test_width = Some(width);
+                editor.set_soft_wrap(true, cx);
+                assert!(!editor.layout_ready());
+            } else if delayed {
+                editor.delay_next_row(width);
+            } else {
+                editor.test_row_step = Some(width);
+            }
+        });
     }
 
     #[gpui_kit::test]
@@ -1178,16 +1234,17 @@ mod tests {
             ("shift-down cmd-f x y", Some("xy")),
             ("shift-down cmd-f x y escape", None),
         ] {
-            for delayed in [false, true] {
+            for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
                 let (view, cx) = open(cx, text, None);
-                view.update(cx, |editor, _| {
-                    if delayed {
-                        editor.delay_next_row(10);
-                    } else {
-                        editor.test_row_step = Some(10);
+                prepare_row(&view, cx, delayed, wrap, 10);
+                if wrap {
+                    let handle = cx.update(|window, _| window.window_handle());
+                    for key in keys.split_whitespace() {
+                        cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
                     }
-                });
-                cx.simulate_keystrokes(keys);
+                } else {
+                    cx.simulate_keystrokes(keys);
+                }
                 cx.run_until_parked();
                 cx.update(|window, cx| {
                     let editor = view.read(cx);
@@ -1208,16 +1265,10 @@ mod tests {
         use gpui_kit::{Modifiers, MouseDownEvent, PlatformInput, point, px};
 
         cx.update(crate::init);
-        for delayed in [false, true] {
+        for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
             let (view, cx) = open(cx, "0123456789abcdefghij", None);
-            view.update(cx, |editor, _| {
-                if delayed {
-                    editor.delay_next_row(10);
-                } else {
-                    editor.test_row_step = Some(10);
-                }
-            });
             if !delayed {
+                prepare_row(&view, cx, delayed, wrap, 10);
                 cx.simulate_keystrokes("down cmd-f");
             }
             let position = view.read_with(cx, |editor, _| {
@@ -1225,6 +1276,7 @@ mod tests {
             });
             cx.simulate_mouse_move(position, None, Modifiers::default());
             if delayed {
+                prepare_row(&view, cx, delayed, wrap, 10);
                 let handle = cx.update(|window, _| window.window_handle());
                 for key in ["down", "cmd-f"] {
                     cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
@@ -1267,7 +1319,7 @@ mod tests {
             ("Replace with", "backspace tab cmd-a r tab s", "r", "ps"),
             ("Find", "backspace escape z", "", ""),
         ] {
-            for delayed in [false, true] {
+            for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
                 let (view, cx) = open(cx, text, None);
                 cx.simulate_keystrokes("cmd-r x y tab p q");
                 let start = view.read_with(cx, |editor, _| {
@@ -1277,14 +1329,7 @@ mod tests {
                 cx.simulate_click(start, Modifiers::default());
                 let position = cx.debug_bounds(field).unwrap().center();
                 cx.simulate_mouse_move(position, None, Modifiers::default());
-                view.update(cx, |editor, _| {
-                    assert_eq!(editor.selection(), 0..0);
-                    if delayed {
-                        editor.delay_next_row(10);
-                    } else {
-                        editor.test_row_step = Some(10);
-                    }
-                });
+                prepare_row(&view, cx, delayed, wrap, 10);
                 let handle = cx.update(|window, _| window.window_handle());
                 cx.dispatch_keystroke(handle, Keystroke::parse("shift-down").unwrap());
                 cx.update(|window, cx| {
@@ -1339,6 +1384,7 @@ mod tests {
         view: &Entity<Editor>,
         cx: &mut VisualTestContext,
         delayed: bool,
+        wrap: bool,
         select: bool,
     ) {
         use gpui_kit::{Modifiers, point, px};
@@ -1350,14 +1396,7 @@ mod tests {
         });
         cx.simulate_mouse_move(start, None, Modifiers::default());
         cx.simulate_click(start, Modifiers::default());
-        view.update(cx, |editor, _| {
-            assert_eq!(editor.selection(), 0..0);
-            if delayed {
-                editor.delay_next_row(3);
-            } else {
-                editor.test_row_step = Some(3);
-            }
-        });
+        prepare_row(view, cx, delayed, wrap, 3);
         keys(cx, if select { "shift-down" } else { "down" });
     }
 
@@ -1373,10 +1412,10 @@ mod tests {
             ("Replace All", "", false, " "),
             ("Replace", "", false, " foo"),
         ] {
-            for delayed in [false, true] {
+            for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
                 std::fs::write(&path, original).unwrap();
                 let (view, cx) = open(cx, original, Some(path.clone()));
-                start_row_move(&view, cx, delayed, button == "Replace");
+                start_row_move(&view, cx, delayed, wrap, button == "Replace");
                 // No executor drain between movement, field click, text and button.
                 click(cx, "Replace with");
                 keys(cx, input);
@@ -1416,10 +1455,10 @@ mod tests {
         cx.update(crate::init);
         let path = temp_path("find-reopen.txt");
         for (shortcut, replace) in [("cmd-f", false), ("cmd-r", true)] {
-            for delayed in [false, true] {
+            for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
                 std::fs::write(&path, "foo foo").unwrap();
                 let (view, cx) = open(cx, "foo foo", Some(path.clone()));
-                start_row_move(&view, cx, delayed, false);
+                start_row_move(&view, cx, delayed, wrap, false);
                 click(cx, "Replace with");
                 keys(cx, "x");
                 click(cx, "Replace All");
@@ -1454,9 +1493,9 @@ mod tests {
     #[gpui_kit::test]
     fn later_field_input_cancels_the_queued_replacement(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        for delayed in [false, true] {
+        for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
             let (view, cx) = open(cx, "foo foo", None);
-            start_row_move(&view, cx, delayed, false);
+            start_row_move(&view, cx, delayed, wrap, false);
             click(cx, "Replace with");
             keys(cx, "x");
             click(cx, "Replace All");
@@ -1475,12 +1514,12 @@ mod tests {
     fn split_typing_and_save_wait_for_the_find_worker(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let path = temp_path("find-split.txt");
-        for delayed in [false, true] {
+        for (delayed, wrap) in [(false, false), (true, false), (true, true)] {
             std::fs::write(&path, "foo foo").unwrap();
             let (view, cx) = open(cx, "foo foo", Some(path.clone()));
             let split = view.update(cx, Editor::split);
             split.update(cx, |editor, cx| editor.select_to(7, false, cx));
-            start_row_move(&view, cx, delayed, true);
+            start_row_move(&view, cx, delayed, wrap, true);
             click(cx, "Replace with");
             keys(cx, "x");
             click(cx, "Replace");
@@ -1500,24 +1539,26 @@ mod tests {
     #[gpui_kit::test]
     fn reopened_find_keeps_its_own_keys_without_stealing_split_focus(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let (view, cx) = open(cx, "foo foo", None);
-        let split = view.update(cx, Editor::split);
-        view.update(cx, |editor, _| editor.delay_next_row(3));
-        keys(cx, "shift-down cmd-r tab x escape cmd-f y");
-        cx.update(|window, cx| {
-            let focus = split.read(cx).focus_handle().clone();
-            window.focus(&focus, cx);
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            assert!(split.read(cx).focus_handle().is_focused(window));
-            let editor = view.read(cx);
-            let bar = editor.find.as_ref().unwrap();
-            assert_eq!(bar.query.text, "y");
-            assert!(bar.replacement.is_empty());
-            assert_eq!(editor.selection(), 0..3);
-            assert!(!editor.buffer().is_modified());
-        });
+        for wrap in [false, true] {
+            let (view, cx) = open(cx, "foo foo", None);
+            let split = view.update(cx, Editor::split);
+            prepare_row(&view, cx, true, wrap, 3);
+            keys(cx, "shift-down cmd-r tab x escape cmd-f y");
+            cx.update(|window, cx| {
+                let focus = split.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(split.read(cx).focus_handle().is_focused(window));
+                let editor = view.read(cx);
+                let bar = editor.find.as_ref().unwrap();
+                assert_eq!(bar.query.text, "y");
+                assert!(bar.replacement.is_empty());
+                assert_eq!(editor.selection(), 0..3);
+                assert!(!editor.buffer().is_modified());
+            });
+        }
     }
 
     #[gpui_kit::test]

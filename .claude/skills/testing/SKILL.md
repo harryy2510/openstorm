@@ -125,3 +125,9 @@ For a mounted click between queued keys, move the pointer before delaying input.
 ## Ordered input across split views
 
 Use one update per issuing view without draining the executor between keystrokes. Check both selections after switching back as well as after each undo. When replaying between views, emit document edits before calling `cx.defer` for the next view. GPUI 0.3.16 drains those effects in order (`src/app.rs:2400-2426,2743-2747`). Calling the other view directly would use stale offsets. Test a closed split with two layout waits and no further paint, then check the saved file.
+
+## Wrapped input and row edges
+
+Use `Editor::update_bounds` to narrow a settled 20-cell view to 10 cells. Dispatch a selection, replacement and drag before parking the executor. Compare both event orders against settled geometry, including the release position, disk bytes and redo (`crates/storm-editor/src/editor.rs`, `delayed_drag_and_typing_match_immediate_input`). For a mounted prompt, pin only the measured cell count so the buttons still fit. Use the actual wrap worker and dispatch each key and pointer event without parking (`gpui-pre` 0.3.16 `src/app/test_context.rs:651-687,954-964`, `crates/storm-editor/src/editor/find_bar.rs`, `prepare_row`).
+
+For shared edits, compare the receiving pane’s first source column and fractional pixel displacement. For exact-fit EOF, inspect both painted caret bounds at the right clip. A click at the right edge of a continuation must stay with its last base and combining marks. `Rope::chars_at(end).reversed()` starts immediately before the boundary (`ropey` 1.6.1 `src/rope.rs:1032`, `src/iter.rs:439`). Bound that walk to the current row and one base plus `MAX_ZERO_WIDTH_RUN` marks (`crates/storm-editor/src/layout/wrap.rs`, `Row::offset_at_cell`).

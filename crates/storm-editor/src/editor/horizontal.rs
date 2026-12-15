@@ -282,7 +282,6 @@ pub(super) struct Horizontal {
 }
 
 impl Horizontal {
-    #[cfg(test)]
     pub(super) fn is_indexing(&self) -> bool {
         self.job.is_some()
     }
@@ -579,6 +578,9 @@ impl Editor {
     }
 
     pub(super) fn reveal_column(&mut self, point: Point) {
+        if self.wrap.enabled {
+            return;
+        }
         // Ordinary typing at the left margin needs no retained rope root.
         if self.left == 0 {
             let cells = self.full_cells();
@@ -597,6 +599,9 @@ impl Editor {
     }
 
     pub(super) fn sync_horizontal(&mut self, cx: &mut Context<Self>) {
+        if self.wrap.enabled {
+            return;
+        }
         if let Some(source) = &self.horizontal.source
             && !source.is_instance(self.buffer.borrow().rope())
         {
@@ -683,6 +688,9 @@ impl Editor {
     }
 
     pub(super) fn clamp_horizontal(&mut self, cx: &mut Context<Self>) {
+        if self.wrap.enabled {
+            return;
+        }
         if matches!(self.horizontal.pending, Some(Target::Reveal(_))) {
             // All queued cursor shifts have landed. Retry from the current head.
             self.reveal_caret();
@@ -701,8 +709,9 @@ impl Editor {
         self.sync_horizontal(cx);
     }
 
-    pub(super) fn scroll_horizontal(&mut self, pixels: f32, cx: &mut Context<Self>) {
-        if pixels == 0. {
+    /// Scroll the unwrapped viewport by a signed pixel delta.
+    pub fn scroll_horizontal(&mut self, pixels: f32, cx: &mut Context<Self>) {
+        if self.wrap.enabled || pixels == 0. {
             return;
         }
         self.horizontal_remainder += pixels / self.metrics.cell_width;
