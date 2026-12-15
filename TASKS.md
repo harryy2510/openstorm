@@ -319,8 +319,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: tests apply one action from each source, reject stale edits and undo a multi-file action.
 
 ### T44 Extract variable and function
-- status: blocked
-- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
+- status: done
 - needs: T39
 - crates: storm-analysis, storm-app, storm-editor
 - scope: preview and apply extract variable and function, respecting bindings, scope and control flow.
@@ -402,8 +401,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: app tests assert argv and cwd, exit status, output ordering, stop of child work and independent sessions in two projects.
 
 ### T55 Vitest test discovery and gutter actions
-- status: blocked
-- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
+- status: done
 - needs: T35, T54
 - crates: storm-analysis, storm-run, storm-app, storm-editor
 - scope: find supported Vitest test declarations and use the project's installed Vitest to run a selected test or suite from the gutter.
