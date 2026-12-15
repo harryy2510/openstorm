@@ -464,7 +464,8 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: tests cover overlapping selections, undo, scoped folds, delimiter pairs that ignore strings and comments, and Unicode cursor positions.
 
 ### T63 Soft wrap and large-file behavior
-- status: todo
+- status: blocked
+- reason: [PR #41](https://github.com/harryy2510/openstorm/pull/41) reached four fix rounds. The [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49455339690/job/152238837787) measured 0.33% idle CPU against 0.07% for the baseline. The large-file and tools sessions were skipped. Keep the failed head open. T68 through T71 cover the remaining work separately.
 - needs: T62
 - crates: storm-editor, storm-app, storm-perf
 - scope: add visual soft wrap and a bounded large-file mode, including reliable movement and scrolling on minified lines.
@@ -477,9 +478,37 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - scope: expose keymap editing, light and dark themes and font preferences with consistent defaults and durable settings.
 - done when: app tests update and reload preferences, confirm shared styling across tool windows, and keep a valid default when a saved keymap or font cannot load.
 
+### T68 Bounded large-file editing
+- status: todo
+- needs: T62
+- crates: storm-editor
+- scope: keep editing, highlighting and paint bounded for large documents and minified lines with visual wrap off. Clip work to the viewport and preserve logical line positions.
+- done when: headless tests exercise scrolling, hit testing, cursor movement, selection, edits and undo on a 100 MiB document and a 5 MiB line. Cover CRLF and combining marks, and assert bounded layout work at both ends of a long line.
+
+### T69 Idle CPU measurement details
+- status: todo
+- needs: T9
+- crates: storm-perf, .github/workflows
+- scope: include each binary's revision, baseline run ID, process CPU time and sample duration in the macOS performance artifact. Keep the current sample, comparison, thresholds and failure behavior.
+- done when: report tests distinguish baseline and candidate samples and catch missing or malformed measurements. CI preserves diagnostic data on a failed comparison and a planted idle CPU regression still fails the gate.
+
+### T70 Visual soft wrap
+- status: todo
+- needs: T59, T64, T68
+- crates: storm-editor
+- scope: add a wrap toggle, cancellable layout and visual row navigation without changing file contents. Keep gutter actions, folding and search aligned with the text.
+- done when: headless tests cover wrapped clicks, vertical movement, combining marks, selection, editing, undo, resize, split views, gutter actions, folds and find. Verify caret reveal respects manual scrolling and unchanged frames schedule no further reflow.
+
+### T71 Large-file input and paint evidence
+- status: todo
+- needs: T69, T70
+- crates: storm-app, storm-perf, .github/workflows
+- scope: exercise real typing and scrolling with wrap off and on for a 100 MiB file and a 5 MiB single line. Measure horizontal movement on an unwrapped single line. Preserve the existing paired and Git and Run workloads.
+- done when: tests reject missing, malformed or short sessions. Each case records 1,000 typing and 1,000 scrolling attempts with actual movement and paint. The paired gate including idle CPU passes, and the fixtures meet SPEC input and paint limits with reference evidence where D15 requires it.
+
 ### T65 Project lifecycle under sustained use
 - status: todo
-- needs: T45, T56, T59, T61, T63, T64
+- needs: T45, T56, T59, T61, T64, T71
 - crates: storm-app, storm-analysis, storm-debug, storm-lsp, storm-run, storm-perf
 - scope: validate five projects, switching focus, memory pressure and repeated open and close, including user run and debug sessions.
 - done when: lifecycle tests demonstrate no leaked background servers, watchers, terminal or debug processes. Mac sessions cover active and inactive CPU, startup, typing, scroll, index, search and per-project RSS.
