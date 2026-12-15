@@ -146,7 +146,8 @@ fn wanted_with_budget(
     let margin = (end_visible - first_visible).max(MIN_MARGIN_LINES);
     let first = first_visible.saturating_sub(margin);
     let last = (end_visible + margin).min(lines);
-    let window = rope.line_to_byte(first)..rope.line_to_byte(last).min(limit);
+    let end = rope.line_to_byte(last).min(limit);
+    let window = rope.line_to_byte(first).max(end.saturating_sub(budget))..end;
     (need, window)
 }
 
@@ -415,7 +416,17 @@ impl Highlighter {
         if self.running || self.disabled {
             return None;
         }
-        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
+        // A single minified line may be smaller than the document limit
+        // but still too large to parse on every edit. Test the byte extent
+        // using the line index, without reading the contents of the line.
+        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES
+            || (rope.len_bytes() > MAX_WINDOW_BYTES
+                && visible.iter().any(|range| {
+                    let end = range.end.min(rope.len_lines());
+                    let start = range.start.min(end);
+                    rope.line_to_byte(end) - rope.line_to_byte(start) > MAX_WINDOW_BYTES
+                }))
+        {
             self.invalidate();
             // The tree is several times the text: do not keep it for a buffer that is not
             // highlighted.
@@ -543,6 +554,15 @@ pub fn style_line(
     spans: &[HighlightSpan],
     max_cells: usize,
 ) -> StyledLine {
+    if spans.is_empty() {
+        let text = crate::layout::clip_line(chars, max_cells);
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(text.len(), None)]
+        };
+        return StyledLine { text, runs };
+    }
     let mut text = String::new();
     let mut runs: Vec<(usize, Option<TokenKind>)> = Vec::new();
     let mut display = 0;
@@ -1029,6 +1049,13 @@ mod tests {
             let spans = [span(0..3, TokenKind::Keyword)];
             for max_cells in 0..14 {
                 let styled = style_line(line.chars(), 0, &spans, max_cells);
+                let plain = style_line(line.chars(), 1234, &[], max_cells);
+                assert_eq!(plain.text, styled.text);
+                if plain.text.is_empty() {
+                    assert!(plain.runs.is_empty());
+                } else {
+                    assert_eq!(plain.runs, vec![(plain.text.len(), None)]);
+                }
                 assert_eq!(
                     styled.text,
                     clip_line(line.chars(), max_cells),

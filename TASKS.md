@@ -479,7 +479,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: app tests update and reload preferences, confirm shared styling across tool windows, and keep a valid default when a saved keymap or font cannot load.
 
 ### T68 Bounded large-file editing
-- status: todo
+- status: done
 - needs: T62
 - crates: storm-editor
 - scope: keep editing, highlighting and paint bounded for large documents and minified lines with visual wrap off. Clip work to the viewport and preserve logical line positions.

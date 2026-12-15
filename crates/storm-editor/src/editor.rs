@@ -26,12 +26,13 @@ use crate::edit::{self, Change};
 use crate::highlight::{
     Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
 };
-use crate::layout::{Layout, Metrics, line_chars};
+use crate::layout::{Layout, Metrics, window_start};
 use crate::motion::{self, Motion};
 
 mod cursors;
 mod find_bar;
 mod fold;
+mod horizontal;
 mod reformat;
 mod structure;
 
@@ -208,6 +209,8 @@ pub struct Editor {
     head: usize,
     secondary: Vec<cursors::Cursor>,
     scroll_top: f64,
+    left: usize,
+    horizontal_remainder: f32,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
@@ -272,6 +275,8 @@ impl Editor {
             head: 0,
             secondary: Vec::new(),
             scroll_top: 0.,
+            left: 0,
+            horizontal_remainder: 0.,
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -319,6 +324,7 @@ impl Editor {
             view.anchor = self.anchor;
             view.head = self.head;
             view.scroll_top = self.scroll_top;
+            view.left = self.left;
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
@@ -686,6 +692,7 @@ impl Editor {
             self.bounds.size.height.as_f32(),
         )
         .with_gutter_lines(lines)
+        .with_left(self.left)
     }
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
@@ -707,7 +714,9 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
-        let line = self.buffer.borrow().offset_to_point(self.head).line;
+        let caret = self.buffer.borrow().offset_to_point(self.head);
+        self.reveal_column(caret);
+        let line = caret.line;
         self.folds.unfold(line, false);
         if let Some(display) = self.folds.display_line(line) {
             self.scroll_top = self.layout().scroll_to_reveal(display);
@@ -1029,13 +1038,20 @@ impl Editor {
                 Some(rows) => rows.next().expect("visible lines are inside the rope"),
                 None => rope.line(line),
             };
-            let start = byte;
+            let left = window_start(slice, self.left);
+            let start = if left == 0 {
+                byte
+            } else {
+                byte + slice.char_to_byte(left)
+            };
             byte += slice.len_bytes();
             let spans = match &self.highlighter {
                 Some(highlighter) => highlighter.spans_for(start..byte),
                 None => &[],
             };
-            let chars = slice.chars().take_while(|&ch| !matches!(ch, '\r' | '\n'));
+            let chars = slice
+                .chars_at(left)
+                .take_while(|&ch| !matches!(ch, '\r' | '\n'));
             (line, style_line(chars, start, spans, max_cells))
         })
     }
@@ -1189,6 +1205,9 @@ impl Editor {
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
+            if self.left != 0 {
+                self.left = self.left.min(self.max_left());
+            }
             cx.notify();
         }
     }
@@ -1216,6 +1235,7 @@ impl Editor {
         let layout = self.layout();
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
+        let x = x.min(self.bounds.size.width.as_f32());
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
         if Layout::BREAKPOINT_LANE.contains(&x)
             && self.supports_breakpoints()
@@ -1278,6 +1298,7 @@ impl Editor {
         let (x, y) = self.local(self.pointer);
         let layout = self.layout();
         let line = self.folds.source_line(layout.line_at_y(y));
+        let x = x.min(self.bounds.size.width.as_f32());
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
         self.set_head(offset, true);
         self.goal_column = None;
@@ -1325,6 +1346,7 @@ impl Editor {
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.metrics.line_height));
         self.scroll_by(-f64::from(delta.y.as_f32()), cx);
+        self.scroll_horizontal(-delta.x.as_f32(), cx);
     }
 
     /// Measures the active font and keeps the first visible row when it changes.
@@ -1493,12 +1515,13 @@ impl Editor {
                 if !visible.contains(&display) {
                     return None;
                 }
-                let chars = line_chars(&buffer, at.line);
-                let start = rope.line_to_char(at.line);
+                let slice = rope.line(at.line);
+                let left = window_start(slice, self.left);
+                let start = rope.line_to_char(at.line) + left;
                 let span = layout.selection_span(
-                    chars,
+                    slice.chars_at(left),
                     start,
-                    buffer.line_len(at.line),
+                    buffer.line_len(at.line) - left,
                     &(offset..offset + 1),
                     max_cells,
                 )?;
@@ -1545,7 +1568,9 @@ impl Editor {
                 colors: line_colors,
             };
             run[0].color = colors.line_number;
-            if let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
+            if let Some(hint) = hints.and_then(|hints| hints.get(&line))
+                && self.left <= buffer.line_len(line)
+            {
                 let x =
                     px(layout.text_left() + layout.metrics.cell_width * 2.) + shaped.layout.width;
                 if x < width {
@@ -1564,24 +1589,27 @@ impl Editor {
             if !has_selection && hits.peek().is_none() {
                 continue;
             }
-            let start = rope.line_to_char(line);
-            let len = buffer.line_len(line);
+            let slice = rope.line(line);
+            let left = window_start(slice, self.left);
+            let start = rope.line_to_char(line) + left;
+            let len = buffer.line_len(line) - left;
+            if self.left > left + len {
+                continue;
+            }
+            let chars = || slice.chars_at(left).take(len);
+            let span_for = |range: &Range<usize>| {
+                layout.selection_span(chars(), start, len, range, max_cells)
+            };
             while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
-                if *hit_line != line {
+                if *hit_line != line || range.end < start {
                     continue;
                 }
                 let span = if range.is_empty() {
                     let column = range.start.saturating_sub(start);
-                    let x = layout.caret_x(line_chars(&buffer, line), column, max_cells);
+                    let x = layout.caret_x(chars(), column, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
-                    layout.selection_span(
-                        line_chars(&self.buffer.borrow(), line),
-                        start,
-                        len,
-                        range,
-                        max_cells,
-                    )
+                    span_for(range)
                 };
                 if let Some(span) = span {
                     find_rects.push(Bounds::new(
@@ -1590,13 +1618,7 @@ impl Editor {
                     ));
                 }
             }
-            if let Some(span) = layout.selection_span(
-                line_chars(&self.buffer.borrow(), line),
-                start,
-                len,
-                &selection,
-                max_cells,
-            ) {
+            if let Some(span) = span_for(&selection) {
                 selection_rects.push(Bounds::new(
                     origin + point(px(span.start), y),
                     size(px(span.end - span.start), line_height),
@@ -1610,21 +1632,14 @@ impl Editor {
                 if selection.start > start + len {
                     break;
                 }
-                if let Some(span) = layout.selection_span(
-                    line_chars(&buffer, line),
-                    start,
-                    len,
-                    &selection,
-                    max_cells,
-                ) {
+                if let Some(span) = span_for(&selection) {
                     selection_rects.push(Bounds::new(
                         origin + point(px(span.start), y),
                         size(px(span.end - span.start), line_height),
                     ));
                 }
                 if focused && (start..=start + len).contains(&cursor.head) {
-                    let x =
-                        layout.caret_x(line_chars(&buffer, line), cursor.head - start, max_cells);
+                    let x = layout.caret_x(chars(), cursor.head - start, max_cells);
                     secondary_carets.push(Bounds::new(
                         origin + point(px(x), y),
                         size(px(CARET_WIDTH), line_height),
@@ -1646,16 +1661,18 @@ impl Editor {
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
-            caret: caret_display.filter(|_| focused).map(|display| {
-                let x = layout.caret_x(
-                    line_chars(&self.buffer.borrow(), caret.line),
-                    caret.column,
-                    max_cells,
-                );
-                Bounds::new(
+            caret: caret_display.filter(|_| focused).and_then(|display| {
+                let slice = rope.line(caret.line);
+                let left = window_start(slice, self.left);
+                let column = caret.column.checked_sub(left)?;
+                if self.left > buffer.line_len(caret.line) {
+                    return None;
+                }
+                let x = layout.caret_x(slice.chars_at(left), column, max_cells);
+                Some(Bounds::new(
                     origin + point(px(x), px(layout.line_y(display))),
                     size(px(CARET_WIDTH), line_height),
-                )
+                ))
             }),
             secondary_carets,
             caret_row: caret_display.map(row),
@@ -1977,7 +1994,12 @@ impl Render for Editor {
                 canvas(
                     move |bounds, window, cx| {
                         entity.update(cx, |editor, cx| {
+                            let resized = editor.bounds.size.width != bounds.size.width;
                             editor.bounds = bounds;
+                            if resized {
+                                let caret = editor.buffer.borrow().offset_to_point(editor.head);
+                                editor.reveal_column(caret);
+                            }
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);
                             editor.sync_highlights(cx);
@@ -2101,6 +2123,99 @@ mod tests {
             assert_eq!(editor.scroll_top(), 0.);
             editor.scroll_by(1e6, cx);
             assert_eq!(editor.scroll_top(), editor.layout().max_scroll_top());
+        });
+    }
+
+    fn narrow_view(editor: &mut Editor) {
+        editor.metrics.cell_width = 8.;
+        editor.metrics.line_height = 20.;
+        editor.bounds.size = size(px(editor.layout().column_x(40)), px(100.));
+    }
+
+    #[gpui_kit::test]
+    fn edit_and_undo_across_crlf_at_the_bottom_of_100_mib(cx: &mut TestAppContext) {
+        let rows = 100 * 1024;
+        let text = format!("{}\r\n", "a".repeat(1022)).repeat(rows);
+        let path = Some(PathBuf::from("large.ts"));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
+        drop(text);
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            let last = rows - 1;
+            editor.scroll_by(last as f64 * 20., cx);
+            let layout = editor.layout();
+            assert_eq!(layout.visible_lines(), last..rows + 1);
+            let hit = layout.hit_test(&editor.buffer(), layout.column_x(3), 5.);
+            assert_eq!(hit, last * 1024 + 3);
+            editor.select_to(hit, false, cx);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            let end = last * 1024 + 1022;
+            assert_eq!(editor.caret(), end);
+            editor.move_caret(Motion::Right, true, cx);
+            assert_eq!(editor.selection(), end..end + 2);
+            editor.insert_text("!", cx);
+            assert_eq!(editor.buffer().line_count(), rows);
+            assert_eq!(editor.buffer().rope().char(end), '!');
+            editor.edit_history(false, cx);
+            assert_eq!(editor.buffer().line_count(), rows + 1);
+            assert_eq!(editor.buffer().rope().slice(end..), "\r\n");
+            editor.sync_highlights(cx);
+            assert!(editor.highlighter.is_some());
+            assert!(editor.highlight_task.is_none());
+            editor.scroll_by(-1e9, cx);
+            assert_eq!(editor.layout().visible_lines(), 0..5);
+        });
+    }
+
+    fn assert_bounded_walk(editor: &Editor) {
+        let buffer = editor.buffer();
+        let slice = buffer.rope().line(0);
+        let left = window_start(slice, editor.left);
+        let mut visited = 0;
+        let chars = slice.chars_at(left).inspect(|_| visited += 1);
+        let painted = style_line(chars, slice.char_to_byte(left), &[], 40);
+        assert!(visited <= 42);
+        assert_eq!(painted.text, editor.styled_line(0, 40).text);
+    }
+
+    #[gpui_kit::test]
+    fn edit_and_undo_at_the_far_edge_of_a_5_mib_line(cx: &mut TestAppContext) {
+        let base = 5 * 1024 * 1024 - 4;
+        let text = format!("{}e\u{301}z", "x".repeat(base));
+        let path = Some(PathBuf::from("bundle.js"));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            assert_bounded_walk(editor);
+            assert_eq!(editor.styled_line(0, 40).text, "x".repeat(40));
+            editor.scroll_horizontal(1e8, cx);
+            let layout = editor.layout();
+            assert_eq!(layout.visible_lines(), 0..1);
+            assert!((base - 40..base).contains(&layout.left));
+            assert_bounded_walk(editor);
+            let suffix = editor.styled_line(0, 40);
+            assert!(suffix.text.ends_with("e\u{301}z"));
+            assert!(suffix.text.chars().count() <= 41);
+            let x = layout.column_x(base - layout.left) + 6.;
+            let hit = layout.hit_test(&editor.buffer(), x, 5.);
+            assert_eq!(hit, base + 2);
+            editor.select_to(hit, false, cx);
+            editor.move_caret(Motion::Right, true, cx);
+            assert_eq!(editor.selection(), base + 2..base + 3);
+            editor.insert_text("!", cx);
+            assert_eq!(editor.buffer().rope().slice(base..), "e\u{301}!");
+            editor.edit_history(false, cx);
+            assert_eq!(editor.buffer().rope().slice(base..), "e\u{301}z");
+            editor.sync_highlights(cx);
+            assert!(editor.highlighter.is_some());
+            assert!(editor.highlight_task.is_none());
+            editor.scroll_horizontal(-1e8, cx);
+            assert_eq!(editor.left, 0);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.caret(), base + 3);
+            assert!(editor.styled_line(0, 40).text.ends_with('z'));
+            editor.move_caret(Motion::LineStart, false, cx);
+            assert_eq!(editor.left, 0);
         });
     }
 

@@ -11,7 +11,7 @@ use storm_buffer::Rope;
 use super::{Editor, EditorColors};
 use crate::actions::Command;
 use crate::find::{MatchIndex, Pattern, Query};
-use crate::layout::{Layout, char_column};
+use crate::layout::{Layout, char_column, window_start};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -27,6 +27,7 @@ struct Matches {
 
 struct Viewport {
     lines: Vec<Range<usize>>,
+    left: usize,
     cells: usize,
     matches: Vec<(usize, Range<usize>)>,
 }
@@ -277,20 +278,20 @@ impl Editor {
             return;
         };
         let lines = self.folds.visible_source_lines(layout.visible_lines());
+        let left = layout.left;
         if bar.view_task.is_some()
-            || bar
-                .viewport
-                .as_ref()
-                .is_some_and(|view| view.lines == lines && view.cells == cells)
+            || bar.viewport.as_ref().is_some_and(|view| {
+                view.lines == lines && view.left == left && view.cells == cells
+            })
         {
             return;
         }
         let rope = self.buffer.borrow().rope().clone();
         let cancel = bar.cancel.clone();
         let view_cancel = cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { visible_matches(&rope, &matches, lines, cells, &view_cancel) });
+        let work = cx.background_executor().spawn(async move {
+            visible_matches(&rope, &matches, lines, left, cells, &view_cancel)
+        });
         bar.view_task = Some(cx.spawn(async move |entity, cx| {
             let result = work.await;
             entity
@@ -560,6 +561,7 @@ fn visible_matches(
     rope: &Rope,
     matches: &Matches,
     lines: Vec<Range<usize>>,
+    left: usize,
     cells: usize,
     cancel: &AtomicBool,
 ) -> Option<Viewport> {
@@ -568,8 +570,10 @@ fn visible_matches(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let start = rope.line_to_char(line);
-        let column = char_column(rope.line(line).chars(), cells as f32 + 0.5);
+        let slice = rope.line(line);
+        let first = window_start(slice, left);
+        let start = rope.line_to_char(line) + first;
+        let column = char_column(slice.chars_at(first), cells as f32 + 0.5);
         let end = start + column;
         let bytes = rope.char_to_byte(start)..rope.char_to_byte(end);
         for hit in matches
@@ -584,6 +588,7 @@ fn visible_matches(
     }
     Some(Viewport {
         lines,
+        left,
         cells,
         matches: visible,
     })
