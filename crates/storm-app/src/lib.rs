@@ -883,6 +883,7 @@ impl MainWindow {
             .open(path.clone());
         self.search.opened(&path);
         self.start_analysis(&path, cx);
+        self.refresh_test_gutter(&path, cx);
         self.sync_language(&path, false, cx);
         self.queue_problems(&path, cx);
         self.git_gutter(&path, cx);
@@ -1287,6 +1288,7 @@ impl MainWindow {
             return;
         }
         self.reloading.insert(path.to_path_buf(), false);
+        self.refresh_test_gutter(path, cx);
         let editor = editor.clone();
         let path = path.to_path_buf();
         let read_path = path.clone();
@@ -1324,6 +1326,9 @@ impl MainWindow {
                 };
                 this.panes.set_conflict(&path, conflict);
                 this.git_gutter(&path, cx);
+                if !conflict {
+                    this.refresh_test_gutter(&path, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -1569,6 +1574,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_terminal))
             .on_action(cx.listener(Self::choose_run))
+            .on_action(cx.listener(Self::run_current_test))
             .on_action(cx.listener(Self::toggle_run))
             .on_action(cx.listener(Self::stop_run))
             .on_action(cx.listener(Self::rerun))
