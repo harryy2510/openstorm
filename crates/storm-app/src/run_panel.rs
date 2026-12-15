@@ -488,7 +488,12 @@ mod tests {
             ],
         ] {
             let output = std::process::Command::new("git")
-                .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
                 .args(arguments)
                 .current_dir(&root)
                 .env_remove("GIT_DIR")
@@ -659,12 +664,12 @@ printf 'survived\n' >escaped
         visual.run_until_parked();
         assert!(panel.upgrade().is_none());
         let requests: Vec<_> = registrations.try_iter().collect();
-        let added = requests.iter().any(|request| {
-            matches!(request, WatchRequest::Add(path, true) if path == &root)
-        });
-        let removed = requests.iter().any(|request| {
-            matches!(request, WatchRequest::Remove(path, true) if path == &root)
-        });
+        let added = requests
+            .iter()
+            .any(|request| matches!(request, WatchRequest::Add(path, true) if path == &root));
+        let removed = requests
+            .iter()
+            .any(|request| matches!(request, WatchRequest::Remove(path, true) if path == &root));
         assert!(added && removed, "project watch leaked or never started");
         thread::sleep(Duration::from_millis(100));
         fs::write(root.join("release"), "").unwrap();

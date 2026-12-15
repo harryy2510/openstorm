@@ -75,7 +75,10 @@ fn sample(
     // Make the burst overlap the editor session, after the initial diff is on screen.
     run.wait_for("first_highlight", SESSION_TIMEOUT)?;
     for index in 0..128 {
-        fs::write(root.join(format!("event-{index}.ts")), "// external change\n")?;
+        fs::write(
+            root.join(format!("event-{index}.ts")),
+            "// external change\n",
+        )?;
     }
     fs::write(root.join("change.ts"), "refreshed\n")?;
     let moments = run.wait_for(event, SESSION_TIMEOUT)?;
