@@ -130,6 +130,7 @@ pub fn clip_line(chars: impl Iterator<Item = char>, max_cells: usize) -> String 
 pub struct Layout {
     pub metrics: Metrics,
     pub line_count: usize,
+    gutter_lines: usize,
     /// Kept in f64: at millions of lines an f32 offset loses whole pixels.
     pub scroll_top: f64,
     pub viewport_height: f32,
@@ -141,11 +142,17 @@ impl Layout {
         let mut layout = Self {
             metrics,
             line_count: line_count.max(1),
+            gutter_lines: line_count.max(1),
             scroll_top: 0.,
             viewport_height,
         };
         layout.scroll_top = layout.clamp_scroll(scroll_top);
         layout
+    }
+
+    pub(crate) fn with_gutter_lines(mut self, count: usize) -> Self {
+        self.gutter_lines = count.max(1);
+        self
     }
 
     fn line_height(&self) -> f64 {
@@ -164,7 +171,7 @@ impl Layout {
 
     /// Line numbers right-aligned with one cell of padding on each side.
     pub fn gutter_width(&self) -> f32 {
-        let digits = self.line_count.ilog10() as usize + 1;
+        let digits = self.gutter_lines.ilog10() as usize + 1;
         (digits.max(MIN_GUTTER_DIGITS) + 2) as f32 * self.metrics.cell_width
     }
 
@@ -207,7 +214,10 @@ impl Layout {
 
     /// The buffer offset a click at (`x`, `y`) puts the caret on.
     pub fn hit_test(&self, buffer: &Buffer, x: f32, y: f32) -> usize {
-        let line = self.line_at_y(y);
+        self.hit_test_line(buffer, x, self.line_at_y(y))
+    }
+
+    pub(crate) fn hit_test_line(&self, buffer: &Buffer, x: f32, line: usize) -> usize {
         let cell = (x - self.text_left()) / self.metrics.cell_width;
         let column = char_column(line_chars(buffer, line), cell);
         buffer.point_to_offset(Point::new(line, column))
