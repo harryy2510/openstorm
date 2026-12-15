@@ -135,7 +135,7 @@ impl MainWindow {
             let ready = match self.editors.get(&file.path) {
                 Some(editor) if file.buffer.is_none() => {
                     let editor = editor.read(cx);
-                    !editor.is_saving() && editor.buffer().rope().is_instance(&file.source)
+                    editor.can_apply_edits() && editor.buffer().rope().is_instance(&file.source)
                 }
                 None => file.buffer.is_some(),
                 Some(_) => false,

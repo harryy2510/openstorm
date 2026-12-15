@@ -654,6 +654,10 @@ impl MainWindow {
         else {
             return;
         };
+        self.toggle_line_at(path, line, cx);
+    }
+
+    pub(super) fn toggle_line_at(&mut self, path: PathBuf, line: u32, cx: &mut Context<Self>) {
         let breakpoints = &mut self.debug.breakpoints;
         if breakpoints
             .get_mut(&path)
@@ -723,6 +727,77 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui_kit::test]
+    async fn queued_breakpoint_survives_motion_and_a_pane_switch(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui_kit::{Keystroke, Modifiers, MouseDownEvent, PlatformInput, point};
+        use storm_editor::BreakpointRequested;
+
+        use crate::tests::{queue_delayed_replacement, temp_project};
+        use crate::{NextSplitter, SplitVertically, init, open};
+
+        let root = temp_project("pending-breakpoint");
+        let path = root.join("a.ts");
+        std::fs::write(&path, "0123456789\nsecond\nthird").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let origin = visual.debug_bounds("pane-editor").unwrap().origin;
+        cx.dispatch_action(window.into(), SplitVertically);
+        cx.dispatch_action(window.into(), NextSplitter);
+        let left = window
+            .update(cx, |view, _, _| view.editor().unwrap().clone())
+            .unwrap();
+        let toggles = Rc::new(Cell::new(0));
+        let count = toggles.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&left, move |_, event: &BreakpointRequested, _| {
+                assert_eq!(event.0, 2);
+                count.set(count.get() + 1);
+            })
+        });
+        let y = left.read_with(cx, |editor, _| editor.layout().line_y(1) + 2.);
+        let position = origin + point(px(8.), px(y));
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        queue_delayed_replacement(window, cx);
+        visual.update(|window, cx| {
+            let click = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(click), cx);
+        });
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-down").unwrap());
+        window
+            .update(cx, |view, window, cx| {
+                view.next_splitter(&NextSplitter, window, cx);
+                assert_ne!(view.editor().unwrap(), &left);
+                assert!(!left.read(cx).focus_handle().is_focused(window));
+                assert!(!left.read(cx).buffer().is_modified());
+                assert!(view.debug.breakpoints.is_empty());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                let editor = left.read(cx);
+                assert_eq!(editor.buffer().rope().to_string(), "b\nsecond\nthird");
+                assert_eq!(editor.buffer().offset_to_point(editor.caret()).line, 2);
+                assert!(!editor.focus_handle().is_focused(window));
+                assert_eq!(toggles.get(), 1);
+                assert_eq!(view.debug.breakpoints.len(), 1);
+                assert_eq!(view.debug.breakpoints[&path], BTreeSet::from([2]));
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui_kit::test]
     #[ignore = "requires the pinned js-debug stdio bundle and a local Node debugger socket"]

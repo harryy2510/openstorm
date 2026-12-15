@@ -14,7 +14,8 @@ use std::borrow::Cow;
 use gpui_kit::App;
 
 pub use editor::{
-    Editor, EditorColors, EditorFont, FONT_FAMILY, LineChange, PaintProbe, Painted, TextChanged,
+    BreakpointRequested, Editor, EditorColors, EditorFont, FONT_FAMILY, LineChange, PaintProbe,
+    Painted, TestRunRequested, TextChanged,
 };
 
 /// JetBrains Mono Regular, SIL Open Font License 1.1 (see assets/fonts/OFL.txt).

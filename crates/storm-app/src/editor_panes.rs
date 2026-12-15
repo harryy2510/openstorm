@@ -86,7 +86,7 @@ impl MainWindow {
         if !editors.contains_key(path) {
             let editor = owner.update(cx, Editor::split);
             editors.insert(path.to_path_buf(), editor.clone());
-            let modified = owner.read(cx).buffer().is_modified();
+            let modified = owner.read(cx).has_unsaved_changes(cx);
             let conflict = self.panes.all_tabs().any(|tabs| tabs.has_conflict(path));
             let strip = self.panes.tabs_mut(pane).expect("pane exists");
             strip.open(path.to_path_buf());
