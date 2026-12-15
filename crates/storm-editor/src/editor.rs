@@ -158,6 +158,13 @@ pub enum TextChanged {
     Reload,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineChange {
+    Added,
+    Modified,
+    Deleted,
+}
+
 impl EventEmitter<TextChanged> for Editor {}
 
 /// A text editor over one buffer: caret, selection and vertical scrolling.
@@ -167,6 +174,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    changed_lines: Option<(Rope, Arc<BTreeMap<usize, LineChange>>)>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -225,6 +233,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            changed_lines: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -276,6 +285,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.changed_lines = self.changed_lines.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -435,6 +445,32 @@ impl Editor {
 
     fn current_problem_lines(&self) -> Option<&BTreeMap<usize, bool>> {
         let (source, lines) = self.problem_lines.as_ref()?;
+        self.buffer
+            .borrow()
+            .rope()
+            .is_instance(source)
+            .then_some(lines)
+    }
+
+    pub fn set_changed_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, LineChange>>,
+        cx: &mut Context<Self>,
+    ) {
+        if lines.is_empty() && self.changed_lines.is_none() {
+            return;
+        }
+        self.changed_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    pub fn changed_line(&self, line: usize) -> Option<LineChange> {
+        self.current_changed_lines()?.get(&line).copied()
+    }
+
+    fn current_changed_lines(&self) -> Option<&BTreeMap<usize, LineChange>> {
+        let (source, lines) = self.changed_lines.as_ref()?;
         self.buffer
             .borrow()
             .rope()
@@ -1087,6 +1123,7 @@ struct Frame {
     lines: Vec<(usize, ColoredLine, ShapedLine)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
+    changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
     selection: Vec<Bounds<Pixels>>,
     find_hits: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
@@ -1146,6 +1183,21 @@ impl Editor {
         let hints = self.current_hints();
         let problem_lines = self.current_problem_lines();
         let mut problems = Vec::new();
+        let mut changed_lines = Vec::new();
+        if let Some(changes) = self.current_changed_lines() {
+            for (&line, &change) in changes.range(layout.visible_lines()) {
+                let y = px(layout.line_y(line));
+                let height = if change == LineChange::Deleted {
+                    px(3.)
+                } else {
+                    line_height
+                };
+                changed_lines.push((
+                    Bounds::new(origin + point(px(7.), y), size(px(3.), height)),
+                    change,
+                ));
+            }
+        }
         let mut selection_rects = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
@@ -1247,6 +1299,7 @@ impl Editor {
             lines,
             inlay_hints,
             problems,
+            changed_lines,
             selection: selection_rects,
             find_hits: find_rects,
             caret: (focused && caret_visible).then(|| {
@@ -1299,6 +1352,7 @@ fn paint(
         lines,
         inlay_hints,
         problems,
+        changed_lines,
         selection,
         find_hits,
         caret,
@@ -1322,6 +1376,14 @@ fn paint(
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
             window.paint_quad(fill(marker, color));
+        }
+        for (marker, change) in changed_lines {
+            let color = match change {
+                LineChange::Added => 0x46a758,
+                LineChange::Modified => 0x4c8ee8,
+                LineChange::Deleted => 0xe14f55,
+            };
+            window.paint_quad(fill(marker, rgb(color)));
         }
         let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
         for (line, text, number) in lines {
