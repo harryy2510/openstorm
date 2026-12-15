@@ -37,7 +37,7 @@ mod reformat;
 mod rows;
 mod structure;
 
-use find_bar::FindBar;
+use find_bar::{FindBar, FindControl, FindTarget};
 use reformat::Formatting;
 use rows::RowEdit;
 
@@ -242,6 +242,9 @@ impl EventEmitter<TestRunRequested> for Editor {}
 // Store pointer coordinates until preceding edits and scrolls have executed.
 // A hit-tested offset belongs to the old buffer and can select unrelated text.
 enum Input {
+    OpenFind(bool, gpui_kit::AnyWindowHandle, u64),
+    Find(FindControl),
+    AwaitFind,
     Command(Command),
     ResumeMove(Motion, bool),
     GoTo(usize, usize),
@@ -301,6 +304,8 @@ pub struct Editor {
     selection_history: Vec<(usize, usize)>,
     go_to_input: Option<String>,
     find: Option<FindBar>,
+    queued_find: FindTarget,
+    find_focus_revision: u64,
     selecting: bool,
     /// The last pointer position of a drag, in window coordinates.
     pointer: gpui_kit::Point<Pixels>,
@@ -395,6 +400,8 @@ impl Editor {
             selection_history: Vec::new(),
             go_to_input: None,
             find: None,
+            queued_find: FindTarget::Current,
+            find_focus_revision: 0,
             selecting: false,
             pointer: gpui_kit::Point::default(),
             autoscroll: None,
@@ -872,11 +879,15 @@ impl Editor {
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
-        if self.should_queue_input() {
+        if self.should_queue_input() && !self.only_find_wait() {
             let selection = Input::Select(offset, extend);
             self.queue_input(selection, cx);
             return;
         }
+        self.apply_selection(offset, extend, cx);
+    }
+
+    fn apply_selection(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
         self.secondary.clear();
         self.set_head(offset, extend);
         self.selection_history.clear();
@@ -930,7 +941,7 @@ impl Editor {
         self.input_order.borrow_mut().push_back(cx.weak_entity());
         let first = self.input.is_empty();
         let edit = match &input {
-            Input::Text(_) => true,
+            Input::Text(_) | Input::Find(FindControl::Replace(_)) | Input::AwaitFind => true,
             Input::Command(command) => matches!(
                 command,
                 Command::Backspace
@@ -978,6 +989,11 @@ impl Editor {
         while let Some(next) = input.pop_front() {
             self.replaying = true;
             match next {
+                Input::OpenFind(replace, handle, revision) => {
+                    self.replay_find(replace, handle, revision, cx);
+                }
+                Input::Find(control) => self.run_find_control(control, cx),
+                Input::AwaitFind => {}
                 Input::ResumeMove(motion, select) => self.apply_motion(motion, select, cx),
                 Input::GoTo(line, column) => self.jump_to_line(line, column, cx),
                 Input::Command(command) => self.editor_command(command, cx),
@@ -1016,6 +1032,18 @@ impl Editor {
                 }
             }
             self.replaying = false;
+            // Adjacent controls can invalidate the in-flight replacement. Move
+            // its wait to the last such control, never past another pane or edit.
+            if self.awaiting_find()
+                && matches!(input.front(), Some(Input::Find(_)))
+                && self
+                    .input_order
+                    .borrow()
+                    .get(1)
+                    .is_some_and(|view| view.entity_id() == cx.entity_id())
+            {
+                self.input.pop_front();
+            }
             if !self.input.is_empty() {
                 self.input.append(&mut input);
                 return;
@@ -1038,6 +1066,7 @@ impl Editor {
                 break;
             }
         }
+        self.queued_find = FindTarget::Current;
         self.queued_edit = false;
         if let Some(owner) = &self.save_owner {
             let id = cx.entity_id();
@@ -1640,6 +1669,10 @@ impl Editor {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if self.should_queue_input() && self.find_pending() {
+            self.queued_find = FindTarget::Editor;
+        }
+        self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
         self.selecting = false;
         self.autoscroll = None;
         let (x, y) = self.local(event.position);
@@ -3526,7 +3559,7 @@ mod tests {
         });
     }
 
-    fn temp_path(name: &str) -> PathBuf {
+    pub(super) fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("openstorm-editor-{}-{name}", std::process::id()))
     }
 

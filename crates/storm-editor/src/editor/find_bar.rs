@@ -9,21 +9,29 @@ use gpui_kit::{
 };
 use storm_buffer::Rope;
 
-use super::{Editor, EditorColors};
+use super::{Editor, EditorColors, Input};
 use crate::actions::Command;
 use crate::find::{MatchIndex, Pattern, Query};
 use crate::layout::{Layout, char_column_from, window_start};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
+pub(super) enum Field {
     Find,
     Replace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindTarget {
+    Current,
+    Field,
+    Editor,
+    Closed,
 }
 
 // Keep actions independent of the current selection and field. Both can
 // change between receiving a click and replaying it after a layout wait.
 #[derive(Clone)]
-enum FindControl {
+pub(super) enum FindControl {
     Command(Command),
     Focus(Field),
     Text(String),
@@ -83,6 +91,86 @@ impl Drop for FindBar {
 }
 
 impl Editor {
+    pub(super) fn find_pending(&self) -> bool {
+        match self.queued_find {
+            FindTarget::Current => self.find.is_some(),
+            FindTarget::Field | FindTarget::Editor => true,
+            FindTarget::Closed => false,
+        }
+    }
+
+    fn find_target(&self, window: &Window) -> bool {
+        let bar = self.find.as_ref();
+        match self.queued_find {
+            FindTarget::Current => bar.is_some_and(|bar| bar.focus.is_focused(window)),
+            FindTarget::Field => true,
+            FindTarget::Editor | FindTarget::Closed => false,
+        }
+    }
+
+    fn open_find(&mut self, replace: bool, cx: &mut Context<Self>) {
+        let selection = self.selection();
+        self.find.get_or_insert_with(|| {
+            let mut query = Query::default();
+            if (1..=256).contains(&selection.len()) {
+                let selected = self.buffer.borrow().rope().slice(selection).to_string();
+                if !selected.contains(['\n', '\r']) {
+                    query.text = selected;
+                }
+            }
+            FindBar {
+                query,
+                replacement: String::new(),
+                replace,
+                field: Field::Find,
+                select_input: false,
+                focus: cx.focus_handle(),
+                error: None,
+                cancel: Arc::default(),
+                search: None,
+                viewport: None,
+                view_task: None,
+                operation: None,
+                replacing: false,
+                matches: None,
+                pending: VecDeque::new(),
+                pending_selection: 0..0,
+                #[cfg(test)]
+                delayed: None,
+            }
+        });
+        self.apply_find(FindControl::Command(Command::OpenFind(replace)), cx);
+    }
+
+    // Seed from the selection at this point in document order. Only the
+    // most recent request in a still-focused pane may move keyboard focus.
+    pub(super) fn replay_find(
+        &mut self,
+        replace: bool,
+        handle: gpui_kit::AnyWindowHandle,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_find(replace, cx);
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                // A later click may have returned to this editor without
+                // closing Find. Only the last focus request can still apply.
+                let editor = view.read(cx);
+                if editor.find_focus_revision != revision {
+                    return;
+                }
+                let owner = &editor.focus_handle;
+                if owner.is_focused(window) || owner.contains_focused(window, cx) {
+                    let bar = editor.find.as_ref();
+                    let focus = bar.map_or(owner, |bar| &bar.focus).clone();
+                    window.focus(&focus, cx);
+                }
+            });
+        });
+    }
+
     pub(super) fn find_action(
         &mut self,
         command: Command,
@@ -91,53 +179,37 @@ impl Editor {
     ) -> bool {
         match command {
             Command::OpenFind(replace) => {
-                let selection = self.selection();
-                let bar = self.find.get_or_insert_with(|| {
-                    let mut query = Query::default();
-                    if (1..=256).contains(&selection.len()) {
-                        let selected = self.buffer.borrow().rope().slice(selection).to_string();
-                        if !selected.contains(['\n', '\r']) {
-                            query.text = selected;
-                        }
+                self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
+                if self.should_queue_input() && !self.only_find_wait() {
+                    self.queued_find = FindTarget::Field;
+                    let handle = window.window_handle();
+                    let revision = self.find_focus_revision;
+                    self.queue_input(Input::OpenFind(replace, handle, revision), cx);
+                } else {
+                    self.queued_find = FindTarget::Current;
+                    self.open_find(replace, cx);
+                    if let Some(bar) = &self.find {
+                        window.focus(&bar.focus, cx);
                     }
-                    FindBar {
-                        query,
-                        replacement: String::new(),
-                        replace,
-                        field: Field::Find,
-                        select_input: false,
-                        focus: cx.focus_handle(),
-                        error: None,
-                        cancel: Arc::default(),
-                        search: None,
-                        viewport: None,
-                        view_task: None,
-                        operation: None,
-                        replacing: false,
-                        matches: None,
-                        pending: VecDeque::new(),
-                        pending_selection: 0..0,
-                        #[cfg(test)]
-                        delayed: None,
-                    }
-                });
-                window.focus(&bar.focus, cx);
+                }
+                return true;
             }
-            Command::FindNext(_) if self.find.is_some() => {}
-            Command::DismissGoToLine if self.find.is_some() => {
+            Command::FindNext(_) if self.find_pending() => {}
+            Command::DismissGoToLine if self.find_pending() => {
+                self.find_focus_revision = self.find_focus_revision.wrapping_add(1);
+                if self.should_queue_input() && !self.only_find_wait() {
+                    self.queued_find = FindTarget::Closed;
+                } else {
+                    self.queued_find = FindTarget::Current;
+                }
                 window.focus(&self.focus_handle, cx);
             }
-            _ if !self.find_focused(window) => return false,
+            Command::Save => return false,
+            _ if !self.find_target(window) => return false,
             _ => {}
         }
         self.submit_find(FindControl::Command(command), cx);
         true
-    }
-
-    fn find_focused(&self, window: &Window) -> bool {
-        self.find
-            .as_ref()
-            .is_some_and(|bar| bar.focus.is_focused(window))
     }
 
     pub(super) fn type_find(
@@ -146,7 +218,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.find_focused(window) {
+        if !self.find_target(window) {
             return false;
         }
         self.submit_find(FindControl::Text(text.to_owned()), cx);
@@ -159,7 +231,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.find_focused(window) {
+        if !self.find_target(window) {
             return false;
         }
         match key {
@@ -181,10 +253,61 @@ impl Editor {
             queue.push(control);
             return;
         }
+        if self.should_queue_input() && !self.only_find_wait() {
+            self.queue_input(Input::Find(control), cx);
+        } else {
+            self.run_find_control(control, cx);
+        }
+    }
+
+    // With no intervening input, changing a field or a manual selection
+    // can still invalidate a stale worker, just as on the immediate path.
+    pub(super) fn only_find_wait(&self) -> bool {
+        self.awaiting_find() && self.input_order.borrow().len() == 1
+    }
+
+    pub(super) fn awaiting_find(&self) -> bool {
+        matches!(self.input.front(), Some(Input::AwaitFind))
+    }
+
+    pub(super) fn run_find_control(&mut self, control: FindControl, cx: &mut Context<Self>) {
+        let may_edit = self.replaying || matches!(control, FindControl::Replace(_));
         self.apply_find(control, cx);
+        if may_edit && self.find_edit_pending() && !self.only_find_wait() {
+            // Hold this document slot through indexing, navigation and the
+            // edit itself. Later pane input and saves must see the result.
+            self.queue_input(Input::AwaitFind, cx);
+        }
+    }
+
+    fn find_edit_pending(&self) -> bool {
+        self.find.as_ref().is_some_and(|bar| {
+            bar.replacing
+                || bar
+                    .pending
+                    .iter()
+                    .any(|control| matches!(control, FindControl::Replace(_)))
+        })
+    }
+
+    fn wake_find_input(&self, cx: &mut Context<Self>) {
+        if !self.awaiting_find() {
+            return;
+        }
+        // Check after this callback has installed a successor operation or
+        // cancelled the old one. A stale completion must not release a new wait.
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |editor, cx| {
+                if editor.awaiting_find() && !editor.find_edit_pending() {
+                    editor.drain_input(cx);
+                }
+            });
+        });
     }
 
     fn apply_find(&mut self, control: FindControl, cx: &mut Context<Self>) {
+        self.wake_find_input(cx);
         let selection = self.selection();
         let Some(bar) = &mut self.find else { return };
         if (bar.search.is_some() || bar.operation.is_some())
@@ -293,6 +416,7 @@ impl Editor {
     }
 
     pub(super) fn restart_find(&mut self, cx: &mut Context<Self>) {
+        self.wake_find_input(cx);
         let Some(bar) = &mut self.find else { return };
         bar.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -334,6 +458,7 @@ impl Editor {
             let matches = work.await;
             entity
                 .update(cx, |editor, cx| {
+                    editor.wake_find_input(cx);
                     if let Some(bar) = editor
                         .find
                         .as_mut()
@@ -440,6 +565,7 @@ impl Editor {
             let hit = work.await;
             entity
                 .update(cx, |editor, cx| {
+                    editor.wake_find_input(cx);
                     let current = editor.selection();
                     let Some(bar) = editor
                         .find
@@ -463,8 +589,13 @@ impl Editor {
                             bar.pending.clear();
                         }
                         bar.pending_selection = hit.clone();
-                        editor.select_to(hit.start, false, cx);
-                        editor.select_to(hit.end, true, cx);
+                        if editor.awaiting_find() {
+                            editor.apply_selection(hit.start, false, cx);
+                            editor.apply_selection(hit.end, true, cx);
+                        } else {
+                            editor.select_to(hit.start, false, cx);
+                            editor.select_to(hit.end, true, cx);
+                        }
                     }
                     editor.resume_find(cx);
                 })
@@ -512,6 +643,7 @@ impl Editor {
             let edit = work.await;
             entity
                 .update(cx, |editor, cx| {
+                    editor.wake_find_input(cx);
                     let current = editor.selection();
                     let Some(bar) = editor
                         .find
@@ -576,8 +708,13 @@ impl Editor {
                     colors.background
                 })
                 .on_click(cx.listener(move |editor, _, window, cx| {
-                    if let Some(bar) = &editor.find {
+                    if editor.find_pending()
+                        && let Some(bar) = &editor.find
+                    {
                         window.focus(&bar.focus, cx);
+                        if editor.should_queue_input() && !editor.only_find_wait() {
+                            editor.queued_find = FindTarget::Field;
+                        }
                         editor.submit_find(FindControl::Focus(field), cx);
                     }
                 }))
@@ -601,7 +738,9 @@ impl Editor {
                     colors.line_number
                 })
                 .on_click(cx.listener(move |editor, _, _, cx| {
-                    editor.submit_find(control.clone(), cx);
+                    if editor.find_pending() {
+                        editor.submit_find(control.clone(), cx);
+                    }
                 }))
                 .child(label)
         };
@@ -727,7 +866,7 @@ fn visible_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::tests::open;
+    use crate::editor::tests::{open, temp_path};
     use gpui_kit::{ClipboardItem, Entity, Keystroke, TestAppContext, VisualTestContext};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -1026,6 +1165,317 @@ mod tests {
         let lines = std::iter::once(0..1).collect();
         let view = visible_matches(&rope, &matches, lines, &layout, 1, &cancel).unwrap();
         assert_eq!(view.matches, [(0, 3..4)]);
+    }
+
+    #[gpui_kit::test]
+    fn delayed_selection_seeds_find_and_routes_typing_and_escape(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "0123456789abcdefghij";
+        for (keys, query) in [
+            ("shift-down cmd-f", Some("0123456789")),
+            ("shift-down cmd-f x y", Some("xy")),
+            ("shift-down cmd-f x y escape", None),
+        ] {
+            for delayed in [false, true] {
+                let (view, cx) = open(cx, text, None);
+                view.update(cx, |editor, _| {
+                    if delayed {
+                        editor.delay_next_row(10);
+                    } else {
+                        editor.test_row_step = Some(10);
+                    }
+                });
+                cx.simulate_keystrokes(keys);
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let editor = view.read(cx);
+                    let bar = editor.find.as_ref();
+                    assert_eq!(bar.map(|bar| bar.query.text.as_str()), query);
+                    let focus = bar.map_or(editor.focus_handle(), |bar| &bar.focus);
+                    assert!(focus.is_focused(window));
+                    assert_eq!(editor.selection(), 0..10);
+                    assert_eq!(editor.buffer().rope().to_string(), text);
+                    assert!(!editor.buffer().is_modified());
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_click_after_find_keeps_focus_when_the_queue_drains(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseDownEvent, PlatformInput, point, px};
+
+        cx.update(crate::init);
+        for delayed in [false, true] {
+            let (view, cx) = open(cx, "0123456789abcdefghij", None);
+            view.update(cx, |editor, _| {
+                if delayed {
+                    editor.delay_next_row(10);
+                } else {
+                    editor.test_row_step = Some(10);
+                }
+            });
+            if !delayed {
+                cx.simulate_keystrokes("down cmd-f");
+            }
+            let position = view.read_with(cx, |editor, _| {
+                editor.bounds.origin + point(px(editor.layout().column_x(2)), px(5.))
+            });
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            if delayed {
+                let handle = cx.update(|window, _| window.window_handle());
+                for key in ["down", "cmd-f"] {
+                    cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+                }
+                let target = view.read_with(cx, |editor, _| editor.queued_find);
+                assert!(target == FindTarget::Field);
+            }
+            cx.update(|window, cx| {
+                let click = MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(click), cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("z");
+            cx.update(|window, cx| {
+                let editor = view.read(cx);
+                assert!(editor.focus_handle().is_focused(window));
+                assert!(editor.find.as_ref().unwrap().query.text.is_empty());
+                assert_eq!(editor.caret(), 3);
+                assert_eq!(editor.buffer().rope().to_string(), "01z23456789abcdefghij");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn pending_selection_respects_find_field_clicks_and_escape(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+        use gpui_kit::{PlatformInput, point, px};
+
+        cx.update(crate::init);
+        let text = "0123456789abcdefghij";
+        for (field, keys, query, replacement) in [
+            ("Find", "backspace", "x", "pq"),
+            ("Replace with", "backspace", "xy", "p"),
+            ("Find", "backspace tab cmd-a r tab s", "xs", "r"),
+            ("Replace with", "backspace tab cmd-a r tab s", "r", "ps"),
+            ("Find", "backspace escape z", "", ""),
+        ] {
+            for delayed in [false, true] {
+                let (view, cx) = open(cx, text, None);
+                cx.simulate_keystrokes("cmd-r x y tab p q");
+                let start = view.read_with(cx, |editor, _| {
+                    editor.bounds.origin + point(px(editor.layout().column_x(0)), px(5.))
+                });
+                cx.simulate_mouse_move(start, None, Modifiers::default());
+                cx.simulate_click(start, Modifiers::default());
+                let position = cx.debug_bounds(field).unwrap().center();
+                cx.simulate_mouse_move(position, None, Modifiers::default());
+                view.update(cx, |editor, _| {
+                    assert_eq!(editor.selection(), 0..0);
+                    if delayed {
+                        editor.delay_next_row(10);
+                    } else {
+                        editor.test_row_step = Some(10);
+                    }
+                });
+                let handle = cx.update(|window, _| window.window_handle());
+                cx.dispatch_keystroke(handle, Keystroke::parse("shift-down").unwrap());
+                cx.update(|window, cx| {
+                    let down = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    };
+                    let up = MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    };
+                    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                    let editor = view.read(cx);
+                    assert!(editor.find.as_ref().unwrap().focus.is_focused(window));
+                });
+                for key in keys.split_whitespace() {
+                    cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+                }
+                if delayed {
+                    assert!(view.read_with(cx, |editor, _| editor.waiting_for_input()));
+                }
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let editor = view.read(cx);
+                    let document = editor.buffer().rope().to_string();
+                    if keys.contains("escape") {
+                        assert!(editor.find.is_none());
+                        assert!(editor.focus_handle().is_focused(window));
+                        assert_eq!(editor.selection(), 1..1);
+                        assert_eq!(document, "zabcdefghij");
+                        assert!(editor.buffer().is_modified());
+                    } else {
+                        let bar = editor.find.as_ref().unwrap();
+                        assert_eq!(bar.query.text, query);
+                        assert_eq!(bar.replacement, replacement);
+                        assert!(bar.focus.is_focused(window));
+                        assert_eq!(editor.selection(), 0..10);
+                        assert_eq!(document, text);
+                        assert!(!editor.buffer().is_modified());
+                    }
+                });
+            }
+        }
+    }
+
+    fn start_row_move(
+        view: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        delayed: bool,
+        select: bool,
+    ) {
+        use gpui_kit::{Modifiers, point, px};
+
+        cx.simulate_keystrokes("cmd-r f o o");
+        let start = view.read_with(cx, |editor, _| {
+            assert_eq!(editor.find_visible().count(), 2);
+            editor.bounds.origin + point(px(editor.layout().column_x(0)), px(5.))
+        });
+        cx.simulate_mouse_move(start, None, Modifiers::default());
+        cx.simulate_click(start, Modifiers::default());
+        view.update(cx, |editor, _| {
+            assert_eq!(editor.selection(), 0..0);
+            if delayed {
+                editor.delay_next_row(3);
+            } else {
+                editor.test_row_step = Some(3);
+            }
+        });
+        keys(cx, if select { "shift-down" } else { "down" });
+    }
+
+    #[gpui_kit::test]
+    fn row_move_orders_field_input_replacement_save_and_undo(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let path = temp_path("find-row.txt");
+        let original = "foo foo";
+        for (button, input, next, wanted) in [
+            ("Replace All", "x", false, "x x"),
+            ("Replace", "x", false, "x foo"),
+            ("Replace", "x", true, "foo x"),
+            ("Replace All", "", false, " "),
+            ("Replace", "", false, " foo"),
+        ] {
+            for delayed in [false, true] {
+                std::fs::write(&path, original).unwrap();
+                let (view, cx) = open(cx, original, Some(path.clone()));
+                start_row_move(&view, cx, delayed, button == "Replace");
+                // No executor drain between movement, field click, text and button.
+                click(cx, "Replace with");
+                keys(cx, input);
+                if next {
+                    click(cx, "Next");
+                }
+                click(cx, button);
+                view.read_with(cx, |editor, cx| {
+                    assert!(editor.has_unsaved_changes(cx));
+                    assert!(!editor.buffer().is_modified());
+                    if delayed {
+                        assert!(editor.find.as_ref().unwrap().replacement.is_empty());
+                    }
+                });
+                cx.run_until_parked();
+                view.update(cx, |editor, cx| {
+                    assert!(!editor.waiting_for_input());
+                    assert_eq!(editor.find.as_ref().unwrap().replacement, input);
+                    assert_eq!(editor.buffer().rope().to_string(), wanted);
+                    assert!(editor.buffer().is_modified());
+                    editor.save(cx);
+                });
+                cx.run_until_parked();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
+                cx.simulate_keystrokes("escape cmd-z");
+                view.read_with(cx, |editor, _| {
+                    assert_eq!(editor.buffer().rope().to_string(), original);
+                    assert!(!editor.buffer().can_undo());
+                });
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn later_field_input_cancels_the_queued_replacement(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for delayed in [false, true] {
+            let (view, cx) = open(cx, "foo foo", None);
+            start_row_move(&view, cx, delayed, false);
+            click(cx, "Replace with");
+            keys(cx, "x");
+            click(cx, "Replace All");
+            keys(cx, "y");
+            cx.run_until_parked();
+            view.read_with(cx, |editor, cx| {
+                assert_eq!(editor.find.as_ref().unwrap().replacement, "xy");
+                assert_eq!(editor.buffer().rope().to_string(), "foo foo");
+                assert!(!editor.has_unsaved_changes(cx));
+                assert!(!editor.waiting_for_input());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn split_typing_and_save_wait_for_the_find_worker(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let path = temp_path("find-split.txt");
+        for delayed in [false, true] {
+            std::fs::write(&path, "foo foo").unwrap();
+            let (view, cx) = open(cx, "foo foo", Some(path.clone()));
+            let split = view.update(cx, Editor::split);
+            split.update(cx, |editor, cx| editor.select_to(7, false, cx));
+            start_row_move(&view, cx, delayed, true);
+            click(cx, "Replace with");
+            keys(cx, "x");
+            click(cx, "Replace");
+            split.update(cx, |editor, cx| editor.type_text("z", cx));
+            view.update(cx, Editor::save);
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "x fooz");
+            view.read_with(cx, |editor, cx| {
+                assert!(!editor.has_unsaved_changes(cx));
+                assert!(!editor.waiting_for_input());
+                assert!(!editor.is_saving());
+            });
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reopened_find_keeps_its_own_keys_without_stealing_split_focus(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = open(cx, "foo foo", None);
+        let split = view.update(cx, Editor::split);
+        view.update(cx, |editor, _| editor.delay_next_row(3));
+        keys(cx, "shift-down cmd-r tab x escape cmd-f y");
+        cx.update(|window, cx| {
+            let focus = split.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(split.read(cx).focus_handle().is_focused(window));
+            let editor = view.read(cx);
+            let bar = editor.find.as_ref().unwrap();
+            assert_eq!(bar.query.text, "y");
+            assert!(bar.replacement.is_empty());
+            assert_eq!(editor.selection(), 0..3);
+            assert!(!editor.buffer().is_modified());
+        });
     }
 
     #[gpui_kit::test]
