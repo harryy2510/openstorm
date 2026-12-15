@@ -49,6 +49,8 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 ## Traps reviews have caught
 
+- **Duplicate event fields.** `serde_json` 1.0.157 `src/value/de.rs:136-144` replaces repeated keys. Read top-level fields with `MapAccess::next_entry` before accepting a perf event. Call `Deserializer::end` to reject trailing input (`src/de.rs:146`). Use raw JSON lines for duplicate-field tests because `json!` collapses them.
+
 - **Cost per frame that grows with line length.** GPUI's `shape_line` and layout cache hash, shape and walk the whole string every frame, even the parts off screen. A 5 MB minified line then costs a 5 MB copy, hash and glyph walk per frame and about 120 MB of cached glyphs. Clip every line to the visible columns plus one before shaping (PR #4).
 - **Unbounded history.** An undo stack with no cap keeps every keystroke and a full copy of every large delete. Cap by count and bytes (retro review of T2).
 - **Main-thread IO.** Blocking save, load or font registration on the main thread. Load and save run on the background executor; anything at startup is measured against the 300 ms cold start.

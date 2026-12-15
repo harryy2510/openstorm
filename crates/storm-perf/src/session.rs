@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::de::{Deserializer as _, Error as _, MapAccess, Visitor};
 use serde_json::Value;
 
 /// Must match `storm_app::perf::ENV` and `storm_app::perf::MARK`.
@@ -26,6 +27,34 @@ pub struct Run {
 pub struct Event {
     pub at: Duration,
     pub json: Value,
+}
+
+/// Decode fields once, before a duplicate can overwrite an invalid measurement.
+fn event_json(line: &str) -> serde_json::Result<Value> {
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a perf event with unique fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(M::Error::custom("duplicate perf event field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_str(line);
+    let event = decoder.deserialize_map(Fields)?;
+    decoder.end()?;
+    Ok(event)
 }
 
 impl Event {
@@ -221,7 +250,7 @@ impl Run {
             let Some(json) = line.strip_prefix(MARK) else {
                 continue;
             };
-            let json: Value = serde_json::from_str(json).map_err(io::Error::other)?;
+            let json = event_json(json).map_err(io::Error::other)?;
             let event = Event { at, json };
             if event.name() == "error" {
                 return Err(io::Error::other(format!(
@@ -352,6 +381,28 @@ mod tests {
                 assert!(event.probe_ms(session).is_err());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_sessions_reject_duplicate_fields_on_the_wire() {
+        let dir = temp_dir("duplicate-fields");
+        let timeout = Duration::from_secs(10);
+        let frames = r#"{"event":"keystrokes","samples_us":[250],"missed":1.5,"missed":999}"#;
+        let search = r#"{"event":"search_results","samples_us":[-1],"samples_us":[200]}"#;
+        let end = r#"{"event":"error","event":"end"}"#;
+        for (name, raw) in [
+            ("keystrokes", frames),
+            ("search_results", search),
+            ("end", end),
+        ] {
+            let app = fake_app(&dir, &format!("echo '{MARK}{raw}'"));
+            let mut run = start(&app, "type", None, &dir.join("log"));
+            let err = run.expect_event(name, timeout).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("duplicate perf event field"), "{message}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
