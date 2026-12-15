@@ -77,6 +77,11 @@ impl WrapMap {
             }
             let len = len - usize::from(len > 0 && line.char(len - 1) == '\n');
             let len = len - usize::from(len > 0 && line.char(len - 1) == '\r');
+            // The fast rejection above includes the terminator. Only content
+            // counts toward the long-line cutoff, as in update_line.
+            if !soft_wrap && len < LONG_LINE_CHARS {
+                continue;
+            }
             let rows = RowBreaks::for_line(rope, source + skipped, len, width);
             let extra = rows.count() - 1;
             measured_breaks += rows.measured_count();
@@ -295,6 +300,18 @@ pub(super) struct Wrap {
     pending: Option<Pending>,
 }
 
+impl Wrap {
+    fn pending_reveal(&self) -> bool {
+        self.pending.as_ref().is_some_and(|job| job.reveal_caret)
+    }
+
+    pub(super) fn set_pending_reveal(&mut self, reveal: bool) {
+        if let Some(pending) = &mut self.pending {
+            pending.reveal_caret = reveal;
+        }
+    }
+}
+
 struct Geometry {
     source: Rope,
     width: usize,
@@ -313,6 +330,7 @@ impl Geometry {
 
 struct Pending {
     geometry: Geometry,
+    reveal_caret: bool,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -523,6 +541,7 @@ impl Editor {
         let task = cx.spawn(async move |entity, cx| {
             let map = work.await;
             let _ = entity.update(cx, |editor, cx| {
+                let reveal = editor.wrap.pending_reveal();
                 editor.wrap.pending = None;
                 if result_key.matches(
                     editor.buffer.borrow().rope(),
@@ -531,12 +550,18 @@ impl Editor {
                     editor.folds.generation(),
                 ) {
                     editor.install_wrap(result_key, map);
+                    if reveal {
+                        editor.reveal_caret();
+                    }
                     cx.notify();
                 }
             });
         });
+        // A resize can supersede an edit's reflow before it finishes.
+        let reveal_caret = self.wrap.pending_reveal();
         self.wrap.pending = Some(Pending {
             geometry,
+            reveal_caret,
             cancel,
             _task: task,
         });
@@ -572,6 +597,22 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_line_cutoff_excludes_endings_before_and_after_edits() {
+        for ending in ["\n", "\r\n"] {
+            for len in [LONG_LINE_CHARS - 1, LONG_LINE_CHARS] {
+                let mut buffer = Buffer::new(&format!("{}{ending}", "x".repeat(len)));
+                let cancel = AtomicBool::new(false);
+                let mut map = WrapMap::build(buffer.rope(), 80, false, &[], &cancel);
+                assert_eq!(map.has_breaks(), len == LONG_LINE_CHARS);
+                let rows = map.row_count(buffer.line_count());
+                buffer.edit(0..1, "y");
+                assert!(map.update_line(&buffer, 0, 80));
+                assert_eq!(map.row_count(buffer.line_count()), rows);
+            }
+        }
+    }
 
     #[test]
     fn wrapped_rows_keep_tabs_wide_chars_and_combining_marks_together() {

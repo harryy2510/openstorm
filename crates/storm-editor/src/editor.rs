@@ -676,6 +676,7 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
+        self.wrap.set_pending_reveal(true);
         let caret = self.buffer.borrow().offset_to_point(self.head);
         self.folds.unfold(caret.line, false);
         if let Some(display) = self.display_row(&self.buffer.borrow(), caret) {
@@ -1208,6 +1209,9 @@ impl Editor {
     }
 
     pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if delta != 0. {
+            self.wrap.set_pending_reveal(false);
+        }
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
@@ -1539,7 +1543,9 @@ impl Editor {
                 let (line, styled) = whole_rows.next().unwrap();
                 (line, styled, None)
             };
-            let first = segment.as_ref().is_none_or(|(row, _)| row.columns.start == 0);
+            let first = segment
+                .as_ref()
+                .is_none_or(|(row, _)| row.columns.start == 0);
             let last = segment.as_ref().is_none_or(|(row, _)| row.last);
             let y = px(layout.line_y(display));
             if first && let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
@@ -2323,6 +2329,49 @@ mod tests {
         assert_eq!(state(&editor, cx), (TEXT.to_owned(), 0, 0));
         cx.simulate_keystrokes("alt-z");
         assert!(!editor.read_with(cx, |editor, _| editor.wrap.enabled));
+    }
+
+    #[gpui_kit::test]
+    fn reflow_reveals_enter_and_undo_unless_scrolled(cx: &mut TestAppContext) {
+        let text = "x".repeat(1_000);
+        let editor = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        editor.update(cx, |editor, cx| {
+            editor.metrics.cell_width = 8.;
+            editor.metrics.line_height = 20.;
+            editor.bounds.size = size(px(editor.layout().column_x(10)), px(100.));
+            editor.wrap.enabled = true;
+            editor.sync_wrap(cx);
+        });
+        cx.run_until_parked();
+        for scroll in [false, true] {
+            editor.update(cx, |editor, cx| {
+                editor.select_to(1_000, false, cx);
+                assert!(editor.layout().visible_lines().contains(&99));
+                let change = edit::newline(&editor.buffer(), 1_000, 1_000, "  ");
+                editor.apply_edit(change, cx);
+                if scroll {
+                    editor.scroll_by(-100., cx);
+                }
+            });
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| {
+                assert_eq!(editor.caret(), 1_001);
+                let layout = editor.layout();
+                assert_eq!(layout.line_count, 101);
+                if scroll {
+                    assert_eq!(layout.visible_lines(), 0..5);
+                } else {
+                    assert!(layout.visible_lines().contains(&100));
+                }
+                editor.edit_history(false, cx);
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.buffer().rope().to_string(), text);
+                assert_eq!(editor.caret(), 1_000);
+                assert!(editor.layout().visible_lines().contains(&99));
+            });
+        }
     }
 
     #[gpui_kit::test]
