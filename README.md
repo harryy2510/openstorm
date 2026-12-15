@@ -12,4 +12,6 @@ The Mac Nightly bundles the native TypeScript 7 language server. For development
 
 The Mac Nightly also bundles the JavaScript debug adapter. Install Node.js 24 or newer to launch a saved JavaScript or TypeScript file from **Run → Debug Current File**. With Google Chrome installed, **Run → Debug in Chrome…** starts a separate browser for the URL you enter. Click the left gutter or press Cmd+F8 to toggle a breakpoint. For local builds, run `bash scripts/release/build-js-debug.sh target/js-debug` and set `OPENSTORM_JS_DEBUG` to the absolute path of `target/js-debug/src/flatSessionLauncher.js`. Set `OPENSTORM_NODE` to an absolute Node executable path when it lives outside the usual install directories.
 
+Press Cmd+, to open Preferences. Save the TOML file to apply your theme, monospace font and shortcuts across all windows. The file includes commented examples. Use **OpenStorm → Reload Preferences** after editing it outside the app.
+
 OpenStorm is not affiliated with, endorsed by or sponsored by JetBrains s.r.o. WebStorm and IntelliJ IDEA are trademarks of JetBrains s.r.o.

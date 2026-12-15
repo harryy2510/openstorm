@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ContentMask, Context, DispatchPhase, Entity, EntityId,
-    EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    EventEmitter, FocusHandle, Global, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     Pixels, Render, ScrollEvent, ShapedLine, SharedString, Styled as _, Subscription, Task,
     TextAlign, TextRun, WeakEntity, Window, WindowAppearance, canvas, div, fill, font, point, px,
@@ -45,6 +45,23 @@ const LINE_SPACING: f32 = 1.2;
 const CARET_WIDTH: f32 = 2.;
 /// How often a drag outside the editor scrolls it and extends the selection.
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorFont {
+    pub family: SharedString,
+    pub size: f32,
+}
+
+impl Default for EditorFont {
+    fn default() -> Self {
+        Self {
+            family: FONT_FAMILY.into(),
+            size: FONT_SIZE,
+        }
+    }
+}
+
+impl Global for EditorFont {}
 
 /// The scroll step per autoscroll tick for a pointer `y` pixels from the top
 /// of an editor `height` pixels tall, or 0 while it is inside. The step grows
@@ -202,7 +219,8 @@ pub struct Editor {
     autoscroll: Option<Task<()>>,
     bounds: Bounds<Pixels>,
     metrics: Metrics,
-    /// Set once the bundled font has been measured.
+    font: EditorFont,
+    /// Reset only when the font or size changes.
     measured: bool,
     focus_handle: FocusHandle,
     saver: Saver,
@@ -266,6 +284,7 @@ impl Editor {
                 line_height: FONT_SIZE * LINE_SPACING,
                 cell_width: FONT_SIZE * 0.6,
             },
+            font: EditorFont::default(),
             measured: false,
             focus_handle: cx.focus_handle(),
             saver: Rc::new(write_snapshot),
@@ -1312,18 +1331,28 @@ impl Editor {
         self.scroll_by(-f64::from(delta.y.as_f32()), cx);
     }
 
-    /// Measures the bundled font, once: the font and size never change while
-    /// the editor lives, and the bundled font is registered before any
-    /// window opens. Falls back to the default metrics when the text system
-    /// cannot measure it.
-    fn measure(&mut self, window: &Window) {
+    /// Measures the active font and keeps the first visible row when it changes.
+    fn measure(&mut self, window: &Window, cx: &App) {
+        if let Some(font) = cx
+            .try_global::<EditorFont>()
+            .filter(|font| *font != &self.font)
+        {
+            self.font = font.clone();
+            let line_height = self.font.size * LINE_SPACING;
+            self.scroll_top *= f64::from(line_height / self.metrics.line_height);
+            self.metrics = Metrics {
+                line_height,
+                cell_width: self.font.size * 0.6,
+            };
+            self.measured = false;
+        }
         if self.measured {
             return;
         }
         self.measured = true;
         let text_system = window.text_system();
-        let font_id = text_system.resolve_font(&font(FONT_FAMILY));
-        if let Ok(advance) = text_system.advance(font_id, px(FONT_SIZE), 'm') {
+        let font_id = text_system.resolve_font(&font(self.font.family.clone()));
+        if let Ok(advance) = text_system.advance(font_id, px(self.font.size), 'm') {
             let cell_width = advance.width.as_f32();
             if cell_width > 0. {
                 self.metrics.cell_width = cell_width;
@@ -1427,21 +1456,26 @@ impl Editor {
     fn frame(
         &self,
         origin: gpui_kit::Point<Pixels>,
-        colors: EditorColors,
+        appearance: WindowAppearance,
         focused: bool,
         window: &mut Window,
     ) -> Frame {
+        let colors = EditorColors::for_appearance(appearance);
         let layout = self.layout();
         let line_height = px(layout.metrics.line_height);
         let width = self.bounds.size.width;
-        let run = |len: usize, color: Hsla| TextRun {
-            len,
-            font: font(FONT_FAMILY),
-            color,
+        // Share the selected font across the frame, including hints and line numbers.
+        let text_system = window.text_system();
+        let font_size = px(self.font.size);
+        let hint_size = px(self.font.size - 1.);
+        let mut run = [TextRun {
+            len: 0,
+            font: font(self.font.family.clone()),
+            color: colors.text,
             background_color: None,
             underline: None,
             strikethrough: None,
-        };
+        }];
         let row = |line: usize| {
             Bounds::new(
                 origin + point(px(0.), px(layout.line_y(line))),
@@ -1479,7 +1513,7 @@ impl Editor {
             })
         });
 
-        let theme = syntax_theme(window.appearance());
+        let theme = syntax_theme(appearance);
 
         let mut lines = Vec::with_capacity(visible.len());
         let mut inlay_hints = Vec::new();
@@ -1508,36 +1542,25 @@ impl Editor {
                     (bytes, color)
                 })
                 .collect();
+            run[0].len = text.len();
+            run[0].color = colors.text;
             let shaped = ColoredLine {
-                layout: window.text_system().layout_line(
-                    text.as_str(),
-                    px(FONT_SIZE),
-                    &[run(text.len(), colors.text)],
-                    None,
-                ),
+                layout: text_system.layout_line(text.as_str(), font_size, &run, None),
                 colors: line_colors,
             };
+            run[0].color = colors.line_number;
             if let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
                 let x =
                     px(layout.text_left() + layout.metrics.cell_width * 2.) + shaped.layout.width;
                 if x < width {
-                    let glyphs = window.text_system().shape_line(
-                        hint.clone(),
-                        px(FONT_SIZE - 1.),
-                        &[run(hint.len(), colors.line_number)],
-                        None,
-                    );
+                    run[0].len = hint.len();
+                    let glyphs = text_system.shape_line(hint.clone(), hint_size, &run, None);
                     inlay_hints.push((point(x, y), glyphs));
                 }
             }
-            let number = (line + 1).to_string();
-            let number_len = number.len();
-            let number = window.text_system().shape_line(
-                SharedString::from(number),
-                px(FONT_SIZE),
-                &[run(number_len, colors.line_number)],
-                None,
-            );
+            let number = SharedString::from((line + 1).to_string());
+            run[0].len = number.len();
+            let number = text_system.shape_line(number, font_size, &run, None);
             lines.push((display, shaped, number));
 
             // Plain scrolling needs no character offsets for selection or find overlays.
@@ -1883,10 +1906,11 @@ fn report(result: gpui_kit::Result<()>) {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.measure(window);
+        self.measure(window, cx);
         let entity = cx.entity();
         let paint_entity = entity.clone();
-        let colors = EditorColors::for_appearance(window.appearance());
+        let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+        let colors = EditorColors::for_appearance(appearance);
         let go_to_prompt = self.go_to_input.as_ref().map(|input| {
             div()
                 .absolute()
@@ -1956,7 +1980,6 @@ impl Render for Editor {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let colors = EditorColors::for_appearance(window.appearance());
                         entity.update(cx, |editor, cx| {
                             editor.bounds = bounds;
                             editor.sync_brackets(false, cx);
@@ -1969,7 +1992,7 @@ impl Render for Editor {
                                 cx,
                             );
                             let focused = editor.focus_handle.is_focused(window);
-                            editor.frame(bounds.origin, colors, focused, window)
+                            editor.frame(bounds.origin, appearance, focused, window)
                         })
                     },
                     move |bounds, frame, window, cx| {

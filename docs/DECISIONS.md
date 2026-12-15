@@ -4,6 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D19 User preferences across windows (2026-12-15)
+
+- Store editor settings in a single user TOML file under the macOS Application Support directory or the XDG configuration directory. Open it in a normal editor tab with a template of available shortcuts. Saving applies the latest valid revision to every window.
+- Limit the file to 64 KiB. Invalid shortcuts and unavailable monospace fonts fall back to the bundled defaults. A malformed file leaves the current settings intact.
+
 ## D18 Build the external JavaScript debugger's stdio entry point (2026-12-14)
 
 - The Microsoft js-debug v1.151.0 standalone release bundles its socket server. OpenStorm's debugger uses the separate stdio `flatSessionLauncher.js`. CI builds it with the upstream `flatSessionBundle` target from the checksum-verified tag commit and npm lock file, with install scripts disabled. Node and the adapter run out of process.

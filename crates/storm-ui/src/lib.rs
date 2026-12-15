@@ -10,7 +10,7 @@ use gpui_kit::App;
 
 pub use dock::{Dock, DockState, PanelId, Slot};
 pub use picker::{Picker, PickerEvent, PickerItem, highlight_segments};
-pub use theme::{Colors, Theme};
+pub use theme::{Colors, Theme, ThemeOverride};
 
 /// Registers the key bindings of the picker.
 pub fn init(cx: &mut App) {

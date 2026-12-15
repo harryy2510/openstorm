@@ -10,6 +10,7 @@ regex = "1"
 storm-buffer = { path = "../storm-buffer" }
 storm-format = { path = "../storm-format" }
 storm-syntax = { path = "../storm-syntax" }
+storm-ui = { path = "../storm-ui" }
 unicode-width.workspace = true
 
 [dev-dependencies]

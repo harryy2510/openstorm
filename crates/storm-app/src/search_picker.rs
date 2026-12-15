@@ -309,7 +309,7 @@ impl MainWindow {
             self.dismiss_refactor_preview();
         }
         self.project_find = None;
-        let theme = storm_ui::Theme::from_appearance(window.appearance());
+        let theme = storm_ui::Theme::effective(window.appearance(), cx);
         let picker = cx.new(|cx| {
             let placeholder = match mode {
                 Mode::Everywhere => "Search Everywhere · @symbols · #classes",
