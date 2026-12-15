@@ -687,7 +687,10 @@ mod tests {
         assert!(matches!(rows.breaks, Breaks::Fixed { stride: 30, .. }));
         let last = rows.count() - 1;
         assert_eq!(rows.columns(&rope, last).end, rope.len_chars());
-        assert_eq!(rows.row_containing(&rope, rope.len_chars() - 1000), last - 33);
+        assert_eq!(
+            rows.row_containing(&rope, rope.len_chars() - 1000),
+            last - 33
+        );
         assert_eq!(rows.row_containing(&rope, rope.len_chars()), last);
     }
 
