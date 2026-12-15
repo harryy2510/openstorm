@@ -12,10 +12,99 @@ use super::{DocumentEdit, Editor};
 use crate::layout::{MAX_ZERO_WIDTH_RUN, TAB_WIDTH, advance, display_column_from, window_start};
 
 const BLOCK: usize = 256;
-type Index = BTreeMap<usize, Vec<u8>>;
+type Index = BTreeMap<usize, Blocks>;
+
+#[derive(Default)]
+struct Blocks {
+    phases: Vec<u8>,
+    // Last tab in each block containing one. A tab absorbs a phase change.
+    tabs: Vec<usize>,
+    typing: Option<Typing>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Typing {
+    at: usize,
+    len: usize,
+    measured: usize,
+    before: usize,
+    after: usize,
+}
+
+impl Blocks {
+    fn edit(&mut self, edit: DocumentEdit) {
+        // Keep the original suffix in place. Translate its checkpoints on
+        // lookup, so a keystroke never rewrites the rest of a long line.
+        let mut typing = self.typing.unwrap_or(Typing {
+            at: edit.column,
+            ..Typing::default()
+        });
+        if edit.column >= (self.phases.len() - 1) * BLOCK + typing.len {
+            return;
+        }
+        if edit.start == edit.end
+            && edit.same_rows
+            && edit.syntax.start.row == edit.syntax.new_end.row
+            && edit.column == typing.at + typing.len
+            && typing.len - typing.measured + edit.inserted <= BLOCK
+        {
+            typing.len += edit.inserted;
+            self.typing = Some(typing);
+        } else {
+            self.typing = None;
+            self.phases.truncate(edit.column.min(typing.at) / BLOCK + 1);
+        }
+    }
+
+    fn finish(&mut self, rope: &Rope, row: usize) {
+        let Some(mut typing) = self.typing else {
+            return;
+        };
+        if typing.measured == typing.len {
+            return;
+        }
+        let line = rope.line(row);
+        if typing.measured == 0 {
+            typing.before = phase(line, typing.at, Some(self)).unwrap();
+            typing.after = typing.before;
+        }
+        let start = typing.at + typing.measured;
+        let after = super::row_chars(line, start)
+            .take(typing.len - typing.measured)
+            .fold(typing.after, advance);
+        typing.after = after % TAB_WIDTH;
+        typing.measured = typing.len;
+        self.typing = Some(typing);
+    }
+
+    fn checkpoint(&self, at: usize) -> Option<(usize, usize)> {
+        let mut position = at;
+        let mut delta = 0;
+        if let Some(typing) = self.typing
+            && at > typing.at
+        {
+            let end = typing.at + typing.len;
+            if at < end {
+                return None;
+            }
+            position -= typing.len;
+            let boundary = position / BLOCK * BLOCK;
+            if boundary < typing.at {
+                return Some((end, typing.after));
+            }
+            let next = self.tabs.partition_point(|&tab| tab < typing.at);
+            if self.tabs.get(next).is_none_or(|&tab| tab >= boundary) {
+                delta = TAB_WIDTH + typing.after - typing.before;
+            }
+        }
+        let value = usize::from(*self.phases.get(position / BLOCK)?);
+        Some((at - position % BLOCK, (value + delta) % TAB_WIDTH))
+    }
+}
 
 struct Job {
     lines: Vec<Range<usize>>,
+    limit: usize,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -60,7 +149,7 @@ impl Horizontal {
         let line = edit.syntax.start.row;
         self.index.retain(|&row, blocks| {
             if row == line {
-                blocks.truncate(edit.column / BLOCK + 1);
+                blocks.edit(edit);
             }
             row <= line || (edit.same_rows && row > edit.syntax.old_end.row)
         });
@@ -68,6 +157,9 @@ impl Horizontal {
 
     pub(super) fn finish_edit(&mut self, rope: &Rope) {
         if self.source.is_some() {
+            for (&row, blocks) in &mut self.index {
+                blocks.finish(rope, row);
+            }
             *self = Self {
                 source: Some(rope.clone()),
                 pending: self.pending,
@@ -80,13 +172,9 @@ impl Horizontal {
 
 // A tab resets the phase. Otherwise only the widths since the nearest
 // checkpoint matter. No checkpoint and no reset means defer the jump.
-fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&[u8]>) -> Option<usize> {
-    let checkpoint = blocks.and_then(|values| values.get(at / BLOCK));
-    let count = if checkpoint.is_some() {
-        at % BLOCK
-    } else {
-        at.min(BLOCK)
-    };
+fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&Blocks>) -> Option<usize> {
+    let checkpoint = blocks.and_then(|values| values.checkpoint(at));
+    let count = checkpoint.map_or(at.min(BLOCK), |(start, _)| at - start);
     let mut width = 0;
     let prefix = line.chars_at(at).reversed().inspect(super::count_row_char);
     for ch in prefix.take(count) {
@@ -96,27 +184,42 @@ fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&[u8]>) -> Option<usize>
         width += advance(0, ch);
     }
     if at > count {
-        width += usize::from(*checkpoint?);
+        width += checkpoint?.1;
     }
     Some(width % TAB_WIDTH)
 }
 
-fn build_index(rope: &Rope, lines: Vec<Range<usize>>, cancel: &AtomicBool) -> Option<Index> {
+fn build_index(
+    rope: &Rope,
+    lines: Vec<Range<usize>>,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Option<Index> {
     let mut index = Index::new();
     for row in lines.into_iter().flatten() {
         let line = rope.line(row);
         if line.len_chars() <= BLOCK {
             continue;
         }
-        let mut blocks = vec![0];
+        let mut blocks = Blocks {
+            phases: vec![0],
+            ..Blocks::default()
+        };
         let mut column = 0;
-        for (i, ch) in line.chars().enumerate() {
+        let mut tab = None;
+        for (i, ch) in line.chars().take(limit).enumerate() {
             if i.is_multiple_of(BLOCK) && cancel.load(Ordering::Relaxed) {
                 return None;
             }
             column = advance(column, ch);
+            if ch == '\t' {
+                tab = Some(i);
+            }
             if (i + 1).is_multiple_of(BLOCK) {
-                blocks.push((column % TAB_WIDTH) as u8);
+                blocks.phases.push((column % TAB_WIDTH) as u8);
+                if let Some(at) = tab.take() {
+                    blocks.tabs.push(at);
+                }
             }
         }
         index.insert(row, blocks);
@@ -131,7 +234,7 @@ fn suffix_start(
     line: RopeSlice<'_>,
     column: usize,
     cells: usize,
-    blocks: Option<&[u8]>,
+    blocks: Option<&Blocks>,
     limit: usize,
 ) -> Option<usize> {
     let mut widths = [0; TAB_WIDTH];
@@ -185,7 +288,7 @@ fn window_phase(
     line: RopeSlice<'_>,
     left: usize,
     cells: usize,
-    blocks: Option<&[u8]>,
+    blocks: Option<&Blocks>,
 ) -> Option<usize> {
     if left == 0 || left == line.len_chars() {
         return Some(0);
@@ -230,7 +333,7 @@ impl Editor {
         }
         let buffer = self.buffer.borrow();
         let line = buffer.rope().line(point.line);
-        let blocks = self.horizontal.index.get(&point.line).map(Vec::as_slice);
+        let blocks = self.horizontal.index.get(&point.line);
         let left = window_start(line, self.left);
         if column < self.left {
             return suffix_start(line, column, cells / 4, blocks, usize::MAX);
@@ -256,7 +359,7 @@ impl Editor {
                 continue;
             }
             let line = buffer.rope().line(row);
-            let blocks = self.horizontal.index.get(&row).map(Vec::as_slice);
+            let blocks = self.horizontal.index.get(&row);
             let start = suffix_start(line, len, cells, blocks, to);
             if start == Some(to) {
                 return start;
@@ -295,7 +398,7 @@ impl Editor {
             for row in lines.iter().cloned().flatten() {
                 let line = rope.line(row);
                 let start = window_start(line, left);
-                let blocks = state.index.get(&row).map(Vec::as_slice);
+                let blocks = state.index.get(&row);
                 let Some(value) = window_phase(line, start, cells + 1, blocks) else {
                     // Keep the original intent. A shared edit can move a pending caret.
                     return;
@@ -341,9 +444,9 @@ impl Editor {
             }
             self.position(Target::Keep(self.left));
         }
-        if self.horizontal.pending.is_none() {
+        let Some(target) = self.horizontal.pending else {
             return;
-        }
+        };
         // Keep showing the last exact window while the jump is pending.
         // On a changed viewport or snapshot only the line start is known.
         let layout = self.layout();
@@ -355,13 +458,18 @@ impl Editor {
             self.left = 0;
             self.horizontal.origins = Arc::default();
         }
-        if let Some(Target::Reveal(point)) = self.horizontal.pending
+        if let Target::Reveal(point) = target
             && !lines.iter().any(|range| range.contains(&point.line))
         {
             lines.push(point.line..point.line + 1);
         }
+        let limit = match target {
+            Target::Reveal(point) => point.column.max(self.left),
+            Target::Scroll(to) | Target::Keep(to) => to,
+        };
         if let Some(job) = &self.horizontal.job
             && job.lines == lines
+            && job.limit >= limit
         {
             return;
         }
@@ -377,7 +485,7 @@ impl Editor {
         }
         let work = cx
             .background_executor()
-            .spawn(async move { build_index(&rope, rows, &flag) });
+            .spawn(async move { build_index(&rope, rows, limit, &flag) });
         let task = cx.spawn(async move |entity, cx| {
             let Some(index) = work.await else { return };
             entity
@@ -396,9 +504,18 @@ impl Editor {
         });
         self.horizontal.job = Some(Job {
             lines,
+            limit,
             cancel,
             _task: task,
         });
+    }
+
+    pub(super) fn scroll_viewport(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.horizontal.pending, Some(Target::Reveal(_))) {
+            self.horizontal.pending = None;
+            self.horizontal.job = None;
+        }
+        self.clamp_horizontal(cx);
     }
 
     pub(super) fn clamp_horizontal(&mut self, cx: &mut Context<Self>) {
@@ -447,6 +564,13 @@ mod tests {
     use super::*;
     use storm_buffer::Buffer;
 
+    fn blocks(phases: Vec<u8>) -> Blocks {
+        Blocks {
+            phases,
+            ..Blocks::default()
+        }
+    }
+
     fn edit(state: &mut Horizontal, buffer: &mut Buffer, range: Range<usize>, text: &str) {
         let syntax = crate::highlight::text_edit(buffer.rope(), range.clone(), text);
         let column = range.start - buffer.rope().line_to_char(syntax.start.row);
@@ -464,6 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn shifted_checkpoints_stop_adjusting_after_the_next_tab() {
+        let text = format!("{}\t{}", "x".repeat(2 * BLOCK), "x".repeat(4 * BLOCK));
+        let mut buffer = Buffer::new(&text);
+        let rows = std::iter::once(0..1).collect();
+        let cancel = AtomicBool::new(false);
+        let index = build_index(buffer.rope(), rows, 4 * BLOCK, &cancel).unwrap();
+        assert_eq!(index[&0].phases.len(), 5);
+        let mut state = Horizontal {
+            source: Some(buffer.rope().clone()),
+            index,
+            ..Horizontal::default()
+        };
+        for (at, key, expected) in [(12, "界", 2), (13, "\t", 0), (14, "a", 1)] {
+            edit(&mut state, &mut buffer, at..at, key);
+            let line = buffer.rope().line(0);
+            let shift = line.len_chars() - text.len();
+            let blocks = Some(&state.index[&0]);
+            assert_eq!(phase(line, BLOCK + shift, blocks), Some(expected));
+            assert_eq!(phase(line, 4 * BLOCK + shift, blocks), Some(3));
+        }
+    }
+
+    #[test]
     fn crlf_edits_discard_changed_and_shifted_rows() {
         let tail = format!("界{}\tY", "x".repeat(BLOCK - 1));
         for (prefix, range, replacement) in [("a\r\n", 2..2, "b"), ("a\rb\n", 2..3, "")] {
@@ -471,7 +618,7 @@ mod tests {
             let row = buffer.line_count() - 1;
             let mut state = Horizontal {
                 source: Some(buffer.rope().clone()),
-                index: BTreeMap::from([(row, vec![0, 1])]),
+                index: BTreeMap::from([(row, blocks(vec![0, 1]))]),
                 ..Horizontal::default()
             };
             edit(&mut state, &mut buffer, range, replacement);
@@ -485,7 +632,7 @@ mod tests {
         let mut buffer = Buffer::new(&format!("a\r\n{tail}\r\n{tail}"));
         let mut state = Horizontal {
             source: Some(buffer.rope().clone()),
-            index: BTreeMap::from([(1, vec![0, 1]), (2, vec![0, 1])]),
+            index: BTreeMap::from([(1, blocks(vec![0, 1])), (2, blocks(vec![0, 1]))]),
             ..Horizontal::default()
         };
         edit(&mut state, &mut buffer, 1..4, "界\r\nx");
@@ -499,7 +646,7 @@ mod tests {
         let mut buffer = Buffer::new(&"x".repeat(3 * BLOCK));
         let mut state = Horizontal {
             source: Some(buffer.rope().clone()),
-            index: BTreeMap::from([(0, vec![0; 4])]),
+            index: BTreeMap::from([(0, blocks(vec![0; 4]))]),
             origins: Arc::new(BTreeMap::from([(0, 0)])),
             ..Horizontal::default()
         };
