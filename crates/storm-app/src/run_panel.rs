@@ -258,6 +258,25 @@ impl Render for RunPanel {
 }
 
 impl MainWindow {
+    pub(crate) fn perf_run_ready(&self, cx: &Context<Self>) -> bool {
+        self.run.as_ref().is_some_and(|(panel, _)| {
+            panel.read(cx).output.as_ref().is_some_and(|output| {
+                output.status == RunStatus::Running && !output.lines.is_empty()
+            })
+        })
+    }
+
+    pub(crate) fn perf_run_stopped(&self, cx: &Context<Self>) -> bool {
+        self.run.as_ref().is_some_and(|(panel, _)| {
+            let panel = panel.read(cx);
+            panel.session.is_none()
+                && panel
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.status == RunStatus::Stopped)
+        })
+    }
+
     pub(super) fn refresh_test_gutter(&self, path: &Path, cx: &mut Context<Self>) {
         // The index and reload finish independently. Clear existing markers while
         // either is pending and let the last completion publish the new rows.
@@ -440,6 +459,219 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui_kit::test]
+    async fn busy_git_and_run_leave_editor_responsive_and_release_project_resources(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{AppWatcher, WatchRequest, git_panel::ToggleGit};
+        use storm_workspace::{ChangeKind, FileChange};
+
+        cx.executor().allow_parking();
+        let fixture = crate::tests::temp_project("busy-git-and-run");
+        let root = fixture.canonicalize().unwrap();
+        let path = root.join("main.js");
+        let source = "// source line\n".repeat(1_000);
+        fs::write(&path, &source).unwrap();
+        fs::write(root.join("change.ts"), "before\n").unwrap();
+        for arguments in [
+            &["init", "-q"][..],
+            &["add", "--", "main.js", "change.ts"],
+            &[
+                "-c",
+                "user.name=OpenStorm Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "initial",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+                .args(arguments)
+                .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+        }
+        fs::write(root.join("change.ts"), "after\n").unwrap();
+        let tools = root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let executable = tools.join("node");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+i=0
+while [ "$i" -lt 2300 ]; do
+  printf 'line %s\n' "$i"
+  i=$((i + 1))
+done
+printf '%5000s\n' x
+printf 'waiting\n'
+while [ ! -e release ]; do sleep 0.02; done
+printf 'survived\n' >escaped
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let (sender, registrations) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(AppWatcher(sender));
+        });
+        let project = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let project = project.await.unwrap();
+        let mut visual = VisualTestContext::from_window(project.into(), cx);
+        let panel = project
+            .update(&mut visual, |view, window, cx| {
+                window.activate_window();
+                view.open_file(path.clone(), cx);
+                view.toggle_git(&ToggleGit, window, cx);
+                let panel = view.run_panel(window, cx).unwrap();
+                panel.update(cx, |panel, _| panel.search_path = tools.into_os_string());
+                view.start_run(
+                    Configuration {
+                        name: "Verbose fixture".into(),
+                        cwd: PathBuf::new(),
+                        target: storm_run::Target::Node {
+                            file: "main.js".into(),
+                        },
+                        arguments: Vec::new(),
+                    },
+                    window,
+                    cx,
+                );
+                panel.downgrade()
+            })
+            .unwrap();
+
+        let other = project
+            .update(&mut visual, |_, _, cx| crate::open(None, cx))
+            .unwrap();
+        visual.run_until_parked();
+        let other = other.await.unwrap();
+        let mut events = Vec::new();
+        for index in 0..128 {
+            let path = root.join(format!("burst-{index}.js"));
+            fs::write(&path, "// external change\n").unwrap();
+            events.push(FileChange {
+                path,
+                kind: ChangeKind::Created,
+            });
+        }
+        project
+            .update(&mut visual, |view, _, cx| view.apply_changes(&events, cx))
+            .unwrap();
+        other
+            .update(&mut visual, |_, window, _| window.activate_window())
+            .unwrap();
+        project
+            .update(&mut visual, |_, window, _| window.activate_window())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            visual.run_until_parked();
+            let edited = project
+                .update(&mut visual, |view, window, cx| {
+                    let Some(editor) = view.editor().cloned() else {
+                        return false;
+                    };
+                    view.focus_active(window, cx);
+                    editor.update(cx, |editor, cx| {
+                        editor.scroll_by(180., cx);
+                        assert!(editor.scroll_top() > 0.);
+                    });
+                    true
+                })
+                .unwrap();
+            if edited {
+                break;
+            }
+            assert!(Instant::now() < deadline, "editor did not open");
+            thread::sleep(Duration::from_millis(5));
+        }
+        visual.simulate_keystrokes("x");
+        visual.executor().advance_clock(Duration::from_millis(300));
+
+        let panel_entity = panel.upgrade().unwrap();
+        loop {
+            visual.run_until_parked();
+            let ready = panel_entity.read_with(&visual, |panel, _| {
+                panel.output.as_ref().is_some_and(|output| {
+                    output
+                        .lines
+                        .back()
+                        .is_some_and(|line| line.as_ref() == "waiting")
+                })
+            });
+            let refreshed = project
+                .update(&mut visual, |view, _, _| {
+                    view.git.path_style(&events[127].path).is_some()
+                })
+                .unwrap();
+            if ready && refreshed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "busy tool windows did not refresh"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        project
+            .update(&mut visual, |view, _, cx| {
+                assert!(view.perf_compare_worktree(Path::new("change.ts"), cx));
+            })
+            .unwrap();
+        loop {
+            visual.run_until_parked();
+            if project
+                .update(&mut visual, |view, _, cx| {
+                    view.perf_worktree_diff_ready(cx, "after")
+                })
+                .unwrap()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "tracked diff did not load");
+            thread::sleep(Duration::from_millis(5));
+        }
+        panel_entity.read_with(&visual, |panel, _| {
+            let output = panel.output.as_ref().unwrap();
+            assert_eq!(output.status, RunStatus::Running);
+            assert_eq!(output.lines.len(), 2_000);
+            assert_eq!(output.lines[0].as_ref(), "line 302");
+            assert_eq!(output.lines[1_998].chars().count(), 4_097);
+        });
+        drop(panel_entity);
+        project
+            .update(&mut visual, |view, window, cx| {
+                let editor = view.editor().unwrap().read(cx);
+                assert_eq!(editor.buffer().rope().char(0), 'x');
+                window.remove_window();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(panel.upgrade().is_none());
+        let requests: Vec<_> = registrations.try_iter().collect();
+        let added = requests.iter().any(|request| {
+            matches!(request, WatchRequest::Add(path, true) if path == &root)
+        });
+        let removed = requests.iter().any(|request| {
+            matches!(request, WatchRequest::Remove(path, true) if path == &root)
+        });
+        assert!(added && removed, "project watch leaked or never started");
+        thread::sleep(Duration::from_millis(100));
+        fs::write(root.join("release"), "").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!root.join("escaped").exists());
+        fs::remove_dir_all(fixture).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn vitest_gutter_runs_the_selected_suite_in_the_run_panel(cx: &mut TestAppContext) {

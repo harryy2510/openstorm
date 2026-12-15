@@ -407,7 +407,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: fixture tests distinguish same-named tests in different files and select the right suite, preserve file and line location, and surface a missing project runner.
 
 ### T56 Git and run performance and integration
-- status: todo
+- status: done
 - needs: T50, T51, T52, T54, T55
 - crates: storm-git, storm-run, storm-app, storm-perf
 - scope: exercise Git refresh, diff and process output on a fixture while typing, scrolling and opening other windows. Bound cached diffs and captured output.
