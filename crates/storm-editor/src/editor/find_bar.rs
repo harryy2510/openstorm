@@ -12,6 +12,7 @@ use storm_buffer::Rope;
 use super::{Editor, EditorColors, Input};
 use crate::actions::Command;
 use crate::find::{MatchIndex, Pattern, Query};
+use crate::layout::wrap::Row;
 use crate::layout::{Layout, char_column_from, window_start};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -505,10 +506,12 @@ impl Editor {
         let buffer = self.buffer.borrow();
         let rows: Vec<_> = layout
             .visible_lines()
-            .map(|display| {
+            .filter_map(|display| {
                 let row = self.visual_row(&buffer, display);
-                let range = find_row(buffer.rope(), layout, row.line, row.columns, cells);
-                (display, range)
+                if layout.left > row.columns.end {
+                    return None;
+                }
+                Some((display, find_row(buffer.rope(), layout, row, cells)))
             })
             .collect();
         if bar.view_task.is_some()
@@ -851,22 +854,23 @@ impl Editor {
     }
 }
 
-fn find_row(
-    rope: &Rope,
-    layout: &Layout,
-    line: usize,
-    columns: Range<usize>,
-    cells: usize,
-) -> Range<usize> {
-    let slice = rope.line(line);
+fn find_row(rope: &Rope, layout: &Layout, row: Row, cells: usize) -> Range<usize> {
+    let slice = rope.line(row.line);
     let first = if layout.left == 0 {
-        columns.start
+        row.columns.start
     } else {
-        window_start(slice, layout.left).min(columns.end)
+        window_start(slice, layout.left).min(row.columns.end)
     };
-    let start = rope.line_to_char(line) + first;
-    let chars = slice.chars_at(first).take(columns.end - first);
-    let end = start + char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
+    let start = rope.line_to_char(row.line) + first;
+    // Only the final segment owns the physical break. Include it in the
+    // same bounded walk as the text, never past the horizontal clip.
+    let limit = if row.last {
+        slice.len_chars()
+    } else {
+        row.columns.end
+    };
+    let chars = slice.chars_at(first).take(limit - first);
+    let end = start + char_column_from(chars, cells as f32 + 0.5, layout.origin(row.line));
     start..end
 }
 
@@ -1199,9 +1203,96 @@ mod tests {
         let layout = Layout::new(metrics, 1, 0., 20.)
             .with_left(2)
             .with_origins(&origins);
-        let rows = vec![(0, find_row(&rope, &layout, 0, 0..4, 1))];
+        let row = Row {
+            line: 0,
+            columns: 0..4,
+            last: true,
+        };
+        let rows = vec![(0, find_row(&rope, &layout, row, 1))];
         let view = visible_matches(&rope, &matches, rows, 1, &cancel).unwrap();
         assert_eq!(view.matches, [(0, 3..4)]);
+    }
+
+    #[test]
+    fn find_keeps_the_horizontal_clip_before_a_physical_break() {
+        let rope = Rope::from_str("0123456789\r\nnext");
+        let metrics = crate::layout::Metrics {
+            cell_width: 8.,
+            line_height: 20.,
+        };
+        let layout = Layout::new(metrics, 2, 0., 40.).with_left(3);
+        let row = Row {
+            line: 0,
+            columns: 0..10,
+            last: true,
+        };
+        assert_eq!(find_row(&rope, &layout, row, 4), 3..8);
+    }
+
+    #[gpui_kit::test]
+    fn find_paints_each_physical_break_once_with_and_without_wrap(cx: &mut TestAppContext) {
+        use crate::editor::CARET_WIDTH;
+        use gpui_kit::{Bounds, point, px, solid_background};
+
+        cx.update(crate::init);
+        for ending in ["\n", "\r\n"] {
+            // Keep the separate zero-width EOF match outside the viewport.
+            let text = format!("abcd!xy{ending}{}", "z".repeat(4096));
+            let lf = 7 + ending.len() - 1;
+            for wrap in [false, true] {
+                let (view, cx) = open(cx, &text, None);
+                if wrap {
+                    view.update(cx, |editor, cx| {
+                        editor.wrap.test_width = Some(4);
+                        editor.set_soft_wrap(true, cx);
+                    });
+                    cx.run_until_parked();
+                }
+                cx.simulate_keystrokes("cmd-f");
+                for (pattern, hit, column) in [
+                    (r"\r?\n", 7..lf + 1, 7),
+                    (r"\n", lf..lf + 1, 7),
+                    (r"(?m)$", lf..lf, 7),
+                    (r"(?mR)$", 7..7, 7),
+                    ("!", 4..5, 4),
+                ] {
+                    view.update(cx, |editor, cx| {
+                        let bar = editor.find.as_mut().unwrap();
+                        bar.query.text = pattern.into();
+                        bar.query.regex = true;
+                        editor.restart_find(cx);
+                    });
+                    cx.run_until_parked();
+                    cx.update(|window, cx| {
+                        let editor = view.read(cx);
+                        let row = usize::from(wrap);
+                        let hits = editor.find_visible().cloned().collect::<Vec<_>>();
+                        assert_eq!(hits, [(row, hit.clone())], "{pattern} in {ending:?}");
+                        let layout = editor.layout();
+                        let x = editor.bounds.origin.x + px(layout.column_x(column - row * 4));
+                        let y = editor.bounds.origin.y + px(layout.line_y(row));
+                        let width = if hit.is_empty() {
+                            CARET_WIDTH
+                        } else {
+                            layout.metrics.cell_width
+                        };
+                        let snap = |p| window.pixel_snap(p).scale(window.scale_factor());
+                        let right = snap(x + px(width));
+                        let bottom = snap(y + px(layout.metrics.line_height));
+                        let origin = point(snap(x), snap(y));
+                        let expected = Bounds::from_corners(origin, point(right, bottom));
+                        let color = solid_background(rgb(0xcb9332).opacity(0.55));
+                        let rects = window
+                            .painted_quads()
+                            .into_iter()
+                            .filter(|quad| quad.background == color)
+                            .map(|quad| quad.bounds)
+                            .collect::<Vec<_>>();
+                        assert_eq!(rects, [expected], "{pattern} in {ending:?}");
+                    });
+                }
+            }
+        }
     }
 
     fn prepare_row(

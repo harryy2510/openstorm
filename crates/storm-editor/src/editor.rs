@@ -2301,15 +2301,21 @@ impl Editor {
                     .flatten()
             };
             for (_, range) in hits {
+                // A regex can start between CR and LF. Keep the exact hit
+                // for navigation, but both characters share one painted cell.
+                let mut from = range.start;
+                if last && from > start + len && from < rope.line_to_char(line + 1) {
+                    from = start + len;
+                }
                 let span = if range.is_empty() {
                     let end = start + len + usize::from(last);
-                    if !(start..end).contains(&range.start) {
+                    if !(start..end).contains(&from) {
                         continue;
                     }
-                    let x = layout.caret_x(chars(), range.start - start, max_cells);
+                    let x = layout.caret_x(chars(), from - start, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
-                    row_selection(range)
+                    row_selection(&(from..range.end))
                 };
                 if let Some(span) = span {
                     find_rects.push(Bounds::new(
