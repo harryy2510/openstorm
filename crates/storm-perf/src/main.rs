@@ -3,6 +3,7 @@
 //! against main. See `.claude/skills/perf/SKILL.md`, D14 and D15.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 use storm_perf::idle::{Role, Sample};
 use storm_perf::session::{self, Run};
 use storm_perf::{
-    Budgets, FRAME_MS_120HZ, Report, compare, markdown, median, passed, percentile, process,
+    Budgets, FRAME_MS_120HZ, Kind, MAX_REGRESSION, Report, Row, Verdict, compare, markdown, median,
+    passed, percentile, process,
 };
 
 mod projects;
@@ -654,17 +656,52 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
             )
         });
     }
-    let table = markdown(
+    let mut table = markdown(
         &rows,
         baseline.as_ref().map(|b| b.host.as_str()),
         &report.host,
         budgets,
     );
+    if let Some(base) = &baseline {
+        append_session_failures(&mut table, &rows, base, &report);
+    }
     println!("{table}");
     if let Some(summary) = flag(args, "--summary") {
         std::fs::write(summary, &table)?;
     }
     Ok(passed(&rows))
+}
+
+// Keep the table intact for CI consumers. Only describe comparisons the gate actually made.
+fn append_session_failures(out: &mut String, rows: &[Row], base: &Report, report: &Report) {
+    for row in rows {
+        let metric = row.metric;
+        if row.verdict != Verdict::Regressed || metric.kind != Kind::Sessions {
+            continue;
+        }
+        let name = metric.name;
+        let (Some(main), Some(now)) = (base.samples.get(name), report.samples.get(name)) else {
+            continue;
+        };
+        let (Some(worst), Some(best)) = (
+            main.iter().copied().reduce(f64::max),
+            now.iter().copied().reduce(f64::min),
+        ) else {
+            continue;
+        };
+        let unit = metric.unit;
+        writeln!(
+            out,
+            "\n**{name} sessions ({unit})**\n\n- Main {main:?}\n- Candidate {now:?}\n\
+             - Fastest candidate {best} {unit} exceeded slowest main {worst} {unit} by \
+             {:.3} {unit}, above both the {:.0}% threshold ({:.3} {unit}) and the {} {unit} floor.",
+            best - worst,
+            MAX_REGRESSION * 100.,
+            worst.abs() * MAX_REGRESSION,
+            metric.noise,
+        )
+        .ok();
+    }
 }
 
 #[cfg(test)]

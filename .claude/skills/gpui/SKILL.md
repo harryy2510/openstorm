@@ -92,6 +92,6 @@ Verified by T59 with gpui-pre 0.3.16
 
 ## Linux build
 
-The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:
+Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:
 
-`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth`
+`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin`
