@@ -610,7 +610,7 @@ T47 waits for a successful private run and review of inactive CPU against SPEC's
 - done when: Hosted `agent-scripts` tests use a fake API and archives. `exact_inputs` checks both downloads against GitHub digests and matches main, tag and release notes before and after download. `reject_inputs` fails on a fork, PR, wrong workflow, branch or SHA, failed or skipped publication, missing, expired or duplicate input, absent digest, corrupt bytes, API failure or moving release. Never fall back to latest or run downloaded code here.
 
 ### T85 Reject incomplete reference samples
-- status: todo
+- status: done
 - needs: T46, T56, T69
 - crates: storm-perf
 - scope: In `session.rs`, `main.rs` and `tool_workload.rs`, reject malformed samples and absent frame counts before aggregation. Use the existing metric table in `lib.rs` to enforce SPEC's strict upper bounds in gate mode while keeping zero valid for zero-count budgets and preserving hosted regression rules.

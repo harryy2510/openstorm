@@ -73,7 +73,7 @@ fn sample(
     fixture(&root, lines)?;
     let mut run = session::Run::start(app, mode, Some(&root), &work.join(format!("{mode}.log")))?;
     // Make the burst overlap the editor session, after the initial diff is on screen.
-    run.wait_for("first_highlight", SESSION_TIMEOUT)?;
+    run.expect_event("first_highlight", SESSION_TIMEOUT)?;
     for index in 0..128 {
         fs::write(
             root.join(format!("event-{index}.ts")),
@@ -81,9 +81,7 @@ fn sample(
         )?;
     }
     fs::write(root.join("change.ts"), "refreshed\n")?;
-    let moments = run.wait_for(event, SESSION_TIMEOUT)?;
-    run.wait_for("end", SESSION_TIMEOUT)?;
-    Ok((moments.samples_ms(), moments.missed()))
+    run.frames(event, SESSION_TIMEOUT)
 }
 
 pub(super) fn measure(args: &[String]) -> io::Result<bool> {
