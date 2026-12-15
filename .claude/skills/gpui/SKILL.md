@@ -97,6 +97,8 @@ Workspace controls with gpui-pre 0.3.16 (T75)
 - For a headless pointer test, use `debug_selector`, then `VisualTestContext::debug_bounds` and `simulate_click` at the center (`src/app/test_context.rs:1012,1063`). The Linux workflow also captures the native workspace on Xvfb with a synthetic project in both themes.
 - A parent with `track_focus` takes focus on mouse down during bubbling (`src/elements/div.rs:2885-2899`). On a child that should preserve keyboard focus, call `window.prevent_default()` in `on_mouse_down` (`src/window.rs:4010`). Stopping the later click alone is too late. Test the next keystroke as well as the selected tab.
 
+- To close a tab before background work completes, send individual keys through `TestAppContext::dispatch_keystroke` (`src/app/test_context.rs:682`). `simulate_keystrokes` also drains the executor after the batch (`src/app/test_context.rs:651`).
+
 ## Linux build
 
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:

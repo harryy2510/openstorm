@@ -265,6 +265,11 @@ pub struct Editor {
     horizontal_remainder: f32,
     wrap: Wrap,
     wrap_input: VecDeque<WrapInput>,
+    queued_edit: bool,
+    // The document owner outlives closed splits. Retain each waiting view
+    // until it has applied its input. Its link back to the owner is weak.
+    pending_splits: Vec<Entity<Editor>>,
+    save_after_input: bool,
     /// The column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
@@ -353,6 +358,9 @@ impl Editor {
             horizontal_remainder: 0.,
             wrap: Wrap::default(),
             wrap_input: VecDeque::new(),
+            queued_edit: false,
+            pending_splits: Vec::new(),
+            save_after_input: false,
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -509,9 +517,20 @@ impl Editor {
         self.paint_probe = probe;
     }
 
-    /// Whether a save is writing.
+    /// Whether a save is writing or waiting for accepted input.
     pub fn is_saving(&self) -> bool {
-        self.saving
+        self.saving || self.save_after_input
+    }
+
+    /// Check the document owner, including edits still waiting on a split's layout.
+    pub fn has_unsaved_changes(&self, cx: &App) -> bool {
+        let queued = |view: &Entity<Editor>| view.read(cx).queued_edit;
+        let pending = self.pending_splits.iter().any(queued);
+        self.buffer.borrow().is_modified() || self.queued_edit || pending
+    }
+
+    fn waiting_for_input(&self) -> bool {
+        !self.wrap_input.is_empty() || !self.pending_splits.is_empty()
     }
 
     /// Why the last save failed, until a save succeeds.
@@ -755,7 +774,15 @@ impl Editor {
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
     pub fn reload_from_disk(&mut self, buffer: Buffer, cx: &mut Context<Self>) -> bool {
-        if self.buffer.borrow().is_modified() || self.saving || !self.wrap_input.is_empty() {
+        if self.buffer.borrow().is_modified()
+            || self.is_saving()
+            || self.waiting_for_input()
+            || self
+                .save_owner
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some_and(|owner| owner.read(cx).waiting_for_input())
+        {
             return false;
         }
         let length = buffer.len_chars();
@@ -858,7 +885,56 @@ impl Editor {
         self.editor_command(command, cx);
     }
 
+    fn queue_wrap_input(&mut self, input: WrapInput, cx: &mut Context<Self>) {
+        let first = self.wrap_input.is_empty();
+        let edit = match &input {
+            WrapInput::Text(_) => true,
+            WrapInput::Command(command) => matches!(
+                command,
+                Command::Backspace
+                    | Command::DeleteForward
+                    | Command::DeleteLine
+                    | Command::DuplicateLine
+                    | Command::Newline
+                    | Command::Tab
+                    | Command::Outdent
+                    | Command::ToggleLineComment
+                    | Command::MoveLine(_)
+                    | Command::Undo
+                    | Command::Redo
+                    | Command::Reformat
+            ),
+            _ => false,
+        };
+        self.wrap_input.push_back(input);
+        if !first && (!edit || self.queued_edit) {
+            return;
+        }
+        self.queued_edit |= edit;
+        if let Some(owner) = &self.save_owner {
+            let view = cx.entity();
+            let _ = owner.update(cx, |owner, cx| {
+                if !owner.pending_splits.contains(&view) {
+                    owner.pending_splits.push(view);
+                }
+                cx.notify();
+            });
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn finish_input(&mut self, cx: &mut Context<Self>) {
+        if !self.waiting_for_input() && std::mem::take(&mut self.save_after_input) {
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
     fn drain_wrap_input(&mut self, cx: &mut Context<Self>) {
+        if self.wrap_input.is_empty() {
+            return;
+        }
         let mut input = std::mem::take(&mut self.wrap_input);
         while let Some(next) = input.pop_front() {
             match next {
@@ -873,14 +949,24 @@ impl Editor {
             // A second motion after another edit may need a new map.
             if !self.wrap_input.is_empty() {
                 self.wrap_input.append(&mut input);
-                break;
+                return;
             }
+        }
+        self.queued_edit = false;
+        if let Some(owner) = &self.save_owner {
+            let id = cx.entity_id();
+            let _ = owner.update(cx, |owner, cx| {
+                owner.pending_splits.retain(|view| view.entity_id() != id);
+                owner.finish_input(cx);
+            });
+        } else {
+            self.finish_input(cx);
         }
     }
 
     fn editor_command(&mut self, command: Command, cx: &mut Context<Self>) {
         if !self.wrap_input.is_empty() {
-            self.wrap_input.push_back(WrapInput::Command(command));
+            self.queue_wrap_input(WrapInput::Command(command), cx);
             return;
         }
         match command {
@@ -1046,7 +1132,7 @@ impl Editor {
         }
         if !self.wrap_input.is_empty() || (visual && !self.layout_ready()) {
             let command = Command::Move(motion, select);
-            self.wrap_input.push_back(WrapInput::Command(command));
+            self.queue_wrap_input(WrapInput::Command(command), cx);
             return;
         }
         if !self.secondary.is_empty() {
@@ -1131,8 +1217,7 @@ impl Editor {
     /// Types `text` over the selection.
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.wrap_input.is_empty() {
-            let input = WrapInput::Text(text.to_owned());
-            self.wrap_input.push_back(input);
+            self.queue_wrap_input(WrapInput::Text(text.to_owned()), cx);
             return;
         }
         self.replace(self.selection(), text, cx);
@@ -1333,8 +1418,7 @@ impl Editor {
 
     fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.wrap_input.is_empty() {
-            let input = WrapInput::Text(text.to_owned());
-            self.wrap_input.push_back(input);
+            self.queue_wrap_input(WrapInput::Text(text.to_owned()), cx);
         } else if let Some(input) = &mut self.go_to_input {
             input.extend(
                 text.chars()
@@ -1360,6 +1444,10 @@ impl Editor {
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(owner) = self.save_owner.clone() {
             owner.update(cx, Editor::save).ok();
+            return;
+        }
+        if self.waiting_for_input() {
+            self.save_after_input = true;
             return;
         }
         if self.saving || self.path_move_pending {
@@ -1782,6 +1870,14 @@ impl Editor {
         let layout = self.layout();
         let line_height = px(layout.metrics.line_height);
         let width = self.bounds.size.width;
+        // A full final row has no continuation for its trailing caret.
+        let caret_x = |x: f32| {
+            if self.wrap.enabled {
+                x.min((width.as_f32() - CARET_WIDTH).max(0.))
+            } else {
+                x
+            }
+        };
         // Share the selected font across the frame, including hints and line numbers.
         let text_system = window.text_system();
         let font_size = px(self.font.size);
@@ -1971,7 +2067,7 @@ impl Editor {
                 if focused && (start..start + len + usize::from(last)).contains(&cursor.head) {
                     let x = layout.caret_x(chars(), cursor.head - start, max_cells);
                     secondary_carets.push(Bounds::new(
-                        origin + point(px(x), y),
+                        origin + point(px(caret_x(x)), y),
                         size(px(CARET_WIDTH), line_height),
                     ));
                 }
@@ -2001,7 +2097,7 @@ impl Editor {
                     max_cells,
                 );
                 Some(Bounds::new(
-                    origin + point(px(x), px(layout.line_y(display))),
+                    origin + point(px(caret_x(x)), px(layout.line_y(display))),
                     size(px(CARET_WIDTH), line_height),
                 ))
             }),
@@ -3632,6 +3728,102 @@ mod tests {
             assert_eq!(editor.buffer().rope().to_string(), text);
             assert_eq!(editor.visual_row(&editor.buffer(), 0).columns, 0..next);
         });
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_split_keeps_queued_edits_through_reflow_and_save(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        let path = temp_path("pending-split.txt");
+        std::fs::write(&path, &text).unwrap();
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), Some(path.clone()), cx));
+        let child = owner.update(cx, Editor::split);
+        let sibling = owner.update(cx, Editor::split);
+        child.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.bounds.size.width = px(editor.layout().column_x(20));
+            editor.set_soft_wrap(true, cx);
+        });
+        cx.run_until_parked();
+        child.update(cx, |editor, cx| {
+            let mut bounds = editor.bounds;
+            bounds.size.width = px(editor.layout().column_x(10));
+            editor.update_bounds(bounds, cx);
+            editor.move_caret(Motion::Down, true, cx);
+            editor.type_text("b", cx);
+            // Request a second map without ever painting this view again.
+            editor.move_caret(Motion::Down, true, cx);
+            editor.type_text("c", cx);
+            assert!(!editor.buffer().is_modified());
+        });
+        for view in [&owner, &sibling] {
+            view.update(cx, |editor, cx| {
+                assert!(!editor.reload_from_disk(Buffer::new("important"), cx));
+            });
+        }
+        owner.update(cx, |editor, cx| {
+            assert!(editor.has_unsaved_changes(cx));
+            editor.save(cx);
+            assert!(editor.is_saving());
+        });
+        drop(child);
+        cx.run_until_parked();
+        let expected = format!("bc{}", &text[20..]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        owner.update(cx, |editor, cx| {
+            assert_eq!(editor.buffer().rope().to_string(), expected);
+            assert!(editor.pending_splits.is_empty());
+            assert!(!editor.has_unsaved_changes(cx));
+            assert!(editor.reload_from_disk(Buffer::new("important"), cx));
+        });
+        cx.run_until_parked();
+        sibling.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "important");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn full_wrapped_eof_keeps_both_kinds_of_caret_inside_the_mask(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = open(cx, "", None);
+        for len in [39, 40] {
+            let text = "x".repeat(len);
+            let view = cx.update(|_, cx| cx.new(|cx| Editor::new(Buffer::new(&text), None, cx)));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.bounds.size.width = px(editor.layout().column_x(20));
+                editor.set_soft_wrap(true, cx);
+            });
+            cx.run_until_parked();
+            for primary in [true, false] {
+                view.update(cx, |editor, cx| {
+                    let (start, end) = if primary { (0, len) } else { (len, 0) };
+                    editor.select_to(start, false, cx);
+                    editor.toggle_caret(end, cx);
+                });
+                cx.update(|window, cx| {
+                    let editor = view.read(cx);
+                    let layout = editor.layout();
+                    assert_eq!(layout.line_count, 2);
+                    let origin = point(px(0.), px(0.));
+                    let frame = editor.frame(origin, WindowAppearance::Light, true, window);
+                    assert_eq!(frame.secondary_carets.len(), 1);
+                    let caret = if primary {
+                        frame.caret.unwrap()
+                    } else {
+                        frame.secondary_carets[0]
+                    };
+                    let expected = if len == 40 {
+                        editor.bounds.size.width - px(CARET_WIDTH)
+                    } else {
+                        px(layout.column_x(19))
+                    };
+                    assert_eq!(caret.origin.x, expected);
+                    assert_eq!(caret.origin.y, px(20.));
+                    assert!(caret.origin.x + caret.size.width <= editor.bounds.size.width);
+                });
+            }
+        }
     }
 
     #[gpui_kit::test]
