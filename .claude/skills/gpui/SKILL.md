@@ -103,6 +103,11 @@ Ordered Find controls with gpui-pre 0.3.16 (T81)
 - Pass literal keystroke sequences as `&'static str` to test helpers that split them and call `Keystroke::parse`. Its input must be static (`src/platform/keystroke.rs:120`).
 - Test clipboard capture with `cx.write_to_clipboard(ClipboardItem::new_string(text))`. Replace the clipboard after dispatching Cmd+V and before replay. The test platform keeps its own item (`src/app.rs:2122`, `src/platform.rs:3334`, `src/platform/test/platform.rs:796-802`).
 
+Find focus through a document wait with gpui-pre 0.3.16 (T83)
+
+- `window.focus(&handle, cx)` updates the focused handle synchronously. Route the next key immediately, even when the field change must wait for layout. For a deferred open, check the last request and `owner.is_focused(window) || owner.contains_focused(window, cx)` before restoring focus (`src/window.rs:514-526,2994-3007`).
+- Set up the document with `simulate_keystrokes`, then use `dispatch_keystroke` and direct mouse events for the whole delayed sequence. The simulation helpers run until parked, which would hide an overtaking click (`src/app/test_context.rs:651-687,954-964`).
+
 ## Linux build
 
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:

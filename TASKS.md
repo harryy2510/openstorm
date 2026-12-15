@@ -567,7 +567,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: meet T79's drag, autoscroll, undo, reload, close, quit and save checks above. Retain the mounted breakpoint and Run Test cases from #59. Check [both pane orders](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7740455563) including switching back, cursor updates, saved bytes and each undo. No document edit may overtake pending input in another view.
 
 ### T83 Connect Find controls to shared document input
-- status: todo
+- status: done
 - needs: T81, T82
 - crates: storm-editor, storm-app, .claude/skills
 - scope: integrate the two paths under one document order, preserving focus across clicks, dismissal and pane changes. Keep live wrap disabled until T80.
