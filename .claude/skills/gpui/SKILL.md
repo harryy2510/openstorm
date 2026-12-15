@@ -86,6 +86,10 @@ Verified by T64 with gpui-pre 0.3.16
 
 - For editable shortcuts, save the original bindings once. Use `KeyBinding::load` with the original context predicate to validate replacement keys (`src/keymap/binding.rs:51-99,137`). Reject empty sequences first because parsing splits on whitespace. Rebuild the app keymap with `clear_key_bindings` and `bind_keys` (`src/app.rs:2995-3004`), then refresh the menus.
 
+Verified by T59 with gpui-pre 0.3.16
+
+- To check which action a gutter click dispatches in an isolated editor, register `App::on_action` before opening the window. It receives unhandled actions at the end of bubbling (`src/app.rs:3014-3029`). Send mouse down and up at the editor origin plus the local marker position (`src/app/test_context.rs:981-1009`).
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:

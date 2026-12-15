@@ -1210,10 +1210,6 @@ impl Editor {
                 .is_some_and(|lines| lines.contains_key(&line))
     }
 
-    fn fold_marker_span(layout: Layout) -> Range<f32> {
-        layout.gutter_width() - layout.metrics.cell_width..layout.gutter_width()
-    }
-
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
@@ -1221,7 +1217,7 @@ impl Editor {
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
-        if (6.0..14.0).contains(&x)
+        if Layout::BREAKPOINT_LANE.contains(&x)
             && self.supports_breakpoints()
             && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
         {
@@ -1234,7 +1230,7 @@ impl Editor {
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
             return;
         }
-        if Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
+        if layout.fold_marker_span().contains(&x) && self.folds.begins_after(line) {
             self.select_to(offset, false, cx);
             self.unfold_scope(cx);
             return;
@@ -1750,14 +1746,14 @@ fn paint(
                     window.paint_quad(fill(rect, rgb(color)));
                 }
                 GutterMarker::Breakpoint => {
-                    let rect = Bounds::new(
-                        bounds.origin + point(px(6.), y + line_height * 0.5 - px(3.5)),
-                        size(px(7.), px(7.)),
-                    );
+                    let center = y + line_height * 0.5;
+                    let x = px(Layout::BREAKPOINT_LANE.start);
+                    let at = bounds.origin + point(x, center - px(3.5));
+                    let rect = Bounds::new(at, size(px(7.), px(7.)));
                     window.paint_quad(fill(rect, rgb(0xe14f55)).corner_radii(px(3.5)));
                 }
                 GutterMarker::Fold => {
-                    let x = px(Editor::fold_marker_span(layout).start + 1.);
+                    let x = px(layout.fold_marker_span().start + 1.);
                     let at = bounds.origin + point(x, y + line_height * 0.5 - px(0.75));
                     let across = Bounds::new(at, size(px(5.), px(1.5)));
                     let above = at + point(px(1.75), px(-1.75));
@@ -1780,7 +1776,7 @@ fn paint(
                 }
             }
         }
-        let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
+        let gutter_right = layout.fold_marker_span().start;
         for (line, text, number) in lines {
             let y = px(layout.line_y(line));
             let number_x = px(gutter_right) - number.width();
@@ -2628,6 +2624,62 @@ mod tests {
             assert_eq!(rows(499..503), ["// co", "xxxxx", "end", ""]);
             assert_eq!(rows(501..503), ["end", ""]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn breakpoint_clicks_stay_clear_of_full_width_numbers(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let toggles = Rc::new(Cell::new(0));
+        let runs = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            crate::init(cx);
+            let count = toggles.clone();
+            cx.on_action::<actions::ToggleBreakpoint>(move |_, _| count.set(count.get() + 1));
+            let count = runs.clone();
+            cx.on_action::<actions::RunCurrentTest>(move |_, _| count.set(count.get() + 1));
+        });
+        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        for size in [8., FONT_SIZE] {
+            editor.update(cx, |editor, cx| {
+                // Reproduce JetBrains Mono advances even on the headless text system.
+                editor.font.size = size;
+                editor.measured = true;
+                editor.metrics.cell_width = size * 0.6;
+                editor.metrics.line_height = size * LINE_SPACING;
+                editor.scroll_top = 245. * f64::from(editor.metrics.line_height);
+                let source = editor.buffer().rope().clone();
+                let tests = Arc::new(BTreeMap::from([(249, "test".into())]));
+                editor.set_test_lines(source, tests, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (origin, layout) = editor.read_with(cx, |e, _| (e.bounds.origin, e.layout()));
+            let fold = layout.fold_marker_span();
+            let cell = layout.metrics.cell_width;
+            let first_digit = fold.start - 3. * cell;
+            assert!(first_digit >= Layout::BREAKPOINT_LANE.end);
+            assert!(fold.start + 6. <= layout.gutter_width());
+            let y = layout.line_y(249) + layout.metrics.line_height / 2.;
+            let mut click = |x| {
+                let at = origin + point(px(x), px(y));
+                cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+            };
+            toggles.set(0);
+            runs.set(0);
+            click(first_digit + cell / 2.);
+            click(fold.start + 2.);
+            assert_eq!((toggles.get(), runs.get()), (0, 0));
+            click(layout.gutter_width() + 1.);
+            assert_eq!((toggles.get(), runs.get()), (0, 1));
+            click(9.5);
+            assert_eq!((toggles.get(), runs.get()), (1, 1));
+            editor.read_with(cx, |e, _| {
+                assert_eq!(e.buffer().offset_to_point(e.caret()).line, 249);
+            });
+        }
     }
 
     #[gpui_kit::test]
