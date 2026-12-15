@@ -253,7 +253,7 @@ impl Terminal {
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let theme = Theme::from_appearance(window.appearance());
+        let theme = Theme::effective(window.appearance(), cx);
         let colors = theme.colors();
         let palette = theme.terminal_ansi();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -404,7 +404,7 @@ impl Focusable for Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Theme::from_appearance(window.appearance()).colors();
+        let colors = Theme::effective(window.appearance(), cx).colors();
         let prepare = cx.entity();
         let paint = prepare.clone();
         div()
