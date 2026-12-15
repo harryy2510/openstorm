@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 futures = "0.3"
 gpui-kit.workspace = true
+rustix = { version = "1.1.6", features = ["fs"] }
 storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
 storm-debug = { path = "../storm-debug" }

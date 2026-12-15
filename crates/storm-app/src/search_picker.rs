@@ -60,6 +60,7 @@ pub(super) enum Mode {
     Run,
     Usages,
     Completion,
+    MovePath,
     Rename,
     Refactor,
     QuickFix,
@@ -276,6 +277,7 @@ impl MainWindow {
                 Mode::Run => "Choose Run Configuration",
                 Mode::Usages => "Find Usages",
                 Mode::Completion => "Complete Code",
+                Mode::MovePath => "Enter the new project-relative path",
                 Mode::Rename => "Enter the new name and press Return",
                 Mode::Refactor => "Refactor Preview",
                 Mode::QuickFix => "Choose an intention or quick fix",
@@ -283,7 +285,7 @@ impl MainWindow {
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if matches!(mode, Mode::Rename | Mode::DebugText(_)) {
+            if matches!(mode, Mode::Rename | Mode::MovePath | Mode::DebugText(_)) {
                 picker.input_only()
             } else {
                 picker
@@ -379,10 +381,10 @@ impl MainWindow {
     }
 
     fn refactor_picker_is_open(&self) -> bool {
-        self.search
-            .popup
-            .as_ref()
-            .is_some_and(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
+        matches!(
+            self.search.popup.as_ref().map(|popup| popup.mode),
+            Some(Mode::MovePath | Mode::Refactor | Mode::QuickFix)
+        )
     }
 
     fn confirm_search(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -395,6 +397,11 @@ impl MainWindow {
                 self.close_search(window, cx);
                 self.confirm_debug_text(kind, query, window, cx);
             }
+            return;
+        }
+        if popup.mode == Mode::MovePath {
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            self.build_move_preview(&query, window, cx);
             return;
         }
         if popup.mode == Mode::Rename {
@@ -460,9 +467,9 @@ impl MainWindow {
         let Some(popup) = &mut self.search.popup else {
             return;
         };
-        if mode == Mode::Rename {
+        if matches!(mode, Mode::Rename | Mode::MovePath) {
             popup.picker.update(cx, |picker, cx| {
-                picker.set_items(vec![PickerItem::new("Preview rename")], cx);
+                picker.set_items(vec![PickerItem::new("Preview refactoring")], cx);
             });
             return;
         }

@@ -298,7 +298,7 @@ impl ProjectIndex {
         Ok(self.revision)
     }
 
-    fn index_path(&self, path: &Path) -> Option<PathBuf> {
+    pub(crate) fn index_path(&self, path: &Path) -> Option<PathBuf> {
         let relative = path
             .strip_prefix(&self.root)
             .or_else(|_| path.strip_prefix(&self.watched_root))
@@ -307,6 +307,26 @@ impl ProjectIndex {
             .components()
             .all(|part| matches!(part, std::path::Component::Normal(_)))
             .then(|| self.root.join(relative))
+    }
+
+    pub(crate) fn indexed_source(&self, path: &Path) -> Option<&str> {
+        self.files
+            .get(path)
+            .map(|file| file.text(&self.db).as_str())
+    }
+
+    pub(crate) fn resolve_path(&self, importer: &Path, specifier: &str) -> Option<PathBuf> {
+        let resolution = if matches!(
+            importer.extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx" | "mts" | "cts")
+        ) {
+            self.resolver
+                .resolve_dts(importer, specifier)
+                .or_else(|_| self.resolver.resolve_file(importer, specifier))
+        } else {
+            self.resolver.resolve_file(importer, specifier)
+        };
+        Some(resolution.ok()?.into_path_buf())
     }
 
     fn refresh_imports(&mut self, path: &Path) {
@@ -330,19 +350,7 @@ impl ProjectIndex {
             .requests
             .iter()
             .filter_map(|request| {
-                let specifier = request.specifier.text.as_str();
-                let resolution = if matches!(
-                    path.extension().and_then(|ext| ext.to_str()),
-                    Some("ts" | "tsx" | "mts" | "cts")
-                ) {
-                    self.resolver
-                        .resolve_dts(path, specifier)
-                        .or_else(|_| self.resolver.resolve_file(path, specifier))
-                } else {
-                    self.resolver.resolve_file(path, specifier)
-                }
-                .ok()?;
-                let target = resolution.path().to_path_buf();
+                let target = self.resolve_path(path, &request.specifier.text)?;
                 Arc::make_mut(&mut self.incoming)
                     .entry(target.clone())
                     .or_default()

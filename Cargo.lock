@@ -8791,6 +8791,7 @@ version = "0.0.1"
 dependencies = [
  "futures",
  "gpui-kit",
+ "rustix",
  "storm-analysis",
  "storm-buffer",
  "storm-debug",
