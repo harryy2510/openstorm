@@ -165,13 +165,25 @@ fn move_offset(offset: usize, start: usize, end: usize, inserted: usize) -> usiz
 #[derive(Clone, Copy)]
 enum DocumentChange {
     Edit(DocumentEdit),
-    Reload,
+    Reload { length: usize },
     Save,
 }
 
-struct DocumentChanges;
+// GPUI delivers events in order after the update. By then the shared buffer already
+// contains the last edit. History versions can repeat on undo, redo or reload.
+#[derive(Clone, Copy, Default)]
+struct DocumentChanges {
+    revision: u64,
+}
 
-impl EventEmitter<(EntityId, DocumentChange)> for DocumentChanges {}
+#[derive(Clone, Copy)]
+struct DocumentEvent {
+    source: EntityId,
+    revision: u64,
+    change: DocumentChange,
+}
+
+impl EventEmitter<DocumentEvent> for DocumentChanges {}
 
 #[derive(Clone, Copy)]
 pub enum TextChanged {
@@ -201,6 +213,8 @@ pub struct Editor {
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
+    #[cfg(test)]
+    shared_refreshes: usize,
     /// Saving is serialized by the window's original editor for this path.
     save_owner: Option<WeakEntity<Editor>>,
     path: Option<PathBuf>,
@@ -266,6 +280,8 @@ impl Editor {
             breakpoints: None,
             document_changes: None,
             document_subscription: None,
+            #[cfg(test)]
+            shared_refreshes: 0,
             save_owner: None,
             path,
             anchor: 0,
@@ -308,7 +324,7 @@ impl Editor {
     /// owns all saves and must stay alive as long as another view of the document is open.
     pub fn split(&mut self, cx: &mut Context<Self>) -> Entity<Self> {
         let changes = self.document_changes.clone().unwrap_or_else(|| {
-            let changes = cx.new(|_| DocumentChanges);
+            let changes = cx.new(|_| DocumentChanges::default());
             self.subscribe_document(&changes, cx);
             changes
         });
@@ -330,23 +346,33 @@ impl Editor {
 
     fn subscribe_document(&mut self, changes: &Entity<DocumentChanges>, cx: &mut Context<Self>) {
         self.document_changes = Some(changes.clone());
-        self.document_subscription =
-            Some(cx.subscribe(changes, |editor, _, (source, change), cx| {
-                if *source != cx.entity_id() {
-                    editor.document_changed(*change, cx);
-                }
-            }));
+        let subscription = cx.subscribe(changes, |editor, changes, event, cx| {
+            if event.source != cx.entity_id() {
+                let current = event.revision == changes.read(cx).revision;
+                editor.document_changed(event.change, current, cx);
+            }
+        });
+        self.document_subscription = Some(subscription);
     }
 
     fn publish_document(&self, change: DocumentChange, cx: &mut Context<Self>) {
         self.emit_text_change(change, cx);
         if let Some(changes) = &self.document_changes {
             let source = cx.entity_id();
-            changes.update(cx, |_, cx| cx.emit((source, change)));
+            changes.update(cx, |changes, cx| {
+                if !matches!(change, DocumentChange::Save) {
+                    changes.revision += 1;
+                }
+                cx.emit(DocumentEvent {
+                    source,
+                    revision: changes.revision,
+                    change,
+                });
+            });
         }
     }
 
-    fn document_changed(&mut self, change: DocumentChange, cx: &mut Context<Self>) {
+    fn document_changed(&mut self, change: DocumentChange, current: bool, cx: &mut Context<Self>) {
         self.emit_text_change(change, cx);
         match change {
             DocumentChange::Edit(edit) => {
@@ -356,12 +382,11 @@ impl Editor {
                     highlighter.record_edit(edit.syntax);
                 }
             }
-            DocumentChange::Reload => {
+            DocumentChange::Reload { length } => {
                 self.folds.reset();
                 self.secondary.clear();
                 self.formatting = None;
                 self.format_error = None;
-                let length = self.buffer.borrow().len_chars();
                 self.head = self.head.min(length);
                 self.anchor = self.anchor.min(length);
                 if let Some(highlighter) = &mut self.highlighter {
@@ -372,6 +397,15 @@ impl Editor {
                 cx.notify();
                 return;
             }
+        }
+        // The intermediate cursor and fold coordinates belong to older revisions.
+        // Never consult the live rope for them or start a search for each delta.
+        if !current {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.shared_refreshes += 1;
         }
         self.scroll_top = self.layout().clamp_scroll(self.scroll_top);
         self.selection_history.clear();
@@ -389,7 +423,7 @@ impl Editor {
         if self.emit_text_changes {
             match change {
                 DocumentChange::Edit(_) => cx.emit(TextChanged::Edit),
-                DocumentChange::Reload => cx.emit(TextChanged::Reload),
+                DocumentChange::Reload { .. } => cx.emit(TextChanged::Reload),
                 DocumentChange::Save => {}
             }
         }
@@ -640,14 +674,15 @@ impl Editor {
         if self.buffer.borrow().is_modified() || self.saving {
             return false;
         }
+        let length = buffer.len_chars();
         *self.buffer.borrow_mut() = buffer;
         self.folds.reset();
         self.secondary.clear();
-        self.publish_document(DocumentChange::Reload, cx);
+        self.publish_document(DocumentChange::Reload { length }, cx);
         self.formatting = None;
         self.format_error = None;
-        self.head = self.head.min(self.buffer.borrow().len_chars());
-        self.anchor = self.anchor.min(self.buffer.borrow().len_chars());
+        self.head = self.head.min(length);
+        self.anchor = self.anchor.min(length);
         if let Some(highlighter) = &mut self.highlighter {
             highlighter.reset();
         }
@@ -2933,6 +2968,160 @@ mod tests {
         assert_eq!(state(&editor, cx).0, text);
         cx.simulate_keystrokes("shift-cmd-z");
         assert_eq!(state(&editor, cx).0, changed);
+    }
+
+    #[gpui_kit::test]
+    fn queued_split_edits_shift_carets_folds_and_cached_syntax_in_order(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "a\r\nfunction f() {\r\n  run();\r\n}\r\n";
+        let (owner, cx) = open_ts(cx, text);
+        let view = owner.update(cx, |editor, cx| editor.split(cx));
+        // Keep this split off screen so a paint cannot repair incorrect cached spans.
+        view.update(cx, |editor, _| {
+            editor.bounds.size.height = px(300.);
+        });
+        run_highlights(&view, cx);
+        let body = text.find("run").unwrap();
+        select(&view, body, body, cx);
+        view.update(cx, |editor, cx| editor.fold_scope(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| assert!(editor.folds.begins_after(1)));
+        select(&view, 1, 1, cx);
+        owner.update(cx, |editor, cx| {
+            editor.replace(0..0, "//é\r\n", cx);
+            // Row one now contains "a". Applying this first would destroy the fold
+            // and cut into the cached keyword instead.
+            editor.replace(5..8, "", cx);
+            editor.select_to(0, false, cx);
+        });
+        cx.run_until_parked();
+        let changed = "//é\r\nfunction f() {\r\n  run();\r\n}\r\n";
+        assert_eq!(state(&owner, cx), (changed.into(), 0, 0));
+        assert_eq!(state(&view, cx), (changed.into(), 5, 5));
+        view.read_with(cx, |editor, _| {
+            assert!(editor.folds.begins_after(1));
+            assert_eq!(editor.folds.display_line(2), None);
+            assert_eq!(editor.highlighter.as_ref().unwrap().version(), 2);
+            assert_eq!(editor.shared_refreshes, 1);
+        });
+        assert_eq!(kind_in(&view, cx, 1, "function"), Some(TokenKind::Keyword));
+        run_highlights(&view, cx);
+        assert_eq!(kind_in(&view, cx, 1, "function"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn split_replacements_refresh_once_through_crlf_undo_and_redo(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let original = "x\r\nx\r\nlet n = 1;\r\n";
+        let changed = "'é';\r\nx\r\n'🙂'\r\nlet n = 1;\r\n";
+        let (view, cx) = open_ts(cx, original);
+        let writer = view.update(cx, |editor, cx| editor.split(cx));
+        run_highlights(&view, cx);
+        cx.simulate_keystrokes("cmd-f x");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |e, _| e.find_visible().count()), 2);
+        select(&view, original.len(), original.len(), cx);
+        writer.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = vec![(0..1, "'é';\r\nx".into()), (3..4, "'🙂'".into())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+        });
+        for (group, text, line, hits) in [
+            // The first replacement adds a line and removes one Find hit.
+            (1, changed, 3, 1),
+            (2, original, 2, 2),
+            (3, changed, 3, 1),
+        ] {
+            if group > 1 {
+                writer.update(cx, |editor, cx| editor.edit_history(group == 3, cx));
+            }
+            run_highlights(&view, cx);
+            let end = text.chars().count();
+            assert_eq!(state(&view, cx), (text.into(), end, end));
+            assert_ne!(writer.read_with(cx, |editor, _| editor.caret()), end);
+            view.read_with(cx, |editor, _| {
+                assert_eq!(editor.shared_refreshes, group);
+                let version = editor.highlighter.as_ref().unwrap().version();
+                assert_eq!(version, 2 * group as u64);
+                assert_eq!(editor.layout().line_count, line + 2);
+                assert_eq!(editor.find_visible().count(), hits);
+            });
+            assert_eq!(kind_in(&view, cx, line, "let"), Some(TokenKind::Keyword));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn split_reload_clamps_before_a_queued_insert(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = open_ts(cx, "function f() {\r\n  run();\r\n}\r\n");
+        let writer = view.update(cx, |editor, cx| editor.split(cx));
+        run_highlights(&view, cx);
+        select(&view, 18, 18, cx);
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert!(editor.folds.has_folds());
+            editor.toggle_caret(3, cx);
+            assert_eq!(editor.secondary.len(), 1);
+            editor.scroll_top = 1000.;
+        });
+        writer.update(cx, |editor, cx| {
+            assert!(editor.reload_from_disk(Buffer::new("x"), cx));
+            editor.replace(1..1, " = 'é';", cx);
+        });
+        run_highlights(&view, cx);
+        assert_eq!(state(&view, cx), ("x = 'é';".into(), 1, 1));
+        view.read_with(cx, |editor, _| {
+            assert_eq!(editor.shared_refreshes, 1);
+            assert!(editor.secondary.is_empty());
+            assert!(!editor.folds.has_folds());
+            assert_eq!(editor.scroll_top(), 0.);
+            assert_eq!(editor.highlighter.as_ref().unwrap().version(), 2);
+        });
+        assert_eq!(kind_in(&view, cx, 0, "'é'"), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn large_split_groups_queue_only_copyable_deltas(cx: &mut TestAppContext) {
+        // Check the actual emitter and payload types. Neither can own a Rope,
+        // snapshot, Rc or collection of intermediate versions.
+        fn copy_only<T: Copy>(_: &T) {}
+        let count = 4096;
+        let view = cx.new(|cx| Editor::new(Buffer::new(&"a".repeat(count)), None, cx));
+        let writer = view.update(cx, |editor, cx| {
+            editor.select_to(count, false, cx);
+            editor.split(cx)
+        });
+        let delivered = Rc::new(std::cell::Cell::new(0));
+        let seen = delivered.clone();
+        let _subscription = view.update(cx, |editor, cx| {
+            let changes = editor.document_changes.as_ref().unwrap();
+            copy_only(changes.read(cx));
+            cx.subscribe(changes, move |_, _, event, _| {
+                copy_only(event);
+                let next = seen.get() + 1;
+                assert_eq!(event.revision, next);
+                seen.set(next);
+            })
+        });
+        writer.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = (0..count).map(|i| (i..i + 1, "bb".into())).collect();
+            assert!(editor.apply_replacements(&source, edits, cx));
+        });
+        for group in 1..=3 {
+            if group > 1 {
+                writer.update(cx, |editor, cx| editor.edit_history(group == 3, cx));
+            }
+            cx.run_until_parked();
+            assert_eq!(delivered.get(), (count * group) as u64);
+            view.read_with(cx, |editor, _| {
+                let end = if group == 2 { count } else { 2 * count };
+                assert_eq!(editor.buffer().len_chars(), end);
+                assert_eq!(editor.caret(), end);
+                assert_eq!(editor.shared_refreshes, group);
+            });
+        }
     }
 
     #[gpui_kit::test]
