@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tree_sitter::{InputEdit, ParseOptions, ParseState, Parser, Tree};
+use tree_sitter::{InputEdit, Node, ParseOptions, ParseState, Parser, Tree};
 
 use crate::highlight::{HighlightSpan, Highlights};
 use crate::language::Language;
@@ -148,6 +148,125 @@ pub struct SyntaxTree {
     highlights: &'static Highlights,
 }
 
+/// Byte offsets in the parsed revision. `at` is the delimiter at the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelimiterPair {
+    pub at: usize,
+    pub matching: usize,
+}
+
+/// An immutable snapshot of a parsed revision for background structural queries.
+#[derive(Clone)]
+pub struct SyntaxStructure(Tree);
+
+impl SyntaxStructure {
+    /// Finds a structural delimiter immediately at or before the caret.
+    pub fn matching_delimiter(&self, caret: usize) -> Option<DelimiterPair> {
+        matching_delimiter(self.0.root_node(), caret)
+    }
+
+    /// The innermost foldable scope as a range of hidden lines.
+    pub fn fold_region(&self, caret: usize) -> Option<Range<usize>> {
+        fold_region(self.0.root_node(), caret)
+    }
+}
+
+fn matching_delimiter(root: Node<'_>, caret: usize) -> Option<DelimiterPair> {
+    pair_at(root, caret).or_else(|| pair_at(root, caret.checked_sub(1)?))
+}
+
+fn fold_region(root: Node<'_>, caret: usize) -> Option<Range<usize>> {
+    let at = root.descendant_for_byte_range(caret, caret)?;
+    for node in std::iter::successors(Some(at), Node::parent) {
+        if let Some((open, close)) = scoped_delimiters(node) {
+            let first_hidden = open.start_position().row + 1;
+            let end = close.start_position().row;
+            if first_hidden < end {
+                return Some(first_hidden..end);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delimiter {
+    Open(&'static str),
+    Close(&'static str),
+}
+
+fn delimiter(node: Node<'_>) -> Option<Delimiter> {
+    use Delimiter::{Close, Open};
+    if node.is_named() || node.is_missing() {
+        return None;
+    }
+    Some(match node.kind() {
+        "{" | "${" => Open("}"),
+        "[" => Open("]"),
+        "(" => Open(")"),
+        "}" => Close("}"),
+        "]" => Close("]"),
+        ")" => Close(")"),
+        _ => return None,
+    })
+}
+
+fn delimiter_byte(node: Node<'_>) -> usize {
+    node.end_byte() - 1
+}
+
+fn pair_at(root: Node<'_>, byte: usize) -> Option<DelimiterPair> {
+    let node = root.descendant_for_byte_range(byte, byte.checked_add(1)?)?;
+    let at = delimiter(node)?;
+    let parent = node.parent()?;
+    if byte != delimiter_byte(node) || parent.is_error() {
+        return None;
+    }
+    if let Some((open, close)) = scoped_delimiters(parent)
+        && (node == open || node == close)
+    {
+        let matching = if node == open { close } else { open };
+        return Some(DelimiterPair {
+            at: byte,
+            matching: delimiter_byte(matching),
+        });
+    }
+    let (other, forward) = match at {
+        Delimiter::Open(kind) => (Delimiter::Close(kind), true),
+        Delimiter::Close(kind) => (Delimiter::Open(kind), false),
+    };
+    let siblings = std::iter::successors(Some(node), |sibling| {
+        if forward {
+            sibling.next_sibling()
+        } else {
+            sibling.prev_sibling()
+        }
+    });
+    for candidate in siblings.skip(1).take(4_096) {
+        match delimiter(candidate) {
+            Some(found) if found == other => {
+                return Some(DelimiterPair {
+                    at: byte,
+                    matching: delimiter_byte(candidate),
+                });
+            }
+            // In a valid construct, nested delimiters are inside a child node.
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+fn scoped_delimiters(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let open = node.child(0)?;
+    let close = node.child(node.child_count() - 1)?;
+    match (delimiter(open)?, delimiter(close)?) {
+        (Delimiter::Open(left), Delimiter::Close(right)) if left == right => Some((open, close)),
+        _ => None,
+    }
+}
+
 /// Moves earlier edited ranges to where `edit` leaves them in the new text.
 fn shift_ranges(ranges: &mut [Range<usize>], edit: &TextEdit) {
     let map = |byte: usize, inside: usize| {
@@ -206,11 +325,27 @@ impl SyntaxTree {
         self.tree.is_some()
     }
 
+    pub fn structure(&self) -> Option<SyntaxStructure> {
+        self.tree.clone().map(SyntaxStructure)
+    }
+
     /// Whether the tree has a syntax error somewhere. Highlighting still works.
     pub fn has_errors(&self) -> bool {
         self.tree
             .as_ref()
             .is_some_and(|tree| tree.root_node().has_error())
+    }
+
+    /// Finds a structural delimiter immediately at or before the caret. String text,
+    /// comments, and regular expressions are never punctuation nodes.
+    pub fn matching_delimiter(&self, caret: usize) -> Option<DelimiterPair> {
+        matching_delimiter(self.tree.as_ref()?.root_node(), caret)
+    }
+
+    /// The innermost foldable scope at `caret` as a range of hidden lines. The
+    /// opening and closing lines remain visible and an empty fold is skipped.
+    pub fn fold_region(&self, caret: usize) -> Option<Range<usize>> {
+        fold_region(self.tree.as_ref()?.root_node(), caret)
     }
 
     /// Parses `text` from scratch and drops the old tree.
@@ -324,6 +459,48 @@ impl SyntaxTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delimiters_follow_the_parsed_scope_and_unicode_byte_offsets() {
+        let code = "const café = [\"{text}\", /[{}]/, fn(é), /* (ignore) */ { ok: true }];";
+        let mut tree = SyntaxTree::new(Language::TypeScript).unwrap();
+        tree.parse(code).unwrap();
+        let open = code.find('[').unwrap();
+        let close = code.rfind(']').unwrap();
+        assert_eq!(
+            tree.matching_delimiter(open),
+            Some(DelimiterPair {
+                at: open,
+                matching: close
+            })
+        );
+        assert_eq!(
+            tree.matching_delimiter(close + 1),
+            Some(DelimiterPair {
+                at: close,
+                matching: open
+            })
+        );
+        for literal in ["{text}", "[{}]", "(ignore)"] {
+            let byte = code.find(literal).unwrap();
+            assert_eq!(tree.matching_delimiter(byte), None, "{literal}");
+        }
+        let nested = code.find("(é").unwrap();
+        assert_eq!(
+            tree.matching_delimiter(nested).unwrap().matching,
+            nested + "(é".len()
+        );
+    }
+
+    #[test]
+    fn folds_preserve_the_boundary_lines_of_the_innermost_multiline_scope() {
+        let code = "function sample() {\n  const café = [\n    'item',\n    42,\n  ];\n  return café;\n}\n";
+        let mut tree = SyntaxTree::new(Language::TypeScript).unwrap();
+        tree.parse(code).unwrap();
+        assert_eq!(tree.fold_region(code.find("item").unwrap()), Some(2..4));
+        assert_eq!(tree.fold_region(code.find("return").unwrap()), Some(1..6));
+        assert_eq!(tree.fold_region(0), None);
+    }
 
     #[test]
     fn advance_counts_rows_and_byte_columns() {

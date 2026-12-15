@@ -424,6 +424,10 @@ Git reads and run configurations can start independently of the M2 language work
 
 Debugger transport, Local History, editor behaviors and settings can progress as their own prerequisites land. T66 closes the engineering gate and publishes the candidate for the two-week owner pass. T67 records the owner follow-through.
 
+### PR27 Legacy M4 bundle
+- status: blocked
+- reason: [PR #27](https://github.com/harryy2510/openstorm/pull/27#issuecomment-7720640246) reached four fix rounds. Its [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49440219166/job/152187505370) averaged 7.67 late scroll frames per session against 1.00 on main. The bundle stays blocked. D20 tracks T59, T62 and T64 independently below. Each needs its own review, CI and performance evidence.
+
 ### T58 JavaScript debug transport
 - status: done
 - needs: T34
@@ -453,7 +457,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: app tests verify preview and undo, preserve dirty buffers, and refuse a stale restoration after another edit.
 
 ### T62 Multi-caret, folding and brackets
-- status: todo
+- status: done
 - needs: T16, T28
 - crates: storm-editor, storm-syntax
 - scope: complete multi-caret selection and edits, syntax-driven folding and bracket matching with the IntelliJ action bindings.

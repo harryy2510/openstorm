@@ -28,6 +28,10 @@ pub enum Command {
     MoveLine(bool),
     ExtendSelection,
     ShrinkSelection,
+    MatchingBrace,
+    Collapse,
+    Expand,
+    CaretsOnSelectedLines,
     GoToLine,
     OpenFind(bool),
     FindNext(bool),
@@ -115,6 +119,10 @@ registry! {
     MoveLineDown, "shift-cmd-down", Command::MoveLine(true);
     ExtendSelection, "alt-up", Command::ExtendSelection;
     ShrinkSelection, "alt-down", Command::ShrinkSelection;
+    MoveToMatchingBrace, "ctrl-m", Command::MatchingBrace;
+    CollapseRegion, "cmd--", Command::Collapse;
+    ExpandRegion, "cmd-+", Command::Expand;
+    AddCaretToEachLine, "alt-shift-g", Command::CaretsOnSelectedLines;
     GoToLine, "cmd-l", Command::GoToLine;
     Find, "cmd-f", Command::OpenFind(false);
     Replace, "cmd-r", Command::OpenFind(true);

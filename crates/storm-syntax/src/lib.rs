@@ -27,4 +27,6 @@ mod tree;
 pub use highlight::HighlightSpan;
 pub use language::{CommentStyle, Language};
 pub use theme::{Appearance, Rgb, Theme, TokenKind};
-pub use tree::{Point, SyntaxError, SyntaxTree, TextEdit, TextSource};
+pub use tree::{
+    DelimiterPair, Point, SyntaxError, SyntaxStructure, SyntaxTree, TextEdit, TextSource,
+};
