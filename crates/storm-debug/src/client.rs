@@ -41,12 +41,13 @@ pub enum DebugLaunch {
 }
 
 impl DebugLaunch {
-    fn arguments(&self, project: &Path, node: &Path) -> Value {
-        match self {
+    fn arguments(&self, project: &Path, node: &Path) -> io::Result<Value> {
+        let project = protocol_path(project)?;
+        Ok(match self {
             Self::Node { program, arguments } => json!({
-                "type": "pwa-node", "request": "launch", "cwd": project, "program": program,
+                "type": "pwa-node", "request": "launch", "cwd": project, "program": protocol_path(program)?,
                 "args": arguments, "console": "internalConsole", "__workspaceFolder": project,
-                "pauseForSourceMap": true, "stopOnEntry": true, "runtimeExecutable": node
+                "pauseForSourceMap": true, "stopOnEntry": true, "runtimeExecutable": protocol_path(node)?
             }),
             Self::Chrome {
                 url,
@@ -54,11 +55,20 @@ impl DebugLaunch {
                 arguments,
             } => json!({
                 "type": "pwa-chrome", "request": "launch", "cwd": project, "webRoot": project,
-                "url": url, "runtimeExecutable": executable, "runtimeArgs": arguments,
+                "url": url, "runtimeExecutable": executable.as_deref().map(protocol_path).transpose()?, "runtimeArgs": arguments,
                 "userDataDir": true, "cleanUp": "wholeBrowser", "__workspaceFolder": project
             }),
-        }
+        })
     }
+}
+
+fn protocol_path(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JavaScript debugging requires UTF-8 paths",
+        )
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +152,7 @@ impl DebugSession {
         launch: DebugLaunch,
         breakpoints: Breakpoints,
     ) -> io::Result<Self> {
+        let arguments = launch.arguments(&project, &node)?;
         let state = Arc::new(Mutex::new(DebugState::default()));
         let (commands, inbox) = mpsc::sync_channel(16);
         let settings = Arc::new(Mutex::new(Settings::default()));
@@ -157,12 +168,8 @@ impl DebugSession {
             .spawn(move || {
                 let result = if matches!(stop_signal.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     Session::start(&node, &adapter, &project).and_then(|mut adapter| {
-                        let mut client = Client::new(
-                            &mut adapter,
-                            &publish,
-                            launch.arguments(&project, &node),
-                            breakpoints,
-                        );
+                        let mut client =
+                            Client::new(&mut adapter, &publish, arguments, breakpoints);
                         let result = client.run(inbox, inbox_settings, stop_signal);
                         client.disconnect();
                         result
@@ -860,6 +867,7 @@ fn set_breakpoints(
     path: &Path,
     lines: &BTreeSet<u32>,
 ) -> Result<u64, Error> {
+    let path = protocol_path(path)?;
     let breakpoints: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
     adapter.request(
         session,
@@ -884,6 +892,31 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_unicode_debug_paths_before_spawning() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"bad-\xff.js"));
+        let project = Path::new("/project");
+        let node = Path::new("node");
+        let target = DebugLaunch::Node {
+            program: invalid.into(),
+            arguments: vec![],
+        };
+        assert!(matches!(
+            DebugSession::start(node.into(), "adapter".into(), project.into(), target, Breakpoints::new()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        let browser = DebugLaunch::Chrome {
+            url: "http://localhost/".into(),
+            executable: Some(invalid.into()),
+            arguments: vec![],
+        };
+        assert!(browser.arguments(project, node).is_err());
+        assert!(browser.arguments(invalid, node).is_err());
+        assert!(protocol_path(invalid).is_err());
+    }
 
     fn wait<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
         let deadline = Instant::now() + TIMEOUT;

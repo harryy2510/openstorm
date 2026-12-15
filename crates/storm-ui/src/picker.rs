@@ -65,7 +65,7 @@ impl PickerItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerEvent {
     QueryChanged(String),
-    /// The index in the items last given to `set_items`.
+    /// The selected row, or zero for a submitted input-only prompt.
     Confirmed(usize),
     Dismissed,
 }
@@ -217,7 +217,11 @@ impl Picker {
     }
 
     fn confirm_selected(&mut self, cx: &mut Context<Self>) {
-        if self.selected < self.items.len() {
+        if !self.show_results {
+            if !self.query.trim().is_empty() {
+                cx.emit(PickerEvent::Confirmed(0));
+            }
+        } else if self.selected < self.items.len() {
             cx.emit(PickerEvent::Confirmed(self.selected));
         }
     }
@@ -435,6 +439,26 @@ mod tests {
         cx.simulate_keystrokes("down enter");
 
         assert_eq!(*events.borrow(), [PickerEvent::Confirmed(1)]);
+    }
+
+    #[gpui_kit::test]
+    async fn input_only_confirms_nonblank_text_without_a_result_row(cx: &mut TestAppContext) {
+        let (picker, cx, events) = open_picker(cx);
+        picker.update(cx, |picker, _| picker.show_results = false);
+        cx.simulate_keystrokes("enter");
+        assert!(events.borrow().is_empty());
+        cx.simulate_input(" ");
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes("enter");
+        assert!(events.borrow().is_empty());
+        cx.simulate_input("answer + 1");
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*events.borrow(), [PickerEvent::Confirmed(0)]);
+        assert_eq!(
+            picker.read_with(cx, |p, _| p.query().trim().to_owned()),
+            "answer + 1"
+        );
     }
 
     #[gpui_kit::test]
