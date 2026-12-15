@@ -4472,6 +4472,74 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn wrap_changes_reset_vertical_goals_for_every_caret(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (before, after) in [(false, true), (true, false), (true, true)] {
+            // Cell three lands just past the tab, at cell four and character one.
+            // Keep wrap on in the last case to isolate a width change.
+            let (a, b) = if before { ("abc", "xyz") } else { ("a", "b") };
+            let text = format!("{a}\n\tX\n012345\n{b}\n\tX\n012345");
+            let (view, cx) = open(cx, &text, None);
+            view.update(cx, |editor, cx| {
+                editor.wrap.test_width = Some(20);
+                editor.set_soft_wrap(before, cx);
+            });
+            cx.run_until_parked();
+            let (origin, layout) = view.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                (editor.bounds.origin, editor.layout())
+            });
+            let x = px(layout.column_x(a.len()));
+            for row in [0, 3] {
+                let at = origin + point(x, px(layout.line_y(row) + 2.));
+                let modifiers = Modifiers {
+                    alt: row == 3,
+                    shift: row == 3,
+                    ..Modifiers::none()
+                };
+                cx.simulate_mouse_move(at, None, modifiers);
+                cx.simulate_click(at, modifiers);
+            }
+            cx.simulate_keystrokes("down");
+            let check = |editor: &Editor, row, column| {
+                let buffer = editor.buffer();
+                assert_eq!(editor.secondary.len(), 1);
+                let other = buffer.offset_to_point(editor.secondary[0].head);
+                assert_eq!(other, Point::new(row, column));
+                let primary = buffer.offset_to_point(editor.head);
+                assert_eq!(primary, Point::new(row + 3, column));
+            };
+            view.update(cx, |editor, cx| {
+                check(editor, 1, 1);
+                editor.wrap.test_width = Some(10);
+                if before == after {
+                    editor.sync_wrap(cx);
+                } else {
+                    editor.set_soft_wrap(after, cx);
+                }
+                editor.move_caret(Motion::Down, false, cx);
+                if after {
+                    assert!(!editor.layout_ready());
+                    assert_eq!(editor.input.len(), 1);
+                    check(editor, 1, 1);
+                }
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                assert!(editor.input.is_empty());
+                check(editor, 2, if after { 4 } else { 1 });
+            });
+            cx.simulate_input("!");
+            let line = if after { "0123!45" } else { "0!12345" };
+            let edited = format!("{a}\n\tX\n{line}\n{b}\n\tX\n{line}");
+            assert_eq!(state(&view, cx).0, edited);
+            cx.simulate_keystrokes("cmd-z");
+            assert_eq!(state(&view, cx).0, text);
+        }
+    }
+
+    #[gpui_kit::test]
     fn wrapped_click_and_down_keep_accents_with_their_base(cx: &mut TestAppContext) {
         cx.update(crate::init);
         for suffix in ["", "\n0123456789abcdef"] {

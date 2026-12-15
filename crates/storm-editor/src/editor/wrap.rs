@@ -126,7 +126,7 @@ impl Editor {
                 .is_some_and(|row| visible.contains(&row))
         };
         self.wrap.enabled = enabled;
-        self.goal_column = None;
+        self.clear_vertical_goals();
         self.horizontal = super::horizontal::Horizontal::default();
         self.left = 0;
         self.horizontal_remainder = 0.;
@@ -417,7 +417,7 @@ impl Editor {
         };
         self.wrap.ready = Some((geometry, map));
         self.restore_wrap_anchor(anchor);
-        self.goal_column = None;
+        self.clear_vertical_goals();
         self.invalidate_find_viewport();
     }
 

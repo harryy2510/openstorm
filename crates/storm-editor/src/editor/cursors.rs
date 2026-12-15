@@ -71,6 +71,13 @@ fn normalize(cursors: &mut Vec<(Cursor, bool)>) {
 }
 
 impl Editor {
+    pub(super) fn clear_vertical_goals(&mut self) {
+        self.goal_column = None;
+        for cursor in &mut self.secondary {
+            cursor.goal = None;
+        }
+    }
+
     fn all_cursors(&self) -> impl Iterator<Item = (Cursor, bool)> + '_ {
         let primary = Cursor {
             anchor: self.anchor,
