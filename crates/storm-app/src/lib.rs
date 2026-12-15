@@ -1126,6 +1126,7 @@ impl MainWindow {
         if self.moving_file(&path) || !self.panes.close(pane, &path) {
             return;
         }
+        self.close_history_for_tab(pane, &path, cx);
         if let Some(editors) = self.pane_editors.get_mut(&pane) {
             editors.remove(&path);
             if editors.is_empty() {

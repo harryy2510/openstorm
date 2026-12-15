@@ -176,6 +176,42 @@ impl Render for HistoryPanel {
 }
 
 impl MainWindow {
+    pub(crate) fn close_history_for_tab(
+        &mut self,
+        pane: storm_workspace::PaneId,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.local_history_panel else {
+            return;
+        };
+        // Split views share a document but own different editor entities.
+        let editor = self.pane_editors.get(&pane).and_then(|tabs| tabs.get(path));
+        if editor == Some(&session.editor) {
+            self.close_local_history(cx);
+        }
+    }
+
+    fn close_local_history(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.local_history_panel.take() else {
+            return;
+        };
+        let view = session.view.clone();
+        drop(session);
+        // The dock retains even its hidden views. Release the snapshot and diff too.
+        view.update(cx, |panel, _| {
+            panel.restore = None;
+            panel.rows = Vec::new();
+            panel.versions = Vec::new();
+            panel.selected = None;
+        });
+        if let Some(dock) = &self.dock
+            && dock.read(cx).state().panel(Slot::Bottom) == Some(PANEL)
+        {
+            dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
+        }
+    }
+
     pub(crate) fn show_local_history(
         &mut self,
         _: &ShowLocalHistory,
@@ -208,17 +244,11 @@ impl MainWindow {
             status: "Loading versions…".into(),
             restore: None,
         });
-        let events = cx.subscribe_in(&panel, window, |this, panel, event, win, cx| match event {
+        let events = cx.subscribe_in(&panel, window, |this, _, event, win, cx| match event {
             HistoryAction::Compare(id) => this.compare_local_history(*id, cx),
             HistoryAction::Restore => this.restore_local_history(win, cx),
             HistoryAction::Close => {
-                this.local_history_panel = None;
-                panel.update(cx, |panel, _| {
-                    panel.restore = None;
-                    panel.rows = Vec::new();
-                });
-                let dock = this.dock(win, cx);
-                dock.update(cx, |dock, cx| dock.close(Slot::Bottom, cx));
+                this.close_local_history(cx);
                 this.focus_active(win, cx);
             }
         });
@@ -468,6 +498,104 @@ mod tests {
         window
             .update(&mut cx, |view, _, _| {
                 assert!(view.local_history_panel.is_none());
+            })
+            .unwrap();
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn closing_the_source_discards_hidden_history_and_reopens_fresh(cx: &mut TestAppContext) {
+        let fixture = crate::tests::temp_project("local-history-reopen");
+        let root = fixture.join("project");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a.txt");
+        let other = root.join("b.txt");
+        fs::write(&path, "original\n").unwrap();
+        fs::write(&other, "other\n").unwrap();
+        let history = Arc::new(LocalHistory::new(&root, &fixture.join("history")));
+        let version = history
+            .with_history(|stored| stored.saved(Path::new("a.txt"), b"saved\n"))
+            .unwrap()
+            .unwrap();
+        cx.update(crate::init);
+        let task = cx.update(|cx| crate::open(Some(root), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.local_history = Some(history);
+                view.open_file(other.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let preview = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.dispatch_action(ShowLocalHistory);
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, cx| view.compare_local_history(version.id, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        preview(&mut cx);
+        let (old, cancel, editor) = window
+            .update(&mut cx, |view, _, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                assert!(session.view.read(cx).restore.is_some());
+                (
+                    session.view.clone(),
+                    Arc::clone(&session.cancel),
+                    session.editor.downgrade(),
+                )
+            })
+            .unwrap();
+        cx.dispatch_action(crate::git_panel::ToggleGit);
+        cx.run_until_parked();
+        cx.dispatch_action(crate::CloseTab);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(view.tabs().active_path(), Some(other.as_path()));
+                assert!(view.local_history_panel.is_none());
+                assert!(cancel.load(Ordering::Acquire));
+                assert!(old.read(cx).restore.is_none());
+                assert!(old.read(cx).rows.is_empty());
+                let dock = view.dock.as_ref().unwrap().read(cx);
+                assert_eq!(dock.state().panel(Slot::Bottom), Some("git"));
+            })
+            .unwrap();
+
+        fs::write(&path, "reopened\n").unwrap();
+        preview(&mut cx);
+        assert!(editor.upgrade().is_none());
+        window
+            .update(&mut cx, |_, _, cx| {
+                old.update(cx, |_, cx| cx.emit(HistoryAction::Restore));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                let panel = session.view.read(cx);
+                assert!(panel.restore.is_some());
+                assert_eq!(panel.rows[0].before.as_ref().unwrap().text, "reopened");
+                assert_eq!(panel.rows[0].after.as_ref().unwrap().text, "saved");
+                let buffer = session.editor.read(cx).buffer();
+                assert_eq!(buffer.rope().to_string(), "reopened\n");
+            })
+            .unwrap();
+        cx.dispatch_action(crate::CloseTab);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.local_history_panel.is_none());
+                let dock = view.dock.as_ref().unwrap().read(cx);
+                assert!(!dock.state().is_open(Slot::Bottom));
             })
             .unwrap();
         fs::remove_dir_all(fixture).unwrap();
