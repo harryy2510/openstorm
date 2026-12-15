@@ -426,7 +426,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 
 ### PR27 Legacy M4 bundle
 - status: blocked
-- reason: [PR #27](https://github.com/harryy2510/openstorm/pull/27#issuecomment-7720640246) reached four fix rounds. Its [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49440219166/job/152187505370) averaged 7.67 late scroll frames per session against 1.00 on main. The bundle stays blocked. D20 tracks T59, T62 and T64 independently below. Each needs its own review, CI and performance evidence.
+- reason: [PR #27](https://github.com/harryy2510/openstorm/pull/27#issuecomment-7720640246) reached four fix rounds. Its [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49440219166/job/152187505370) averaged 7.67 late scroll frames per session against 1.00 on main. The bundle closed without merging. T59, T62 and T64 shipped separately.
 
 ### T58 JavaScript debug transport
 - status: done
@@ -465,7 +465,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 
 ### T63 Soft wrap and large-file behavior
 - status: blocked
-- reason: [PR #41](https://github.com/harryy2510/openstorm/pull/41) reached four fix rounds. The [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49455339690/job/152238837787) measured 0.33% idle CPU against 0.07% for the baseline. The large-file and tools sessions were skipped. Keep the failed head open. T68 through T71 cover the remaining work separately.
+- reason: [PR #41](https://github.com/harryy2510/openstorm/pull/41) reached four fix rounds. The [paired macOS check](https://github.com/harryy2510/openstorm/actions/runs/49455339690/job/152238837787) measured 0.33% idle CPU against 0.07% for the baseline. The large-file and tools sessions were skipped. The PR closed without merging. T69 covers idle diagnostics. T70 and T71 follow the large-file work tracked under T68.
 - needs: T62
 - crates: storm-editor, storm-app, storm-perf
 - scope: add visual soft wrap and a bounded large-file mode, including reliable movement and scrolling on minified lines.
@@ -480,7 +480,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 
 ### T68 Bounded large-file editing
 - status: blocked
-- reason: [PR #45](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440) exhausted four rounds. Linux formatting failed. Shared edits can cancel a pending End jump or cause a distant tab to trigger reindexing per key. Keep the failed head open. T72 to T74 cover this scope.
+- reason: [PR #45](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440) exhausted four rounds. Linux formatting failed. Shared edits can cancel a pending End jump or cause a distant tab to trigger reindexing per key. The PR closed without merging. T72 and T73 shipped. T76 and T77 take over horizontal navigation from T74.
 - needs: T62
 - crates: storm-editor
 - scope: keep editing, highlighting and paint bounded for large documents and minified lines with visual wrap off. Clip work to the viewport and preserve logical line positions.
@@ -497,7 +497,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - status: done
 - needs: T62
 - crates: storm-editor
-- scope: cap syntax work in highlight.rs for oversized visible lines and margins. Keep the tree, edits and cached spans usable on return. Leave horizontal geometry to T74.
+- scope: cap syntax work in highlight.rs for oversized visible lines and margins. Keep the tree, edits and cached spans usable on return. T77 covers horizontal geometry.
 - done when: tests cover a 5 MiB row between short rows, repeated viewport changes, UTF-8 boundaries, CRLF and pending edits. Verify no oversized parse starts and returning applies the edits incrementally.
 
 ### T73 Shared edit delivery
@@ -508,15 +508,30 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: headless tests cover two queued edits, grouped replacements, undo and redo across CRLF, reload and independent split carets. Assert one final refresh per group and bounded snapshot retention.
 
 ### T74 Horizontal navigation on long lines
-- status: todo
+- status: blocked
+- reason: [PR #50](https://github.com/harryy2510/openstorm/pull/50#issuecomment-7731317487) reached four fix rounds. The [review of 5711b10](https://github.com/harryy2510/openstorm/pull/50#issuecomment-7731295509) found that each Enter above an unchanged 5 MiB row resets the other pane to column zero and starts another scan. T76 and T77 split the remaining work.
 - needs: T72, T73
 - crates: storm-editor
 - scope: clip paint, selection, Find, hit testing and caret reveal to the unwrapped viewport. Use cancellable tab indexing and preserve unaffected checkpoints across shared edits. Retry pending End from the shifted caret and avoid searching the distant suffix when the current scroll already fits.
 - done when: retain the [T68 regressions](https://github.com/harryy2510/openstorm/pull/45) for scrolling, clicks, movement, selection, edits and undo on 100 MiB and a 5 MiB line, CRLF, wide and combining characters, and bounded walks at both ends. Test two narrow panes before and after indexing, including [End during an edit](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853223) and [typing near the start with a distant tab](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440). Require correct text, caret and hit positions without per-key rescans.
 
+### T76 Map unchanged rows through shared edits and history
+- status: todo
+- needs: T73
+- crates: storm-editor
+- scope: carry the affected row ranges and actual rope line counts before and after each edit through `DocumentEdit`, including grouped undo and redo. Use the mapping in both panes to keep earlier rows, shift untouched later rows by the signed difference and invalidate changed rows, including CRLF joins and splits.
+- done when: row mapping tests compare surviving keys and values with fresh rope positions after insertions, deletions, replacements and CRLF boundary changes, including a zero net change in line count. A headless split test checks the same mapping in delivery order for queued edits, undo and redo, with one final refresh per group and no retained rope per edit.
+
+### T77 Keep horizontal navigation stable when rows move
+- status: todo
+- needs: T72, T76
+- crates: storm-editor, .claude/skills
+- scope: integrate the [horizontal navigation and tests from #50](https://github.com/harryy2510/openstorm/tree/5711b103ab70c6bca84deb086f64e05e0a9e7899/crates/storm-editor/src) with T76. Rekey unaffected tab checkpoints and viewport origins in both panes, repair bounded inline edits and discard stale work.
+- done when: pass every T74 check above and retain #50's tests for Find, highlighting, manual scroll and resize, queued edits, single and multi-caret typing and deletion, narrow and wide replacements, grouped history and reload. Add the [two-pane Enter regression](https://github.com/harryy2510/openstorm/pull/50#issuecomment-7731295509) with `abc\n`, `N + 8` x characters (`N = 5 * 1024 * 1024`), `\tY` and 50 more x characters. With the first caret at offset 1 and the second just after Y at scroll column N, press Enter twice in the first pane and undo each edit. Check both panes immediately and after each executor drain for correct text, caret and click offsets, bounded character visits and no launches beyond the initial index. The second pane must stay at N and show `xxxxxxxx    Y` with the shifted caret and hit after Y.
+
 ### T70 Visual soft wrap
 - status: todo
-- needs: T59, T64, T74
+- needs: T59, T64, T77
 - crates: storm-editor
 - scope: add a wrap toggle, cancellable layout and visual row navigation without changing file contents. Keep gutter actions, folding and search aligned with the text.
 - done when: headless tests cover wrapped clicks, vertical movement, combining marks, selection, editing, undo, resize, split views, gutter actions, folds and find. Verify caret reveal respects manual scrolling and unchanged frames schedule no further reflow.
