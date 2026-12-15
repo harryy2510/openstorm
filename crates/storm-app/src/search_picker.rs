@@ -377,10 +377,10 @@ impl MainWindow {
     }
 
     fn refactor_picker_is_open(&self) -> bool {
-        self.search
-            .popup
-            .as_ref()
-            .is_some_and(|popup| matches!(popup.mode, Mode::Refactor | Mode::QuickFix))
+        matches!(
+            self.search.popup.as_ref().map(|popup| popup.mode),
+            Some(Mode::Rename | Mode::Refactor | Mode::QuickFix)
+        )
     }
 
     fn confirm_search(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,7 +389,7 @@ impl MainWindow {
         };
         if popup.mode == Mode::Rename {
             let query = popup.picker.read(cx).query().trim().to_owned();
-            self.build_rename_preview(query, window, cx);
+            self.build_named_refactor_preview(query, window, cx);
             return;
         }
         if popup.mode == Mode::Refactor {
@@ -452,7 +452,7 @@ impl MainWindow {
         };
         if mode == Mode::Rename {
             popup.picker.update(cx, |picker, cx| {
-                picker.set_items(vec![PickerItem::new("Preview rename")], cx);
+                picker.set_items(vec![PickerItem::new("Preview refactoring")], cx);
             });
             return;
         }
