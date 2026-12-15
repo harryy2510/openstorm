@@ -379,7 +379,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: tests cover partial selection, names beginning with a dash, a hook failing, a dirty switch conflict and branch refresh after commit.
 
 ### T52 Git history and blame
-- status: todo
+- status: done
 - needs: T49, T50
 - crates: storm-git, storm-app, storm-editor, storm-ui
 - scope: use gix for paged commit history, path history and editor blame. Link history to the side-by-side viewer.
