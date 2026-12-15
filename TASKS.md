@@ -617,7 +617,7 @@ T47 waits for a successful private run and review of inactive CPU against SPEC's
 - done when: Hosted workspace tests `complete_sessions` require 1,000 typing attempts including misses, nonempty scrolling through completion on the 10,000-line fixture, 100 Search Everywhere queries and one Find in Files result on 50,000 files and both 5,000-file Oxc timings per round as applicable. Reject short, extra or malformed payloads, negative timings, missing or fractional misses and premature exit in ordinary and Git and Run sessions. `reference_limits` tests below, at and above each limit, zero versus one miss or drop, missing metrics and unchanged D15 comparisons.
 
 ### T86 Collect the full MacBook report
-- status: todo
+- status: done
 - needs: T65, T71
 - crates: scripts
 - scope: Add a driver under `scripts/reference/measure` taking verified `storm-perf`, the extracted Nightly app, revision and Nightly run ID. Probe the actual Mac model, chip, architecture and macOS version, check the owner-approved physical MacBook profile and GUI, then use a fresh directory for full `run --revision … --run-id … --idle-secs 60`, `compare --require-idle --budgets gate`, and unconditional `tools`, `large` and `projects` with `--budgets gate` and bundled TypeScript.
