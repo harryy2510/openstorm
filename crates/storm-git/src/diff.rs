@@ -177,16 +177,44 @@ pub fn diff_file(
     let (before, after) = match layer {
         DiffLayer::Staged => {
             let tree = repo.head_tree_id_or_empty()?.object()?.try_into_tree()?;
-            let head_content = match tree.lookup_entry_by_path(source)? {
-                Some(entry) if entry.mode().is_blob() => blob(&repo, entry.object_id())?,
-                Some(_) => Content::Unavailable(ContentDiff::Unsupported),
-                None => Content::Missing,
-            };
+            let head_content = tree_file(&repo, &tree, source)?;
             (head_content.text(), Ok(index_text))
         }
         DiffLayer::Unstaged => (Ok(index_text), worktree_file(root, path)?.text()),
     };
     compare_content(before, after, cancel)
+}
+
+/// Compare one committed file with a selected parent. With no parent,
+/// compare against an empty tree, as for the initial commit.
+pub fn diff_commit_file(
+    directory: &Path,
+    commit: gix::ObjectId,
+    parent: Option<gix::ObjectId>,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
+    check_cancelled(cancel)?;
+    check_path(path)?;
+    let repo = open_for_reading(directory)?;
+    let commit = repo.find_commit(commit)?;
+    let before = match parent {
+        Some(parent) if commit.parent_ids().any(|id| id.detach() == parent) => {
+            let tree = repo.find_commit(parent)?.tree()?;
+            tree_file(&repo, &tree, path)?
+        }
+        None if commit.parent_ids().next().is_none() => Content::Missing,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The comparison base must be a parent of the selected commit",
+            )
+            .into());
+        }
+    };
+    check_cancelled(cancel)?;
+    let after = tree_file(&repo, &commit.tree()?, path)?;
+    compare_content(before.text(), after.text(), cancel)
 }
 
 /// Compare editor snapshots off the UI thread, using the same limits as Git diffs.
@@ -265,6 +293,14 @@ fn blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<Content> {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(repo.find_blob(id)?.take_data()))
+}
+
+fn tree_file(repo: &gix::Repository, tree: &gix::Tree<'_>, path: &Path) -> Result<Content> {
+    match tree.lookup_entry_by_path(path)? {
+        Some(entry) if entry.mode().is_blob() => blob(repo, entry.object_id()),
+        Some(_) => Ok(Content::Unavailable(ContentDiff::Unsupported)),
+        None => Ok(Content::Missing),
+    }
 }
 
 fn worktree_file(root: &Path, path: &Path) -> io::Result<Content> {

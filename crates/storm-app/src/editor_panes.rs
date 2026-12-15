@@ -162,8 +162,10 @@ impl MainWindow {
     ) {
         if storm_analysis::is_supported(path) {
             let document = path.to_path_buf();
-            let observer = cx.observe(editor, move |view, _, cx| {
-                if view.panes.tabs(pane).and_then(|tabs| tabs.active_path()) == Some(&document) {
+            let observer = cx.observe(editor, move |view, editor, cx| {
+                // The owner handles dirty transitions for all views of this document.
+                let active = view.panes.tabs(pane).and_then(|tabs| tabs.active_path());
+                if active == Some(&document) && !editor.read(cx).buffer().is_modified() {
                     cx.notify();
                 }
             });

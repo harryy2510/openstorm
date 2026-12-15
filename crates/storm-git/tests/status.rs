@@ -10,8 +10,8 @@ use std::{
 };
 
 use storm_git::{
-    ContentDiff, DiffLayer, DiffSelection, Error, Head, Hunk, Status, diff_file, worktree_status,
-    worktree_status_in_directory,
+    ContentDiff, DiffLayer, DiffSelection, Error, Head, Hunk, LineBlame, Status, blame_line,
+    diff_commit_file, diff_file, history_page, worktree_status, worktree_status_in_directory,
 };
 
 fn git(path: &Path, args: &[&OsStr]) -> Output {
@@ -55,6 +55,213 @@ fn initialize(path: &Path) {
     }
     run(path, &["add", "."]);
     run(path, &["commit", "-m", "root"]);
+}
+
+#[test]
+fn history_preserves_merge_parents_and_filters_by_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    run(root, &["switch", "-c", "topic"]);
+    fs::write(root.join("double.txt"), "from topic").unwrap();
+    run(root, &["commit", "-am", "topic change"]);
+    run(root, &["switch", "main"]);
+    run(root, &["commit", "--allow-empty", "-m", "main change"]);
+    run(root, &["merge", "--no-ff", "-m", "merge topic", "topic"]);
+
+    let cancel = AtomicBool::new(false);
+    let all = history_page(root, None, None, &cancel).unwrap();
+    let merge = &all.commits[0];
+    assert_eq!(merge.subject, "merge topic");
+    assert_eq!(merge.author, "OpenStorm");
+    assert_eq!(merge.parents.len(), 2);
+    for (parent, subject) in merge.parents.iter().zip(["main change", "topic change"]) {
+        assert!(
+            all.commits
+                .iter()
+                .any(|entry| entry.id == *parent && entry.subject == subject)
+        );
+    }
+
+    let file = history_page(root, Some(Path::new("double.txt")), None, &cancel).unwrap();
+    let subjects: Vec<_> = file
+        .commits
+        .iter()
+        .map(|commit| commit.subject.as_str())
+        .collect();
+    assert_eq!(subjects, ["merge topic", "topic change", "root"]);
+    assert!(file.next.is_none());
+    assert!(!file.truncated);
+    for (parent, before) in merge.parents.iter().zip(["before", "from topic"]) {
+        let diff = diff_commit_file(
+            root,
+            merge.id,
+            Some(*parent),
+            Path::new("double.txt"),
+            &cancel,
+        )
+        .unwrap();
+        let ContentDiff::Text(diff) = diff else {
+            panic!("expected a text diff");
+        };
+        assert_eq!(diff.before.as_deref(), Some(before));
+        assert_eq!(diff.after.as_deref(), Some("from topic"));
+    }
+    let unknown = gix::ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
+    assert!(diff_commit_file(root, unknown, None, Path::new("double.txt"), &cancel).is_err());
+}
+
+#[test]
+fn sparse_path_history_reports_the_walk_limit() {
+    use std::{io::Write as _, process::Stdio};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    run(root, &["init", "-b", "main"]);
+    // Feed the whole chain to one Git process. No commit touches the requested path.
+    let mut import = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for seconds in 1_700_000_000..=1_700_005_000 {
+        writeln!(input, "commit refs/heads/main").unwrap();
+        writeln!(input, "committer Test <test@example.test> {seconds} +0000").unwrap();
+        writeln!(input, "data 1\nx\n").unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    let cancel = AtomicBool::new(false);
+    let page = history_page(root, Some(Path::new("absent.ts")), None, &cancel).unwrap();
+    assert!(page.truncated);
+    assert!(page.commits.is_empty());
+    assert!(page.next.is_none());
+}
+
+#[test]
+fn history_pages_remain_pinned_after_head_moves() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    for number in 1..=51 {
+        run(
+            root,
+            &["commit", "--allow-empty", "-m", &format!("commit {number}")],
+        );
+    }
+    let cancel = AtomicBool::new(false);
+    let first = history_page(root, None, None, &cancel).unwrap();
+    let cursor = first.next.expect("more than one page");
+    assert_eq!(first.commits.len(), 50);
+    assert_eq!(first.commits[0].subject, "commit 51");
+    assert_eq!(first.commits[49].subject, "commit 2");
+    run(root, &["commit", "--allow-empty", "-m", "new head"]);
+    let second = history_page(root, None, Some(cursor), &cancel).unwrap();
+    assert_eq!(second.commits.len(), 2);
+    assert_eq!(second.commits[0].subject, "commit 1");
+    assert_eq!(second.commits[1].subject, "root");
+    assert!(second.next.is_none());
+    assert!(!second.truncated);
+}
+
+#[test]
+fn blame_preserves_lf_authorship_in_a_crlf_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    let path = Path::new("lines.ts");
+    fs::write(root.join(".gitattributes"), "*.ts text eol=crlf\n").unwrap();
+    fs::write(root.join(path), "alpha\nbeta\ngamma\n").unwrap();
+    run(root, &["add", ".gitattributes", "lines.ts"]);
+    run(root, &["commit", "-m", "original lines"]);
+    fs::remove_file(root.join(path)).unwrap();
+    run(root, &["checkout", "--", "lines.ts"]);
+    run(root, &["diff", "--exit-code"]);
+    let blob = git(root, &["show".as_ref(), "HEAD:lines.ts".as_ref()]);
+    assert_eq!(blob.stdout, b"alpha\nbeta\ngamma\n");
+    let checkout = fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(checkout, "alpha\r\nbeta\r\ngamma\r\n");
+
+    let cancel = AtomicBool::new(false);
+    let edited = "new\r\nalpha\r\nbeta edited\r\ngamma\r\n";
+    for (text, line, original) in [(checkout.as_str(), 1, 1), (edited, 1, 0), (edited, 3, 2)] {
+        let blame = blame_line(root, path, text, line, &cancel).unwrap();
+        let LineBlame::Committed {
+            commit,
+            source_line,
+        } = blame
+        else {
+            panic!("expected a committed line, got {blame:?}");
+        };
+        assert_eq!(commit.author, "OpenStorm");
+        assert_eq!(commit.subject, "original lines");
+        assert_eq!(source_line, original);
+    }
+    for line in [0, 2] {
+        assert!(matches!(
+            blame_line(root, path, edited, line, &cancel).unwrap(),
+            LineBlame::Uncommitted
+        ));
+    }
+}
+
+#[test]
+fn blame_maps_unchanged_lines_through_unsaved_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    fs::write(root.join("double.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    run(
+        root,
+        &[
+            "commit",
+            "-am",
+            "initial lines",
+            "--author",
+            "Alice <alice@example.test>",
+        ],
+    );
+    fs::write(root.join("double.txt"), "alpha\nbeta\nchanged\n").unwrap();
+    run(
+        root,
+        &[
+            "commit",
+            "-am",
+            "edit last line",
+            "--author",
+            "Bob <bob@example.test>",
+        ],
+    );
+
+    let editor = "new line\nalpha\nbeta edited\nchanged\n";
+    let path = Path::new("double.txt");
+    let cancel = AtomicBool::new(false);
+    for (line, author, original) in [(1, "Alice", 0), (3, "Bob", 2)] {
+        let blame = blame_line(root, path, editor, line, &cancel).unwrap();
+        let LineBlame::Committed {
+            commit,
+            source_line,
+        } = blame
+        else {
+            panic!("expected a committed line, got {blame:?}");
+        };
+        assert_eq!(commit.author, author);
+        assert_eq!(source_line, original);
+    }
+    for line in [0, 2, 4] {
+        assert!(matches!(
+            blame_line(root, path, editor, line, &cancel).unwrap(),
+            LineBlame::Uncommitted
+        ));
+    }
+    assert!(matches!(
+        blame_line(root, path, editor, 1, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[test]
