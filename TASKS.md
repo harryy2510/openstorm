@@ -545,18 +545,40 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: retain the row mapping and storage tests from #56. Check round trips at boundaries, folds, CRLF, tabs, wide glyphs and combining marks, including a narrow view with over 128k breaks. Check constant storage for a uniform 5 MiB line, bounded buffer counts and disposal on dense tabbed rows, cancellation and equivalence of patched and rebuilt maps.
 
 ### T79 Keep keyboard and pointer input in order during layout changes
-- status: todo
+- status: blocked
+- reason: [PR #59](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7741037525) exhausted four rounds. The [review](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7741022814) found that Replace All can delete every match before pending replacement text reaches the field. T81 and T82 separate Find controls from document input. T83 joins them before T80.
 - needs: T59, T64, T77
 - crates: storm-editor, storm-app
 - scope: serialize pending actions, text, clicks, drag extensions, release and autoscroll in the editor. Coalesce redundant pointer moves without losing the final endpoint or crossing another action. Protect queued edits across panes, reload, close, save and quit. Exercise the pending path with a controlled layout delay in headless tests, keeping ordinary input immediate. Apply the [multiline tuple fix](https://github.com/harryy2510/openstorm/actions/runs/49561802298/job/152603557760) in storm-app and pass Linux formatting.
 - done when: compare queued and immediate input using a ten-cell row step. From offset zero on 4,096 x characters, issue Shift+Down, type `b`, then drag from cell 2 to 7 and release. Replace exactly ten characters and verify undo. Also issue Down, drag, release and type before draining. Replace only the dragged range. Check bounded drag storage, autoscroll and cancellation. Retain the split reload, save, close and last-tab save or discard tests from #56, including two successive layout waits without paint. Check disk contents after save.
 
+### T81 Order Find and Replace controls
+- status: todo
+- needs: T19, T64
+- crates: storm-editor, .claude/skills
+- scope: route Find bar clicks, commands, shortcuts and text through a single ordered action path in editor/find_bar.rs. Resolve fields, selection, query and replacement when each action runs. Use a controlled delay in mounted tests until T83 connects document input.
+- done when: compare immediate and delayed field clicks, Tab, Backspace, Cmd+A, paste and Escape from [#59](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7740786598). With matches ready on `foo foo`, queue `x` in the empty replacement field and click Replace All before replay. Assert `x x`, dirty state and one undo to `foo foo`. Repeat with Replace on the first selected match and assert `x foo`. Test navigation, option changes and stale results after a query or document change.
+
+### T82 Order shared document input and retain edits through save
+- status: todo
+- needs: T59, T64, T77
+- crates: storm-editor, storm-app, .claude/skills
+- scope: recover the document queue, drag handling, gutter dispatch and save lifecycle from [#59](https://github.com/harryy2510/openstorm/pull/59/files) in editor.rs and storm-app. Keep ordinary input immediate. Use a controlled row delay in tests. T81 owns find_bar.rs.
+- done when: meet T79's drag, autoscroll, undo, reload, close, quit and save checks above. Retain the mounted breakpoint and Run Test cases from #59. Check [both pane orders](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7740455563) including switching back, cursor updates, saved bytes and each undo. No document edit may overtake pending input in another view.
+
+### T83 Connect Find controls to shared document input
+- status: todo
+- needs: T81, T82
+- crates: storm-editor, storm-app, .claude/skills
+- scope: integrate the two paths under one document order, preserving focus across clicks, dismissal and pane changes. Keep live wrap disabled until T80.
+- done when: retain every T79 regression from #59. Run the T81 button cases with a delayed Down and no executor drain between movement, field click, typing and button click. Check [the exact replacement results](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7741022814), undo and saved bytes. Check that Backspace in a refocused field leaves selected document text intact, Escape routes the next key to the editor and a later click wins over deferred focus.
+
 ### T80 Integrate visual soft wrap with ordered input
 - status: todo
-- needs: T78, T79
+- needs: T78, T83
 - crates: storm-editor, storm-app, docs, .claude/skills
 - scope: integrate the [per-pane wrap toggle and tests from #56](https://github.com/harryy2510/openstorm/tree/a302cf7f9f2efaf7eaa40aff81ab246d19dda825) with the compact map and ordered input. Run cancellable reflow off the UI thread, reject stale results and preserve T77 when wrap is off.
-- done when: meet every T70 criterion above and retain all #56 regressions. Repeat both [drag sequences](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738192396) while narrowing a real wrapped view from 20 to 10 cells before reflow completes. Verify text, selection, undo, reload and close. Check both split anchors and fractional scroll through shared edits, visible carets on resize and exact-fit final rows, Find after unfolding, manual scroll overrides, gutter alignment and idle frames.
+- done when: meet every T70 criterion above and retain all #56 regressions. Repeat the T83 field and button tests with real reflow. Repeat both [drag sequences](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738192396) while narrowing a real wrapped view from 20 to 10 cells before reflow completes. Verify text, selection, undo, reload and close. Check both split anchors and fractional scroll through shared edits, visible carets on resize and exact-fit final rows, Find after unfolding, manual scroll overrides, gutter alignment and idle frames.
 
 ### T71 Large-file input and paint evidence
 - status: todo
