@@ -553,7 +553,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: compare queued and immediate input using a ten-cell row step. From offset zero on 4,096 x characters, issue Shift+Down, type `b`, then drag from cell 2 to 7 and release. Replace exactly ten characters and verify undo. Also issue Down, drag, release and type before draining. Replace only the dragged range. Check bounded drag storage, autoscroll and cancellation. Retain the split reload, save, close and last-tab save or discard tests from #56, including two successive layout waits without paint. Check disk contents after save.
 
 ### T81 Order Find and Replace controls
-- status: todo
+- status: done
 - needs: T19, T64
 - crates: storm-editor, .claude/skills
 - scope: route Find bar clicks, commands, shortcuts and text through a single ordered action path in editor/find_bar.rs. Resolve fields, selection, query and replacement when each action runs. Use a controlled delay in mounted tests until T83 connects document input.
