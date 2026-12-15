@@ -1336,12 +1336,9 @@ impl Editor {
 struct Frame {
     layout: Layout,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, ShapedLine, bool)>,
-    folded_markers: Vec<gpui_kit::Point<Pixels>>,
+    lines: Vec<(usize, ColoredLine, ShapedLine)>,
+    gutter: Vec<(usize, GutterMarker)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
-    problems: Vec<(Bounds<Pixels>, bool)>,
-    changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
-    breakpoints: Vec<Bounds<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     brackets: [Option<Bounds<Pixels>>; 2],
     find_hits: Vec<Bounds<Pixels>>,
@@ -1349,6 +1346,69 @@ struct Frame {
     secondary_carets: Vec<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
+}
+
+enum GutterMarker {
+    Problem(bool),
+    Change(LineChange),
+    Breakpoint,
+    Test,
+    Fold,
+}
+
+impl Editor {
+    /// A plain viewport skips the entire gutter pass. For annotated files,
+    /// walk only visible entries, sharing one sparse list across all lanes.
+    fn gutter_markers(
+        &self,
+        ranges: &[Range<usize>],
+        mut first_display: usize,
+    ) -> Vec<(usize, GutterMarker)> {
+        let problems = self.current_problem_lines();
+        let changes = self.current_changed_lines();
+        let tests = self.current_test_lines();
+        let folded = self.folds.has_folds();
+        let mut gutter = Vec::new();
+        if !folded
+            && problems.is_none()
+            && changes.is_none()
+            && tests.is_none()
+            && self.breakpoints.is_none()
+        {
+            return gutter;
+        }
+        for range in ranges {
+            let row = |line: usize| first_display + (line - range.start);
+            if let Some(problems) = problems {
+                for (&line, &error) in problems.range(range.clone()) {
+                    gutter.push((row(line), GutterMarker::Problem(error)));
+                }
+            }
+            if let Some(changes) = changes {
+                for (&line, &change) in changes.range(range.clone()) {
+                    gutter.push((row(line), GutterMarker::Change(change)));
+                }
+            }
+            if let Some(markers) = &self.breakpoints {
+                // DAP lines are one-based. Exclude lines hidden by folds.
+                let first = u32::try_from(range.start).unwrap_or(u32::MAX);
+                let last = u32::try_from(range.end).unwrap_or(u32::MAX);
+                for &line in markers.range((Excluded(first), Included(last))) {
+                    gutter.push((row(line as usize - 1), GutterMarker::Breakpoint));
+                }
+            }
+            if let Some(tests) = tests {
+                for (&line, _) in tests.range(range.clone()) {
+                    gutter.push((row(line), GutterMarker::Test));
+                }
+            }
+            first_display += range.len();
+            if folded && !range.is_empty() && self.folds.begins_after(range.end - 1) {
+                gutter.push((first_display - 1, GutterMarker::Fold));
+            }
+        }
+        gutter
+    }
 }
 
 /// A line shaped once in one run, with its syntax colors kept aside as `(bytes, color)` runs.
@@ -1422,80 +1482,24 @@ impl Editor {
         let theme = syntax_theme(window.appearance());
 
         let mut lines = Vec::with_capacity(visible.len());
-        let mut folded_markers = Vec::new();
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
-        let problem_lines = self.current_problem_lines();
-        let mut problems = Vec::new();
-        let changes = self.current_changed_lines();
-        let mut changed_lines = Vec::new();
-        let mut breakpoints = Vec::new();
         let mut selection_rects = Vec::new();
         let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
         let folded = self.folds.has_folds();
         let has_selection = !selection.is_empty() || !self.secondary.is_empty();
-        let markers = self.current_test_lines();
         // A plain viewport borrows one range. Start a new rope cursor only
         // where a fold separates two runs of visible source lines.
         let ranges = folded.then(|| self.folds.visible_source_lines(visible.clone()));
         let ranges = ranges.as_deref().unwrap_or(std::slice::from_ref(&visible));
-        let mut first_display = visible.start;
-        for range in ranges {
-            if let Some(changes) = changes {
-                for (&line, &change) in changes.range(range.clone()) {
-                    let y = px(layout.line_y(first_display + (line - range.start)));
-                    let height = if change == LineChange::Deleted {
-                        px(3.)
-                    } else {
-                        line_height
-                    };
-                    changed_lines.push((
-                        Bounds::new(origin + point(px(0.), y), size(px(3.), height)),
-                        change,
-                    ));
-                }
-            }
-            if let Some(markers) = &self.breakpoints {
-                // DAP lines are one-based. Only visit visible runs between folds.
-                let first = u32::try_from(range.start).unwrap_or(u32::MAX);
-                let last = u32::try_from(range.end).unwrap_or(u32::MAX);
-                for &line in markers.range((Excluded(first), Included(last))) {
-                    let display = first_display + (line as usize - 1 - range.start);
-                    let y = px(layout.line_y(display)) + line_height * 0.5;
-                    breakpoints.push(Bounds::new(
-                        origin + point(px(6.), y - px(3.5)),
-                        size(px(7.), px(7.)),
-                    ));
-                }
-            }
-            first_display += range.len();
-            if folded && !range.is_empty() && self.folds.begins_after(range.end - 1) {
-                let y = px(layout.line_y(first_display - 1));
-                folded_markers.push(
-                    origin
-                        + point(
-                            px(Self::fold_marker_span(layout).start + 1.),
-                            y + line_height * 0.5,
-                        ),
-                );
-            }
-        }
+        let gutter = self.gutter_markers(ranges, visible.start);
         let rows = ranges
             .iter()
             .flat_map(|range| self.styled_rows(rope, range.clone(), max_cells));
         for (display, (line, styled)) in visible.clone().zip(rows) {
             let y = px(layout.line_y(display));
-            if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
-                problems.push((
-                    Bounds::new(
-                        origin + point(px(3.), y + line_height * 0.3),
-                        size(px(3.), line_height * 0.4),
-                    ),
-                    error,
-                ));
-            }
             let StyledLine { text, runs } = styled;
             let line_colors = runs
                 .into_iter()
@@ -1534,8 +1538,7 @@ impl Editor {
                 &[run(number_len, colors.line_number)],
                 None,
             );
-            let test = markers.is_some_and(|lines| lines.contains_key(&line));
-            lines.push((display, shaped, number, test));
+            lines.push((display, shaped, number));
 
             // Plain scrolling needs no character offsets for selection or find overlays.
             // The primary caret is positioned separately below, at most once per frame.
@@ -1619,11 +1622,8 @@ impl Editor {
             layout,
             colors,
             lines,
-            folded_markers,
+            gutter,
             inlay_hints,
-            problems,
-            changed_lines,
-            breakpoints,
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
@@ -1676,11 +1676,8 @@ fn paint(
         layout,
         colors,
         lines,
-        folded_markers,
+        gutter,
         inlay_hints,
-        problems,
-        changed_lines,
-        breakpoints,
         selection,
         brackets,
         find_hits,
@@ -1703,53 +1700,66 @@ fn paint(
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
         }
-        for marker in folded_markers {
-            let marker = marker - point(px(0.), px(0.75));
-            window.paint_quad(fill(
-                Bounds::new(marker, size(px(5.), px(1.5))),
-                colors.line_number,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(marker + point(px(1.75), px(-1.75)), size(px(1.5), px(5.))),
-                colors.line_number,
-            ));
-        }
         for mut rect in brackets.into_iter().flatten() {
             rect.origin.y += rect.size.height - px(2.);
             rect.size.height = px(2.);
             window.paint_quad(fill(rect, rgb(0x548af7)));
         }
-        for (marker, error) in problems {
-            let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
-            window.paint_quad(fill(marker, color));
-        }
-        for (marker, change) in changed_lines {
-            let color = match change {
-                LineChange::Added => 0x46a758,
-                LineChange::Modified => 0x4c8ee8,
-                LineChange::Deleted => 0xe14f55,
-            };
-            window.paint_quad(fill(marker, rgb(color)));
-        }
-        for marker in breakpoints {
-            window.paint_quad(fill(marker, rgb(0xe14f55)).corner_radii(px(3.5)));
-        }
-        let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
-        for (line, text, number, test) in lines {
+        for (line, marker) in gutter {
             let y = px(layout.line_y(line));
-            if test {
-                let step = px(layout.metrics.cell_width / 6.);
-                let origin =
-                    bounds.origin + point(px(layout.gutter_width()), y + line_height * 0.5);
-                for column in 0..5 {
-                    let half_height = px((5 - column) as f32 * 0.9);
-                    let marker = Bounds::new(
-                        origin + point(step * column as f32, -half_height),
-                        size(step, half_height * 2.),
+            match marker {
+                GutterMarker::Problem(error) => {
+                    let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
+                    let rect = Bounds::new(
+                        bounds.origin + point(px(3.), y + line_height * 0.3),
+                        size(px(3.), line_height * 0.4),
                     );
-                    window.paint_quad(fill(marker, rgb(0x5ca86b)));
+                    window.paint_quad(fill(rect, color));
+                }
+                GutterMarker::Change(change) => {
+                    let (color, height) = match change {
+                        LineChange::Added => (0x46a758, line_height),
+                        LineChange::Modified => (0x4c8ee8, line_height),
+                        LineChange::Deleted => (0xe14f55, px(3.)),
+                    };
+                    let at = bounds.origin + point(px(0.), y);
+                    let rect = Bounds::new(at, size(px(3.), height));
+                    window.paint_quad(fill(rect, rgb(color)));
+                }
+                GutterMarker::Breakpoint => {
+                    let rect = Bounds::new(
+                        bounds.origin + point(px(6.), y + line_height * 0.5 - px(3.5)),
+                        size(px(7.), px(7.)),
+                    );
+                    window.paint_quad(fill(rect, rgb(0xe14f55)).corner_radii(px(3.5)));
+                }
+                GutterMarker::Fold => {
+                    let x = px(Editor::fold_marker_span(layout).start + 1.);
+                    let at = bounds.origin + point(x, y + line_height * 0.5 - px(0.75));
+                    let across = Bounds::new(at, size(px(5.), px(1.5)));
+                    let above = at + point(px(1.75), px(-1.75));
+                    let down = Bounds::new(above, size(px(1.5), px(5.)));
+                    window.paint_quad(fill(across, colors.line_number));
+                    window.paint_quad(fill(down, colors.line_number));
+                }
+                GutterMarker::Test => {
+                    let step = px(layout.metrics.cell_width / 6.);
+                    let x = px(layout.gutter_width());
+                    let at = bounds.origin + point(x, y + line_height * 0.5);
+                    for column in 0..5 {
+                        let half_height = px((5 - column) as f32 * 0.9);
+                        let rect = Bounds::new(
+                            at + point(step * column as f32, -half_height),
+                            size(step, half_height * 2.),
+                        );
+                        window.paint_quad(fill(rect, rgb(0x5ca86b)));
+                    }
                 }
             }
+        }
+        let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
+        for (line, text, number) in lines {
+            let y = px(layout.line_y(line));
             let number_x = px(gutter_right) - number.width();
             report(number.paint(
                 bounds.origin + point(number_x, y),
@@ -2794,6 +2804,9 @@ mod tests {
             let source = editor.buffer().rope().clone();
             let changes = BTreeMap::from([(1, LineChange::Added), (10_002, LineChange::Modified)]);
             let tests = BTreeMap::from([(1, "hidden".into()), (10_002, "visible".into())]);
+            let problems = BTreeMap::from([(1, false), (10_002, false)]);
+            editor.set_problem_lines(source.clone(), Arc::new(problems), cx);
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([2, 10_003]))), cx);
             editor.set_changed_lines(source.clone(), Arc::new(changes), cx);
             editor.set_test_lines(source, Arc::new(tests), cx);
         });
@@ -2811,6 +2824,14 @@ mod tests {
             assert_eq!(markers(0x4c8ee8).count(), 1);
             assert_eq!(markers(0x4c8ee8).next().unwrap().bounds.origin.y, y);
             assert_eq!(markers(0x5ca86b).count(), 5);
+            assert_eq!(markers(0xce941f).count(), 1);
+            let layout = editor.layout();
+            let center = px(layout.line_y(2)) + px(layout.metrics.line_height) * 0.5;
+            let top = editor.bounds.origin.y + (center - px(3.5));
+            let top = window.pixel_snap(top).scale(window.scale_factor());
+            let mut dots = markers(0xe14f55).peekable();
+            assert!(dots.peek().is_some());
+            assert!(dots.all(|quad| quad.bounds.origin.y == top));
         });
         assert_eq!(
             kind_in(&editor, cx, 10_002, "const"),
