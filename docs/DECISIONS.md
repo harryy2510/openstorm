@@ -8,7 +8,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 
 - Alt+Z toggles visual wrapping for one pane. A split inherits the initial mode and can change it independently. With wrapping off, even minified lines use the horizontal viewport.
 - Wrap at the last character that fits the grid. A shared boundary belongs to the next row. Continuations restart tab stops and omit the gutter number and actions. Use the same bounded combining-mark walk as painting.
-- Reflow on a worker keyed by rope identity, fold generation, mode and width. A manual scroll overrides a pending caret reveal. Uniform lines store a stride. Other lines store break bits and prefix counts so narrow views need no cutoff.
+- Reflow on a worker keyed by rope identity, fold generation, mode and width. A manual scroll overrides a pending caret reveal. Preserve the receiving pane’s source offset and fractional scroll through shared edits. Up to 512 wrapped lines use strides or individual break bitmaps. Beyond that, two flat bitmaps index all visible line and row starts, bounding foreground disposal even for millions of short tabbed lines.
 
 ## D21 Native workspace navigation (2026-12-15)
 

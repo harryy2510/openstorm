@@ -432,6 +432,7 @@ impl Editor {
         self.emit_text_change(change, cx);
         match change {
             DocumentChange::Edit(edit) => {
+                self.advance_wrap_anchor(edit);
                 self.horizontal.advance_index(edit);
                 self.shift_cursors(edit.start, edit.end, edit.inserted);
                 self.folds.edit(edit.rows);
@@ -440,6 +441,7 @@ impl Editor {
                 }
             }
             DocumentChange::Reload { length } => {
+                self.wrap.reset_source();
                 self.horizontal = horizontal::Horizontal::default();
                 self.folds.reset();
                 self.secondary.clear();
@@ -747,6 +749,7 @@ impl Editor {
         }
         let length = buffer.len_chars();
         *self.buffer.borrow_mut() = buffer;
+        self.wrap.reset_source();
         self.horizontal = horizontal::Horizontal::default();
         self.folds.reset();
         self.secondary.clear();
@@ -1368,7 +1371,7 @@ impl Editor {
 
     pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
         if delta != 0. {
-            self.wrap.set_pending_reveal(false);
+            self.wrap.manual_scroll(delta);
         }
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
@@ -3605,6 +3608,43 @@ mod tests {
             assert_eq!(editor.horizontal_launches, 1);
             assert!(editor.layout_ready());
         });
+    }
+
+    #[gpui_kit::test]
+    fn wrapped_receiver_keeps_source_and_pixels_across_shared_edits(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        let receiver = owner.update(cx, |editor, cx| editor.split(cx));
+        receiver.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.bounds.size.width = px(editor.layout().column_x(20));
+            editor.set_soft_wrap(true, cx);
+        });
+        cx.run_until_parked();
+        receiver.update(cx, |editor, cx| editor.scroll_by(1007.5, cx));
+        let check = |cx: &mut TestAppContext, column: usize| {
+            cx.run_until_parked();
+            receiver.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                let top = editor.layout().line_at_y(0.);
+                let row = editor.visual_row(&editor.buffer(), top);
+                assert_eq!(row.columns.start, column);
+                assert_eq!(editor.scroll_top() % 20., 7.5);
+            });
+        };
+        check(cx, 1000);
+        owner.update(cx, |editor, cx| editor.replace(4096..4096, "!", cx));
+        check(cx, 1000);
+        owner.update(cx, |editor, cx| editor.edit_history(false, cx));
+        check(cx, 1000);
+        owner.update(cx, |editor, cx| {
+            editor.replace(0..0, "0123456789", cx);
+            editor.replace(0..0, "0123456789", cx);
+        });
+        check(cx, 1020);
+        owner.update(cx, |editor, cx| editor.replace(4116..4116, "!", cx));
+        receiver.update(cx, |editor, cx| editor.scroll_by(-40., cx));
+        check(cx, 980);
     }
 
     #[gpui_kit::test]
