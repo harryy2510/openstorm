@@ -69,6 +69,10 @@ Verified by PR 9 fix round 1 (paths under `gpui-pre` 0.3.16 `src/`; built, clipp
 - Long lists use `uniform_list(id, item_count, f)` with `f: Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>` (elements/uniform_list.rs:22-26). It calls `f` for the visible range only (first row is `floor(scroll_top / item_height)`, last is `ceil((scroll_top + height) / item_height)`, elements/uniform_list.rs:474-493), plus `0..1` once to measure the row height (elements/uniform_list.rs:660-672). Give it a definite height (`.size_full()`; `UniformList` is `Styled`, line 257). Keep the rows in the view and build them in `cx.processor(|this, range, window, cx| ...)` (app/context.rs:255), which gives the closure `&mut Self`. `track_scroll(&UniformListScrollHandle)` (line 679) and `handle.scroll_to_item(ix, ScrollStrategy::Bottom)` (`UniformListScrollHandle::scroll_to_item`, near line 146) scroll it from code.
 - In tests a dirty window is redrawn on every effect flush (app.rs:2435-2450), so `window.update(cx, |view, _, cx| cx.notify())` then `cx.run_until_parked()` draws the list once. Count the elements the row closure builds in a `#[cfg(test)]` field to test that a frame does not scale with the item count.
 
+Verified by T51 against `gpui-pre` 0.3.16 `src/`
+
+- Use `cx.subscribe_in(&panel, window, callback)` for panel events that need to focus another view or open a prompt. The callback receives the owning window before the context (`app/context.rs:336`). `window.prompt(level, title, detail, &["OK"], cx)` returns a receiver for the selected answer (`window.rs:7642`).
+
 Verified by T64 with gpui-pre 0.3.16
 
 - For editable shortcuts, save the original bindings once. Use `KeyBinding::load` with the original context predicate to validate replacement keys (`src/keymap/binding.rs:51-99,137`). Reject empty sequences first because parsing splits on whitespace. Rebuild the app keymap with `clear_key_bindings` and `bind_keys` (`src/app.rs:2995-3004`), then refresh the menus.

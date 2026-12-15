@@ -162,8 +162,14 @@ mod tests {
             .unwrap();
         let first = panel.read_with(&cx, |panel, _| panel.tabs[0].1.clone());
         let deadline = Instant::now() + Duration::from_secs(8);
-        while first.read_with(&cx, |terminal, _| terminal.visible_text().is_none()) {
-            assert!(Instant::now() < deadline, "terminal still starting");
+        // The PTY grid exists before the interactive shell prints its first prompt.
+        // Sending input during startup can put the prompt on the command's output line.
+        while !first.read_with(&cx, |terminal, _| {
+            terminal
+                .visible_text()
+                .is_some_and(|text| !text.trim().is_empty())
+        }) {
+            assert!(Instant::now() < deadline, "shell did not print a prompt");
             cx.run_until_parked();
             thread::sleep(Duration::from_millis(5));
         }

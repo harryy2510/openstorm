@@ -246,7 +246,7 @@ pub(super) fn text_hunks(before: &str, after: &str) -> Vec<Hunk> {
         .collect()
 }
 
-fn check_path(path: &Path) -> io::Result<()> {
+pub(super) fn check_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty()
         || path
             .components()

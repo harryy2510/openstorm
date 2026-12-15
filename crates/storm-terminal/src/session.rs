@@ -247,10 +247,10 @@ mod tests {
         cell_height: 16,
     };
 
-    fn await_condition(mut test: impl FnMut() -> bool) {
+    fn await_condition(expected: &str, mut test: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(8);
         while !test() {
-            assert!(Instant::now() < end, "PTY did not reach expected state");
+            assert!(Instant::now() < end, "timed out waiting for {expected}");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -276,7 +276,7 @@ mod tests {
     fn shell_output_appears_in_the_grid_with_ansi_color() {
         let (session, _events) = open();
         session.write(b"printf '\\033[31m\\122ED\\033[0m\\n'; pwd\n".to_vec());
-        await_condition(|| {
+        await_condition("colored output and working directory", || {
             session.screen().is_some_and(|screen| {
                 screen
                     .cells
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn resizing_reaches_the_pty_and_scrollback_is_bounded() {
         let (session, _events) = open();
-        await_condition(|| {
+        await_condition("terminal resize", || {
             session.resize(Size {
                 rows: 7,
                 columns: 50,
@@ -298,7 +298,7 @@ mod tests {
             })
         });
         session.write(b"stty size; n=0; while [ $n -lt 10050 ]; do printf 'line %s\\n' \"$n\"; n=$((n+1)); done\n".to_vec());
-        await_condition(|| {
+        await_condition("bounded scrollback", || {
             let Some(term) = session.term.try_lock_unfair() else {
                 return false;
             };
@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(session.term.lock().grid().columns(), 50);
         assert_eq!(session.term.lock().grid().screen_lines(), 7);
         session.write(b"stty size\n".to_vec());
-        await_condition(|| {
+        await_condition("updated PTY size", || {
             session.term.try_lock_unfair().is_some_and(|term| {
                 term.bounds_to_string(
                     Point::new(Line(0), Column(0)),
@@ -330,20 +330,22 @@ mod tests {
         let (session, _events) = open();
         let term = Arc::downgrade(&session.term);
         drop(session);
-        await_condition(|| term.upgrade().is_none());
+        await_condition("reader release", || term.upgrade().is_none());
     }
 
     #[cfg(unix)]
     #[test]
     fn closing_a_terminal_releases_a_shell_that_ignores_hangup() {
-        let (session, _events) = open();
-        // Escaping the R keeps the echoed shell command from satisfying the probe.
-        session.write(b"trap '' HUP; printf '\\122EADY\\n'; read ignored; exit\n".to_vec());
-        await_condition(|| {
+        // A prompt can land between the PTY's input echo and the first line of output.
+        // Pass the script as an argument so only the child can produce the READY line.
+        let script = "trap '' HUP; printf 'READY\\n'; read ignored; exit";
+        let shell = Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()]);
+        let (session, _events) = Session::open(Path::new("/"), INITIAL, Some(shell)).unwrap();
+        await_condition("shell to install the HUP trap and print READY", || {
             grid_text(&session).is_some_and(|text| text.lines().any(|line| line.trim() == "READY"))
         });
         let term = Arc::downgrade(&session.term);
         drop(session);
-        await_condition(|| term.upgrade().is_none());
+        await_condition("release after HUP", || term.upgrade().is_none());
     }
 }
