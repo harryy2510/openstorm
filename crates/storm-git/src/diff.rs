@@ -212,7 +212,7 @@ pub fn diff_file(
     }))
 }
 
-fn check_path(path: &Path) -> io::Result<()> {
+pub(super) fn check_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty()
         || path
             .components()

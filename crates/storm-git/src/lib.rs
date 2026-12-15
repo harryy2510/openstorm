@@ -1,6 +1,9 @@
-//! Read-only Git worktree state. Call from a background worker.
+//! Git worktree reads and explicit user actions. Call from a background worker.
 
+mod actions;
 mod diff;
+
+pub use actions::{ActionOutput, WorktreeAction, act};
 
 pub use diff::{ContentDiff, DiffLayer, DiffSelection, Hunk, TextDiff, diff_file};
 

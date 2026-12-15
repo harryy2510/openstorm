@@ -314,3 +314,173 @@ fn unresolved_merges_and_cancelled_scans_are_visible() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn actions_stage_explicit_paths_and_preserve_unselected_changes() {
+    use storm_git::{WorktreeAction, act};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    for (name, text) in [
+        ("-option.txt", "literal"),
+        ("ordinary.txt", "unselected"),
+        ("*.txt", "pattern"),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    let status = |root| worktree_status(root, Arc::new(AtomicBool::new(false))).unwrap();
+    let stage = act(
+        root,
+        WorktreeAction::Stage(vec!["-option.txt".into(), "*.txt".into()]),
+    )
+    .unwrap();
+    assert!(stage.status.success(), "{}", stage.detail());
+    let state = status(root);
+    assert_eq!(
+        state.paths[Path::new("-option.txt")].staged,
+        Some(Status::Added)
+    );
+    assert_eq!(state.paths[Path::new("*.txt")].staged, Some(Status::Added));
+    assert_eq!(
+        state.paths[Path::new("ordinary.txt")].unstaged,
+        Some(Status::Untracked)
+    );
+    let unstage = act(root, WorktreeAction::Unstage(vec!["*.txt".into()])).unwrap();
+    assert!(unstage.status.success(), "{}", unstage.detail());
+    let state = status(root);
+    assert_eq!(
+        state.paths[Path::new("-option.txt")].staged,
+        Some(Status::Added)
+    );
+    assert_eq!(
+        state.paths[Path::new("*.txt")].unstaged,
+        Some(Status::Untracked)
+    );
+    assert_eq!(fs::read_to_string(root.join("*.txt")).unwrap(), "pattern");
+}
+
+#[cfg(unix)]
+#[test]
+fn actions_honor_hooks_refresh_head_and_protect_dirty_branch_switches() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use storm_git::{WorktreeAction, act};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    run(root, &["config", "user.name", "OpenStorm"]);
+    run(root, &["config", "user.email", "fixture@example.test"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    run(root, &["config", "core.hooksPath", ".git/test-hooks"]);
+    let created = act(root, WorktreeAction::CreateBranch("previous".into())).unwrap();
+    assert!(created.status.success(), "{}", created.detail());
+    fs::write(root.join("double.txt"), "staged change").unwrap();
+    let staged = act(root, WorktreeAction::Stage(vec!["double.txt".into()])).unwrap();
+    assert!(staged.status.success(), "{}", staged.detail());
+    let hook = root.join(".git/test-hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'fixture hook rejected commit' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = git(root, &["rev-parse".as_ref(), "HEAD".as_ref()]).stdout;
+    let rejected = act(root, WorktreeAction::Commit("checked message".into())).unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.detail().contains("fixture hook rejected commit"));
+    assert_eq!(
+        git(root, &["rev-parse".as_ref(), "HEAD".as_ref()]).stdout,
+        before
+    );
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    let committed = act(root, WorktreeAction::Commit("checked message".into())).unwrap();
+    assert!(committed.status.success(), "{}", committed.detail());
+    let state = || worktree_status(root, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(state().paths.is_empty());
+    assert_eq!(state().head, Head::Branch("main".into()));
+    assert_ne!(
+        git(root, &["rev-parse".as_ref(), "HEAD".as_ref()]).stdout,
+        before
+    );
+    fs::write(root.join("double.txt"), "uncommitted work").unwrap();
+    let blocked = act(root, WorktreeAction::SwitchBranch("previous".into())).unwrap();
+    assert!(!blocked.status.success());
+    assert_eq!(state().head, Head::Branch("main".into()));
+    assert_eq!(
+        fs::read_to_string(root.join("double.txt")).unwrap(),
+        "uncommitted work"
+    );
+    fs::write(root.join("double.txt"), "staged change").unwrap();
+    let switched = act(root, WorktreeAction::SwitchBranch("previous".into())).unwrap();
+    assert!(switched.status.success(), "{}", switched.detail());
+    assert_eq!(state().head, Head::Branch("previous".into()));
+    assert_eq!(
+        fs::read_to_string(root.join("double.txt")).unwrap(),
+        "before"
+    );
+}
+
+#[test]
+fn actions_unstage_an_unborn_branch_without_changing_the_worktree() {
+    use storm_git::{WorktreeAction, act};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    run(root, &["init", "-b", "main"]);
+    fs::write(root.join("first.txt"), "draft").unwrap();
+    run(root, &["add", "--", "first.txt"]);
+    let status = act(root, WorktreeAction::Unstage(vec!["first.txt".into()])).unwrap();
+    assert!(status.status.success(), "{}", status.detail());
+    let state = worktree_status(root, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(
+        state.paths[Path::new("first.txt")].unstaged,
+        Some(Status::Untracked)
+    );
+    assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "draft");
+}
+
+#[test]
+fn a_missing_nested_repository_never_redirects_actions_to_its_parent() {
+    use storm_git::{WorktreeAction, act};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(root.join("double.txt"), "parent change").unwrap();
+    let action = WorktreeAction::Stage(vec!["double.txt".into()]);
+    assert!(matches!(act(&nested, action), Err(Error::NotRepository)));
+    let state = worktree_status(root, Arc::default()).unwrap();
+    assert_eq!(state.paths[Path::new("double.txt")].staged, None);
+}
+
+#[test]
+fn commit_uses_the_index_and_leaves_later_edits_on_disk() {
+    use storm_git::{WorktreeAction, act};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    initialize(root);
+    run(root, &["config", "user.name", "OpenStorm"]);
+    run(root, &["config", "user.email", "fixture@example.test"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    run(root, &["config", "core.hooksPath", ".git/test-hooks"]);
+    fs::write(root.join("double.txt"), "staged version").unwrap();
+    run(root, &["add", "--", "double.txt"]);
+    fs::write(root.join("double.txt"), "later edit").unwrap();
+    fs::write(root.join("move.txt"), "unrelated").unwrap();
+    let output = act(root, WorktreeAction::Commit("-message".into())).unwrap();
+    assert!(output.status.success(), "{}", output.detail());
+    let recorded = git(root, &["show".as_ref(), "HEAD:double.txt".as_ref()]);
+    assert_eq!(recorded.stdout, b"staged version");
+    assert_eq!(fs::read(root.join("double.txt")).unwrap(), b"later edit");
+    let status = worktree_status(root, Arc::default()).unwrap();
+    for path in ["double.txt", "move.txt"] {
+        let changes = &status.paths[Path::new(path)];
+        assert_eq!(changes.staged, None);
+        assert_eq!(changes.unstaged, Some(Status::Modified));
+    }
+}

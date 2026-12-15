@@ -373,7 +373,7 @@ Git reads and run configurations can start independently of the M2 language work
 - done when: app tests change a file externally, paint gutter markers, open the correct two versions and clear a marker when its change is reverted.
 
 ### T51 Git commit and branches
-- status: todo
+- status: done
 - needs: T48, T50
 - crates: storm-git, storm-app, storm-ui
 - scope: run user-invoked stage, unstage, commit, create and switch branch actions through Git with explicit paths and bounded output. Preserve unrelated changes and honor Git hooks.

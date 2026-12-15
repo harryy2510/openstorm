@@ -64,6 +64,7 @@ pub(super) enum Mode {
     Rename,
     Refactor,
     QuickFix,
+    GitText(crate::git_panel::GitText),
 }
 
 impl Mode {
@@ -280,10 +281,11 @@ impl MainWindow {
                 Mode::Rename => "Enter the new name and press Return",
                 Mode::Refactor => "Refactor Preview",
                 Mode::QuickFix => "Choose an intention or quick fix",
+                Mode::GitText(kind) => kind.placeholder(),
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if matches!(mode, Mode::Rename | Mode::MovePath) {
+            if matches!(mode, Mode::Rename | Mode::MovePath | Mode::GitText(_)) {
                 picker.input_only()
             } else {
                 picker
@@ -394,6 +396,13 @@ impl MainWindow {
             self.build_move_preview(&query, window, cx);
             return;
         }
+        if let Mode::GitText(kind) = popup.mode {
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            if !query.is_empty() && self.confirm_git_text(kind, query, cx) {
+                self.close_search(window, cx);
+            }
+            return;
+        }
         if popup.mode == Mode::Rename {
             let query = popup.picker.read(cx).query().trim().to_owned();
             self.build_named_refactor_preview(query, window, cx);
@@ -463,7 +472,7 @@ impl MainWindow {
             });
             return;
         }
-        if matches!(mode, Mode::Refactor | Mode::QuickFix) {
+        if matches!(mode, Mode::Refactor | Mode::QuickFix | Mode::GitText(_)) {
             return;
         }
         if mode == Mode::Completion {
