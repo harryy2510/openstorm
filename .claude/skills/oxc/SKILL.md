@@ -7,6 +7,10 @@ description: How OpenStorm uses Oxc (oxc_parser, oxc_semantic, oxc_resolver, Oxl
 
 Oxc answers every question that needs syntax, scopes or the import graph, in process, without waiting on the type server. See SPEC.md "Language intelligence" for which feature goes to Oxc and which to the type server.
 
+## Import edits
+
+Use the project resolver on the old importer before relocating it. In `oxc_resolver` 11.24.3, `src/lib.rs:257` resolves from a file and `src/resolution.rs:70` gives the resolved path. For import cleanup, distinguish declaration-level `import type` from inline `type` specifiers. Removing the latter can still leave an [empty module request](https://www.typescriptlang.org/tsconfig/verbatimModuleSyntax.html).
+
 ## Rules
 
 - Confirm every API in the pinned source (`cargo fetch`, then `~/.cargo/registry/src/*/oxc_<crate>-<version>`) before using it; Oxc releases often and renames things.

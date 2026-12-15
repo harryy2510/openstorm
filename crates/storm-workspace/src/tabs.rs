@@ -33,6 +33,18 @@ impl Tabs {
         self.paths.iter().any(|open| open == path)
     }
 
+    pub(crate) fn move_path(&mut self, from: &Path, to: &Path) {
+        if let Some(path) = self.paths.iter_mut().find(|path| *path == from) {
+            *path = to.to_path_buf();
+            if self.modified.remove(from) {
+                self.modified.insert(to.to_path_buf());
+            }
+            if self.conflicted.remove(from) {
+                self.conflicted.insert(to.to_path_buf());
+            }
+        }
+    }
+
     pub fn active_path(&self) -> Option<&Path> {
         self.active
             .and_then(|index| self.paths.get(index))

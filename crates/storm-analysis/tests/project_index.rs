@@ -34,6 +34,48 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn move_preview_updates_aliases_reexports_and_relative_imports() {
+    let fixture = Fixture::new("move-imports");
+    fixture.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    fixture.write("src/value.ts", "export const value = 42;");
+    let moved = fixture.write(
+        "src/old/answer.model.ts",
+        "import { value } from '../value.js'; export const answer = value;",
+    );
+    let importer = fixture.write(
+        "src/main.ts",
+        "import { answer } from '@/old/answer.model'; export const app = answer;",
+    );
+    let reexporter = fixture.write(
+        "src/reexport.ts",
+        "export { answer } from './old/answer.model.js';",
+    );
+    let deep = fixture.write("src/new/nested/keep.ts", "");
+    let destination = deep.with_file_name("answer.model.ts");
+    let cancel = AtomicBool::new(false);
+    let index = ProjectIndex::build(&fixture.0, &cancel).unwrap();
+    let edits = index
+        .move_imports(&moved, &destination, &Default::default(), &cancel)
+        .unwrap();
+    assert_eq!(edits[&moved][0].0.text, "'../value.js'");
+    assert_eq!(edits[&moved][0].1, "'../../value.js'");
+    assert_eq!(edits[&importer][0].1, "'./new/nested/answer.model'");
+    assert_eq!(edits[&reexporter][0].1, "'./new/nested/answer.model.js'");
+    assert!(!destination.exists());
+    fs::write(&destination, "existing file").unwrap();
+    assert!(
+        index
+            .move_imports(&moved, &destination, &Default::default(), &cancel)
+            .unwrap_err()
+            .contains("already exists")
+    );
+    assert_eq!(fs::read_to_string(destination).unwrap(), "existing file");
+}
+
+#[test]
 fn react_tsconfig_aliases_and_incremental_watch_updates() {
     use std::{sync::mpsc, time::Duration};
 
