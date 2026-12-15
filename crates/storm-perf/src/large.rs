@@ -304,7 +304,10 @@ mod tests {
             assert_eq!(result["wrap"], axis == "row");
             result[axis] = json!(ATTEMPTS + 1);
             for gate in [false, true] {
-                assert!(report(&sessions, gate).is_err(), "case {index}, gate {gate}");
+                assert!(
+                    report(&sessions, gate).is_err(),
+                    "case {index}, gate {gate}"
+                );
             }
         }
     }
