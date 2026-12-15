@@ -1947,7 +1947,10 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "a");
         assert!(notified.replace(false), "the tab became dirty");
         cx.simulate_keystrokes(window.into(), "b c");
-        assert!(!notified.get(), "the dirty tab and breadcrumb did not change");
+        assert!(
+            !notified.get(),
+            "the dirty tab and breadcrumb did not change"
+        );
 
         cx.dispatch_action(window.into(), SplitVertically);
         cx.run_until_parked();
@@ -1958,7 +1961,10 @@ mod tests {
         assert!(notified.replace(false), "the shared document became clean");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcde");
         cx.simulate_keystrokes(window.into(), "left");
-        assert!(notified.get(), "clean split navigation updates the breadcrumb");
+        assert!(
+            notified.get(),
+            "clean split navigation updates the breadcrumb"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
