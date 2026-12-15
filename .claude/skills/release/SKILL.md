@@ -21,3 +21,9 @@ description: How OpenStorm builds and publishes the nightly macOS release and pa
 - A nightly built from a red main is still published today; after each merge the orchestrator checks both workflows and fixes main first if either fails.
 - macOS CI packages the release binary with the same script used by Nightly. Both fail on an invalid workspace version, invalid plist, wrong bundle id or failed signature verification.
 - Dock click with no window open: `storm_app::reopen` is registered with `Application::on_reopen` (gpui-pre 0.3.16, `src/app.rs` line 374; it must be called before `run`, which takes `self`).
+
+## Resolving reference inputs
+
+In the approved private Actions retrieval step, use `python3 scripts/reference/inputs/resolve.py "$SHA" "$OUT"` with a full lowercase main commit and a new output directory. Supply `GH_TOKEN` with read access to Actions and Contents for this step alone. The helper uses [paginated gh api](https://cli.github.com/manual/gh_api), the [CI artifact](https://docs.github.com/en/rest/actions/artifacts) and the [release asset](https://docs.github.com/en/rest/releases/assets) by ID. It leaves `macos-binaries.zip`, `OpenStorm-macos-arm64.zip` and `manifest.json` unopened for the separate bundle checks.
+
+`scripts/release/publish-nightly.sh:30-34` can skip a superseded commit successfully. Check the asset creation time against the successful publication step and compare IDs and digests before and after download (`scripts/reference/inputs/resolve.py:78-138`). Replacing the ZIP at the same commit also invalidates the pair.
