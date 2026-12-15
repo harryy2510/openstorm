@@ -2706,6 +2706,82 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn disjoint_carets_keep_the_sibling_tab_index(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\tY{}", "x".repeat(n + 8), "x".repeat(50));
+        for second in [24, n / 2] {
+            let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            let sibling = owner.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.set_caret(12, cx);
+                let sibling = editor.split(cx);
+                editor.toggle_caret(second, cx);
+                sibling
+            });
+            sibling.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.scroll_horizontal(n as f32 * 8., cx);
+                assert!(editor.horizontal.is_indexing());
+            });
+            cx.run_until_parked();
+            sibling.update(cx, |editor, cx| editor.set_caret(n + 10, cx));
+            let left = second.saturating_sub(39);
+            let check = |cx: &TestAppContext, shift: usize, typed: &str, tab: &str| {
+                owner.read_with(cx, |editor, _| {
+                    let first = 12 - shift;
+                    let column = second - 2 * shift - left;
+                    let mut visible = "x".repeat(39);
+                    visible.replace_range(column - typed.len()..column, typed);
+                    assert_eq!(editor.secondary.len(), 1);
+                    assert_eq!(editor.secondary[0].range(), first..first);
+                    if left == 0 {
+                        visible.replace_range(first - typed.len()..first, typed);
+                        let layout = editor.layout().for_line(0);
+                        let x = layout.column_x(first);
+                        assert_eq!(layout.hit_test(&editor.buffer(), x, 5.), first);
+                    }
+                    assert_ascii_window(editor, left, column, &visible);
+                    assert_eq!(editor.horizontal_launches, 0);
+                });
+                sibling.read_with(cx, |editor, _| {
+                    let column = 10 - 2 * shift;
+                    assert_eq!(editor.left, n);
+                    assert_eq!(editor.caret(), n + column);
+                    assert_eq!(editor.styled_line(0, tab.len()).text, tab);
+                    assert_eq!(editor.horizontal_launches, 1);
+                    assert!(!editor.horizontal.is_indexing());
+                    let layout = editor.layout().for_line(0);
+                    let buffer = editor.buffer();
+                    let chars = buffer.rope().line(0).chars_at(n);
+                    let x = layout.column_x(tab.len());
+                    assert_eq!(layout.caret_x(chars, column, 40), x);
+                    assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+                });
+            };
+            check(cx, 0, "", "xxxxxxxx    Y");
+            for (key, shift, typed, tab) in [
+                ("", 1, "", "xxxxxx  Y"),
+                ("", 2, "", "xxxx    Y"),
+                ("a", 1, "a", "xxxxxx  Y"),
+                ("b", 0, "ab", "xxxxxxxx    Y"),
+            ] {
+                ROW_VISITS.set(0);
+                owner.update(cx, |editor, cx| {
+                    if key.is_empty() {
+                        editor.delete_selection_or(motion::prev_char, cx);
+                    } else {
+                        editor.type_at_cursors(key, cx);
+                    }
+                });
+                check(cx, shift, typed, tab);
+                cx.run_until_parked();
+                check(cx, shift, typed, tab);
+                assert!(ROW_VISITS.get() <= 1024);
+            }
+        }
+    }
+
+    #[gpui_kit::test]
     fn shared_typing_keeps_both_windows_before_and_after_indexing(cx: &mut TestAppContext) {
         let n = 5 * 1024 * 1024;
         let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
