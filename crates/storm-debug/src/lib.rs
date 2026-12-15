@@ -199,7 +199,14 @@ impl Session {
         command: &str,
         arguments: Value,
     ) -> Result<u64, Error> {
-        if self.pending.len() >= REQUEST_LIMIT {
+        // A paused adapter can defer every evaluation until termination. Keep
+        // outstanding replies routable and reserve one disconnect per target.
+        let limit = if command == "disconnect" {
+            REQUEST_LIMIT + client::MAX_TARGETS
+        } else {
+            REQUEST_LIMIT
+        };
+        if self.pending.len() >= limit {
             return Err(Error::Busy);
         }
         let seq = self.send(

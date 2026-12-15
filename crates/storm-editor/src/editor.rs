@@ -2384,24 +2384,40 @@ mod tests {
     fn only_visible_one_based_breakpoints_paint_gutter_markers(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
-        let count = |cx: &mut VisualTestContext| {
+        let markers = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, _| {
                 let red = gpui_kit::solid_background(rgb(0xe14f55));
-                window
-                    .painted_quads()
-                    .iter()
-                    .filter(|quad| quad.background == red)
-                    .count()
+                // GPUI masks a round fill into a center and four strips, all
+                // sharing the original bounds. Count each painted position once.
+                let mut bounds = Vec::new();
+                for quad in window.painted_quads() {
+                    if quad.background == red && !bounds.contains(&quad.bounds) {
+                        bounds.push(quad.bounds);
+                    }
+                }
+                bounds
             })
         };
-        assert_eq!(count(cx), 0);
+        assert!(markers(cx).is_empty());
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([401]))), cx);
+        });
+        assert!(markers(cx).is_empty());
         editor.update(cx, |editor, cx| {
             editor.set_breakpoints(Some(Arc::new(BTreeSet::from([1, 401]))), cx);
         });
-        assert_eq!(count(cx), 1);
+        let first = markers(cx);
+        assert_eq!(first.len(), 1);
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([1, 2, 401]))), cx);
+        });
+        let both = markers(cx);
+        assert_eq!(both.len(), 2);
+        assert!(both.contains(&first[0]));
+        assert!(both.iter().any(|rect| rect.origin.y > first[0].origin.y));
         editor.update(cx, |editor, cx| editor.set_breakpoints(None, cx));
-        assert_eq!(count(cx), 0);
+        assert!(markers(cx).is_empty());
     }
 
     #[gpui_kit::test]

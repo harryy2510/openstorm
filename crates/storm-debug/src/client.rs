@@ -16,7 +16,7 @@ use crate::{Error, Message, MessageKind, Session};
 
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_BREAKPOINTS: usize = 256;
-const MAX_TARGETS: usize = 16;
+pub(super) const MAX_TARGETS: usize = 16;
 const MAX_ROWS: usize = 100;
 pub const MAX_WATCHES: usize = 16;
 const MAX_CONSOLE_LINES: usize = 1000;
@@ -171,8 +171,7 @@ impl DebugSession {
                         let mut client =
                             Client::new(&mut adapter, &publish, arguments, breakpoints);
                         let result = client.run(inbox, inbox_settings, stop_signal);
-                        client.disconnect();
-                        result
+                        result.and(client.disconnect())
                     })
                 } else {
                     Ok(())
@@ -799,39 +798,55 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn disconnect(&mut self) {
+    fn disconnect(&mut self) -> Result<(), Error> {
+        let deadline = Instant::now() + STOP_TIMEOUT;
         let mut pending = BTreeSet::new();
-        let targets = self
+        let mut rejected = false;
+        let mut targets = self
             .targets
             .keys()
             .filter_map(|session| session.as_deref())
             .map(Some)
-            .chain([None]);
-        for target in targets {
-            if let Ok(seq) =
-                self.adapter
-                    .request(target, "disconnect", json!({"terminateDebuggee": true}))
-            {
-                pending.insert(seq);
-            }
-        }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while !pending.is_empty() {
+            .chain([None])
+            .peekable();
+        while targets.peek().is_some() || !pending.is_empty() {
             let timeout = deadline.saturating_duration_since(Instant::now());
             if timeout.is_zero() {
-                break;
+                return Err(Error::Timeout);
             }
-            match self.adapter.receive(timeout) {
-                Ok(Message {
-                    kind: MessageKind::Response { request_seq, .. },
-                    ..
-                }) => {
-                    pending.remove(&request_seq);
+            if let Some(&target) = targets.peek() {
+                let arguments = json!({"terminateDebuggee": true});
+                match self.adapter.request(target, "disconnect", arguments) {
+                    Ok(seq) => {
+                        pending.insert(seq);
+                        targets.next();
+                        continue;
+                    }
+                    // Drain incoming messages while the bounded writer catches up.
+                    // Keep this target at the front until its request is queued.
+                    Err(Error::Busy) => (),
+                    Err(error) => return Err(error),
                 }
-                Ok(_) => (),
-                Err(_) => break,
+            }
+            let message = match self.adapter.receive(timeout.min(POLL)) {
+                Ok(message) => message,
+                Err(Error::Timeout) => continue,
+                Err(error) => return Err(error),
+            };
+            if let MessageKind::Response {
+                request_seq,
+                success,
+                ..
+            } = message.kind
+                && pending.remove(&request_seq)
+            {
+                rejected |= !success;
             }
         }
+        if rejected {
+            return Err(Error::Protocol("debug adapter rejected termination"));
+        }
+        Ok(())
     }
 }
 
@@ -943,6 +958,95 @@ mod tests {
                 session.changes_since(None)
             )
         })
+    }
+
+    #[cfg(unix)]
+    fn stop_with_pending_watches(mode: &str) -> DebugStatus {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+        let adapter = project.join("adapter.py");
+        fs::write(&adapter, include_str!("mock_shutdown.py")).unwrap();
+        let session = DebugSession::start(
+            "python3".into(),
+            adapter,
+            project.into(),
+            DebugLaunch::Node {
+                program: project.join("fixture.js"),
+                arguments: vec![mode.into(), crate::REQUEST_LIMIT.to_string()],
+            },
+            Breakpoints::new(),
+        )
+        .unwrap();
+        let wait_for = |line: &str| {
+            snapshot(&session, |state| {
+                state.console.iter().any(|entry| entry.as_ref() == line)
+            });
+        };
+        wait_for("ready");
+        let pid = fs::read_to_string(project.join("pid")).unwrap();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(alive());
+        // Wait for each batch at the peer so settings coalescing cannot skip it.
+        for start in (0..crate::REQUEST_LIMIT).step_by(MAX_WATCHES) {
+            let end = (start + MAX_WATCHES).min(crate::REQUEST_LIMIT);
+            let watches = (start..end).map(|i| format!("watch{i}")).collect();
+            session.send(DebugCommand::Watch(watches)).unwrap();
+            wait_for(&format!("pending {end}"));
+        }
+        let state = Arc::clone(&session.state);
+        if mode == "close" {
+            drop(session);
+        } else {
+            session.stop();
+        }
+        let status = wait(|| {
+            let status = state.lock().unwrap().status.clone();
+            matches!(status, DebugStatus::Stopped | DebugStatus::Failed(_)).then_some(status)
+        })
+        .expect("Stop should resolve even if the adapter never acknowledges it");
+        assert_eq!(
+            fs::read_to_string(project.join("terminated")).unwrap(),
+            "worker then root"
+        );
+        assert!(!alive());
+        status
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_terminates_child_and_root_with_all_watch_slots_occupied() {
+        assert_eq!(stop_with_pending_watches("ack"), DebugStatus::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_close_terminates_with_all_watch_slots_occupied() {
+        assert_eq!(stop_with_pending_watches("close"), DebugStatus::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_reports_a_missing_root_acknowledgement() {
+        assert_eq!(
+            stop_with_pending_watches("timeout"),
+            DebugStatus::Failed(Error::Timeout.to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_reports_a_rejected_child_disconnect() {
+        assert_eq!(
+            stop_with_pending_watches("reject"),
+            DebugStatus::Failed("debug adapter rejected termination".into())
+        );
     }
 
     fn launch(project: &Path, target: DebugLaunch) -> DebugSession {
