@@ -106,3 +106,7 @@ Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.gith
 ## Deferred commands from a document
 
 For a queued gutter command, capture the document path in the owner's subscription and resolve the target row in the issuing view before later caret movement. Use `cx.defer` to release the subscription's borrow before calling `WeakEntity::update_in` on the main view. GPUI resolves the window from the entity, independent of keyboard focus (`gpui-pre` 0.3.16 `src/app/entity_map.rs:902-915`, `src/app.rs:1621-1623,2599-2607`). When focus itself is deferred, compare the input revision at dispatch and callback time. A focus check alone cannot distinguish a later click in the same editor.
+
+## Ordered input across split views
+
+After emitting document edits, use `cx.defer` to hand input to the next view. GPUI 0.3.16 queues the callback behind those events and drains effects from the front (`src/app.rs:2400-2426,2743-2747`). Calling the other view directly would read its old selection. `WeakEntity::entity_id` uses the underlying `AnyWeakEntity` (`src/app/entity_map.rs:681,846-851`). Retain pending splits from the owner until their last input runs.
