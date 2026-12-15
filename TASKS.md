@@ -560,7 +560,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: compare immediate and delayed field clicks, Tab, Backspace, Cmd+A, paste and Escape from [#59](https://github.com/harryy2510/openstorm/pull/59#issuecomment-7740786598). With matches ready on `foo foo`, queue `x` in the empty replacement field and click Replace All before replay. Assert `x x`, dirty state and one undo to `foo foo`. Repeat with Replace on the first selected match and assert `x foo`. Test navigation, option changes and stale results after a query or document change.
 
 ### T82 Order shared document input and retain edits through save
-- status: todo
+- status: done
 - needs: T59, T64, T77
 - crates: storm-editor, storm-app, .claude/skills
 - scope: recover the document queue, drag handling, gutter dispatch and save lifecycle from [#59](https://github.com/harryy2510/openstorm/pull/59/files) in editor.rs and storm-app. Keep ordinary input immediate. Use a controlled row delay in tests. T81 owns find_bar.rs.

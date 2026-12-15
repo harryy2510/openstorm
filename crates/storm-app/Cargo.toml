@@ -32,6 +32,7 @@ dispatch2 = "=0.3.1"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+storm-editor = { path = "../storm-editor", features = ["test-support"] }
 tempfile = "3"
 
 [lints]

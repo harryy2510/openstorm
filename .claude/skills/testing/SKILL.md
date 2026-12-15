@@ -43,6 +43,8 @@ async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
 }
 ```
 
+To reproduce input arriving during a pending layout, pass the whole key sequence to `VisualTestContext::simulate_keystrokes` in one call. GPUI drains the executor after the sequence (`gpui-pre` 0.3.16, `src/app/test_context.rs:651–662,956–957`).
+
 Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key_bindings().borrow().bindings_for_action(&Action)`, `cx.is_action_available(&Action)`, `cx.get_menus()`. The test platform's `quit()` does nothing and OS appearance changes cannot be simulated; see the gpui skill.
 
 Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
@@ -115,3 +117,11 @@ Use `add_empty_window` and `VisualTestContext::update` (`gpui-pre` 0.3.16 `src/a
 ## Node child sessions
 
 Wait for both the child initialize response and its initialized event, in either order. Send attach, set the first-line breakpoint and wait for its response before configurationDone. Do not wait for attach to return first. In the pinned js-debug source, `src/binder.ts:475-500` waits on `src/adapter/debugAdapter.ts:274-279` before releasing Node. `src/adapter/threads.ts:805` starts target initialization without awaiting the async entry breakpoint in `src/targets/node/nodeLauncher.ts:265-307`. The transport fixture in `crates/storm-debug/src/lib.rs:394` uses a configured breakpoint and keeps stopOnEntry enabled. The mock adapter sends reverse requests as barriers to detect early writes without sleeps.
+
+## Deferred gutter clicks
+
+For a mounted click between queued keys, move the pointer before delaying input. Then use `VisualTestContext::update` with `window.dispatch_event(PlatformInput::MouseDown(click), cx)` inside it (`gpui-pre` 0.3.16, `src/app/test_context.rs:897`, `src/window.rs:6545`). `simulate_event` drains the executor immediately (`src/app/test_context.rs:1107`). Subscribe to the issuing document with `App::subscribe` (`src/app.rs:1660`), switch panes before draining, then assert the event count, resolved line and actual debug state.
+
+## Ordered input across split views
+
+Use one update per issuing view without draining the executor between keystrokes. Check both selections after switching back as well as after each undo. When replaying between views, emit document edits before calling `cx.defer` for the next view. GPUI 0.3.16 drains those effects in order (`src/app.rs:2400-2426,2743-2747`). Calling the other view directly would use stale offsets. Test a closed split with two layout waits and no further paint, then check the saved file.

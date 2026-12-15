@@ -32,6 +32,8 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
 
 pub(super) struct RunPanel {
     root: PathBuf,
+    #[cfg(test)]
+    launches: usize,
     search_path: OsString,
     cwd: Option<PathBuf>,
     configuration: Option<Configuration>,
@@ -49,6 +51,8 @@ impl RunPanel {
     fn new(root: PathBuf) -> Self {
         Self {
             root,
+            #[cfg(test)]
+            launches: 0,
             search_path: std::env::var_os("PATH").unwrap_or_default(),
             cwd: None,
             configuration: None,
@@ -62,6 +66,10 @@ impl RunPanel {
     }
 
     fn start(&mut self, configuration: Configuration, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.launches += 1;
+        }
         if let Some(session) = &self.session {
             self.queued = Some(configuration);
             session.stop();
@@ -335,20 +343,30 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.tree.as_ref().map(|tree| tree.root()) else {
-            return;
-        };
-        let Some(file) = self
-            .tabs()
-            .active_path()
-            .and_then(|path| path.strip_prefix(root).ok())
-        else {
+        let Some(path) = self.tabs().active_path().map(Path::to_path_buf) else {
             return;
         };
         let Some((line, name)) = self
             .editor()
             .and_then(|editor| editor.read(cx).test_at_caret())
         else {
+            return;
+        };
+        self.run_test_at(&path, line, name, window, cx);
+    }
+
+    pub(super) fn run_test_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        name: SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.tree.as_ref().map(|tree| tree.root()) else {
+            return;
+        };
+        let Ok(file) = path.strip_prefix(root) else {
             return;
         };
         self.start_run(
@@ -676,6 +694,106 @@ printf 'survived\n' >escaped
         thread::sleep(Duration::from_millis(100));
         assert!(!root.join("escaped").exists());
         fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn delayed_test_gutter_runs_only_the_clicked_file_and_line(cx: &mut TestAppContext) {
+        use gpui_kit::{Keystroke, Modifiers, MouseDownEvent, PlatformInput, point};
+
+        use crate::{NextSplitter, SplitVertically};
+
+        cx.executor().allow_parking();
+        let root = crate::tests::temp_project("pending-vitest");
+        let first = root.join("a.test.ts");
+        let second = root.join("b.test.ts");
+        let source = "// 0123456789\ntest('first', () => {});\ntest('last', () => {});";
+        fs::write(&first, source).unwrap();
+        fs::write(&second, "test('other', () => {});").unwrap();
+        cx.update(crate::init);
+        let task = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| view.open_file(first.clone(), cx))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (left, panel) = loop {
+            cx.run_until_parked();
+            if let Some(ready) = window
+                .update(cx, |view, window, cx| {
+                    let left = view.editor()?.clone();
+                    let offset = source.find("test").unwrap();
+                    left.update(cx, |editor, cx| editor.select_to(offset, false, cx));
+                    let marker = left.read(cx).test_at_caret()?;
+                    assert_eq!(marker, (1, "first".into()));
+                    let panel = view.run_panel(window, cx)?;
+                    panel.update(cx, |panel, _| {
+                        panel.search_path = root.join("tools").into_os_string();
+                    });
+                    Some((left, panel))
+                })
+                .unwrap()
+            {
+                break ready;
+            }
+            assert!(Instant::now() < deadline, "test marker did not load");
+            thread::sleep(Duration::from_millis(10));
+        };
+        cx.run_until_parked();
+        let origin = visual.debug_bounds("pane-editor").unwrap().origin;
+        visual.dispatch_action(SplitVertically);
+        window
+            .update(cx, |view, _, cx| view.open_file(second.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        visual.dispatch_action(NextSplitter);
+        let position = left.update(cx, |editor, cx| {
+            editor.select_to(0, false, cx);
+            let layout = editor.layout();
+            origin + point(px(layout.gutter_width() + 1.), px(layout.line_y(1) + 2.))
+        });
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        left.update(cx, |editor, _| editor.delay_next_row(10));
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+        visual.update(|window, cx| {
+            let click = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(click), cx);
+        });
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("cmd-down").unwrap());
+        window
+            .update(cx, |view, window, cx| {
+                view.next_splitter(&NextSplitter, window, cx);
+                assert_eq!(view.tabs().active_path(), Some(second.as_path()));
+                assert!(!left.read(cx).focus_handle().is_focused(window));
+                assert_eq!(left.read(cx).caret(), 0);
+                assert_eq!(panel.read(cx).launches, 0);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.tabs().active_path(), Some(second.as_path()));
+                assert_eq!(left.read(cx).caret(), source.len());
+                let panel = panel.read(cx);
+                assert_eq!(panel.launches, 1);
+                let run = panel.configuration.as_ref().unwrap();
+                assert_eq!(run.name, "first");
+                assert_eq!(
+                    run.target,
+                    storm_run::Target::Vitest {
+                        file: "a.test.ts".into(),
+                        line: 2,
+                    }
+                );
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]

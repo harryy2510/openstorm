@@ -116,8 +116,11 @@ impl Editor {
             return;
         };
         let save_to = job.save_to.clone();
-        let current =
-            job.version == self.buffer.borrow().version() && !cancel.load(Ordering::Relaxed);
+        // An accepted split edit has no new version until its layout is ready.
+        let pending = !self.input_order.borrow().is_empty();
+        let current = !pending
+            && job.version == self.buffer.borrow().version()
+            && !cancel.load(Ordering::Relaxed);
         if current {
             match result {
                 Ok(result) => self.apply_format(result, cx),
@@ -129,7 +132,8 @@ impl Editor {
             if current {
                 // A formatting error must not prevent an explicit save of the source.
                 self.start_save(path, cx);
-            } else if std::mem::take(&mut self.save_again) {
+            } else if pending || self.save_again {
+                self.save_again = false;
                 self.save(cx);
             }
         }
@@ -254,6 +258,7 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use crate::editor::tests::open;
+    use crate::editor::{Editor, Motion};
 
     #[gpui_kit::test]
     fn reformat_code_keeps_the_caret_on_its_token_and_undo_restores_the_document(
@@ -295,6 +300,97 @@ mod tests {
             editor.read_with(cx, |editor, _| editor.buffer().rope().to_string()),
             "// keep\nconst x={a:1};\n"
         );
+    }
+
+    // Deliver the first whitespace insertion before the executor resumes layout.
+    fn deliver_format(editor: &mut Editor, cx: &mut gpui_kit::Context<Editor>) {
+        let cancel = editor.formatting.as_ref().unwrap().cancel.clone();
+        let result = super::Formatted {
+            edits: vec![super::Edit {
+                range: 7..7,
+                text: " ".into(),
+                chars: 1,
+            }],
+            anchor: (0, 0),
+            head: (0, 0),
+        };
+        editor.finish_format(cancel, Ok(result), cx);
+    }
+
+    #[gpui_kit::test]
+    fn pending_split_input_invalidates_format_before_replay(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let dir = std::env::temp_dir().join(format!("storm-split-format-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".prettierrc.json"), "{}").unwrap();
+        let path = dir.join("sample.ts");
+        let source = "const x={a:1};\n";
+        for delayed in [false, true] {
+            fs::write(&path, source).unwrap();
+            let (owner, cx) = open(cx, source, Some(path.clone()));
+            let split = owner.update(cx, Editor::split);
+            owner.update(cx, |editor, cx| assert!(editor.format_buffer(None, cx)));
+            split.update(cx, |editor, cx| {
+                if delayed {
+                    editor.delay_next_row(10);
+                } else {
+                    editor.test_row_step = Some(10);
+                }
+                editor.move_caret(Motion::Down, true, cx);
+                editor.type_text("b", cx);
+            });
+            owner.update(cx, |editor, cx| {
+                deliver_format(editor, cx);
+                editor.save(cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "b:1};\n");
+            split.read_with(cx, |editor, _| {
+                assert_eq!(editor.caret(), 1);
+                assert_eq!(editor.buffer().rope().to_string(), "b:1};\n");
+                assert!(!editor.buffer().is_modified());
+            });
+            cx.simulate_keystrokes("cmd-z");
+            owner.read_with(cx, |editor, _| {
+                assert_eq!(editor.buffer().rope().to_string(), source);
+                assert!(!editor.buffer().can_undo());
+            });
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn format_on_save_restarts_after_pending_split_input(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let dir = std::env::temp_dir().join(format!("storm-split-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".prettierrc.json"), "{}").unwrap();
+        let path = dir.join("save.ts");
+        let (owner, cx) = open(cx, "", Some(path.clone()));
+        owner.update(cx, |editor, cx| {
+            editor.replace(0..0, "const x={a:1};\n", cx);
+            editor.select_to(0, false, cx);
+            editor.set_format_on_save(true);
+            editor.save(cx);
+        });
+        let split = owner.update(cx, Editor::split);
+        split.update(cx, |editor, cx| {
+            editor.delay_next_row(6);
+            editor.move_caret(Motion::Down, false, cx);
+            editor.type_text("y", cx);
+        });
+        owner.update(cx, |editor, cx| {
+            deliver_format(editor, cx);
+            assert!(editor.is_saving());
+            assert!(editor.save_after_input);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "const yx = { a: 1 };\n");
+        owner.read_with(cx, |editor, _| {
+            assert!(!editor.is_saving());
+            assert!(!editor.buffer().is_modified());
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui_kit::test]

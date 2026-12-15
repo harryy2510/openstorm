@@ -893,7 +893,7 @@ impl MainWindow {
                 (Some(editor), Some(source)) => {
                     let editor = editor.read(cx);
                     let buffer = editor.buffer();
-                    !editor.is_saving()
+                    editor.can_apply_edits()
                         && buffer.version() == source.version
                         && buffer.rope().is_instance(&source.rope)
                         && buffer.replacements_fit_history(&file.edits)
@@ -997,7 +997,7 @@ impl MainWindow {
             if !self.editors.get(path).is_some_and(|editor| {
                 let editor = editor.read(cx);
                 let buffer = editor.buffer();
-                !editor.is_saving()
+                editor.can_apply_edits()
                     && buffer.can_undo_version(source.version)
                     && buffer.rope().is_instance(&source.rope)
             }) {
@@ -1030,7 +1030,7 @@ impl MainWindow {
         else {
             return Err(changed(&movement.from));
         };
-        if editor.is_saving()
+        if !editor.can_apply_edits()
             || self.editors.contains_key(&movement.to)
             || self.reloading.contains_key(&movement.from)
             || self.closing_after_save.contains_key(&movement.from)
