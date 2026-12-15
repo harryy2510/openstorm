@@ -2644,9 +2644,7 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn split_deletes_before_a_visible_tab_keep_the_index(cx: &mut TestAppContext) {
-        let n = 5 * 1024 * 1024;
+    fn distant_tab_splits(cx: &mut TestAppContext, n: usize) -> (Entity<Editor>, Entity<Editor>) {
         let text = format!("{}\tY{}", "x".repeat(n + 8), "x".repeat(50));
         let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
         let sibling = owner.update(cx, |editor, cx| {
@@ -2661,6 +2659,71 @@ mod tests {
         });
         cx.run_until_parked();
         sibling.update(cx, |editor, cx| editor.set_caret(n + 10, cx));
+        (owner, sibling)
+    }
+
+    #[gpui_kit::test]
+    fn split_replacements_and_history_keep_the_distant_tab_index(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let (owner, sibling) = distant_tab_splits(cx, n);
+        let check = |cx: &TestAppContext, key: &str| {
+            let prefix = format!("xxxxxxxxxxx{key}x");
+            let (cell, tab) = if key == "界" {
+                (13, "xxxxxxxx   Y")
+            } else {
+                (12, "xxxxxxxx    Y")
+            };
+            for (view, left, column, x_cell, text, launches) in [
+                (&owner, 0, 12, cell, prefix.as_str(), 0),
+                (&sibling, n, 10, tab.len(), tab, 1),
+            ] {
+                view.read_with(cx, |editor, _| {
+                    assert_eq!(editor.left, left);
+                    assert_eq!(editor.caret(), left + column);
+                    assert_eq!(editor.horizontal_launches, launches);
+                    assert!(!editor.horizontal.is_indexing());
+                    let width = if left == 0 { cell + 1 } else { tab.len() };
+                    assert_eq!(editor.styled_line(0, width).text, text);
+                    let layout = editor.layout().for_line(0);
+                    let buffer = editor.buffer();
+                    let chars = buffer.rope().line(0).chars_at(left);
+                    let x = layout.column_x(x_cell);
+                    assert_eq!(layout.caret_x(chars, column, 40), x);
+                    assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+                });
+            }
+            assert!(ROW_VISITS.get() <= 512);
+        };
+        ROW_VISITS.set(0);
+        check(cx, "x");
+        for (redo, key) in [
+            (None, "a"),
+            (Some(false), "x"),
+            (Some(true), "a"),
+            (None, "界"),
+            (Some(false), "a"),
+            (Some(true), "界"),
+        ] {
+            ROW_VISITS.set(0);
+            owner.update(cx, |editor, cx| {
+                if let Some(redo) = redo {
+                    editor.edit_history(redo, cx);
+                } else {
+                    editor.select_to(11, true, cx);
+                    assert_eq!(editor.selection(), 11..12);
+                    editor.insert_text(key, cx);
+                }
+            });
+            check(cx, key);
+            cx.run_until_parked();
+            check(cx, key);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn split_deletes_before_a_visible_tab_keep_the_index(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let (owner, sibling) = distant_tab_splits(cx, n);
         let check = |cx: &TestAppContext, caret, prefix: &str, column, visible: &str| {
             owner.read_with(cx, |editor, _| {
                 assert_ascii_window(editor, 0, caret, prefix);
@@ -2829,7 +2892,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn queued_split_edits_refresh_the_phase_and_retry_scroll(cx: &mut TestAppContext) {
+    fn queued_split_edits_refresh_the_phase_immediately(cx: &mut TestAppContext) {
         let n = 1024;
         let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
         let (owner, sibling) = indexed_splits(cx, &text, n);
@@ -2837,6 +2900,33 @@ mod tests {
             editor.insert_text("a", cx);
             let row = editor.buffer().rope().line_to_char(1);
             editor.edit_buffer(row..row + 1, "界", cx);
+            editor.after_change(cx);
+        });
+        let check = |cx: &TestAppContext, visible: &str| {
+            for (view, column) in [(&owner, visible.len()), (&sibling, visible.len() + 8)] {
+                view.read_with(cx, |editor, _| {
+                    assert_split_window(editor, n, column, visible, "   Y");
+                    assert_eq!(editor.horizontal_launches, 1);
+                });
+            }
+        };
+        check(cx, "xxa");
+        owner.update(cx, |editor, cx| editor.insert_text("b", cx));
+        check(cx, "xxab");
+        cx.run_until_parked();
+        check(cx, "xxab");
+    }
+
+    #[gpui_kit::test]
+    fn queued_split_edits_retry_scroll_after_a_large_replacement(cx: &mut TestAppContext) {
+        let n = 1024;
+        let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        owner.update(cx, |editor, cx| {
+            editor.insert_text("a", cx);
+            let row = editor.buffer().rope().line_to_char(1);
+            let replacement = format!("界{}", "x".repeat(256));
+            editor.edit_buffer(row..row + 257, &replacement, cx);
             editor.after_change(cx);
         });
         sibling.read_with(cx, |editor, _| assert!(editor.horizontal.is_indexing()));

@@ -199,7 +199,6 @@ impl Blocks {
         if edit.same_rows
             && edit.syntax.start.row == edit.syntax.old_end.row
             && edit.syntax.start.row == edit.syntax.new_end.row
-            && (removed == 0 || edit.inserted == 0)
             && edit.inserted <= BLOCK
         {
             self.root = root.edit(self, at, removed.min(remaining), edit.inserted);
@@ -906,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_invalidates_later_checkpoints_and_row_origins() {
+    fn short_replacements_repair_checkpoints_and_large_ones_invalidate_them() {
         let mut buffer = Buffer::new(&"x".repeat(3 * BLOCK));
         let mut state = Horizontal {
             source: Some(buffer.rope().clone()),
@@ -919,6 +918,14 @@ mod tests {
         let blocks = &state.index[&0];
         let line = buffer.rope().line(0);
         assert_eq!(phase(line, BLOCK + 1, Some(blocks)), Some(2));
+        assert_eq!(phase(line, 2 * BLOCK, Some(blocks)), Some(1));
+        assert_eq!(phase(line, 3 * BLOCK, Some(blocks)), Some(1));
+
+        let replacement = "x".repeat(BLOCK + 1);
+        edit(&mut state, &mut buffer, BLOCK..2 * BLOCK + 1, &replacement);
+        let blocks = &state.index[&0];
+        let line = buffer.rope().line(0);
+        assert_eq!(phase(line, BLOCK, Some(blocks)), Some(0));
         assert_eq!(phase(line, 2 * BLOCK, Some(blocks)), None);
     }
 }
