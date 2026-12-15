@@ -100,6 +100,7 @@ Workspace controls with gpui-pre 0.3.16 (T75)
 Ordered Find controls with gpui-pre 0.3.16 (T81)
 
 - To test field input followed immediately by a button, send `PlatformInput::MouseDown` and `MouseUp` at `debug_bounds(selector).center()` through `Window::dispatch_event` and use `dispatch_keystroke` between clicks. `simulate_event` and `simulate_keystrokes` would park the executor first (`src/app/test_context.rs:651-687,1063,1107-1111`, `src/window.rs:6575-6585,6893-6901`, `src/elements/div.rs:3204-3243`).
+- Pass literal keystroke sequences as `&'static str` to test helpers that split them and call `Keystroke::parse`. Its input must be static (`src/platform/keystroke.rs:120`).
 - Test clipboard capture with `cx.write_to_clipboard(ClipboardItem::new_string(text))`. Replace the clipboard after dispatching Cmd+V and before replay. The test platform keeps its own item (`src/app.rs:2122`, `src/platform.rs:3334`, `src/platform/test/platform.rs:796-802`).
 
 ## Linux build

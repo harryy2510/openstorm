@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,7 +61,8 @@ pub(super) struct FindBar {
     operation: Option<Task<()>>,
     replacing: bool,
     matches: Option<Arc<Matches>>,
-    after_search: Option<(FindControl, Range<usize>)>,
+    pending: VecDeque<FindControl>,
+    pending_selection: Range<usize>,
     #[cfg(test)]
     delayed: Option<Vec<FindControl>>,
 }
@@ -113,7 +115,8 @@ impl Editor {
                         operation: None,
                         replacing: false,
                         matches: None,
-                        after_search: None,
+                        pending: VecDeque::new(),
+                        pending_selection: 0..0,
                         #[cfg(test)]
                         delayed: None,
                     }
@@ -184,16 +187,18 @@ impl Editor {
     fn apply_find(&mut self, control: FindControl, cx: &mut Context<Self>) {
         let selection = self.selection();
         let Some(bar) = &mut self.find else { return };
-        if bar.search.is_some()
+        if (bar.search.is_some() || bar.operation.is_some())
             && matches!(
                 control,
                 FindControl::Command(Command::FindNext(_) | Command::Newline)
                     | FindControl::Replace(_)
             )
         {
-            // A query or option may have changed just before this click.
-            // A fresh search or another operation supersedes this one.
-            bar.after_search = Some((control, selection));
+            // Resolve each target only after the preceding navigation commits.
+            if bar.pending.is_empty() {
+                bar.pending_selection = selection;
+            }
+            bar.pending.push_back(control);
             return;
         }
         match control {
@@ -251,17 +256,32 @@ impl Editor {
         }
     }
 
+    fn resume_find(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = &mut self.find else { return };
+        if bar.search.is_some() || bar.operation.is_some() {
+            return;
+        }
+        if !bar.matches.as_ref().is_some_and(|hits| {
+            !hits.index.is_empty() && self.buffer.borrow().rope().is_instance(&hits.source)
+        }) {
+            bar.pending.clear();
+        } else if let Some(control) = bar.pending.pop_front() {
+            self.apply_find(control, cx);
+        }
+    }
+
     fn find_input_changed(&mut self, cx: &mut Context<Self>) {
         let Some(bar) = &mut self.find else { return };
         if bar.field == Field::Find {
             self.restart_find(cx);
         } else {
             // Never commit a worker's stale copy of the replacement field.
+            bar.pending
+                .retain(|control| !matches!(control, FindControl::Replace(_)));
             if bar.replacing {
                 bar.operation = None;
-            }
-            if matches!(bar.after_search, Some((FindControl::Replace(_), _))) {
-                bar.after_search = None;
+                bar.replacing = false;
+                self.resume_find(cx);
             }
             cx.notify();
         }
@@ -274,7 +294,8 @@ impl Editor {
         bar.cancel = cancel.clone();
         bar.error = None;
         bar.search = None;
-        bar.after_search = None;
+        bar.pending.clear();
+        bar.replacing = false;
         bar.matches = None;
         bar.viewport = None;
         bar.view_task = None;
@@ -308,6 +329,7 @@ impl Editor {
             let matches = work.await;
             entity
                 .update(cx, |editor, cx| {
+                    let current = editor.selection();
                     if let Some(bar) = editor
                         .find
                         .as_mut()
@@ -322,10 +344,10 @@ impl Editor {
                             }
                             Err(error) => bar.error = Some(error),
                         }
-                        if let Some((control, selection)) = bar.after_search.take()
-                            && editor.selection() == selection
-                        {
-                            editor.apply_find(control, cx);
+                        if current == bar.pending_selection {
+                            editor.resume_find(cx);
+                        } else {
+                            bar.pending.clear();
                         }
                         cx.notify();
                     }
@@ -415,18 +437,25 @@ impl Editor {
         });
         bar.replacing = false;
         bar.operation = Some(cx.spawn(async move |entity, cx| {
-            let Some(hit) = work.await else { return };
+            let hit = work.await;
             entity
                 .update(cx, |editor, cx| {
-                    if editor.selection() == selection
-                        && editor.buffer.borrow().rope().is_instance(&source)
-                        && editor
-                            .find
-                            .as_ref()
-                            .is_some_and(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
-                    {
+                    let current = editor.selection();
+                    let Some(bar) = editor
+                        .find
+                        .as_mut()
+                        .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
+                    else {
+                        return;
+                    };
+                    bar.operation = None;
+                    let unchanged = editor.buffer.borrow().rope().is_instance(&source);
+                    if let Some(hit) = hit.filter(|_| current == selection && unchanged) {
                         editor.select_to(hit.start, false, cx);
                         editor.select_to(hit.end, true, cx);
+                        editor.resume_find(cx);
+                    } else {
+                        bar.pending.clear();
                     }
                 })
                 .ok();
@@ -473,21 +502,37 @@ impl Editor {
             let edit = work.await;
             entity
                 .update(cx, |editor, cx| {
+                    let current = editor.selection();
+                    let Some(bar) = editor
+                        .find
+                        .as_mut()
+                        .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
+                    else {
+                        return;
+                    };
+                    bar.operation = None;
+                    bar.replacing = false;
                     if !editor.buffer.borrow().rope().is_instance(&source)
-                        || (!all && editor.selection() != selection)
-                        || !editor
-                            .find
-                            .as_ref()
-                            .is_some_and(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
+                        || (!all && current != selection)
                     {
+                        bar.pending.clear();
                         return;
                     }
                     if let Some((range, text)) = edit {
+                        // Only our own edit carries later clicks into the new search.
+                        let pending = std::mem::take(&mut bar.pending);
                         let caret = editor.head;
                         let inserted = editor.edit_buffer(range, &text, cx);
                         editor.set_caret(if all { caret } else { inserted.end }, cx);
+                        let selection = editor.selection();
+                        if let Some(bar) = &mut editor.find {
+                            bar.pending = pending;
+                            bar.pending_selection = selection;
+                        }
                     } else if !all {
                         editor.navigate_find(true, cx);
+                    } else {
+                        editor.resume_find(cx);
                     }
                 })
                 .ok();
@@ -692,7 +737,7 @@ mod tests {
         });
     }
 
-    fn keys(cx: &mut VisualTestContext, sequence: &str) {
+    fn keys(cx: &mut VisualTestContext, sequence: &'static str) {
         let handle = cx.update(|window, _| window.window_handle());
         for key in sequence.split_whitespace() {
             cx.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
@@ -750,6 +795,35 @@ mod tests {
                 replay(&view, cx, delayed);
                 view.read_with(cx, |editor, _| {
                     assert_eq!(editor.buffer().rope().to_string(), wanted);
+                    assert!(editor.buffer().is_modified());
+                });
+                cx.simulate_keystrokes("escape cmd-z");
+                view.read_with(cx, |editor, _| {
+                    assert_eq!(editor.buffer().rope().to_string(), "foo foo");
+                    assert!(!editor.buffer().is_modified());
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn next_then_replace_uses_the_new_selection(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for delayed in [false, true] {
+            for restart in [false, true] {
+                let (view, cx) = open(cx, "foo foo", None);
+                cx.simulate_keystrokes("cmd-r f o o tab x");
+                cx.simulate_keystrokes("enter");
+                assert_eq!(view.read_with(cx, |editor, _| editor.selection()), 0..3);
+                delay(&view, cx, delayed);
+                if restart {
+                    click(cx, "Match Case");
+                }
+                click(cx, "Next");
+                click(cx, "Replace");
+                replay(&view, cx, delayed);
+                view.read_with(cx, |editor, _| {
+                    assert_eq!(editor.buffer().rope().to_string(), "foo x");
                     assert!(editor.buffer().is_modified());
                 });
                 cx.simulate_keystrokes("escape cmd-z");
