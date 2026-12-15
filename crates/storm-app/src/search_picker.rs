@@ -233,7 +233,7 @@ impl MainWindow {
                 if cancel.is_cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                index.apply(&root, &event);
+                index.apply_with_cancel(&root, &event, &cancel)?;
             }
             Ok(index)
         });
@@ -903,6 +903,41 @@ mod tests {
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         (root, open.await.unwrap())
+    }
+
+    #[gpui_kit::test]
+    async fn interrupted_directory_update_rebuilds_on_focus(cx: &mut TestAppContext) {
+        let (root, window) = project(cx, "index-refocus").await;
+        let folder = root.join("new");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("one.ts"), "first").unwrap();
+        fs::write(folder.join("two.ts"), "second").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.search.pending.push(FileEvent::Created(folder));
+                view.update_project_index(cx);
+                view.project_activation_changed(false, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.rebuild);
+                assert!(view.search.indexing.is_none());
+                assert!(!view.search.index.contains(Path::new("new/one.ts")));
+                view.project_activation_changed(true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.search.rebuild);
+                assert!(view.search.index.contains(Path::new("alpha.ts")));
+                assert!(view.search.index.contains(Path::new("new/one.ts")));
+                assert!(view.search.index.contains(Path::new("new/two.ts")));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
