@@ -84,6 +84,12 @@ Cover the ones your code claims to handle:
 
 A flaky test is fixed in the same PR, or marked `#[ignore = "flaky: <issue link>"]` with an issue opened and a task added. Never re-run CI hoping it passes, and never delete a test to get green.
 
+### Git history and delayed blame results
+
+For a reload race, start the action and call `editor.reload_from_disk` in the same window update. Keep the caret and buffer version equal, then drain the GPUI executor and check `cx.pending_prompt()` (`gpui-pre` 0.3.16 `src/app/test_context.rs:444`). A new buffer can reuse the initial version. Match the captured rope with `Rope::is_instance` (`ropey` 1.6.1 `src/rope.rs:1195`) and the selected path before showing blame. For tab changes, select a commit with distinct contents in both files and assert the actual diff row.
+
+For a real CRLF checkout, commit a file with `*.ts text eol=crlf` in `.gitattributes`, remove the file and restore it from the index. Assert LF bytes in `git show HEAD:lines.ts` and CRLF bytes on disk. `gix-imara-diff` 0.3.4 includes terminators in its string tokens (`src/sources.rs:15-20,48-55`). Normalize CRLF only for blame mapping, preserving lone carriage returns and missing final newlines.
+
 ## Closing a source editor
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).
@@ -91,3 +97,7 @@ For a tool window that follows an editor, keep a weak handle with `Entity::downg
 ## PTY shutdown
 
 For a real shell that must ignore hangup before the test drops its session, pass the script to `/bin/sh -c` through `Shell::new` (`alacritty_terminal` 0.26.0, `src/tty/mod.rs:49-60`). Print a standalone marker after installing the trap and block in `read`. Typing the setup into an interactive PTY can put the prompt on the marker line. Give readiness and reader release separate diagnostics (`crates/storm-terminal/src/session.rs:338-351`).
+
+## Window notifications while typing
+
+Use `window.entity(cx)` and keep an `App::observe` subscription on the root view (`gpui-pre` 0.3.16 `src/window.rs:8439`, `src/app.rs:1578`). Reset a flag between simulated inputs. Check both the updates that must fire and the ones that should stay inside the editor. Verify the saved text too, so dropped input cannot pass as a performance improvement.
