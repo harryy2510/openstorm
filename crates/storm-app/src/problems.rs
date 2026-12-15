@@ -250,7 +250,10 @@ impl MainWindow {
     }
 
     fn delay_problems(&mut self, cx: &mut Context<Self>) {
-        if self.problems.pending.is_empty() || self.problems.running.is_some() {
+        if !self.runtime.active
+            || self.problems.pending.is_empty()
+            || self.problems.running.is_some()
+        {
             return;
         }
         let timer = cx.background_executor().timer(DEBOUNCE);
@@ -261,6 +264,14 @@ impl MainWindow {
                 view.collect_problems(cx);
             });
         }));
+    }
+
+    pub(super) fn pause_problems(&mut self) {
+        self.problems.delay = None;
+    }
+
+    pub(super) fn resume_problems(&mut self, cx: &mut Context<Self>) {
+        self.delay_problems(cx);
     }
 
     fn collect_problems(&mut self, cx: &mut Context<Self>) {

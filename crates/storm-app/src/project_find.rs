@@ -606,11 +606,28 @@ impl MainWindow {
     }
 
     pub(super) fn refresh_project_find(&mut self, cx: &mut Context<Self>) {
+        if !self.runtime.active {
+            return;
+        }
         if let Some((find, _)) = &self.project_find {
             let inputs = self.project_find_inputs();
             find.update(cx, |find, cx| {
                 find.inputs = inputs;
                 find.search(cx);
+            });
+        }
+    }
+
+    pub(super) fn pause_project_find(&mut self, cx: &mut Context<Self>) {
+        if let Some((find, _)) = &self.project_find {
+            find.update(cx, |find, cx| {
+                find.inputs = None;
+                find.cancel.cancel();
+                find.task = None;
+                if let Some(replace) = &mut find.replace {
+                    replace.invalidate();
+                }
+                cx.notify();
             });
         }
     }

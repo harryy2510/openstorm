@@ -15,6 +15,7 @@ use crate::index::Snapshot;
 
 /// Files larger than this are skipped (SPEC: large-file mode).
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const SMALL_FILE_BYTES: usize = 8 * 1024;
 const DEFAULT_PREVIEW_WIDTH: usize = 120;
 const DEFAULT_MAX_RESULTS: usize = 10_000;
 const MAX_REPLACEMENT_BYTES: usize = 32 * 1024 * 1024;
@@ -326,6 +327,9 @@ fn run(
         text.as_bytes().iter().filter(|&&byte| byte == b'$').count()
     });
     let mut summary = FindSummary::default();
+    let mut path = PathBuf::new();
+    // One extra byte catches a file growing at the small-file boundary.
+    let mut small = [0; SMALL_FILE_BYTES + 1];
     for entry in files.iter() {
         if cancel.is_cancelled() {
             summary.cancelled = true;
@@ -334,14 +338,16 @@ fn run(
         if !mask_allows(mask.as_ref(), entry.relative_path()) {
             continue;
         }
-        let path = root.join(entry.relative_path());
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= options.max_file_bytes => {}
+        path.clear();
+        path.push(root);
+        path.push(entry.relative_path());
+        let len = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= options.max_file_bytes => meta.len(),
             _ => {
                 summary.files_skipped += 1;
                 continue;
             }
-        }
+        };
         let remaining = limit - summary.total_results;
         let mut sink = Collector {
             matcher: &matcher,
@@ -366,6 +372,19 @@ fn run(
                     source = source_fingerprint(&text);
                 }
                 Ok(())
+            })
+        } else if len <= SMALL_FILE_BYTES as u64 {
+            // Avoid setting up a streaming decoder and a second read for EOF on
+            // each small source file. Never search bytes from the previous file.
+            fs::File::open(&path).and_then(|mut file| {
+                let n = file.read(&mut small)?;
+                let bytes = &small[..n];
+                if n as u64 == len {
+                    searcher.search_slice(&matcher, bytes, &mut sink)
+                } else {
+                    // A short read or concurrent edit still needs the unread tail.
+                    searcher.search_reader(&matcher, bytes.chain(file), &mut sink)
+                }
             })
         } else {
             searcher.search_path(&matcher, &path, &mut sink)
@@ -393,7 +412,7 @@ fn run(
         remaining_replacement_bytes = sink.remaining_replacement_bytes;
         summary.total_results += found;
         on_file(FileResult {
-            path,
+            path: std::mem::take(&mut path),
             hits: sink.hits,
             edits: sink.edits,
             source,
@@ -849,6 +868,26 @@ mod tests {
         assert_eq!(names(&dir, &found), ["text.ts"]);
         assert_eq!(summary.files_skipped, 2);
         assert_eq!(summary.files_searched, 1);
+    }
+
+    #[test]
+    fn small_and_streamed_files_keep_exact_results_across_buffer_reuse() {
+        let dir = TempDir::new("find-buffer-reuse");
+        let mut content = vec![b'x'; SMALL_FILE_BYTES - 8];
+        content.extend_from_slice(b"\r\nneedle");
+        dir.bytes("a.ts", &content);
+        dir.file("b.ts", "");
+        dir.file("c.ts", "no");
+        content.push(b'\n');
+        dir.bytes("d.ts", &content);
+        dir.file("e.ts", "needle");
+
+        let found = find(&dir, &FindOptions::new("needle"));
+
+        assert_eq!(names(&dir, &found), ["a.ts", "d.ts", "e.ts"]);
+        assert_eq!(found[0].hits, found[1].hits);
+        assert_eq!(found[0].hits[0].line, 2);
+        assert_eq!(found[2].hits[0].line, 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use gpui_kit::{AppContext as _, Context, Task};
 use storm_analysis::{FileFacts, NavigationSnapshot, ProjectIndex};
 use storm_workspace::{FileChange, ProjectTree};
 
-use crate::MainWindow;
+use crate::{MainWindow, project_runtime::MAX_DEFERRED_FILE_EVENTS};
 
 #[derive(Default)]
 pub(super) struct AnalysisIndex {
@@ -68,6 +68,24 @@ impl MainWindow {
         self.run_analysis(cx);
     }
 
+    pub(super) fn pause_project_analysis(&mut self) {
+        self.analysis.cancel.store(true, Ordering::Release);
+    }
+
+    pub(super) fn resume_project_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.analysis.index.is_none() || !self.analysis.pending.is_empty() {
+            self.run_analysis(cx);
+        }
+    }
+
+    pub(super) fn evict_project_analysis(&mut self, cx: &mut Context<Self>) {
+        self.pause_project_analysis();
+        if let Some(index) = self.analysis.index.take() {
+            cx.background_spawn(async move { drop(index) }).detach();
+        }
+        self.analysis.pending.clear();
+    }
+
     pub(super) fn update_analysis_for_changes(
         &mut self,
         changes: &[FileChange],
@@ -82,13 +100,18 @@ impl MainWindow {
                 .filter(|change| change.path.starts_with(root))
                 .map(|change| (change.path.clone(), change.clone())),
         );
+        if self.analysis.pending.len() > MAX_DEFERRED_FILE_EVENTS {
+            self.evict_project_analysis(cx);
+            self.run_analysis(cx);
+            return;
+        }
         if !self.analysis.pending.is_empty() {
             self.run_analysis(cx);
         }
     }
 
     fn run_analysis(&mut self, cx: &mut Context<Self>) {
-        if self.analysis.running.is_some() {
+        if !self.runtime.active || self.analysis.running.is_some() {
             return;
         }
         let Some(root) = self.analysis.root.clone() else {
@@ -98,7 +121,9 @@ impl MainWindow {
         let changes: Vec<_> = std::mem::take(&mut self.analysis.pending)
             .into_values()
             .collect();
+        self.analysis.cancel = Arc::default();
         let cancel = Arc::clone(&self.analysis.cancel);
+        let cancelled = cancel.clone();
         let work = cx.background_spawn(async move {
             let mut index = match previous {
                 Some(index) => index,
@@ -112,6 +137,13 @@ impl MainWindow {
             entity
                 .update(cx, |view, cx| {
                     view.analysis.running = None;
+                    if cancelled.load(Ordering::Acquire) {
+                        if let Ok(index) = result {
+                            cx.background_spawn(async move { drop(index) }).detach();
+                        }
+                        view.resume_project_analysis(cx);
+                        return;
+                    }
                     match result {
                         Ok(index) => view.analysis.index = Some(index),
                         Err(error) => eprintln!("openstorm: cannot index project symbols: {error}"),

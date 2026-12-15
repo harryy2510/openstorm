@@ -2,6 +2,7 @@
 //! reused so the same action runs from the keyboard and from Find Action.
 
 use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -19,6 +20,7 @@ use storm_ui::{Picker, PickerEvent, PickerItem};
 use storm_workspace::{ChangeKind, FileChange};
 
 use super::completion::{Candidate, CompletionOrigin};
+use super::project_runtime::MAX_DEFERRED_FILE_EVENTS;
 use super::{MainWindow, editor_panes, navigation::Destination};
 
 actions!(
@@ -109,6 +111,7 @@ pub(super) struct ProjectSearch {
     index: FileIndex,
     indexing: Option<Task<()>>,
     index_cancel: Cancel,
+    rebuild: bool,
     pending: Vec<FileEvent>,
     recent: VecDeque<PathBuf>,
     popup: Option<Popup>,
@@ -152,26 +155,32 @@ impl MainWindow {
     }
 
     pub(super) fn start_project_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.search.root = Some(root.clone());
-        let cancel = self.search.index_cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { storm_search::scan(&root, &cancel) });
-        self.search.indexing = Some(cx.spawn(async move |entity, cx| {
-            let index = work.await;
-            entity
-                .update(cx, |view, cx| {
-                    view.search.indexing = None;
-                    match index {
-                        Ok(index) => view.search.index = index,
-                        Err(error) => eprintln!("openstorm: cannot index project files: {error}"),
-                    }
-                    view.update_project_index(cx);
-                    view.refresh_search(cx);
-                    view.refresh_project_find(cx);
-                })
-                .ok();
-        }));
+        self.search.root = Some(root);
+        self.search.rebuild = true;
+        self.update_project_index(cx);
+    }
+
+    pub(super) fn pause_project_search(&mut self) {
+        self.search.index_cancel.cancel();
+        if let Some(popup) = &self.search.popup {
+            popup.cancel.cancel();
+        }
+    }
+
+    pub(super) fn resume_project_search(&mut self, cx: &mut Context<Self>) {
+        self.update_project_index(cx);
+        if self.search.indexing.is_none() {
+            self.refresh_search(cx);
+            self.refresh_project_find(cx);
+        }
+    }
+
+    pub(super) fn evict_project_search(&mut self, cx: &mut Context<Self>) {
+        self.pause_project_search();
+        self.search.rebuild = true;
+        self.search.pending.clear();
+        let index = std::mem::take(&mut self.search.index);
+        cx.background_spawn(async move { drop(index) }).detach();
     }
 
     pub(super) fn update_index_for_changes(
@@ -192,40 +201,71 @@ impl MainWindow {
                     ChangeKind::Modified => None,
                 }),
         );
+        if self.search.pending.len() > MAX_DEFERRED_FILE_EVENTS {
+            self.evict_project_search(cx);
+        }
         self.update_project_index(cx);
     }
 
     fn update_project_index(&mut self, cx: &mut Context<Self>) {
-        if self.search.indexing.is_some() || self.search.pending.is_empty() {
+        if !self.runtime.active
+            || self.search.indexing.is_some()
+            || (!self.search.rebuild && self.search.pending.is_empty())
+        {
             return;
         }
         let Some(root) = self.search.root.clone() else {
             return;
         };
-        let mut index = self.search.index.clone();
+        let rebuild = std::mem::take(&mut self.search.rebuild);
+        let mut index = if rebuild {
+            FileIndex::default()
+        } else {
+            self.search.index.clone()
+        };
         let pending = std::mem::take(&mut self.search.pending);
+        self.search.index_cancel = Cancel::new();
         let cancel = self.search.index_cancel.clone();
         let work = cx.background_executor().spawn(async move {
+            if rebuild {
+                return storm_search::scan(&root, &cancel);
+            }
             for event in pending {
                 if cancel.is_cancelled() {
-                    break;
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
-                index.apply(&root, &event);
+                index.apply_with_cancel(&root, &event, &cancel)?;
             }
-            index
+            Ok(index)
         });
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
             entity
-                .update(cx, |view, cx| {
-                    view.search.indexing = None;
-                    view.search.index = index;
-                    view.update_project_index(cx);
-                    view.refresh_search(cx);
-                    view.refresh_project_find(cx);
-                })
+                .update(cx, |view, cx| view.finish_project_index(index, cx))
                 .ok();
         }));
+    }
+
+    fn finish_project_index(&mut self, index: io::Result<FileIndex>, cx: &mut Context<Self>) {
+        self.search.indexing = None;
+        match index {
+            Ok(index) if self.search.rebuild => {
+                // Pressure or an event overflow invalidated this job.
+                cx.background_spawn(async move { drop(index) }).detach();
+            }
+            Ok(index) => {
+                // A focus change after the job finished does not invalidate its result.
+                let previous = std::mem::replace(&mut self.search.index, index);
+                cx.background_spawn(async move { drop(previous) }).detach();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                self.search.rebuild = true;
+            }
+            Err(error) => eprintln!("openstorm: cannot index project files: {error}"),
+        }
+        self.update_project_index(cx);
+        self.refresh_search(cx);
+        self.refresh_project_find(cx);
     }
 
     pub(super) fn search_modifiers(
@@ -436,6 +476,9 @@ impl MainWindow {
     }
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        if !self.runtime.active {
+            return;
+        }
         let Some(popup) = &self.search.popup else {
             return;
         };
@@ -867,6 +910,63 @@ mod tests {
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         (root, open.await.unwrap())
+    }
+
+    #[gpui_kit::test]
+    async fn interrupted_directory_update_rebuilds_on_focus(cx: &mut TestAppContext) {
+        let (root, window) = project(cx, "index-refocus").await;
+        let folder = root.join("new");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("one.ts"), "first").unwrap();
+        fs::write(folder.join("two.ts"), "second").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.search.pending.push(FileEvent::Created(folder));
+                view.update_project_index(cx);
+                view.project_activation_changed(false, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.rebuild);
+                assert!(view.search.indexing.is_none());
+                assert!(!view.search.index.contains(Path::new("new/one.ts")));
+                view.project_activation_changed(true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.search.rebuild);
+                assert!(view.search.index.contains(Path::new("alpha.ts")));
+                assert!(view.search.index.contains(Path::new("new/one.ts")));
+                assert!(view.search.index.contains(Path::new("new/two.ts")));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn focus_change_keeps_a_completed_index_until_pressure_evicts_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window) = project(cx, "index-completion-after-focus").await;
+        window
+            .update(cx, |view, _, cx| {
+                view.project_activation_changed(false, cx);
+                let completed = FileIndex::from_relative_paths(["finished.ts".into()]);
+                view.finish_project_index(Ok(completed.clone()), cx);
+                assert!(view.search.index.contains(Path::new("finished.ts")));
+                assert!(!view.search.rebuild);
+
+                view.shed_background_resources(cx);
+                view.finish_project_index(Ok(completed), cx);
+                assert!(view.search.index.is_empty());
+                assert!(view.search.rebuild);
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
