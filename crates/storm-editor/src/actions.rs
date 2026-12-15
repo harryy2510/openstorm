@@ -24,6 +24,7 @@ pub enum Command {
     Newline,
     Tab,
     Outdent,
+    ToggleSoftWrap,
     ToggleLineComment,
     MoveLine(bool),
     ExtendSelection,
@@ -114,6 +115,7 @@ registry! {
     InsertNewline, "enter", Command::Newline;
     InsertTab, "tab", Command::Tab;
     OutdentLines, "shift-tab", Command::Outdent;
+    ToggleSoftWrap, "alt-z", Command::ToggleSoftWrap;
     ToggleLineComment, "cmd-/", Command::ToggleLineComment;
     MoveLineUp, "shift-cmd-up", Command::MoveLine(false);
     MoveLineDown, "shift-cmd-down", Command::MoveLine(true);

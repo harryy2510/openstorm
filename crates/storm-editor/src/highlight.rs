@@ -543,6 +543,15 @@ pub fn style_line(
     spans: &[HighlightSpan],
     max_cells: usize,
 ) -> StyledLine {
+    if spans.is_empty() {
+        let text = crate::layout::clip_line(chars, max_cells);
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(text.len(), None)]
+        };
+        return StyledLine { text, runs };
+    }
     let mut text = String::new();
     let mut runs: Vec<(usize, Option<TokenKind>)> = Vec::new();
     let mut display = 0;
@@ -1029,6 +1038,13 @@ mod tests {
             let spans = [span(0..3, TokenKind::Keyword)];
             for max_cells in 0..14 {
                 let styled = style_line(line.chars(), 0, &spans, max_cells);
+                let plain = style_line(line.chars(), 1234, &[], max_cells);
+                assert_eq!(plain.text, styled.text);
+                if plain.text.is_empty() {
+                    assert!(plain.runs.is_empty());
+                } else {
+                    assert_eq!(plain.runs, vec![(plain.text.len(), None)]);
+                }
                 assert_eq!(
                     styled.text,
                     clip_line(line.chars(), max_cells),

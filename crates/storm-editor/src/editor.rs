@@ -25,7 +25,7 @@ use crate::edit::{self, Change};
 use crate::highlight::{
     Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
 };
-use crate::layout::{Layout, Metrics, line_chars};
+use crate::layout::{Layout, Metrics, display_column};
 use crate::motion::{self, Motion};
 
 mod cursors;
@@ -33,9 +33,11 @@ mod find_bar;
 mod fold;
 mod reformat;
 mod structure;
+mod wrap;
 
 use find_bar::FindBar;
 use reformat::Formatting;
+use wrap::{Row, Wrap, WrapMap};
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
@@ -189,7 +191,8 @@ pub struct Editor {
     head: usize,
     secondary: Vec<cursors::Cursor>,
     scroll_top: f64,
-    /// The char column that up and down aim for, kept across a run of them.
+    wrap: Wrap,
+    /// The column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
     go_to_input: Option<String>,
@@ -251,6 +254,7 @@ impl Editor {
             head: 0,
             secondary: Vec::new(),
             scroll_top: 0.,
+            wrap: Wrap::default(),
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -297,6 +301,7 @@ impl Editor {
             view.anchor = self.anchor;
             view.head = self.head;
             view.scroll_top = self.scroll_top;
+            view.wrap.enabled = self.wrap.enabled;
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
@@ -641,10 +646,11 @@ impl Editor {
     }
 
     pub fn layout(&self) -> Layout {
-        let lines = self.buffer.borrow().line_count();
+        let buffer = self.buffer.borrow();
+        let lines = buffer.line_count();
         Layout::new(
             self.metrics,
-            self.folds.count_visible(lines),
+            self.row_count(&buffer),
             self.scroll_top,
             self.bounds.size.height.as_f32(),
         )
@@ -670,9 +676,9 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
-        let line = self.buffer.borrow().offset_to_point(self.head).line;
-        self.folds.unfold(line, false);
-        if let Some(display) = self.folds.display_line(line) {
+        let caret = self.buffer.borrow().offset_to_point(self.head);
+        self.folds.unfold(caret.line, false);
+        if let Some(display) = self.display_row(&self.buffer.borrow(), caret) {
             self.scroll_top = self.layout().scroll_to_reveal(display);
         }
     }
@@ -688,6 +694,12 @@ impl Editor {
         }
         match command {
             Command::Move(motion, select) => self.move_caret(motion, select, cx),
+            Command::ToggleSoftWrap => {
+                self.wrap.enabled = !self.wrap.enabled;
+                self.goal_column = None;
+                self.sync_wrap(cx);
+                cx.notify();
+            }
             Command::Backspace => self.delete_selection_or(motion::prev_char, cx),
             Command::DeleteForward => self.delete_selection_or(motion::next_char, cx),
             Command::DeleteLine => {
@@ -846,7 +858,7 @@ impl Editor {
         let selection = self.selection();
         let goal = self
             .goal_column
-            .unwrap_or_else(|| self.buffer.borrow().offset_to_point(self.head).column);
+            .unwrap_or_else(|| self.vertical_goal(&self.buffer.borrow(), self.head));
         // Without Shift, left and right collapse a selection to its edge.
         let to = match motion {
             Motion::Left if !select && !selection.is_empty() => selection.start,
@@ -860,21 +872,45 @@ impl Editor {
         cx.notify();
     }
 
+    fn vertical_goal(&self, buffer: &Buffer, head: usize) -> usize {
+        let point = buffer.offset_to_point(head);
+        if self.wrap_map(buffer).is_some_and(WrapMap::has_breaks)
+            && let Some(display) = self.display_row(buffer, point)
+        {
+            let row = self.visual_row(buffer, display);
+            return display_column(
+                row.chars(buffer),
+                point.column.saturating_sub(row.columns.start),
+                self.layout().cells_in(self.bounds.size.width.as_f32()),
+            );
+        }
+        point.column
+    }
+
     fn motion_target(&self, head: usize, goal: usize, motion: Motion) -> usize {
         let buffer = self.buffer.borrow();
-        if matches!(motion, Motion::Up | Motion::Down) && self.folds.has_folds() {
-            let line = buffer.offset_to_point(head).line;
-            if let Some(display) = self.folds.display_line(line) {
+        let wrapped = self.wrap_map(&buffer).is_some_and(WrapMap::has_breaks);
+        if matches!(motion, Motion::Up | Motion::Down) && (wrapped || self.folds.has_folds()) {
+            let at = buffer.offset_to_point(head);
+            if let Some(display) = self.display_row(&buffer, at) {
                 let adjacent = match motion {
                     Motion::Up => display.checked_sub(1),
-                    _ => Some(display + 1)
-                        .filter(|next| *next < self.folds.count_visible(buffer.line_count())),
+                    _ => Some(display + 1).filter(|next| *next < self.row_count(&buffer)),
                 };
                 if let Some(display) = adjacent {
-                    return buffer
-                        .point_to_offset(Point::new(self.folds.source_line(display), goal));
+                    let row = self.visual_row(&buffer, display);
+                    return if wrapped {
+                        row.offset_at_cell(&buffer, goal as f32)
+                    } else {
+                        buffer.point_to_offset(Point::new(row.line, goal))
+                    };
                 }
             }
+            return if motion == Motion::Up {
+                0
+            } else {
+                buffer.len_chars()
+            };
         }
         motion::target(&buffer, head, goal, motion)
     }
@@ -915,8 +951,12 @@ impl Editor {
         let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
             && !(range.is_empty() && text.is_empty()))
         .then(|| text_edit(buffer.rope(), range.clone(), text));
+        let wrap_source = self.wrap_map(&buffer).map(|_| buffer.rope().clone());
         let inserted = buffer.edit(range.clone(), text);
         drop(buffer);
+        if let Some(source) = wrap_source {
+            self.update_wrap_after_edit(&source, range.clone(), inserted.clone());
+        }
         if let Some(syntax) = syntax {
             self.folds.edit(syntax);
             if let Some(highlighter) = &mut self.highlighter {
@@ -940,12 +980,15 @@ impl Editor {
     /// nothing to do, so the paint step calls it on every frame.
     fn sync_highlights(&mut self, cx: &mut Context<Self>) {
         let visible = self.layout().visible_lines();
+        let buffer = self.buffer.borrow();
+        let regions = (self.folds.has_folds()
+            || self.wrap_map(&buffer).is_some_and(WrapMap::has_breaks))
+        .then(|| self.visible_source_lines(&buffer, visible.clone()));
         let Some(highlighter) = &mut self.highlighter else {
             return;
         };
-        let buffer = self.buffer.borrow();
-        let job = if self.folds.has_folds() {
-            highlighter.request_regions(buffer.rope(), &self.folds.visible_source_lines(visible))
+        let job = if let Some(regions) = regions {
+            highlighter.request_regions(buffer.rope(), &regions)
         } else {
             highlighter.request(buffer.rope(), visible)
         };
@@ -1010,6 +1053,21 @@ impl Editor {
         rows.next().unwrap().1
     }
 
+    fn styled_row(&self, buffer: &Buffer, row: &Row, start: usize, max_cells: usize) -> StyledLine {
+        let rope = buffer.rope();
+        let chars = rope.chars_at(start).take(row.columns.len());
+        // Plain and oversized documents have no syntax spans. Avoid two rope
+        // lookups per row when there are no byte offsets to match.
+        if let Some(highlighter) = &self.highlighter
+            && !highlighter.spans().is_empty()
+        {
+            let from = rope.char_to_byte(start);
+            let to = rope.char_to_byte(start + row.columns.len());
+            return style_line(chars, from, highlighter.spans_for(from..to), max_cells);
+        }
+        style_line(chars, 0, &[], max_cells)
+    }
+
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.secondary.clear();
         self.head = offset.min(self.buffer.borrow().len_chars());
@@ -1020,6 +1078,7 @@ impl Editor {
     fn after_change(&mut self, cx: &mut Context<Self>) {
         self.selection_history.clear();
         self.goal_column = None;
+        self.sync_wrap(cx);
         self.reveal_caret();
         self.restart_find(cx);
         self.cancel_edited_format();
@@ -1165,30 +1224,40 @@ impl Editor {
     // fold controls occupy the gutter itself. Reject blank space below EOF.
     fn test_gutter_hit(&self, layout: Layout, x: f32, y: f32) -> bool {
         let display = layout.line_at_y(y);
-        let line = self.folds.source_line(display);
         (layout.gutter_width()..layout.text_left()).contains(&x)
             && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
-            && self
-                .current_test_lines()
-                .is_some_and(|lines| lines.contains_key(&line))
+            && self.current_test_lines().is_some_and(|lines| {
+                let row = self.visual_row(&self.buffer.borrow(), display);
+                row.columns.start == 0 && lines.contains_key(&row.line)
+            })
     }
 
     fn fold_marker_span(layout: Layout) -> Range<f32> {
         layout.gutter_width() - layout.metrics.cell_width..layout.gutter_width()
     }
 
+    fn hit_test_row(&self, layout: Layout, x: f32, y: f32) -> (usize, usize, bool) {
+        let buffer = self.buffer.borrow();
+        let row = self.visual_row(&buffer, layout.line_at_y(y));
+        let cell = (x - layout.text_left()) / layout.metrics.cell_width;
+        (
+            row.offset_at_cell(&buffer, cell),
+            row.line,
+            row.columns.start == 0,
+        )
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
         let layout = self.layout();
-        let line = self.folds.source_line(layout.line_at_y(y));
-        let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
+        let (offset, line, first) = self.hit_test_row(layout, x, y);
         if self.test_gutter_hit(layout, x, y) {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
             return;
         }
-        if Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
+        if first && Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
             self.select_to(offset, false, cx);
             self.unfold_scope(cx);
             return;
@@ -1235,8 +1304,7 @@ impl Editor {
     fn extend_to_pointer(&mut self, cx: &mut Context<Self>) {
         let (x, y) = self.local(self.pointer);
         let layout = self.layout();
-        let line = self.folds.source_line(layout.line_at_y(y));
-        let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
+        let (offset, _, _) = self.hit_test_row(layout, x, y);
         self.set_head(offset, true);
         self.goal_column = None;
         cx.notify();
@@ -1309,7 +1377,7 @@ impl Editor {
 struct Frame {
     layout: Layout,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, ShapedLine, bool)>,
+    lines: Vec<(usize, ColoredLine, Option<ShapedLine>, bool)>,
     folded_markers: Vec<gpui_kit::Point<Pixels>>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
@@ -1361,7 +1429,6 @@ impl Editor {
             )
         };
         let buffer = self.buffer.borrow();
-        let rope = buffer.rope();
         let selection = self.selection();
         let caret = buffer.offset_to_point(self.head);
         // Only the cells that fit on screen are copied, shaped and measured,
@@ -1371,16 +1438,16 @@ impl Editor {
         let brackets = self.bracket_offsets().map_or([None; 2], |offsets| {
             offsets.map(|offset| {
                 let at = buffer.offset_to_point(offset);
-                let display = self.folds.display_line(at.line)?;
+                let display = self.display_row(&buffer, at)?;
                 if !visible.contains(&display) {
                     return None;
                 }
-                let chars = line_chars(&buffer, at.line);
-                let start = rope.line_to_char(at.line);
+                let row = self.visual_row(&buffer, display);
+                let start = row.offset(&buffer);
                 let span = layout.selection_span(
-                    chars,
+                    row.chars(&buffer),
                     start,
-                    buffer.line_len(at.line),
+                    row.columns.len(),
                     &(offset..offset + 1),
                     max_cells,
                 )?;
@@ -1404,19 +1471,29 @@ impl Editor {
         let mut selection_rects = Vec::new();
         let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
-        let mut hits = self.find_visible().peekable();
         let folded = self.folds.has_folds();
         let has_selection = !selection.is_empty() || !self.secondary.is_empty();
         let markers = self.current_test_lines();
+        let rope = buffer.rope();
+        let wrapped = self.wrap_map(&buffer).is_some_and(WrapMap::has_breaks);
         // A plain viewport borrows one range. Start a new rope cursor only
         // where a fold separates two runs of visible source lines.
-        let ranges = folded.then(|| self.folds.visible_source_lines(visible.clone()));
+        let map_rows = folded || wrapped;
+        let ranges = map_rows.then(|| self.visible_source_lines(&buffer, visible.clone()));
         let ranges = ranges.as_deref().unwrap_or(std::slice::from_ref(&visible));
         let mut first_display = visible.start;
         for range in ranges {
             if let Some(changes) = changes {
                 for (&line, &change) in changes.range(range.clone()) {
-                    let y = px(layout.line_y(first_display + (line - range.start)));
+                    let display = if wrapped {
+                        self.display_row(&buffer, Point::new(line, 0)).unwrap()
+                    } else {
+                        first_display + (line - range.start)
+                    };
+                    if !visible.contains(&display) {
+                        continue;
+                    }
+                    let y = px(layout.line_y(display));
                     let height = if change == LineChange::Deleted {
                         px(3.)
                     } else {
@@ -1430,7 +1507,16 @@ impl Editor {
             }
             first_display += range.len();
             if folded && !range.is_empty() && self.folds.begins_after(range.end - 1) {
-                let y = px(layout.line_y(first_display - 1));
+                let display = if wrapped {
+                    let at = Point::new(range.end - 1, 0);
+                    self.display_row(&buffer, at).unwrap()
+                } else {
+                    first_display - 1
+                };
+                if !visible.contains(&display) {
+                    continue;
+                }
+                let y = px(layout.line_y(display));
                 folded_markers.push(
                     origin
                         + point(
@@ -1440,12 +1526,23 @@ impl Editor {
                 );
             }
         }
-        let rows = ranges
+        let mut whole_rows = ranges
             .iter()
             .flat_map(|range| self.styled_rows(rope, range.clone(), max_cells));
-        for (display, (line, styled)) in visible.clone().zip(rows) {
+        for display in visible.clone() {
+            let (line, styled, segment) = if wrapped {
+                let row = self.visual_row(&buffer, display);
+                let start = row.offset(&buffer);
+                let styled = self.styled_row(&buffer, &row, start, max_cells);
+                (row.line, styled, Some((row, start)))
+            } else {
+                let (line, styled) = whole_rows.next().unwrap();
+                (line, styled, None)
+            };
+            let first = segment.as_ref().is_none_or(|(row, _)| row.columns.start == 0);
+            let last = segment.as_ref().is_none_or(|(row, _)| row.last);
             let y = px(layout.line_y(display));
-            if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
+            if first && let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
                 problems.push((
                     Bounds::new(
                         origin + point(px(2.), y + line_height * 0.3),
@@ -1471,7 +1568,7 @@ impl Editor {
                 ),
                 colors: line_colors,
             };
-            if let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
+            if last && let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
                 let x =
                     px(layout.text_left() + layout.metrics.cell_width * 2.) + shaped.layout.width;
                 if x < width {
@@ -1484,40 +1581,51 @@ impl Editor {
                     inlay_hints.push((point(x, y), glyphs));
                 }
             }
-            let number = (line + 1).to_string();
-            let number_len = number.len();
-            let number = window.text_system().shape_line(
-                SharedString::from(number),
-                px(FONT_SIZE),
-                &[run(number_len, colors.line_number)],
-                None,
-            );
-            let test = markers.is_some_and(|lines| lines.contains_key(&line));
+            let number = first.then(|| {
+                let number = (line + 1).to_string();
+                let number_len = number.len();
+                window.text_system().shape_line(
+                    SharedString::from(number),
+                    px(FONT_SIZE),
+                    &[run(number_len, colors.line_number)],
+                    None,
+                )
+            });
+            let test = first && markers.is_some_and(|lines| lines.contains_key(&line));
             lines.push((display, shaped, number, test));
 
-            // Plain scrolling needs no character offsets for selection or find overlays.
-            // The primary caret is positioned separately below, at most once per frame.
-            if !has_selection && hits.peek().is_none() {
+            let hits = self.find_hits(display);
+            if !has_selection && hits.is_empty() {
                 continue;
             }
-            let start = rope.line_to_char(line);
-            let len = buffer.line_len(line);
-            while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
-                if *hit_line != line {
-                    continue;
-                }
+            // Plain scrolling needs no character offsets for selection or find overlays.
+            let (start, len) = match segment {
+                Some((row, start)) => (start, row.columns.len()),
+                None => (rope.line_to_char(line), buffer.line_len(line)),
+            };
+            let chars = || rope.chars_at(start).take(len);
+            let row_selection = |range: &Range<usize>| {
+                let end = if last {
+                    range.end
+                } else {
+                    range.end.min(start + len)
+                };
+                (range.start < end)
+                    .then(|| {
+                        layout.selection_span(chars(), start, len, &(range.start..end), max_cells)
+                    })
+                    .flatten()
+            };
+            for (_, range) in hits {
                 let span = if range.is_empty() {
-                    let column = range.start.saturating_sub(start);
-                    let x = layout.caret_x(line_chars(&buffer, line), column, max_cells);
+                    let end = start + len + usize::from(last);
+                    if !(start..end).contains(&range.start) {
+                        continue;
+                    }
+                    let x = layout.caret_x(chars(), range.start - start, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
-                    layout.selection_span(
-                        line_chars(&self.buffer.borrow(), line),
-                        start,
-                        len,
-                        range,
-                        max_cells,
-                    )
+                    row_selection(range)
                 };
                 if let Some(span) = span {
                     find_rects.push(Bounds::new(
@@ -1526,13 +1634,7 @@ impl Editor {
                     ));
                 }
             }
-            if let Some(span) = layout.selection_span(
-                line_chars(&self.buffer.borrow(), line),
-                start,
-                len,
-                &selection,
-                max_cells,
-            ) {
+            if let Some(span) = row_selection(&selection) {
                 selection_rects.push(Bounds::new(
                     origin + point(px(span.start), y),
                     size(px(span.end - span.start), line_height),
@@ -1546,21 +1648,14 @@ impl Editor {
                 if selection.start > start + len {
                     break;
                 }
-                if let Some(span) = layout.selection_span(
-                    line_chars(&buffer, line),
-                    start,
-                    len,
-                    &selection,
-                    max_cells,
-                ) {
+                if let Some(span) = row_selection(&selection) {
                     selection_rects.push(Bounds::new(
                         origin + point(px(span.start), y),
                         size(px(span.end - span.start), line_height),
                     ));
                 }
-                if focused && (start..=start + len).contains(&cursor.head) {
-                    let x =
-                        layout.caret_x(line_chars(&buffer, line), cursor.head - start, max_cells);
+                if focused && (start..start + len + usize::from(last)).contains(&cursor.head) {
+                    let x = layout.caret_x(chars(), cursor.head - start, max_cells);
                     secondary_carets.push(Bounds::new(
                         origin + point(px(x), y),
                         size(px(CARET_WIDTH), line_height),
@@ -1570,8 +1665,7 @@ impl Editor {
         }
 
         let caret_display = self
-            .folds
-            .display_line(caret.line)
+            .display_row(&buffer, caret)
             .filter(|line| visible.contains(line));
         Frame {
             layout,
@@ -1585,9 +1679,10 @@ impl Editor {
             brackets,
             find_hits: find_rects,
             caret: caret_display.filter(|_| focused).map(|display| {
+                let row = self.visual_row(&buffer, display);
                 let x = layout.caret_x(
-                    line_chars(&self.buffer.borrow(), caret.line),
-                    caret.column,
+                    row.chars(&buffer),
+                    caret.column - row.columns.start,
                     max_cells,
                 );
                 Bounds::new(
@@ -1703,15 +1798,17 @@ fn paint(
                     window.paint_quad(fill(marker, rgb(0x5ca86b)));
                 }
             }
-            let number_x = px(gutter_right) - number.width();
-            report(number.paint(
-                bounds.origin + point(number_x, y),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            ));
+            if let Some(number) = number {
+                let number_x = px(gutter_right) - number.width();
+                report(number.paint(
+                    bounds.origin + point(number_x, y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
             report(paint_colored(
                 bounds.origin + point(px(layout.text_left()), y),
                 line_height,
@@ -1898,6 +1995,7 @@ impl Render for Editor {
                         let colors = EditorColors::for_appearance(window.appearance());
                         entity.update(cx, |editor, cx| {
                             editor.bounds = bounds;
+                            editor.sync_wrap(cx);
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);
                             editor.sync_highlights(cx);
@@ -2187,6 +2285,7 @@ mod tests {
                 "cmd--",
                 "cmd-+",
                 "alt-shift-g",
+                "alt-z",
             ])
             .collect();
         for entry in REGISTRY {
@@ -2213,6 +2312,48 @@ mod tests {
                 case.keys
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn soft_wrap_binding_preserves_the_document(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, TEXT, None);
+        cx.simulate_keystrokes("alt-z");
+        assert!(editor.read_with(cx, |editor, _| editor.wrap.enabled));
+        assert_eq!(state(&editor, cx), (TEXT.to_owned(), 0, 0));
+        cx.simulate_keystrokes("alt-z");
+        assert!(!editor.read_with(cx, |editor, _| editor.wrap.enabled));
+    }
+
+    #[gpui_kit::test]
+    fn wrapped_hit_testing_and_vertical_selection_share_an_undoable_range(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = format!("{}\r\nnext", "a".repeat(4096));
+        let (editor, cx) = open(cx, &text, None);
+        cx.simulate_keystrokes("alt-z");
+        cx.run_until_parked();
+        let boundary = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout();
+            let first = editor.visual_row(&editor.buffer(), 0);
+            assert!(!first.last);
+            let x = layout.text_left() + 2.1 * layout.metrics.cell_width;
+            let y = layout.line_y(1) + layout.metrics.line_height * 0.5;
+            assert_eq!(
+                editor.hit_test_row(layout, x, y),
+                (first.columns.end + 2, 0, false)
+            );
+            first.columns.end
+        });
+        select(&editor, 2, 2, cx);
+        cx.simulate_keystrokes("shift-down");
+        assert_eq!(state(&editor, cx), (text.clone(), 2, boundary + 2));
+        cx.simulate_input("X");
+        assert_eq!(
+            state(&editor, cx),
+            (format!("aaX{}", &text[boundary + 2..]), 3, 3)
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(&editor, cx).0, text);
     }
 
     #[gpui_kit::test]
@@ -2549,7 +2690,8 @@ mod tests {
     #[gpui_kit::test]
     fn only_visible_saved_tests_paint_gutter_markers(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        let text = format!("// {}\r\n{}", "a".repeat(4096), "// x\n".repeat(500));
+        let (editor, cx) = open_ts(cx, &text);
         let count = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, _| {
@@ -2568,8 +2710,40 @@ mod tests {
             editor.set_test_lines(source, Arc::new(lines), cx);
         });
         assert_eq!(count(cx), 5);
+        cx.simulate_keystrokes("alt-z");
+        assert_eq!(count(cx), 5);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout();
+            let x = layout.gutter_width() + 1.;
+            assert!(!editor.visual_row(&editor.buffer(), 0).last);
+            assert!(editor.test_gutter_hit(layout, x, layout.line_y(0) + 1.));
+            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(1) + 1.));
+        });
         cx.simulate_input("x");
         assert_eq!(count(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn vitest_gutter_uses_the_source_line_after_a_wrap(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = format!("// {}\r\ntest('it', fn)", "a".repeat(4096));
+        let (editor, cx) = open_ts(cx, &text);
+        editor.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let lines = Arc::new(BTreeMap::from([(1, "it".into())]));
+            editor.set_test_lines(source, lines, cx);
+        });
+        cx.simulate_keystrokes("alt-z");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout();
+            let x = layout.gutter_width() + 1.;
+            let buffer = editor.buffer();
+            let row = editor.display_row(&buffer, Point::new(1, 0)).unwrap();
+            assert!(row > 1);
+            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(1) + 1.));
+            assert!(editor.test_gutter_hit(layout, x, layout.line_y(row) + 1.));
+        });
     }
 
     #[gpui_kit::test]

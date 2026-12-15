@@ -14,6 +14,7 @@ use storm_perf::{
     Budgets, FRAME_MS_120HZ, Report, compare, markdown, median, passed, percentile, process,
 };
 
+mod large;
 mod projects;
 mod search_fixture;
 
@@ -22,6 +23,7 @@ const USAGE: &str = "usage:
                  [--base <main's openstorm binary> --base-out perf-main.json]
                  [--app-env KEY=VALUE] [--work <dir>] [--runs 3] [--launches 3] [--idle-secs 60]
                  [--search-only | --analysis-only] [--search-cache <dir>]
+  storm-perf large --app <openstorm binary> [--out large-report.json] [--work <dir>] [--budgets gate|show]
   storm-perf projects --app <openstorm binary> [--typescript <native TypeScript binary>]
                       [--out projects-report.json] [--work <dir>] [--idle-secs 60] [--budgets gate|show]
   storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
+        Some("large") => large::measure(&args[1..]),
         Some("projects") => projects::measure(&args[1..]),
         Some("compare") => compare_files(&args[1..]),
         _ => Err(io::Error::other(USAGE)),

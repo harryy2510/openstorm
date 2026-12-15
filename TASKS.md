@@ -464,7 +464,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: tests cover overlapping selections, undo, scoped folds, delimiter pairs that ignore strings and comments, and Unicode cursor positions.
 
 ### T63 Soft wrap and large-file behavior
-- status: todo
+- status: done
 - needs: T62
 - crates: storm-editor, storm-app, storm-perf
 - scope: add visual soft wrap and a bounded large-file mode, including reliable movement and scrolling on minified lines.

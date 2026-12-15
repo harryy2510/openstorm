@@ -110,6 +110,10 @@ pub enum Session {
     Search,
     /// Measure the first file with a text match in a project.
     FindInFiles,
+    /// Type without splitting the minified line or waiting for syntax colors.
+    LargeType,
+    /// Scroll the first 10,000 visual rows of a large document.
+    LargeScroll,
 }
 
 impl Session {
@@ -117,6 +121,8 @@ impl Session {
         match name {
             "startup" => Some(Self::Startup),
             "open" => Some(Self::Open),
+            "large_type" => Some(Self::LargeType),
+            "large_scroll" => Some(Self::LargeScroll),
             "type" => Some(Self::Type),
             "scroll" => Some(Self::Scroll),
             "search" => Some(Self::Search),
@@ -228,6 +234,7 @@ pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
         return;
     };
     let driver = Rc::new(RefCell::new(Driver::new(session)));
+    let initial_chars = editor.read(cx).buffer().len_chars();
     let probe = driver.clone();
     editor.update(cx, |editor, cx| {
         editor.set_paint_probe(Some(Rc::new(move |painted| {
@@ -237,7 +244,7 @@ pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     });
     handle
         .update(cx, |_, window, _| {
-            window.on_next_frame(move |window, cx| step(driver, editor, window, cx));
+            window.on_next_frame(move |window, cx| step(driver, editor, initial_chars, window, cx));
         })
         .ok();
 }
@@ -256,7 +263,7 @@ enum Step {
 /// The state of a session between frames.
 struct Driver {
     session: Session,
-    highlighted: bool,
+    ready: bool,
     text: Vec<char>,
     typed: usize,
     scrolled_to_end: bool,
@@ -271,8 +278,12 @@ impl Driver {
     fn new(session: Session) -> Self {
         Self {
             session,
-            highlighted: false,
-            text: typed_text().collect(),
+            ready: false,
+            text: if session == Session::LargeType {
+                vec!['x'; KEYSTROKES]
+            } else {
+                typed_text().collect()
+            },
             typed: 0,
             scrolled_to_end: false,
             pending: None,
@@ -283,8 +294,11 @@ impl Driver {
 
     /// The editor finished painting a frame.
     fn painted(&mut self, painted: Painted) {
-        if painted.highlighted && !self.highlighted {
-            self.highlighted = true;
+        if !self.ready && matches!(self.session, Session::LargeType | Session::LargeScroll) {
+            // Large documents can skip highlighting entirely.
+            self.ready = true;
+        } else if painted.highlighted && !self.ready {
+            self.ready = true;
             emit(r#"{"event":"first_highlight"}"#);
         }
         if let Some(start) = self.pending.take() {
@@ -294,7 +308,7 @@ impl Driver {
     }
 
     fn next(&mut self) -> Step {
-        if !self.highlighted {
+        if !self.ready {
             return Step::Wait;
         }
         if self.pending.take().is_some() {
@@ -302,22 +316,23 @@ impl Driver {
         }
         match self.session {
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
-            Session::Type => match self.text.get(self.typed) {
+            Session::Type | Session::LargeType => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
                     Step::Type(c)
                 }
                 None => Step::Done,
             },
-            Session::Scroll if self.scrolled_to_end => Step::Done,
-            Session::Scroll => Step::Scroll,
+            Session::LargeScroll if self.samples_us.len() + self.missed >= 1_000 => Step::Done,
+            Session::Scroll | Session::LargeScroll if self.scrolled_to_end => Step::Done,
+            Session::Scroll | Session::LargeScroll => Step::Scroll,
         }
     }
 
     fn report(&self) -> String {
         let event = match self.session {
-            Session::Type => "keystrokes",
-            Session::Scroll => "scroll",
+            Session::Type | Session::LargeType => "keystrokes",
+            Session::Scroll | Session::LargeScroll => "scroll",
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
         };
         let samples: Vec<String> = self.samples_us.iter().map(u64::to_string).collect();
@@ -331,7 +346,13 @@ impl Driver {
 
 /// Runs at the start of a frame: dispatches the next change, which the same frame then paints,
 /// and asks for the next frame.
-fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window, cx: &mut App) {
+fn step(
+    driver: Rc<RefCell<Driver>>,
+    editor: Entity<Editor>,
+    initial_chars: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let next = driver.borrow_mut().next();
     match next {
         Step::Wait => {}
@@ -358,6 +379,14 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
         }
         Step::Done => {
             let driver = driver.borrow();
+            if driver.session == Session::LargeType
+                && editor.read(cx).buffer().len_chars() != initial_chars + KEYSTROKES
+            {
+                emit(
+                    r#"{"event":"error","message":"large-file keystrokes did not reach the editor"}"#,
+                );
+                return;
+            }
             if driver.session != Session::Open {
                 emit(&driver.report());
             }
@@ -365,7 +394,7 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             return;
         }
     }
-    window.on_next_frame(move |window, cx| step(driver, editor, window, cx));
+    window.on_next_frame(move |window, cx| step(driver, editor, initial_chars, window, cx));
 }
 
 #[cfg(test)]
@@ -417,6 +446,30 @@ mod tests {
                 .report()
                 .starts_with(r#"{"event":"keystrokes","samples_us":["#)
         );
+    }
+
+    #[test]
+    fn large_sessions_start_without_colors_and_stop_at_the_sample_limit() {
+        let plain = || Painted { highlighted: false };
+        let mut typing = Driver::new(Session::LargeType);
+        assert_eq!(typing.next(), Step::Wait);
+        typing.painted(plain());
+        for _ in 0..KEYSTROKES {
+            assert_eq!(typing.next(), Step::Type('x'));
+        }
+        assert_eq!(typing.next(), Step::Done);
+        let mut scroll = Driver::new(Session::LargeScroll);
+        scroll.painted(plain());
+        for i in 0..1_000 {
+            assert_eq!(scroll.next(), Step::Scroll);
+            scroll.pending = Some(Instant::now());
+            if i != 12 {
+                scroll.painted(plain());
+            }
+        }
+        assert_eq!(scroll.next(), Step::Done);
+        assert_eq!(scroll.samples_us.len(), 999);
+        assert_eq!(scroll.missed, 1);
     }
 
     #[test]
