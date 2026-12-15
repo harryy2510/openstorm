@@ -1,26 +1,177 @@
-//! Unwrapped views keep a source column, so a jump to the end of a
-//! minified line needs a rope seek and one screenful of text.
+//! Keep source columns for rope seeks and display phases for tab stops.
 
-use gpui_kit::Context;
-use storm_buffer::{Point, RopeSlice};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::{Context, Task};
+use storm_buffer::{Point, Rope, RopeSlice};
 
 use super::Editor;
-use crate::layout::{MAX_ZERO_WIDTH_RUN, TAB_WIDTH, advance, display_column, window_start};
+use crate::layout::{MAX_ZERO_WIDTH_RUN, TAB_WIDTH, advance, display_column_from, window_start};
 
-/// Count back from the target using the maximum width of each tab. The
-/// resulting suffix fits even when the previous tab stop is off screen.
-fn suffix_start(line: RopeSlice<'_>, column: usize, cells: usize) -> usize {
-    let mut remaining = cells;
-    let mut start = column;
+const BLOCK: usize = 256;
+type Index = BTreeMap<usize, Vec<u8>>;
+
+struct Job {
+    lines: Vec<Range<usize>>,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Reveal(Point),
+    Scroll(usize),
+    Keep(usize),
+}
+
+#[derive(Default)]
+pub(super) struct Horizontal {
+    source: Option<Rope>,
+    index: Index,
+    job: Option<Job>,
+    pending: Option<Target>,
+    lines: Vec<Range<usize>>,
+    cells: usize,
+    pub(super) origins: Arc<BTreeMap<usize, usize>>,
+}
+
+// A tab resets the phase. Otherwise only the widths since the nearest
+// checkpoint matter. No checkpoint and no reset means defer the jump.
+fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&[u8]>) -> Option<usize> {
+    let count = if blocks.is_some() {
+        at % BLOCK
+    } else {
+        at.min(BLOCK)
+    };
+    let mut width = 0;
+    let prefix = line.chars_at(at).reversed().inspect(super::count_row_char);
+    for ch in prefix.take(count) {
+        if ch == '\t' {
+            return Some(width % TAB_WIDTH);
+        }
+        width += advance(0, ch);
+    }
+    if at > count {
+        width += usize::from(blocks?[at / BLOCK]);
+    }
+    Some(width % TAB_WIDTH)
+}
+
+fn build_index(rope: &Rope, lines: Vec<Range<usize>>, cancel: &AtomicBool) -> Option<Index> {
+    let mut index = Index::new();
+    for row in lines.into_iter().flatten() {
+        let line = rope.line(row);
+        if line.len_chars() <= BLOCK {
+            continue;
+        }
+        let mut blocks = vec![0];
+        let mut column = 0;
+        for (i, ch) in line.chars().enumerate() {
+            if i.is_multiple_of(BLOCK) && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            column = advance(column, ch);
+            if (i + 1).is_multiple_of(BLOCK) {
+                blocks.push((column % TAB_WIDTH) as u8);
+            }
+        }
+        index.insert(row, blocks);
+    }
+    Some(index)
+}
+
+/// Track both the width and earliest fitting base for every incoming
+/// phase. Prepending a tab maps all four possibilities to the same tail.
+/// A mark is admitted only together with its base.
+fn suffix_start(
+    line: RopeSlice<'_>,
+    column: usize,
+    cells: usize,
+    blocks: Option<&[u8]>,
+) -> Option<usize> {
+    let mut widths = [0; TAB_WIDTH];
+    let mut starts = [column; TAB_WIDTH];
+    let mut at = column;
     let limit = cells.saturating_mul(MAX_ZERO_WIDTH_RUN + 1);
     for ch in line.chars_at(column).reversed().take(limit) {
-        let Some(rest) = remaining.checked_sub(advance(0, ch)) else {
+        at -= 1;
+        let width = advance(0, ch);
+        if width == 0 {
+            if at == 0 {
+                starts.fill(0);
+            }
+            continue;
+        }
+        if ch == '\t' {
+            let tail = widths[0];
+            widths = std::array::from_fn(|phase| TAB_WIDTH - phase + tail);
+            starts = [starts[0]; TAB_WIDTH];
+        } else {
+            widths.rotate_left(width % TAB_WIDTH);
+            starts.rotate_left(width % TAB_WIDTH);
+            for value in &mut widths {
+                *value += width;
+            }
+        }
+        if widths.iter().all(|&width| width > cells) {
             break;
-        };
-        start -= 1;
-        remaining = rest;
+        }
+        for (start, width) in starts.iter_mut().zip(widths) {
+            if width <= cells {
+                *start = at;
+            }
+        }
     }
-    start
+    if starts.iter().all(|&start| start == starts[0]) {
+        return Some(starts[0]);
+    }
+    Some(starts[phase(line, at, blocks)?])
+}
+
+// A tab-free window is independent of the hidden prefix. Bound the probe
+// by the same cells and combining-run limit used for clipping.
+fn window_phase(
+    line: RopeSlice<'_>,
+    left: usize,
+    cells: usize,
+    blocks: Option<&[u8]>,
+) -> Option<usize> {
+    if left == 0 || left == line.len_chars() {
+        return Some(0);
+    }
+    if let Some(value) = phase(line, left, blocks) {
+        return Some(value);
+    }
+    let mut width = 0;
+    let mut marks = 0;
+    for ch in super::row_chars(line, left) {
+        if width >= cells {
+            break;
+        }
+        if ch == '\t' {
+            return None;
+        }
+        let next = advance(width, ch);
+        if next == width {
+            marks += 1;
+            if marks > MAX_ZERO_WIDTH_RUN {
+                break;
+            }
+        } else {
+            marks = 0;
+        }
+        width = next;
+    }
+    Some(0)
 }
 
 impl Editor {
@@ -30,44 +181,178 @@ impl Editor {
         (width / self.metrics.cell_width).floor() as usize
     }
 
-    pub(super) fn reveal_column(&mut self, point: Point) {
-        let cells = self.full_cells();
-        if cells == 0 {
-            return;
-        }
+    fn revealed_left(&self, point: Point, cells: usize) -> Option<usize> {
         let column = point.column;
-        // A tab is the widest possible character. Skip the walk entirely
-        // for typical edits near the left margin.
-        if self.left == 0 && column <= cells / TAB_WIDTH {
-            return;
+        if cells == 0 || (self.left == 0 && column <= cells / TAB_WIDTH) {
+            return Some(self.left);
         }
         let buffer = self.buffer.borrow();
         let line = buffer.rope().line(point.line);
+        let blocks = self.horizontal.index.get(&point.line).map(Vec::as_slice);
         let left = window_start(line, self.left);
         if column < self.left {
-            self.left = suffix_start(line, column, cells / 4);
-        } else if column - left > cells * (MAX_ZERO_WIDTH_RUN + 1)
-            || display_column(line.chars_at(left), column - left, cells + 1) > cells
-        {
-            self.left = suffix_start(line, column, cells);
+            return suffix_start(line, column, cells / 4, blocks);
         }
+        if column - left <= cells * (MAX_ZERO_WIDTH_RUN + 1) {
+            let phase = window_phase(line, left, cells + 1, blocks)?;
+            let chars = line.chars_at(left);
+            if display_column_from(chars, column - left, cells + 1, phase) <= cells {
+                return Some(self.left);
+            }
+        }
+        suffix_start(line, column, cells, blocks)
     }
 
-    pub(super) fn max_left(&self) -> usize {
+    pub(super) fn max_left(&self) -> Option<usize> {
         let buffer = self.buffer.borrow();
         let cells = self.full_cells();
-        self.layout()
-            .visible_lines()
-            .map(|display| {
-                let line = self.folds.source_line(display);
-                let len = buffer.line_len(line);
-                if len <= cells / TAB_WIDTH {
-                    return 0;
-                }
-                suffix_start(buffer.rope().line(line), len, cells)
-            })
-            .max()
-            .unwrap_or(0)
+        self.layout().visible_lines().try_fold(0, |max, display| {
+            let row = self.folds.source_line(display);
+            let len = buffer.line_len(row);
+            if len <= cells / TAB_WIDTH {
+                return Some(max);
+            }
+            let line = buffer.rope().line(row);
+            let blocks = self.horizontal.index.get(&row).map(Vec::as_slice);
+            let start = suffix_start(line, len, cells, blocks)?;
+            Some(max.max(start))
+        })
+    }
+
+    fn position(&mut self, target: Target) {
+        let buffer = self.buffer.borrow();
+        let rope = buffer.rope();
+        let state = &mut self.horizontal;
+        if !matches!(&state.source, Some(old) if old.is_instance(rope)) {
+            *state = Horizontal::default();
+            state.source = Some(rope.clone());
+        }
+        self.horizontal.pending = Some(target);
+        let left = match target {
+            Target::Reveal(point) => self.revealed_left(point, self.full_cells()),
+            Target::Scroll(0) => Some(0),
+            Target::Scroll(to) => self.max_left().map(|max| to.min(max)),
+            Target::Keep(left) => Some(left),
+        };
+        let Some(left) = left else { return };
+        let layout = self.layout();
+        let cells = layout.cells_in(self.bounds.size.width.as_f32());
+        let lines = if left == 0 {
+            Vec::new()
+        } else {
+            self.folds.visible_source_lines(layout.visible_lines())
+        };
+        let state = &mut self.horizontal;
+        if self.left != left || state.cells != cells || state.lines != lines {
+            let mut origins = BTreeMap::new();
+            for row in lines.iter().cloned().flatten() {
+                let line = rope.line(row);
+                let start = window_start(line, left);
+                let blocks = state.index.get(&row).map(Vec::as_slice);
+                let Some(value) = window_phase(line, start, cells + 1, blocks) else {
+                    state.pending = Some(Target::Keep(left));
+                    return;
+                };
+                origins.insert(row, value);
+            }
+            state.origins = Arc::new(origins);
+            state.lines = lines;
+            state.cells = cells;
+            self.left = left;
+        }
+        state.pending = None;
+        state.job = None;
+    }
+
+    pub(super) fn reveal_column(&mut self, point: Point) {
+        // Ordinary typing at the left margin needs no retained rope root.
+        if self.left == 0 {
+            let cells = self.full_cells();
+            let fits = || {
+                let buffer = self.buffer.borrow();
+                let line = buffer.rope().line(point.line);
+                display_column_from(line.chars(), point.column, cells + 1, 0) <= cells
+            };
+            if point.column <= cells / TAB_WIDTH || (point.column <= cells && fits()) {
+                self.horizontal.pending = None;
+                self.horizontal.job = None;
+                return;
+            }
+        }
+        self.position(Target::Reveal(point));
+    }
+
+    pub(super) fn sync_horizontal(&mut self, cx: &mut Context<Self>) {
+        if let Some(source) = &self.horizontal.source
+            && !source.is_instance(self.buffer.borrow().rope())
+        {
+            self.horizontal = Horizontal::default();
+        }
+        if self.horizontal.pending.is_none() {
+            if self.left == 0 {
+                return;
+            }
+            self.position(Target::Keep(self.left));
+        }
+        if self.horizontal.pending.is_none() {
+            return;
+        }
+        // Keep showing the last exact window while the jump is pending.
+        // On a changed viewport or snapshot only the line start is known.
+        let layout = self.layout();
+        let mut lines = self.folds.visible_source_lines(layout.visible_lines());
+        if self.left != 0
+            && (self.horizontal.lines != lines
+                || self.horizontal.cells != layout.cells_in(self.bounds.size.width.as_f32()))
+        {
+            self.left = 0;
+            self.horizontal.origins = Arc::default();
+        }
+        if let Some(Target::Reveal(point)) = self.horizontal.pending
+            && !lines.iter().any(|range| range.contains(&point.line))
+        {
+            lines.push(point.line..point.line + 1);
+        }
+        if let Some(job) = &self.horizontal.job
+            && job.lines == lines
+        {
+            return;
+        }
+        self.horizontal.job = None;
+        let source = self.buffer.borrow().rope().clone();
+        let rope = source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let rows = lines.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { build_index(&rope, rows, &flag) });
+        let task = cx.spawn(async move |entity, cx| {
+            let Some(index) = work.await else { return };
+            entity
+                .update(cx, |editor, cx| {
+                    editor.horizontal.job = None;
+                    if editor.buffer.borrow().rope().is_instance(&source) {
+                        editor.horizontal.index = index;
+                        if let Some(target) = editor.horizontal.pending {
+                            editor.position(target);
+                        }
+                    }
+                    editor.sync_horizontal(cx);
+                    cx.notify();
+                })
+                .ok();
+        });
+        self.horizontal.job = Some(Job {
+            lines,
+            cancel,
+            _task: task,
+        });
+    }
+
+    pub(super) fn clamp_horizontal(&mut self, cx: &mut Context<Self>) {
+        self.position(Target::Scroll(self.left));
+        self.sync_horizontal(cx);
     }
 
     pub(super) fn scroll_horizontal(&mut self, pixels: f32, cx: &mut Context<Self>) {
@@ -80,9 +365,13 @@ impl Editor {
             return;
         }
         self.horizontal_remainder -= columns as f32;
-        let left = self.left.saturating_add_signed(columns).min(self.max_left());
+        let left = match self.horizontal.pending {
+            Some(Target::Scroll(to) | Target::Keep(to)) => to,
+            _ => self.left,
+        };
+        self.position(Target::Scroll(left.saturating_add_signed(columns)));
+        self.sync_horizontal(cx);
         if left != self.left {
-            self.left = left;
             cx.notify();
         }
     }

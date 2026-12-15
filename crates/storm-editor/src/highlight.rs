@@ -416,21 +416,20 @@ impl Highlighter {
         if self.running || self.disabled {
             return None;
         }
-        // A single minified line may be smaller than the document limit
-        // but still too large to parse on every edit. Test the byte extent
-        // using the line index, without reading the contents of the line.
-        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES
-            || (rope.len_bytes() > MAX_WINDOW_BYTES
-                && visible.iter().any(|range| {
-                    let end = range.end.min(rope.len_lines());
-                    let start = range.start.min(end);
-                    rope.line_to_byte(end) - rope.line_to_byte(start) > MAX_WINDOW_BYTES
-                }))
-        {
+        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
             self.invalidate();
-            // The tree is several times the text: do not keep it for a buffer that is not
-            // highlighted.
             self.tree = None;
+            return None;
+        }
+        // A minified row can exceed the viewport budget on its own. Leave
+        // the cached window, tree and edit queue intact for the return trip.
+        if rope.len_bytes() > MAX_WINDOW_BYTES
+            && visible.iter().any(|range| {
+                let end = range.end.min(rope.len_lines());
+                let start = range.start.min(end);
+                rope.line_to_byte(end) - rope.line_to_byte(start) > MAX_WINDOW_BYTES
+            })
+        {
             return None;
         }
         let (covered, window) = match visible {
@@ -554,8 +553,18 @@ pub fn style_line(
     spans: &[HighlightSpan],
     max_cells: usize,
 ) -> StyledLine {
+    style_line_from(chars, line_start, spans, max_cells, 0)
+}
+
+pub(crate) fn style_line_from(
+    chars: impl Iterator<Item = char>,
+    line_start: usize,
+    spans: &[HighlightSpan],
+    max_cells: usize,
+    origin: usize,
+) -> StyledLine {
     if spans.is_empty() {
-        let text = crate::layout::clip_line(chars, max_cells);
+        let text = crate::layout::clip_line_from(chars, max_cells, origin);
         let runs = if text.is_empty() {
             Vec::new()
         } else {
@@ -570,7 +579,7 @@ pub fn style_line(
     let mut byte = line_start;
     let mut at = 0;
     for ch in chars {
-        let next = advance(display, ch);
+        let next = advance(origin + display, ch) - origin;
         if next == display {
             zero_run += 1;
             if zero_run > MAX_ZERO_WIDTH_RUN {
@@ -897,6 +906,31 @@ mod tests {
     }
 
     #[test]
+    fn oversized_viewport_preserves_the_tree_window_and_pending_edits() {
+        let text = format!("let a = 1;\r\n//{}\r\nlet b = 2;", "x".repeat(5 * 1024 * 1024));
+        let mut rope = Rope::from_str(&text);
+        let mut highlighter = Highlighter::new(Language::JavaScript);
+        assert!(settle(&mut highlighter, &rope, 0..1));
+        for _ in 0..3 {
+            assert!(highlighter.request(&rope, 1..2).is_none());
+            assert!(highlighter.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+            assert!(highlighter.request(&rope, 0..1).is_none());
+            assert!(!highlighter.spans().is_empty());
+        }
+
+        for ch in ["x", "y"] {
+            highlighter.record_edit(text_edit(&rope, 4..4, ch));
+            rope.insert(4, ch);
+            assert!(highlighter.request(&rope, 1..2).is_none());
+        }
+        let job = highlighter.request(&rope, 0..1).unwrap();
+        assert!(!job.full);
+        assert!(job.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+        assert_eq!(job.edits.len(), 2);
+        assert!(highlighter.finish(job.run()));
+    }
+
+    #[test]
     fn a_buffer_growing_past_the_limit_drops_its_tree() {
         let mut rope = Rope::from_str("let a = 1;\n");
         let mut highlighter = Highlighter::new(Language::TypeScript);
@@ -1033,6 +1067,14 @@ mod tests {
         assert_eq!(line.kind_at(4), Some(TokenKind::Keyword));
         assert_eq!(line.kind_at(7), Some(TokenKind::String));
         assert_eq!(line.kind_at(8), None);
+    }
+
+    #[test]
+    fn scrolled_highlight_runs_use_the_same_tab_stops_as_plain_text() {
+        let spans = [span(2..3, TokenKind::Keyword)];
+        let line = style_line_from("\tb".chars(), 1, &spans, 4, 1);
+        assert_eq!(line.text, "   b");
+        assert_eq!(line.runs, vec![(3, None), (1, Some(TokenKind::Keyword))]);
     }
 
     #[test]

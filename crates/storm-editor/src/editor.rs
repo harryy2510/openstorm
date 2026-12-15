@@ -24,7 +24,7 @@ use storm_syntax::{Appearance, Language, TextEdit, Theme, TokenKind};
 use crate::actions::{self, Command};
 use crate::edit::{self, Change};
 use crate::highlight::{
-    Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
+    Highlighter, JobOutput, StyledLine, history_text_edit, style_line_from, text_edit,
 };
 use crate::layout::{Layout, Metrics, window_start};
 use crate::motion::{self, Motion};
@@ -210,6 +210,7 @@ pub struct Editor {
     secondary: Vec<cursors::Cursor>,
     scroll_top: f64,
     left: usize,
+    horizontal: horizontal::Horizontal,
     horizontal_remainder: f32,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
@@ -247,6 +248,21 @@ pub struct Editor {
     paint_probe: Option<PaintProbe>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Instrument the rope cursor before clipping or any iterator adapters.
+fn row_chars(slice: storm_buffer::RopeSlice<'_>, left: usize) -> impl Iterator<Item = char> {
+    slice.chars_at(left).inspect(count_row_char)
+}
+
+fn count_row_char(_: &char) {
+    #[cfg(test)]
+    ROW_VISITS.set(ROW_VISITS.get() + 1);
+}
+
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self::with_document(Rc::new(RefCell::new(buffer)), path, cx)
@@ -276,6 +292,7 @@ impl Editor {
             secondary: Vec::new(),
             scroll_top: 0.,
             left: 0,
+            horizontal: horizontal::Horizontal::default(),
             horizontal_remainder: 0.,
             goal_column: None,
             selection_history: Vec::new(),
@@ -380,6 +397,7 @@ impl Editor {
             }
         }
         self.scroll_top = self.layout().clamp_scroll(self.scroll_top);
+        self.sync_horizontal(cx);
         self.selection_history.clear();
         self.goal_column = None;
         self.restart_find(cx);
@@ -693,6 +711,7 @@ impl Editor {
         )
         .with_gutter_lines(lines)
         .with_left(self.left)
+        .with_origins(&self.horizontal.origins)
     }
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
@@ -702,6 +721,7 @@ impl Editor {
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         cx.notify();
     }
 
@@ -715,12 +735,12 @@ impl Editor {
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
         let caret = self.buffer.borrow().offset_to_point(self.head);
-        self.reveal_column(caret);
         let line = caret.line;
         self.folds.unfold(line, false);
         if let Some(display) = self.folds.display_line(line) {
             self.scroll_top = self.layout().scroll_to_reveal(display);
         }
+        self.reveal_column(caret);
     }
 
     /// Runs one editor action.
@@ -856,6 +876,7 @@ impl Editor {
         }
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         cx.notify();
     }
 
@@ -902,6 +923,7 @@ impl Editor {
         self.set_head(to, select);
         self.selection_history.clear();
         self.reveal_caret();
+        self.sync_horizontal(cx);
         self.goal_column = matches!(motion, Motion::Up | Motion::Down).then_some(goal);
         cx.notify();
     }
@@ -1049,10 +1071,9 @@ impl Editor {
                 Some(highlighter) => highlighter.spans_for(start..byte),
                 None => &[],
             };
-            let chars = slice
-                .chars_at(left)
-                .take_while(|&ch| !matches!(ch, '\r' | '\n'));
-            (line, style_line(chars, start, spans, max_cells))
+            let chars = row_chars(slice, left).take_while(|&ch| !matches!(ch, '\r' | '\n'));
+            let phase = self.horizontal.origins.get(&line).copied().unwrap_or(0);
+            (line, style_line_from(chars, start, spans, max_cells, phase))
         })
     }
 
@@ -1074,6 +1095,7 @@ impl Editor {
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         self.restart_find(cx);
         self.cancel_edited_format();
         cx.notify();
@@ -1206,7 +1228,7 @@ impl Editor {
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
             if self.left != 0 {
-                self.left = self.left.min(self.max_left());
+                self.clamp_horizontal(cx);
             }
             cx.notify();
         }
@@ -1219,7 +1241,7 @@ impl Editor {
 
     // Use the gap between the numbered gutter and the text. Breakpoints and
     // fold controls occupy the gutter itself. Reject blank space below EOF.
-    fn test_gutter_hit(&self, layout: Layout, x: f32, y: f32) -> bool {
+    fn test_gutter_hit(&self, layout: &Layout, x: f32, y: f32) -> bool {
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
         (layout.gutter_width()..layout.text_left()).contains(&x)
@@ -1245,7 +1267,7 @@ impl Editor {
             window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
             return;
         }
-        if self.test_gutter_hit(layout, x, y) {
+        if self.test_gutter_hit(&layout, x, y) {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
             return;
@@ -1518,7 +1540,7 @@ impl Editor {
                 let slice = rope.line(at.line);
                 let left = window_start(slice, self.left);
                 let start = rope.line_to_char(at.line) + left;
-                let span = layout.selection_span(
+                let span = layout.for_line(at.line).selection_span(
                     slice.chars_at(left),
                     start,
                     buffer.line_len(at.line) - left,
@@ -1596,10 +1618,10 @@ impl Editor {
             if self.left > left + len {
                 continue;
             }
+            let layout = layout.for_line(line);
             let chars = || slice.chars_at(left).take(len);
-            let span_for = |range: &Range<usize>| {
-                layout.selection_span(chars(), start, len, range, max_cells)
-            };
+            let span_for =
+                |range: &Range<usize>| layout.selection_span(chars(), start, len, range, max_cells);
             while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
                 if *hit_line != line || range.end < start {
                     continue;
@@ -1653,7 +1675,7 @@ impl Editor {
             .display_line(caret.line)
             .filter(|line| visible.contains(line));
         Frame {
-            layout,
+            layout: layout.clone(),
             colors,
             lines,
             gutter,
@@ -1668,6 +1690,7 @@ impl Editor {
                 if self.left > buffer.line_len(caret.line) {
                     return None;
                 }
+                let layout = layout.for_line(caret.line);
                 let x = layout.caret_x(slice.chars_at(left), column, max_cells);
                 Some(Bounds::new(
                     origin + point(px(x), px(layout.line_y(display))),
@@ -2000,12 +2023,13 @@ impl Render for Editor {
                                 let caret = editor.buffer.borrow().offset_to_point(editor.head);
                                 editor.reveal_column(caret);
                             }
+                            editor.sync_horizontal(cx);
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);
                             editor.sync_highlights(cx);
                             let layout = editor.layout();
                             editor.sync_find_viewport(
-                                layout,
+                                &layout,
                                 layout.cells_in(bounds.size.width.as_f32()),
                                 cx,
                             );
@@ -2064,13 +2088,13 @@ mod tests {
             let layout = editor.layout();
             let x = layout.gutter_width() + 1.;
             let y = layout.line_y(1) + 1.;
-            assert!(editor.test_gutter_hit(layout, x, y));
-            assert!(!editor.test_gutter_hit(layout, x, 0.));
-            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(2)));
-            assert!(!editor.test_gutter_hit(layout, x - 2., y));
-            assert!(!editor.test_gutter_hit(layout, layout.text_left(), y));
+            assert!(editor.test_gutter_hit(&layout, x, y));
+            assert!(!editor.test_gutter_hit(&layout, x, 0.));
+            assert!(!editor.test_gutter_hit(&layout, x, layout.line_y(2)));
+            assert!(!editor.test_gutter_hit(&layout, x - 2., y));
+            assert!(!editor.test_gutter_hit(&layout, layout.text_left(), y));
             editor.apply_replacements(&source, vec![(0..0, "\n".into())], cx);
-            assert!(!editor.test_gutter_hit(layout, x, y));
+            assert!(!editor.test_gutter_hit(&layout, x, y));
         });
     }
 
@@ -2167,15 +2191,145 @@ mod tests {
         });
     }
 
-    fn assert_bounded_walk(editor: &Editor) {
-        let buffer = editor.buffer();
-        let slice = buffer.rope().line(0);
-        let left = window_start(slice, editor.left);
-        let mut visited = 0;
-        let chars = slice.chars_at(left).inspect(|_| visited += 1);
-        let painted = style_line(chars, slice.char_to_byte(left), &[], 40);
-        assert!(visited <= 42);
-        assert_eq!(painted.text, editor.styled_line(0, 40).text);
+    #[gpui_kit::test]
+    fn scrolled_tabs_align_paint_caret_selection_and_hits(cx: &mut TestAppContext) {
+        let text = format!("a\tb{}\r\n", "x".repeat(100));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.scroll_horizontal(8., cx);
+            let layout = editor.layout();
+            assert_eq!(layout.left, 1);
+            assert_eq!(editor.styled_line(0, 4).text, "   b");
+            let buffer = editor.buffer();
+            let line = buffer.rope().line(0);
+            let chars = || line.chars_at(layout.left);
+            let x = layout.column_x(3);
+            assert_eq!(layout.caret_x(chars(), 1, 40), x);
+            assert_eq!(layout.hit_test(&buffer, x + 3., 5.), 2);
+            assert_eq!(layout.hit_test(&buffer, x + 5., 5.), 3);
+            assert_eq!(
+                layout.selection_span(chars(), 1, 102, &(2..3), 40),
+                Some(x..layout.column_x(4))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_prefixes_set_each_rows_tab_stops(cx: &mut TestAppContext) {
+        let tail = "x".repeat(100);
+        let text = format!("\tX\tY{tail}\r\n界X\tY{tail}\r\ne\u{301}\tY{tail}");
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.scroll_horizontal(16., cx);
+            let buffer = editor.buffer();
+            for (row, spaces) in [(0, 3), (1, 1), (2, 3)] {
+                let layout = editor.layout().for_line(row);
+                assert_eq!(layout.left, 2);
+                let text = editor.styled_line(row, spaces + 1).text;
+                assert_eq!(text, format!("{}Y", " ".repeat(spaces)));
+                let line = buffer.rope().line(row);
+                let chars = || line.chars_at(2);
+                let start = buffer.rope().line_to_char(row) + 2;
+                let x = layout.column_x(spaces);
+                assert_eq!(layout.caret_x(chars(), 1, 40), x);
+                assert_eq!(layout.hit_test_line(&buffer, x, row), start + 1);
+                let hit = start + 1..start + 2;
+                assert_eq!(
+                    layout.selection_span(chars(), start, 102, &hit, 40),
+                    Some(x..layout.column_x(spaces + 1))
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn distant_tab_jump_rejects_an_old_prefix_after_edit_and_undo(cx: &mut TestAppContext) {
+        let tab = 5 * 1024 * 1024;
+        let text = format!("界{}\tY{}", "x".repeat(tab - 1), "z".repeat(35));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            // The first jump needs a checkpoint. Edit before it can return.
+            assert_eq!(editor.left, 0);
+            editor.replace(0..1, "a", cx);
+            editor.move_caret(Motion::LineEnd, false, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, tab + 1);
+            assert_eq!(editor.max_left(), Some(tab + 1));
+            editor.edit_history(false, cx);
+            editor.scroll_horizontal(1e8, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, tab);
+            assert_eq!(editor.max_left(), Some(tab));
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.left, tab);
+            let layout = editor.layout();
+            let buffer = editor.buffer();
+            let line = buffer.rope().line(0);
+            let x = layout.column_x(39);
+            assert_eq!(layout.caret_x(line.chars_at(tab), 37, 40), x);
+            assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            drop(buffer);
+            for _ in 0..3 {
+                ROW_VISITS.set(0);
+                editor.sync_horizontal(cx);
+                assert_eq!(editor.styled_line(0, 4).text, "   Y");
+                assert!(ROW_VISITS.get() <= 3);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tabs_that_fit_do_not_scroll(cx: &mut TestAppContext) {
+        let text = "abc\t".repeat(9);
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.left, 0);
+            assert_eq!(editor.max_left(), Some(0));
+            editor.scroll_horizontal(1e8, cx);
+            assert_eq!(editor.left, 0);
+            assert_eq!(editor.styled_line(0, 39).text, "abc ".repeat(9));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn end_and_max_scroll_keep_a_combining_base_with_its_mark(cx: &mut TestAppContext) {
+        let text = format!("e\u{301}{}\r\n", "x".repeat(39));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.caret(), 41);
+            assert_eq!(editor.left, 2);
+            assert_eq!(editor.max_left(), Some(2));
+            editor.scroll_horizontal(-1e8, cx);
+            editor.scroll_horizontal(1e8, cx);
+            let layout = editor.layout();
+            assert_eq!(layout.left, 2);
+            assert_eq!(editor.styled_line(0, 40).text, "x".repeat(39));
+            let buffer = editor.buffer();
+            let chars = buffer.rope().line(0).chars_at(layout.left);
+            let x = layout.caret_x(chars, 39, 40);
+            assert_eq!(x, layout.column_x(39));
+            assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+        });
+    }
+
+    fn assert_bounded_walk(editor: &mut Editor, cx: &mut Context<Editor>) {
+        ROW_VISITS.set(0);
+        editor.sync_horizontal(cx);
+        let painted = editor.styled_line(0, 40);
+        let visited = ROW_VISITS.get();
+        assert!((painted.text.chars().count()..=42).contains(&visited));
     }
 
     #[gpui_kit::test]
@@ -2186,13 +2340,13 @@ mod tests {
         let view = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
         view.update(cx, |editor, cx| {
             narrow_view(editor);
-            assert_bounded_walk(editor);
+            assert_bounded_walk(editor, cx);
             assert_eq!(editor.styled_line(0, 40).text, "x".repeat(40));
             editor.scroll_horizontal(1e8, cx);
             let layout = editor.layout();
             assert_eq!(layout.visible_lines(), 0..1);
             assert!((base - 40..base).contains(&layout.left));
-            assert_bounded_walk(editor);
+            assert_bounded_walk(editor, cx);
             let suffix = editor.styled_line(0, 40);
             assert!(suffix.text.ends_with("e\u{301}z"));
             assert!(suffix.text.chars().count() <= 41);
