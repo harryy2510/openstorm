@@ -431,6 +431,31 @@ impl Render for GitPanel {
 }
 
 impl MainWindow {
+    pub(crate) fn perf_compare_worktree(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(change) = self
+            .git
+            .status
+            .as_ref()
+            .and_then(|status| status.paths.get(path))
+            .and_then(|changes| changes.unstaged.as_ref())
+        else {
+            return false;
+        };
+        self.select_git_diff(Some(Target::new(path, DiffLayer::Unstaged, change)), cx);
+        true
+    }
+
+    pub(crate) fn perf_worktree_diff_ready(&self, cx: &Context<Self>, expected: &str) -> bool {
+        let Some((panel, _)) = &self.git.panel else {
+            return false;
+        };
+        panel.read(cx).diff_rows.iter().any(|row| {
+            let before = row.before.as_ref().map(|side| side.text.as_str());
+            let after = row.after.as_ref().map(|side| side.text.as_str());
+            before == Some("before") && after == Some(expected)
+        })
+    }
+
     fn git_directory(&self) -> Option<PathBuf> {
         self.tree()
             .map(|tree| tree.root().to_path_buf())

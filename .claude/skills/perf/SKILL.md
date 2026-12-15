@@ -9,6 +9,8 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 
 ## Measuring
 
+- `storm-perf tools --app target/release/openstorm --out perf-tools.json --budgets show` runs the Git and Run workload on the macOS CI VM. Git and Node must be on PATH. The reference run defaults to `gate`. The paired comparison stays separate. `crates/storm-perf/src/tool_workload.rs:65` waits for the first highlighted frame before writing 128 files and changing the tracked diff. The Node fixture respects stdout backpressure. `crates/storm-app/src/perf/tool_workload.rs:53` prepares the two views and `:111` checks the refreshed text and process shutdown outside the frame samples. Inspect typing and scroll p99, missed frames and late scroll frames in the report. The headless test in `crates/storm-app/src/run_panel.rs:464` covers the second window and watcher release.
+
 - Micro: a `harness = false` benchmark in the crate's `benches/` that builds its own input, runs several times and prints one JSON line with a `bench` name and median, as `crates/storm-buffer/benches/load.rs` does. Run with `cargo bench -p <crate>`. No benchmark framework dependency.
 - Whole app: `storm-perf` (D14, D15). Build both binaries, then run and compare:
   ```
