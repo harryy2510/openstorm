@@ -39,6 +39,16 @@ impl RowEdit {
         }
     }
 
+    pub(super) fn same_count(self) -> bool {
+        self.before == self.after
+    }
+
+    /// A changed prefix can only be repaired if it still has a destination.
+    /// A deletion through column zero may put an intact suffix here instead.
+    pub(super) fn keeps_prefix(self, row: usize) -> bool {
+        row == self.first && row < self.after - self.tail
+    }
+
     /// Keep a suffix row's distance from EOF, including an empty final row.
     pub(super) fn map(self, row: usize) -> Option<usize> {
         if row < self.first {
