@@ -239,6 +239,50 @@ fn monospace_family(family: &str, cx: &App) -> bool {
     (narrow - wide).abs() <= px(0.1) && (narrow - space).abs() <= px(0.1)
 }
 
+// GPUI parses modifiers but accepts any trailing key name, including an empty one.
+// Check its normalized key so a literal hyphen (cmd--) remains a printable key.
+fn supported_key(key: &str) -> bool {
+    if let Ok(ch) = key.parse::<char>() {
+        return !ch.is_control() && !ch.is_whitespace();
+    }
+    if let Some(number) = key.strip_prefix('f')
+        && matches!(number.as_bytes().first(), Some(b'1'..=b'9'))
+    {
+        return matches!(number.parse::<u8>(), Ok(1..=35));
+    }
+    matches!(
+        key,
+        "space"
+            | "tab"
+            | "enter"
+            | "escape"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "pageup"
+            | "pagedown"
+            | "home"
+            | "end"
+            | "back"
+            | "forward"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "new"
+            | "open"
+            | "save"
+            | "shift"
+            | "control"
+            | "alt"
+            | "platform"
+            | "function"
+    )
+}
+
 fn customized_keys(
     defaults: &[KeyBinding],
     settings: &BTreeMap<String, String>,
@@ -277,7 +321,12 @@ fn customized_keys(
                     })
                     .collect::<Result<Vec<_>, _>>()
             });
-        if let Some(Ok(parsed)) = parsed {
+        if let Some(Ok(parsed)) = parsed
+            && parsed
+                .iter()
+                .flat_map(KeyBinding::keystrokes)
+                .all(|stroke| supported_key(stroke.key()))
+        {
             overrides.extend(parsed);
             defaults.retain(|binding| {
                 binding.action().name() != name || binding.action_input().is_some()
@@ -294,6 +343,38 @@ fn customized_keys(
 mod tests {
     use super::*;
     use gpui_kit::{Action as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn invalid_strokes_keep_defaults_without_discarding_valid_siblings(cx: &mut TestAppContext) {
+        fn binding(cx: &App, name: &str) -> KeyBinding {
+            cx.key_bindings()
+                .borrow()
+                .bindings()
+                .find(|key| key.action().name() == name)
+                .unwrap()
+                .clone()
+        }
+
+        cx.update(|cx| {
+            crate::init(cx);
+            let find = crate::FindInFiles.name();
+            let other = OpenPreferences.name();
+            let original = binding(cx, find);
+            let valid = "alt-k cmd-- f12 enter";
+            let expected = KeyBinding::new(valid, OpenPreferences, None);
+            for invalid in ["cmd-", "cmd-k cmd-nosuchkey"] {
+                let preferences = EditorPreferences {
+                    shortcuts: [(find.into(), invalid.into()), (other.into(), valid.into())].into(),
+                    ..EditorPreferences::default()
+                };
+                let warnings = apply(preferences, cx);
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].contains(invalid));
+                assert_eq!(binding(cx, find).keystrokes(), original.keystrokes());
+                assert_eq!(binding(cx, other).keystrokes(), expected.keystrokes());
+            }
+        });
+    }
 
     #[gpui_kit::test]
     async fn saves_settings_from_the_editor_and_reloads_both_windows(cx: &mut TestAppContext) {
