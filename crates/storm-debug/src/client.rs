@@ -23,6 +23,9 @@ const MAX_CONSOLE_LINES: usize = 1000;
 const MAX_TEXT: usize = 1024;
 const POLL: Duration = Duration::from_millis(40);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+// A cold Chrome start can consume the default 10 s before the first page
+// appears. Leave time for session setup within the 30 s readiness window.
+const CHROME_LAUNCH_TIMEOUT_MS: u64 = 20_000;
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub type Breakpoints = BTreeMap<PathBuf, BTreeSet<u32>>;
@@ -56,6 +59,7 @@ impl DebugLaunch {
             } => json!({
                 "type": "pwa-chrome", "request": "launch", "cwd": project, "webRoot": project,
                 "url": url, "runtimeExecutable": executable.as_deref().map(protocol_path).transpose()?, "runtimeArgs": arguments,
+                "timeout": CHROME_LAUNCH_TIMEOUT_MS,
                 "userDataDir": true, "cleanUp": "wholeBrowser", "__workspaceFolder": project
             }),
         })
@@ -907,6 +911,28 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn chrome_launch_allows_cold_start_within_the_readiness_deadline() {
+        let project = Path::new("/project");
+        let node = Path::new("node");
+        let browser = DebugLaunch::Chrome {
+            url: "http://localhost/".into(),
+            executable: None,
+            arguments: vec![],
+        };
+        let launch = browser.arguments(project, node).unwrap();
+        let timeout = launch["timeout"].as_u64().unwrap();
+        assert_eq!(timeout, 20_000);
+        assert!(Duration::from_millis(timeout) < READY_TIMEOUT);
+
+        let script = DebugLaunch::Node {
+            program: project.join("index.js"),
+            arguments: vec![],
+        };
+        let launch = script.arguments(project, node).unwrap();
+        assert!(launch.get("timeout").is_none());
+    }
 
     #[cfg(unix)]
     #[test]
