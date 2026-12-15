@@ -918,7 +918,17 @@ impl Editor {
                     _ => Some(display + 1).filter(|next| *next < self.row_count(&buffer)),
                 };
                 if let Some(display) = adjacent {
-                    let row = self.visual_row(&buffer, display);
+                    let mut row = self.visual_row(&buffer, display);
+                    // A long run of marks can consume a whole fixed stride.
+                    // Jump directly to the base or the next printable row.
+                    if row.columns.is_empty() && !row.last {
+                        let up = usize::from(motion == Motion::Up);
+                        let column = row.columns.start.saturating_sub(up);
+                        let point = Point::new(row.line, column);
+                        if let Some(target) = self.display_row(&buffer, point) {
+                            row = self.visual_row(&buffer, target);
+                        }
+                    }
                     return if wrapped {
                         row.offset_at_cell(&buffer, goal as f32)
                     } else {
@@ -2394,6 +2404,71 @@ mod tests {
                 assert_eq!(editor.caret(), 1_000);
                 assert!(editor.layout().visible_lines().contains(&99));
             });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn vertical_motion_skips_fixed_rows_absorbed_by_marks(cx: &mut TestAppContext) {
+        let text = format!("a\u{301}\u{323}{}", "x".repeat(16_384));
+        let editor = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        editor.update(cx, |editor, cx| {
+            editor.metrics.cell_width = 8.;
+            editor.metrics.line_height = 20.;
+            editor.bounds.size = size(px(editor.layout().column_x(4)), px(100.));
+            editor.sync_wrap(cx);
+            assert_eq!(editor.visual_row(&editor.buffer(), 0).columns, 0..3);
+            assert_eq!(editor.visual_row(&editor.buffer(), 1).columns, 3..3);
+            assert_eq!(editor.visual_row(&editor.buffer(), 2).columns, 3..3);
+            editor.move_caret(Motion::Down, false, cx);
+            assert_eq!(editor.caret(), 3);
+            editor.move_caret(Motion::Up, false, cx);
+            assert_eq!(editor.caret(), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fixed_rows_keep_accents_through_clicks_navigation_and_edits(cx: &mut TestAppContext) {
+        for enabled in [false, true] {
+            let full_stride = "\u{301}\u{323}\u{301}\u{323}";
+            for marks in ["\u{301}", "\u{301}\u{323}", full_stride] {
+                let tail = "x".repeat(16_384);
+                let text = format!("abce{marks}{tail}");
+                let next = 4 + marks.chars().count();
+                let editor = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+                editor.update(cx, |editor, cx| {
+                    editor.metrics.cell_width = 8.;
+                    editor.metrics.line_height = 20.;
+                    editor.bounds.size = size(px(editor.layout().column_x(16)), px(100.));
+                    editor.wrap.enabled = enabled;
+                    editor.sync_wrap(cx);
+                    let layout = editor.layout();
+                    let first = editor.visual_row(&editor.buffer(), 0);
+                    assert_eq!(first.columns, 0..next);
+                    let buffer = editor.buffer();
+                    for column in 3..next {
+                        let point = Point::new(0, column);
+                        assert_eq!(editor.display_row(&buffer, point), Some(0));
+                    }
+                    let row = editor.display_row(&buffer, Point::new(0, next)).unwrap();
+                    assert_eq!(editor.visual_row(&buffer, row).columns.start, next);
+                    drop(buffer);
+                    let x = layout.column_x(3) + 0.75 * layout.metrics.cell_width;
+                    assert_eq!(editor.hit_test_row(layout, x, 10.).0, 3);
+                    editor.select_to(0, false, cx);
+                    editor.move_caret(Motion::Down, true, cx);
+                    assert_eq!(editor.selection(), 0..next);
+                    editor.move_caret(Motion::Up, false, cx);
+                    assert_eq!(editor.caret(), 0);
+                    editor.select_to(3, false, cx);
+                    editor.insert_text("!", cx);
+                    let expected = format!("abc!e{marks}{tail}");
+                    assert_eq!(editor.buffer().rope().to_string(), expected);
+                    assert_eq!(editor.visual_row(&editor.buffer(), 0).columns, 0..4);
+                    editor.edit_history(false, cx);
+                    assert_eq!(editor.buffer().rope().to_string(), text);
+                    assert_eq!(editor.visual_row(&editor.buffer(), 0).columns, 0..next);
+                });
+            }
         }
     }
 

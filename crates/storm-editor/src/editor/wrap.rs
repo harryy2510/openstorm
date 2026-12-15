@@ -180,24 +180,24 @@ impl WrapMap {
         source_lines + self.lines.last().map_or(0, WrappedLine::extra_through)
     }
 
-    pub(super) fn row_at(&self, source: usize, column: usize) -> usize {
+    pub(super) fn row_at(&self, rope: &Rope, source: usize, column: usize) -> usize {
         let index = self.lines.partition_point(|line| line.source < source);
         if let Some(line) = self.lines.get(index).filter(|line| line.source == source) {
-            return line.first_row + line.rows.row_containing(column);
+            return line.first_row + line.rows.row_containing(rope, column);
         }
         source + self.prior(index).map_or(0, WrappedLine::extra_through)
     }
 
     /// An unwrapped line has no explicit column range. The caller can use
     /// its existing whole-line path without consulting the index again.
-    pub(super) fn source_at(&self, row: usize) -> (usize, Option<Range<usize>>) {
+    pub(super) fn source_at(&self, rope: &Rope, row: usize) -> (usize, Option<Range<usize>>) {
         let index = self.lines.partition_point(|line| line.first_row <= row);
         let Some(line) = self.prior(index) else {
             return (row, None);
         };
         let local = row - line.first_row;
         if local < line.rows.count() {
-            return (line.source, Some(line.rows.columns(local)));
+            return (line.source, Some(line.rows.columns(rope, local)));
         }
         (row - line.extra_through(), None)
     }
@@ -220,7 +220,40 @@ pub(super) struct RowBreaks {
 
 enum Breaks {
     Measured(Vec<usize>),
-    Fixed(usize),
+    Fixed {
+        line: usize,
+        stride: usize,
+        count: usize,
+    },
+}
+
+// Move a fixed cut over the marks on its left-hand base. The inverse lookup
+// counts the same marks backwards, including the character at the query.
+// Resolve the real source line on the current rope, since edits on previous
+// lines can shift offsets without rebuilding this entry.
+fn fixed_cut(rope: &Rope, line: usize, column: usize, len: usize) -> usize {
+    if column == 0 || column >= len || rope.len_bytes() == rope.len_chars() {
+        return column.min(len);
+    }
+    let marks = rope
+        .chars_at(rope.line_to_char(line) + column)
+        .take((len - column).min(MAX_ZERO_WIDTH_RUN))
+        .take_while(|&ch| advance(0, ch) == 0)
+        .count();
+    column + marks
+}
+
+fn fixed_base(rope: &Rope, line: usize, column: usize) -> usize {
+    if column == 0 || rope.len_bytes() == rope.len_chars() {
+        return column;
+    }
+    let marks = rope
+        .chars_at(rope.line_to_char(line) + column + 1)
+        .reversed()
+        .take(column.min(MAX_ZERO_WIDTH_RUN))
+        .take_while(|&ch| advance(0, ch) == 0)
+        .count();
+    column - marks
 }
 
 impl RowBreaks {
@@ -232,7 +265,11 @@ impl RowBreaks {
             let stride = (width / TAB_WIDTH).clamp(1, MAX_ZERO_WIDTH_RUN);
             return Self {
                 len,
-                breaks: Breaks::Fixed(stride),
+                breaks: Breaks::Fixed {
+                    line,
+                    stride,
+                    count: fixed_base(rope, line, len - 1) / stride + 1,
+                },
             };
         }
 
@@ -263,32 +300,37 @@ impl RowBreaks {
     fn measured_count(&self) -> usize {
         match &self.breaks {
             Breaks::Measured(starts) => starts.len(),
-            Breaks::Fixed(_) => 0,
+            Breaks::Fixed { .. } => 0,
         }
     }
 
     pub(super) fn count(&self) -> usize {
         match &self.breaks {
             Breaks::Measured(starts) => 1 + starts.len(),
-            Breaks::Fixed(stride) => self.len.div_ceil(*stride),
+            Breaks::Fixed { count, .. } => *count,
         }
     }
 
-    pub(super) fn row_containing(&self, column: usize) -> usize {
+    pub(super) fn row_containing(&self, rope: &Rope, column: usize) -> usize {
         match &self.breaks {
             Breaks::Measured(starts) => starts.partition_point(|start| *start <= column),
-            Breaks::Fixed(stride) => (column / stride).min(self.count() - 1),
+            Breaks::Fixed { line, stride, .. } => {
+                fixed_base(rope, *line, column.min(self.len - 1)) / stride
+            }
         }
     }
 
-    pub(super) fn columns(&self, row: usize) -> Range<usize> {
+    pub(super) fn columns(&self, rope: &Rope, row: usize) -> Range<usize> {
         debug_assert!(row < self.count());
         match &self.breaks {
             Breaks::Measured(starts) => {
                 let start = if row == 0 { 0 } else { starts[row - 1] };
                 start..starts.get(row).copied().unwrap_or(self.len)
             }
-            Breaks::Fixed(stride) => row * stride..((row + 1) * stride).min(self.len),
+            Breaks::Fixed { line, stride, .. } => {
+                let cut = |index| fixed_cut(rope, *line, index * stride, self.len);
+                cut(row)..cut(row + 1)
+            }
         }
     }
 }
@@ -403,16 +445,17 @@ impl Editor {
 
     pub(super) fn display_row(&self, buffer: &Buffer, point: Point) -> Option<usize> {
         let logical = self.folds.display_line(point.line)?;
-        Some(
-            self.wrap_map(buffer)
-                .map_or(logical, |map| map.row_at(logical, point.column)),
-        )
+        let Some(map) = self.wrap_map(buffer) else {
+            return Some(logical);
+        };
+        Some(map.row_at(buffer.rope(), logical, point.column))
     }
 
     pub(super) fn visual_row(&self, buffer: &Buffer, row: usize) -> Row {
-        let (logical, columns) = self
-            .wrap_map(buffer)
-            .map_or((row, None), |map| map.source_at(row));
+        let (logical, columns) = match self.wrap_map(buffer) {
+            Some(map) => map.source_at(buffer.rope(), row),
+            None => (row, None),
+        };
         let line = if self.folds.has_folds() {
             self.folds.source_line(logical)
         } else {
@@ -437,15 +480,15 @@ impl Editor {
             if visible.is_empty() {
                 return Vec::new();
             }
-            return self.folds.visible_source_lines(
-                map.source_at(visible.start).0..map.source_at(visible.end - 1).0 + 1,
-            );
+            let first = map.source_at(buffer.rope(), visible.start).0;
+            let last = map.source_at(buffer.rope(), visible.end - 1).0;
+            return self.folds.visible_source_lines(first..last + 1);
         }
         self.folds.visible_source_lines(visible)
     }
 
     /// Reflow a local edit before revealing the caret. For a fixed-stride minified line
-    /// this reads only the line length, even when other source lines share the document.
+    /// this reads only the length and bounded runs of marks near the queried cuts.
     pub(super) fn update_wrap_after_edit(
         &mut self,
         old_source: &Rope,
@@ -474,7 +517,7 @@ impl Editor {
         let row_height = f64::from(self.metrics.line_height);
         let top = (self.scroll_top / row_height).floor() as usize;
         let old_display = top.min(map.row_count(old_source.len_lines()) - 1);
-        let (source_line, columns) = map.source_at(old_display);
+        let (source_line, columns) = map.source_at(old_source, old_display);
         let column = columns.map_or(0, |columns| columns.start);
         let anchor = old_source.line_to_char(source_line) + column;
         if !map.update_line(&buffer, line, geometry.width) {
@@ -488,7 +531,7 @@ impl Editor {
             anchor
         };
         let point = buffer.offset_to_point(mapped);
-        let row = map.row_at(point.line, point.column);
+        let row = map.row_at(source, point.line, point.column);
         self.scroll_top = row as f64 * row_height + self.scroll_top % row_height;
         geometry.source = source.clone();
         self.wrap.pending = None;
@@ -630,22 +673,22 @@ mod tests {
         let rope = Rope::from_str("a\t界e\u{301}x1\r\n");
         let rows = RowBreaks::for_line(&rope, 0, 7, 4);
         assert_eq!(rows.count(), 3);
-        assert_eq!(rows.columns(0), 0..2);
-        assert_eq!(rows.columns(1), 2..6);
-        assert_eq!(rows.columns(2), 6..7);
-        assert_eq!(rows.row_containing(2), 1);
-        assert_eq!(rows.row_containing(7), 2);
+        assert_eq!(rows.columns(&rope, 0), 0..2);
+        assert_eq!(rows.columns(&rope, 1), 2..6);
+        assert_eq!(rows.columns(&rope, 2), 6..7);
+        assert_eq!(rows.row_containing(&rope, 2), 1);
+        assert_eq!(rows.row_containing(&rope, 7), 2);
     }
 
     #[test]
     fn a_five_megabyte_line_has_constant_size_row_geometry() {
         let rope = Rope::from_str(&"x".repeat(5 * 1024 * 1024));
         let rows = RowBreaks::for_line(&rope, 0, rope.len_chars(), 120);
-        assert!(matches!(rows.breaks, Breaks::Fixed(30)));
+        assert!(matches!(rows.breaks, Breaks::Fixed { stride: 30, .. }));
         let last = rows.count() - 1;
-        assert_eq!(rows.columns(last).end, rope.len_chars());
-        assert_eq!(rows.row_containing(rope.len_chars() - 1000), last - 33);
-        assert_eq!(rows.row_containing(rope.len_chars()), last);
+        assert_eq!(rows.columns(&rope, last).end, rope.len_chars());
+        assert_eq!(rows.row_containing(&rope, rope.len_chars() - 1000), last - 33);
+        assert_eq!(rows.row_containing(&rope, rope.len_chars()), last);
     }
 
     #[test]
@@ -653,13 +696,13 @@ mod tests {
         let rope = Rope::from_str("short\n123456789\n\n1234567\r\n");
         let map = WrapMap::build(&rope, 5, true, &[], &AtomicBool::new(false));
         assert_eq!(map.row_count(rope.len_lines()), 7);
-        assert_eq!(map.source_at(1), (1, Some(0..5)));
-        assert_eq!(map.source_at(2), (1, Some(5..9)));
-        assert_eq!(map.source_at(3), (2, None));
-        assert_eq!(map.source_at(5), (3, Some(5..7)));
-        assert_eq!(map.source_at(6), (4, None));
-        assert_eq!(map.row_at(1, 4), 1);
-        assert_eq!(map.row_at(1, 5), 2);
-        assert_eq!(map.row_at(4, 0), 6);
+        assert_eq!(map.source_at(&rope, 1), (1, Some(0..5)));
+        assert_eq!(map.source_at(&rope, 2), (1, Some(5..9)));
+        assert_eq!(map.source_at(&rope, 3), (2, None));
+        assert_eq!(map.source_at(&rope, 5), (3, Some(5..7)));
+        assert_eq!(map.source_at(&rope, 6), (4, None));
+        assert_eq!(map.row_at(&rope, 1, 4), 1);
+        assert_eq!(map.row_at(&rope, 1, 5), 2);
+        assert_eq!(map.row_at(&rope, 4, 0), 6);
     }
 }
