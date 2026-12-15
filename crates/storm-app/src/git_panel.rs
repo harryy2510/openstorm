@@ -24,6 +24,7 @@ use storm_workspace::FileChange;
 use crate::MainWindow;
 
 mod diff_rows;
+mod history;
 
 const PANEL: &str = "git";
 const SCAN_DELAY: Duration = Duration::from_millis(240);
@@ -98,6 +99,8 @@ pub(super) struct ProjectGit {
     selected: Option<Target>,
     diff_request: Option<PendingGit>,
     gutter_requests: BTreeMap<PathBuf, PendingGit>,
+    history_request: Option<PendingGit>,
+    blame_request: Option<PendingGit>,
 }
 
 impl ProjectGit {
@@ -162,6 +165,9 @@ struct GitPanel {
     diff_rows: Vec<diff_rows::Row>,
     changes_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
+    repo_loaded: bool,
+    history: Option<history::View>,
+    history_columns: Option<(String, String)>,
 }
 
 impl GitPanel {
@@ -174,11 +180,15 @@ impl GitPanel {
             diff_rows: Vec::new(),
             changes_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
+            repo_loaded: false,
+            history: None,
+            history_columns: None,
         }
     }
 
     fn set_status(&mut self, status: Option<&WorktreeStatus>, error: Option<&str>, scanning: bool) {
-        if self.selected.is_none() {
+        self.repo_loaded = status.is_some() && !scanning;
+        if self.selected.is_none() && self.history.is_none() {
             self.notice = match (status, error, scanning) {
                 (_, _, true) => "Reading Git status…".into(),
                 (_, Some(error), _) => error.to_owned(),
@@ -221,18 +231,33 @@ impl GitPanel {
                     .child(side.text.clone())
             }))
     }
+
+    fn button(label: &'static str, action: PanelAction, enabled: bool, cx: &Context<Self>) -> Div {
+        div()
+            .text_xs()
+            .child(label)
+            .when(!enabled, |item| item.opacity(0.5))
+            .when(enabled, |item| {
+                item.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| cx.emit(action.clone())),
+                )
+            })
+    }
 }
 
+#[derive(Clone)]
 enum PanelAction {
     Select(Target),
     Refresh,
+    History(history::Action),
 }
 
 impl EventEmitter<PanelAction> for GitPanel {}
 
 impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = uniform_list(
+        let changes = uniform_list(
             "git-changes",
             self.changes.len(),
             cx.processor(|this, range: Range<usize>, _, cx| {
@@ -278,6 +303,10 @@ impl Render for GitPanel {
         )
         .track_scroll(&self.changes_scroll)
         .size_full();
+        let files = match &self.history {
+            Some(history) => history.render(cx).into_any_element(),
+            None => changes.into_any_element(),
+        };
 
         let diff = uniform_list(
             "git-diff",
@@ -339,6 +368,7 @@ impl Render for GitPanel {
                             .child("Refresh"),
                     ),
             )
+            .child(self.history_toolbar(cx))
             .child(
                 div()
                     .flex_1()
@@ -352,8 +382,7 @@ impl Render for GitPanel {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .children(self.selected.as_ref().map(|target| {
-                                let (before, after) = target.columns();
+                            .children(self.column_labels().map(|(before, after)| {
                                 div()
                                     .h(px(24.))
                                     .flex()
@@ -391,10 +420,12 @@ impl MainWindow {
         }
         if self.git.panel.is_none() {
             let panel = cx.new(|_| GitPanel::new());
-            let actions = cx.subscribe(&panel, |this, _, action, cx| match action {
-                PanelAction::Refresh => this.scan_git(cx),
-                PanelAction::Select(target) => this.select_git_diff(Some(target.clone()), cx),
-            });
+            let actions =
+                cx.subscribe_in(&panel, window, |this, _, action, window, cx| match action {
+                    PanelAction::Refresh => this.scan_git(cx),
+                    PanelAction::Select(target) => this.select_git_diff(Some(target.clone()), cx),
+                    PanelAction::History(action) => this.handle_history(action, window, cx),
+                });
             dock.update(cx, |dock, _| dock.add_panel(PANEL, panel.clone()));
             self.git.panel = Some((panel, actions));
         }
@@ -426,7 +457,14 @@ impl MainWindow {
         };
         self.git.scan.take();
         self.git.gutter_requests.clear();
-        self.git.diff_request = None;
+        if !self
+            .git
+            .panel
+            .as_ref()
+            .is_some_and(|(panel, _)| panel.read(cx).history.is_some())
+        {
+            self.git.diff_request = None;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Arc::clone(&cancel);
         let needs_rows = self.git.panel.is_some();
@@ -500,6 +538,10 @@ impl MainWindow {
             return;
         };
         let panel = panel.clone();
+        if panel.read(cx).history.is_some() {
+            self.sync_git_panel(cx);
+            return;
+        }
         let root = self.git.status.as_ref().map(|status| status.root.clone());
         self.git.selected = target.clone();
         self.git.diff_request = None;
@@ -695,7 +737,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn external_worktree_edits_update_the_gutter_and_selected_versions(
+    async fn git_panel_tracks_worktree_changes_and_compares_commits_with_scrolled_blame(
         cx: &mut TestAppContext,
     ) {
         let root = crate::tests::temp_project("git-worktree");
@@ -804,6 +846,93 @@ mod tests {
                 assert_eq!(panel.notice, "No changes");
             })
             .unwrap();
+
+        let body = (0..200)
+            .map(|number| format!("line {number}\n"))
+            .collect::<String>();
+        fs::write(&path, &body).unwrap();
+        git(&[
+            "commit",
+            "-am",
+            "Add lines",
+            "--author",
+            "Alice <alice@example.test>",
+        ]);
+        let revised = body.replace("line 190\n", "line 190 from Bob\n");
+        fs::write(&path, &revised).unwrap();
+        git(&[
+            "commit",
+            "-am",
+            "Change one line",
+            "--author",
+            "Bob <bob@example.test>",
+        ]);
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.apply_changes(
+                    &[FileChange {
+                        path: path.clone(),
+                        kind: ChangeKind::Modified,
+                    }],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::History(history::Action::Open {
+                        file_only: true,
+                    }));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::History(history::Action::Select(0)));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert!(panel.diff_rows.iter().any(|row| {
+                    row.before
+                        .as_ref()
+                        .is_some_and(|side| side.text == "line 190")
+                        && row
+                            .after
+                            .as_ref()
+                            .is_some_and(|side| side.text == "line 190 from Bob")
+                }));
+                let editor = view.editor().unwrap().clone();
+                let offset = revised.find("line 190 from Bob").unwrap();
+                editor.update(cx, |editor, cx| {
+                    editor.select_to(offset, false, cx);
+                    assert!(editor.scroll_top() > 0.);
+                });
+                let panel = &view.git.panel.as_ref().unwrap().0;
+                panel.update(cx, |_, cx| {
+                    cx.emit(PanelAction::History(history::Action::Blame))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(title, "Git Blame");
+        assert!(detail.starts_with("Bob · "), "{detail}");
+        assert!(detail.ends_with("Original line 191"), "{detail}");
+        cx.simulate_prompt_answer("OK");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

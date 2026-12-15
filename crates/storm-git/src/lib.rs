@@ -1,8 +1,13 @@
 //! Read-only Git worktree state. Call from a background worker.
 
 mod diff;
+mod history;
 
-pub use diff::{ContentDiff, DiffLayer, DiffSelection, Hunk, TextDiff, diff_file};
+pub use diff::{
+    ContentDiff, DiffLayer, DiffSelection, Hunk, MAX_COMPARISON_BYTES, TextDiff, diff_commit_file,
+    diff_file,
+};
+pub use history::{CommitSummary, HistoryCursor, HistoryPage, LineBlame, blame_line, history_page};
 
 use std::{
     collections::BTreeMap,

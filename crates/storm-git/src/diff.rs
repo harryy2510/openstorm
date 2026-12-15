@@ -13,7 +13,7 @@ use gix_imara_diff::{Algorithm, Diff, InternedInput};
 
 use crate::{Error, Result, check_cancelled, open_for_reading};
 
-const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 25_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,7 +117,7 @@ impl Content {
             Self::Bytes(bytes) if bytes.contains(&0) => Err(ContentDiff::Binary),
             Self::Bytes(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| ContentDiff::Binary)?;
-                if text.lines().take(MAX_LINES + 1).count() > MAX_LINES {
+                if exceeds_line_limit(&text) {
                     return Err(ContentDiff::TooLarge);
                 }
                 Ok(Some(text))
@@ -177,33 +177,60 @@ pub fn diff_file(
     let (before, after) = match layer {
         DiffLayer::Staged => {
             let tree = repo.head_tree_id_or_empty()?.object()?.try_into_tree()?;
-            let head_content = match tree.lookup_entry_by_path(source)? {
-                Some(entry) if entry.mode().is_blob() => blob(&repo, entry.object_id())?,
-                Some(_) => Content::Unavailable(ContentDiff::Unsupported),
-                None => Content::Missing,
-            };
+            let head_content = tree_file(&repo, &tree, source)?;
             (head_content.text(), Ok(index_text))
         }
         DiffLayer::Unstaged => (Ok(index_text), worktree_file(root, path)?.text()),
     };
+    compare_content(before, after, cancel)
+}
+
+/// Compare one committed file with a selected parent. With no parent,
+/// compare against an empty tree, as for the initial commit.
+pub fn diff_commit_file(
+    directory: &Path,
+    commit: gix::ObjectId,
+    parent: Option<gix::ObjectId>,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
+    check_cancelled(cancel)?;
+    check_path(path)?;
+    let repo = open_for_reading(directory)?;
+    let commit = repo.find_commit(commit)?;
+    let before = match parent {
+        Some(parent) if commit.parent_ids().any(|id| id.detach() == parent) => {
+            let tree = repo.find_commit(parent)?.tree()?;
+            tree_file(&repo, &tree, path)?
+        }
+        None if commit.parent_ids().next().is_none() => Content::Missing,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The comparison base must be a parent of the selected commit",
+            )
+            .into());
+        }
+    };
+    check_cancelled(cancel)?;
+    let after = tree_file(&repo, &commit.tree()?, path)?;
+    compare_content(before.text(), after.text(), cancel)
+}
+
+fn compare_content(
+    before: std::result::Result<Option<String>, ContentDiff>,
+    after: std::result::Result<Option<String>, ContentDiff>,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
     let (before, after) = match (before, after) {
         (Ok(before), Ok(after)) => (before, after),
         (Err(reason), _) | (_, Err(reason)) => return Ok(reason),
     };
     check_cancelled(cancel)?;
-    let input = InternedInput::new(
+    let hunks = text_hunks(
         before.as_deref().unwrap_or(""),
         after.as_deref().unwrap_or(""),
     );
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
-    let hunks = diff
-        .hunks()
-        .map(|hunk| Hunk {
-            before: hunk.before,
-            after: hunk.after,
-        })
-        .collect();
     check_cancelled(cancel)?;
     Ok(ContentDiff::Text(TextDiff {
         before,
@@ -212,7 +239,23 @@ pub fn diff_file(
     }))
 }
 
-fn check_path(path: &Path) -> io::Result<()> {
+pub(super) fn exceeds_line_limit(text: &str) -> bool {
+    text.lines().take(MAX_LINES + 1).count() > MAX_LINES
+}
+
+pub(super) fn text_hunks(before: &str, after: &str) -> Vec<Hunk> {
+    let input = InternedInput::new(before, after);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    diff.hunks()
+        .map(|hunk| Hunk {
+            before: hunk.before,
+            after: hunk.after,
+        })
+        .collect()
+}
+
+pub(super) fn check_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty()
         || path
             .components()
@@ -227,10 +270,18 @@ fn check_path(path: &Path) -> io::Result<()> {
 }
 
 fn blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<Content> {
-    if repo.find_header(id)?.size() > MAX_BYTES as u64 {
+    if repo.find_header(id)?.size() > MAX_COMPARISON_BYTES as u64 {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(repo.find_blob(id)?.take_data()))
+}
+
+fn tree_file(repo: &gix::Repository, tree: &gix::Tree<'_>, path: &Path) -> Result<Content> {
+    match tree.lookup_entry_by_path(path)? {
+        Some(entry) if entry.mode().is_blob() => blob(repo, entry.object_id()),
+        Some(_) => Ok(Content::Unavailable(ContentDiff::Unsupported)),
+        None => Ok(Content::Missing),
+    }
 }
 
 fn worktree_file(root: &Path, path: &Path) -> io::Result<Content> {
@@ -244,14 +295,14 @@ fn worktree_file(root: &Path, path: &Path) -> io::Result<Content> {
     if !metadata.is_file() || !path.canonicalize()?.starts_with(&root) {
         return Ok(Content::Unavailable(ContentDiff::Unsupported));
     }
-    if metadata.len() > MAX_BYTES as u64 {
+    if metadata.len() > MAX_COMPARISON_BYTES as u64 {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
+        .take(MAX_COMPARISON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > MAX_COMPARISON_BYTES {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(bytes))
