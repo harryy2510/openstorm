@@ -236,6 +236,7 @@ impl MainWindow {
                     .children(self.render_breadcrumb(pane, cx))
                     .child(
                         div()
+                            .debug_selector(|| "pane-editor".to_owned())
                             .min_h_0()
                             .flex_1()
                             .children(self.pane_editor(pane).cloned()),
@@ -279,6 +280,48 @@ mod tests {
 
     use super::*;
     use crate::{init, open, tests::temp_project};
+
+    #[gpui_kit::test]
+    async fn root_file_editor_stays_put_across_symbol_and_dirty_changes(cx: &mut TestAppContext) {
+        let root = temp_project("root-breadcrumb");
+        let path = root.join("index.ts");
+        let source = "\nexport function build() {}\n";
+        std::fs::write(&path, source).unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        window
+            .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("pane-editor").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert_eq!(view.breadcrumb_symbol(view.panes.active(), cx), None);
+                view.editor().unwrap().update(cx, |editor, cx| {
+                    editor.select_to(source.find("build").unwrap(), false, cx);
+                });
+                assert_eq!(
+                    view.breadcrumb_symbol(view.panes.active(), cx).as_deref(),
+                    Some("build")
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("pane-editor"), Some(bounds));
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                assert!(view.tabs().is_modified(&path));
+                assert_eq!(view.breadcrumb_symbol(view.panes.active(), cx), None);
+            })
+            .unwrap();
+        assert_eq!(cx.debug_bounds("pane-editor"), Some(bounds));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn split_views_share_document_history_but_keep_their_own_focus_and_tabs(

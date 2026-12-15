@@ -58,6 +58,19 @@ fn file_icon(path: &Path, palette: &[Hsla; 16], muted: Hsla) -> Div {
 
 /// Don't repeat a lone filename immediately below its tab.
 pub(super) fn breadcrumb(root: Option<&Path>, path: &Path, symbol: Option<&str>) -> Option<String> {
+    // Root-level source files have no directory trail. Anchor the row to the project
+    // so entering a declaration or editing the buffer never shifts the editor.
+    if let Some(root) = root
+        && path.parent() == Some(root)
+        && storm_analysis::is_supported(path)
+    {
+        let project = root.file_name().unwrap_or(root.as_os_str());
+        let project = project.to_string_lossy();
+        return Some(match symbol {
+            Some(name) => format!("{project}  ›  {name}"),
+            None => project.into_owned(),
+        });
+    }
     let relative = root.and_then(|root| path.strip_prefix(root).ok());
     let mut parts = match relative {
         Some(path) => path.iter().map(|part| part.to_string_lossy()).collect(),
@@ -199,8 +212,11 @@ impl MainWindow {
                     item.child(icon(arrow, colors.muted))
                         .child(icon(FOLDER, colors.muted))
                 } else {
-                    item.child(div().flex_none().w(px(16.)))
-                        .child(file_icon(&row.entry.path, &palette, colors.muted))
+                    item.child(div().flex_none().w(px(16.))).child(file_icon(
+                        &row.entry.path,
+                        &palette,
+                        colors.muted,
+                    ))
                 };
                 item = item.child(
                     div()
@@ -354,7 +370,13 @@ mod tests {
             breadcrumb(root, nested, Some("build")).as_deref(),
             Some("src  ›  lib  ›  app.ts  ›  build")
         );
-        assert_eq!(breadcrumb(root, Path::new("/repo/app.ts"), None), None);
+        let file = Path::new("/repo/app.ts");
+        assert_eq!(breadcrumb(root, file, None).as_deref(), Some("repo"));
+        assert_eq!(
+            breadcrumb(root, file, Some("build")).as_deref(),
+            Some("repo  ›  build")
+        );
+        assert_eq!(breadcrumb(root, Path::new("/repo/app.txt"), None), None);
         assert_eq!(breadcrumb(None, nested, None), None);
         assert_eq!(
             breadcrumb(root, Path::new("/other/app.ts"), Some("run")).as_deref(),
