@@ -446,7 +446,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: fixtures cover restart, concurrent saves, rename and deletion history, eviction, and partial writes. Unchanged saves produce no version.
 
 ### T61 Local History UI
-- status: todo
+- status: done
 - needs: T60, T50
 - crates: storm-app, storm-editor, storm-ui
 - scope: browse per-file Local History, open a comparison and restore a chosen version into the editor as an undoable edit.

@@ -11,19 +11,19 @@ use std::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     KeyBinding, MouseButton, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription,
     Task, UniformListScrollHandle, Window, actions, div, px, rgb, uniform_list,
 };
 use storm_buffer::{Buffer, Rope};
-use storm_editor::{FONT_FAMILY, LineChange};
+use storm_editor::LineChange;
 use storm_git::{Changes, ContentDiff, DiffLayer, Head, Status, WorktreeStatus};
 use storm_ui::Slot;
 use storm_workspace::FileChange;
 
 use crate::MainWindow;
 
-mod diff_rows;
+pub(super) mod diff_rows;
 
 const PANEL: &str = "git";
 const SCAN_DELAY: Duration = Duration::from_millis(240);
@@ -194,33 +194,6 @@ impl GitPanel {
         self.notice = "Loading diff…".into();
         self.diff_rows.clear();
     }
-
-    fn diff_side(side: Option<&diff_rows::Side>, color: u32) -> Div {
-        div()
-            .w_1_2()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .border_color(rgb(color))
-            .border_l(px(3.))
-            .children(side.map(|side| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(52.))
-                            .text_right()
-                            .flex_none()
-                            .opacity(0.65)
-                            .child(side.number.to_string()),
-                    )
-                    .child(side.text.clone())
-            }))
-    }
 }
 
 enum PanelAction {
@@ -284,28 +257,7 @@ impl Render for GitPanel {
             self.diff_rows.len(),
             cx.processor(|this, range: Range<usize>, _, _| {
                 range
-                    .filter_map(|index| {
-                        let row = this.diff_rows.get(index)?;
-                        let changed = row.kind == diff_rows::Kind::Changed;
-                        let old_color = if changed && row.before.is_some() {
-                            0xdb6969
-                        } else {
-                            0x60656e
-                        };
-                        let new_color = if changed && row.after.is_some() {
-                            0x53a66c
-                        } else {
-                            0x60656e
-                        };
-                        Some(
-                            div()
-                                .h(px(21.))
-                                .flex()
-                                .font_family(FONT_FAMILY)
-                                .child(Self::diff_side(row.before.as_ref(), old_color))
-                                .child(Self::diff_side(row.after.as_ref(), new_color)),
-                        )
-                    })
+                    .filter_map(|index| this.diff_rows.get(index).map(diff_rows::render))
                     .collect()
             }),
         )
