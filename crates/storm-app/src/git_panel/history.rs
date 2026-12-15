@@ -26,6 +26,14 @@ pub(super) struct View {
 }
 
 impl View {
+    fn title(&self) -> String {
+        match (&self.path, self.file_only) {
+            (Some(path), true) => format!("File History · {}", path.display()),
+            (None, true) => "File History".into(),
+            (_, false) => "Repository History".into(),
+        }
+    }
+
     pub(super) fn render(&self, cx: &Context<GitPanel>) -> impl IntoElement {
         uniform_list(
             "git-commit-history",
@@ -99,11 +107,7 @@ impl GitPanel {
                 )),
             Some(view) => row
                 .child(button("Working Tree", Action::Close, true))
-                .child(if view.file_only {
-                    "File History"
-                } else {
-                    "Repository History"
-                })
+                .child(view.title())
                 .when(view.cursor.is_some(), |row| {
                     row.child(button("Load More", Action::More, !view.busy))
                 })
@@ -131,6 +135,14 @@ fn short(commit: &CommitSummary) -> String {
 }
 
 impl MainWindow {
+    fn active_git_file(&self, root: &Path) -> Option<PathBuf> {
+        self.tabs()
+            .active_path()?
+            .strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
     pub(super) fn handle_history(
         &mut self,
         action: &Action,
@@ -145,11 +157,11 @@ impl MainWindow {
                 let Some(root) = self.git.status.as_ref().map(|status| status.root.clone()) else {
                     return;
                 };
-                let path = self
-                    .tabs()
-                    .active_path()
-                    .and_then(|path| path.strip_prefix(&root).ok())
-                    .map(Path::to_path_buf);
+                let path = self.active_git_file(&root);
+                if *file_only && path.is_none() {
+                    Self::prompt_for_git_file(window, cx);
+                    return;
+                }
                 self.git.diff_request = None;
                 panel.update(cx, |panel, cx| {
                     panel.select(None);
@@ -208,13 +220,6 @@ impl MainWindow {
         }
         let root = history.root.clone();
         let path = history.file_only.then(|| history.path.clone()).flatten();
-        if history.file_only && path.is_none() {
-            panel.update(cx, |panel, cx| {
-                panel.notice = "Open a file in this repository to see its history".into();
-                cx.notify();
-            });
-            return;
-        }
         let cursor = history.cursor;
         panel.update(cx, |panel, cx| {
             panel.history.as_mut().unwrap().busy = true;
@@ -275,7 +280,11 @@ impl MainWindow {
             short(commit),
         );
         let root = view.root.clone();
-        let path = view.path.clone();
+        let path = if view.file_only {
+            view.path.clone()
+        } else {
+            self.active_git_file(&root)
+        };
         self.git.diff_request = None;
         panel.update(cx, |panel, cx| {
             let view = panel.history.as_mut().unwrap();
@@ -332,28 +341,34 @@ impl MainWindow {
         });
     }
 
+    fn prompt_for_git_file(window: &mut Window, cx: &mut Context<Self>) {
+        drop(window.prompt(
+            PromptLevel::Info,
+            "Git",
+            Some("Open a file in this repository first"),
+            &["OK"],
+            cx,
+        ));
+    }
+
     fn blame_current_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.git.status.as_ref().map(|status| status.root.clone()) else {
             return;
         };
-        let Some(path) = self
-            .tabs()
-            .active_path()
-            .and_then(|path| path.strip_prefix(&root).ok())
-            .map(Path::to_path_buf)
-        else {
+        let target = self.active_git_file(&root).zip(self.editor().cloned());
+        let Some((path, editor)) = target else {
+            Self::prompt_for_git_file(window, cx);
             return;
         };
-        let Some(editor) = self.editor().cloned() else {
-            return;
-        };
+        let absolute = root.join(&path);
         let current = editor.read(cx);
         let caret = current.caret();
         let snapshot = current.buffer().text_snapshot();
         self.git.blame_request = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let version = snapshot.version();
+        // Reload can replace the buffer without changing its version or caret.
+        let source = current.buffer().rope().clone();
         let worker = cx.background_executor().spawn(async move {
             if snapshot.len_bytes() > MAX_COMPARISON_BYTES {
                 return Ok(LineBlame::Unsupported);
@@ -376,7 +391,8 @@ impl MainWindow {
                 this.update_in(cx, |this, window, cx| {
                     this.git.blame_request = None;
                     if this.editor() != Some(&editor)
-                        || editor.read(cx).buffer().version() != version
+                        || this.tabs().active_path() != Some(absolute.as_path())
+                        || !editor.read(cx).buffer().rope().is_instance(&source)
                         || editor.read(cx).caret() != caret
                     {
                         return;

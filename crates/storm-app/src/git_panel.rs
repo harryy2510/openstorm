@@ -539,6 +539,8 @@ impl MainWindow {
         };
         let panel = panel.clone();
         if panel.read(cx).history.is_some() {
+            // Keep the return target current without replacing the commit comparison.
+            self.git.selected = target;
             self.sync_git_panel(cx);
             return;
         }
@@ -768,7 +770,9 @@ mod tests {
         };
         git(&["init", "-b", "main"]);
         fs::write(&path, "original\nkept\n").unwrap();
-        git(&["add", "--", "notes.txt"]);
+        let other = root.join("other.txt");
+        fs::write(&other, "other file\n").unwrap();
+        git(&["add", "--", "notes.txt", "other.txt"]);
         git(&["commit", "-m", "fixture"]);
         let executor = cx.executor();
         cx.update(crate::init);
@@ -829,6 +833,32 @@ mod tests {
             })
             .unwrap();
 
+        let history = |cx: &mut VisualTestContext, action: history::Action| {
+            window
+                .update(cx, |view, _, cx| {
+                    let panel = &view.git.panel.as_ref().unwrap().0;
+                    panel.update(cx, |_, cx| cx.emit(PanelAction::History(action)));
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        history(&mut cx, history::Action::Open { file_only: false });
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(other.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        history(&mut cx, history::Action::Select(0));
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                let row = &panel.diff_rows[0];
+                assert_eq!(row.after.as_ref().unwrap().text, "other file");
+                view.open_file(path.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // The selected worktree change is reverted while commit history is visible.
         fs::write(&path, "original\nkept\n").unwrap();
         window
             .update(&mut cx, |view, _, cx| view.apply_changes(&[change], cx))
@@ -836,6 +866,16 @@ mod tests {
         cx.run_until_parked();
         executor.advance_clock(SCAN_DELAY);
         cx.run_until_parked();
+        window
+            .update(&mut cx, |view, _, cx| {
+                let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                assert!(panel.history.is_some());
+                let row = &panel.diff_rows[0];
+                assert_eq!(row.after.as_ref().unwrap().text, "other file");
+                assert!(view.git.selected.is_none());
+            })
+            .unwrap();
+        history(&mut cx, history::Action::Close);
         window
             .update(&mut cx, |view, window, cx| {
                 assert_eq!(painted_modified_markers(window), 0);
@@ -882,26 +922,12 @@ mod tests {
         executor.advance_clock(SCAN_DELAY);
         cx.run_until_parked();
 
+        history(&mut cx, history::Action::Open { file_only: true });
         window
-            .update(&mut cx, |view, _, cx| {
-                let panel = &view.git.panel.as_ref().unwrap().0;
-                panel.update(cx, |_, cx| {
-                    cx.emit(PanelAction::History(history::Action::Open {
-                        file_only: true,
-                    }));
-                });
-            })
+            .update(&mut cx, |view, _, cx| view.open_file(other.clone(), cx))
             .unwrap();
         cx.run_until_parked();
-        window
-            .update(&mut cx, |view, _, cx| {
-                let panel = &view.git.panel.as_ref().unwrap().0;
-                panel.update(cx, |_, cx| {
-                    cx.emit(PanelAction::History(history::Action::Select(0)));
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
+        history(&mut cx, history::Action::Select(0));
         window
             .update(&mut cx, |view, _, cx| {
                 let panel = view.git.panel.as_ref().unwrap().0.read(cx);
@@ -914,25 +940,59 @@ mod tests {
                             .as_ref()
                             .is_some_and(|side| side.text == "line 190 from Bob")
                 }));
+                view.open_file(path.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        history(&mut cx, history::Action::Close);
+        window
+            .update(&mut cx, |view, _, cx| {
                 let editor = view.editor().unwrap().clone();
                 let offset = revised.find("line 190 from Bob").unwrap();
                 editor.update(cx, |editor, cx| {
                     editor.select_to(offset, false, cx);
                     assert!(editor.scroll_top() > 0.);
                 });
-                let panel = &view.git.panel.as_ref().unwrap().0;
-                panel.update(cx, |_, cx| {
-                    cx.emit(PanelAction::History(history::Action::Blame))
-                });
             })
             .unwrap();
-        cx.run_until_parked();
+        history(&mut cx, history::Action::Blame);
         let (title, detail) = cx.pending_prompt().unwrap();
         assert_eq!(title, "Git Blame");
         assert!(detail.starts_with("Bob · "), "{detail}");
         assert!(detail.ends_with("Original line 191"), "{detail}");
         cx.simulate_prompt_answer("OK");
 
+        // Reload before the worker can publish. Both buffers have the initial version.
+        let replacement = revised.replace("from Bob", "from Eve");
+        let reloaded = Buffer::from_bytes(replacement.as_bytes()).unwrap();
+        window
+            .update(&mut cx, |view, window, cx| {
+                view.handle_history(&history::Action::Blame, window, cx);
+                assert!(view.git.blame_request.is_some());
+                view.editor().unwrap().update(cx, |editor, cx| {
+                    let caret = editor.caret();
+                    let version = editor.buffer().version();
+                    assert!(editor.reload_from_disk(reloaded, cx));
+                    assert_eq!(editor.caret(), caret);
+                    assert_eq!(editor.buffer().version(), version);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().is_none());
+
+        let outside = crate::tests::temp_project("git-outside");
+        let external = outside.join("external.txt");
+        fs::write(&external, "outside the repository").unwrap();
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(external, cx))
+            .unwrap();
+        cx.run_until_parked();
+        history(&mut cx, history::Action::Blame);
+        let (_, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(detail, "Open a file in this repository first");
+        cx.simulate_prompt_answer("OK");
+        fs::remove_dir_all(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
