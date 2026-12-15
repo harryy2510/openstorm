@@ -684,6 +684,16 @@ mod tests {
     use std::{fs, process::Command};
     use storm_workspace::ChangeKind;
 
+    fn painted_modified_markers(window: &Window) -> usize {
+        let blue = gpui_kit::solid_background(gpui_kit::rgb(0x4c8ee8));
+        let width = px(3.).scale(window.scale_factor());
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.bounds.size.width == width && quad.background == blue)
+            .count()
+    }
+
     #[gpui_kit::test]
     async fn external_worktree_edits_update_the_gutter_and_selected_versions(
         cx: &mut TestAppContext,
@@ -743,7 +753,8 @@ mod tests {
         executor.advance_clock(SCAN_DELAY);
         cx.run_until_parked();
         window
-            .update(&mut cx, |view, _, cx| {
+            .update(&mut cx, |view, window, cx| {
+                assert_eq!(painted_modified_markers(window), 1);
                 assert_eq!(view.git.path_style(&path).unwrap().0, "Modified");
                 assert_eq!(
                     view.editor().unwrap().read(cx).changed_line(0),
@@ -767,7 +778,8 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
-            .update(&mut cx, |view, _, cx| {
+            .update(&mut cx, |view, window, cx| {
+                assert_eq!(painted_modified_markers(window), 1);
                 let panel = view.git.panel.as_ref().unwrap().0.read(cx);
                 let row = &panel.diff_rows[0];
                 assert_eq!(row.before.as_ref().unwrap().text, "original");
@@ -783,7 +795,8 @@ mod tests {
         executor.advance_clock(SCAN_DELAY);
         cx.run_until_parked();
         window
-            .update(&mut cx, |view, _, cx| {
+            .update(&mut cx, |view, window, cx| {
+                assert_eq!(painted_modified_markers(window), 0);
                 assert!(view.git.path_style(&path).is_none());
                 assert!(view.editor().unwrap().read(cx).changed_line(0).is_none());
                 let panel = view.git.panel.as_ref().unwrap().0.read(cx);

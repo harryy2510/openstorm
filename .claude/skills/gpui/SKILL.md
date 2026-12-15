@@ -33,6 +33,10 @@ Verified by T1 (green on Linux and macOS CI):
 - Query bindings: `cx.key_bindings().borrow().bindings_for_action(&Action)` (src/keymap.rs:95).
 - Test platform: `cx.get_menus()` returns what `set_menus` stored (src/platform/test/platform.rs:756); `quit()` does nothing; `test_window()` is crate-private, so OS appearance changes cannot be simulated from our tests.
 
+Verified by T50 against `gpui-pre` 0.3.16 `src/`
+
+- In headless tests, let drawing settle with `cx.run_until_parked()`, then inspect `window.painted_quads()` inside `window.update`. This reads the latest rendered scene, including each quad's background and scaled bounds. Compare widths with `px(width).scale(window.scale_factor())` (`window.rs:3504,3751`, `scene.rs:866`, `geometry.rs:2927`).
+
 Verified by T3 (paths under `gpui-pre` 0.3.16 `src/`):
 
 - Custom painting without a new element type: `canvas(prepaint, paint)` (elements/canvas.rs:10). `prepaint(bounds, window, cx) -> T` runs first and may shape text; `paint(bounds, T, window, cx)` gets its result. Add `.size_full()` so it fills its parent.
