@@ -45,6 +45,8 @@ async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
 
 Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key_bindings().borrow().bindings_for_action(&Action)`, `cx.is_action_available(&Action)`, `cx.get_menus()`. The test platform's `quit()` does nothing and OS appearance changes cannot be simulated; see the gpui skill.
 
+For split edits, use separate owner updates and read both views after each update, then repeat after `cx.run_until_parked()`. GPUI 0.3.16 flushes queued events at the outer update boundary (`gpui-pre/src/app.rs:1558-1574,2400-2415`). Put several edits inside one update to exercise delivery against a newer buffer snapshot. See `shared_typing_keeps_both_windows_before_and_after_indexing` in `storm-editor/src/editor.rs`.
+
 Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
 
 Concurrent save test (`crates/storm-buffer/src/tests.rs:200`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.

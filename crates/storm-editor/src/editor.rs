@@ -163,9 +163,8 @@ fn move_offset(offset: usize, start: usize, end: usize, inserted: usize) -> usiz
     }
 }
 
-#[derive(Clone, Copy)]
 enum DocumentChange {
-    Edit(DocumentEdit),
+    Edit(DocumentEdit, Rope, Rope),
     Reload,
     Save,
 }
@@ -356,27 +355,34 @@ impl Editor {
         self.document_subscription =
             Some(cx.subscribe(changes, |editor, _, (source, change), cx| {
                 if *source != cx.entity_id() {
-                    editor.document_changed(*change, cx);
+                    editor.document_changed(change, cx);
                 }
             }));
     }
 
     fn publish_document(&self, change: DocumentChange, cx: &mut Context<Self>) {
-        self.emit_text_change(change, cx);
+        self.emit_text_change(&change, cx);
         if let Some(changes) = &self.document_changes {
             let source = cx.entity_id();
             changes.update(cx, |_, cx| cx.emit((source, change)));
         }
     }
 
-    fn document_changed(&mut self, change: DocumentChange, cx: &mut Context<Self>) {
+    fn document_changed(&mut self, change: &DocumentChange, cx: &mut Context<Self>) {
         self.emit_text_change(change, cx);
         match change {
-            DocumentChange::Edit(edit) => {
+            DocumentChange::Edit(edit, before, after) => {
+                self.horizontal
+                    .advance_index(before, edit.start..edit.end, after);
                 self.shift_cursors(edit.start, edit.end, edit.inserted);
                 self.folds.edit(edit.syntax);
                 if let Some(highlighter) = &mut self.highlighter {
                     highlighter.record_edit(edit.syntax);
+                }
+                // GPUI can deliver several edits against an already updated buffer.
+                // Apply each delta in order, then lay out only the final snapshot.
+                if !after.is_instance(self.buffer.borrow().rope()) {
+                    return;
                 }
             }
             DocumentChange::Reload => {
@@ -409,10 +415,10 @@ impl Editor {
         self.emit_text_changes = true;
     }
 
-    fn emit_text_change(&self, change: DocumentChange, cx: &mut Context<Self>) {
+    fn emit_text_change(&self, change: &DocumentChange, cx: &mut Context<Self>) {
         if self.emit_text_changes {
             match change {
-                DocumentChange::Edit(_) => cx.emit(TextChanged::Edit),
+                DocumentChange::Edit(..) => cx.emit(TextChanged::Edit),
                 DocumentChange::Reload => cx.emit(TextChanged::Reload),
                 DocumentChange::Save => {}
             }
@@ -626,23 +632,25 @@ impl Editor {
         let highlighter = &mut self.highlighter;
         let folds = &mut self.folds;
         let shared = self.document_changes.is_some();
+        let track = shared || self.horizontal.has_index();
         let mut edits = Vec::new();
         let record = |rope: &storm_buffer::Rope,
                       range: Range<usize>,
                       inserted: storm_buffer::RopeSlice<'_>| {
-            if highlighter.is_some() || shared {
+            if highlighter.is_some() || track {
                 let syntax = history_text_edit(rope, range.clone(), inserted);
                 folds.edit(syntax);
                 if let Some(highlighter) = highlighter {
                     highlighter.record_edit(syntax);
                 }
-                if shared {
-                    edits.push(DocumentEdit {
+                if track {
+                    let edit = DocumentEdit {
                         start: range.start,
                         end: range.end,
                         inserted: inserted.len_chars(),
                         syntax,
-                    });
+                    };
+                    edits.push((edit, rope.clone()));
                 }
             }
         };
@@ -651,8 +659,18 @@ impl Editor {
         } else {
             self.buffer.borrow_mut().redo_with(record)
         };
-        for edit in edits {
-            self.publish_document(DocumentChange::Edit(edit), cx);
+        // The next history callback sees the result of the preceding edit.
+        let mut edits = edits.into_iter().peekable();
+        while let Some((edit, before)) = edits.next() {
+            let after = match edits.peek() {
+                Some((_, rope)) => rope.clone(),
+                None => self.buffer.borrow().rope().clone(),
+            };
+            self.horizontal
+                .advance_index(&before, edit.start..edit.end, &after);
+            if shared {
+                self.publish_document(DocumentChange::Edit(edit, before, after), cx);
+            }
         }
         if let Some(range) = changed {
             self.set_caret(range.end, cx);
@@ -983,22 +1001,26 @@ impl Editor {
         let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
             && !(range.is_empty() && text.is_empty()))
         .then(|| text_edit(buffer.rope(), range.clone(), text));
+        let before = self.document_changes.as_ref().map(|_| buffer.rope().clone());
         let inserted = self.horizontal.edit(&mut buffer, range.clone(), text);
+        let snapshots = before.map(|before| (before, buffer.rope().clone()));
         drop(buffer);
         if let Some(syntax) = syntax {
             self.folds.edit(syntax);
             if let Some(highlighter) = &mut self.highlighter {
                 highlighter.record_edit(syntax);
             }
-            self.publish_document(
-                DocumentChange::Edit(DocumentEdit {
+            if let Some((before, after)) = snapshots {
+                let edit = DocumentEdit {
                     start: range.start,
                     end: range.end,
                     inserted: inserted.len(),
                     syntax,
-                }),
-                cx,
-            );
+                };
+                self.publish_document(DocumentChange::Edit(edit, before, after), cx);
+            } else if self.emit_text_changes {
+                cx.emit(TextChanged::Edit);
+            }
         }
         inserted
     }
@@ -2332,6 +2354,113 @@ mod tests {
                 assert_eq!(layout.caret_x(chars, visible.len(), 40), x);
                 assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
             }
+        });
+    }
+
+    fn indexed_splits(
+        cx: &mut TestAppContext,
+        text: &str,
+        n: usize,
+    ) -> (Entity<Editor>, Entity<Editor>) {
+        let owner = cx.new(|cx| Editor::new(Buffer::new(text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| editor.split(cx));
+        for view in [&owner, &sibling] {
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                assert_eq!(editor.layout().visible_lines(), 0..2);
+                editor.move_caret(Motion::LineEnd, false, cx);
+                assert!(editor.horizontal.is_indexing());
+            });
+        }
+        cx.run_until_parked();
+        for (view, column) in [(&owner, 2), (&sibling, 10)] {
+            view.update(cx, |editor, cx| {
+                assert_eq!(editor.left, n);
+                assert!(!editor.horizontal.is_indexing());
+                editor.set_caret(n + column, cx);
+            });
+        }
+        (owner, sibling)
+    }
+
+    fn assert_split_window(editor: &Editor, n: usize, column: usize, visible: &str, tab: &str) {
+        assert_eq!(editor.left, n);
+        assert!(!editor.horizontal.is_indexing());
+        assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+        assert_eq!(editor.styled_line(1, 5).text, tab);
+        assert_eq!(editor.caret(), n + column);
+        let layout = editor.layout().for_line(0);
+        let buffer = editor.buffer();
+        let chars = buffer.rope().line(0).chars_at(n);
+        let x = layout.column_x(column);
+        assert_eq!(layout.caret_x(chars, column, 40), x);
+        assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+    }
+
+    #[gpui_kit::test]
+    fn shared_typing_keeps_both_windows_before_and_after_indexing(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        let check = |cx: &TestAppContext, visible: &str| {
+            for (view, column) in [(&owner, visible.len()), (&sibling, visible.len() + 8)] {
+                view.read_with(cx, |editor, _| {
+                    assert_split_window(editor, n, column, visible, "    Y");
+                });
+            }
+        };
+        // Flush each document event without running the background executor.
+        for (key, visible) in [("a", "xxa"), ("b", "xxab")] {
+            owner.update(cx, |editor, cx| editor.insert_text(key, cx));
+            check(cx, visible);
+        }
+        cx.run_until_parked();
+        check(cx, "xxab");
+    }
+
+    #[gpui_kit::test]
+    fn grouped_split_edits_keep_crlf_row_through_undo_and_redo(cx: &mut TestAppContext) {
+        let n = 1024;
+        let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        owner.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = vec![(n + 2..n + 3, "a".into()), (n + 5..n + 6, "b".into())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+        });
+        for (redo, column, visible) in [
+            (None, 2, "xxaxxb"),
+            (Some(false), 6, "xxxxxx"),
+            (Some(true), 3, "xxaxxb"),
+        ] {
+            if let Some(redo) = redo {
+                owner.update(cx, |editor, cx| editor.edit_history(redo, cx));
+            }
+            for (view, caret) in [(&owner, column), (&sibling, 10)] {
+                view.read_with(cx, |editor, _| {
+                    assert_split_window(editor, n, caret, visible, "    Y");
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_split_edits_refresh_the_phase_and_retry_scroll(cx: &mut TestAppContext) {
+        let n = 1024;
+        let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        owner.update(cx, |editor, cx| {
+            editor.insert_text("a", cx);
+            let row = editor.buffer().rope().line_to_char(1);
+            editor.edit_buffer(row..row + 1, "界", cx);
+            editor.after_change(cx);
+        });
+        sibling.read_with(cx, |editor, _| assert!(editor.horizontal.is_indexing()));
+        owner.update(cx, |editor, cx| editor.insert_text("b", cx));
+        sibling.read_with(cx, |editor, _| assert!(editor.horizontal.is_indexing()));
+        cx.run_until_parked();
+        sibling.read_with(cx, |editor, _| {
+            assert_split_window(editor, n, 12, "xxab", "   Y");
         });
     }
 

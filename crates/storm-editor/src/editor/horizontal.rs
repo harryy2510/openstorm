@@ -56,37 +56,46 @@ impl Horizontal {
         range: Range<usize>,
         text: &str,
     ) -> Range<usize> {
-        let current = matches!(&self.source, Some(old) if old.is_instance(buffer.rope()));
-        if self.index.is_empty() || !current {
-            return buffer.edit(range, text);
+        let before = self.has_index().then(|| buffer.rope().clone());
+        let inserted = buffer.edit(range.clone(), text);
+        if let Some(before) = before {
+            self.advance_index(&before, range, buffer.rope());
+        }
+        inserted
+    }
+
+    pub(super) fn has_index(&self) -> bool {
+        !self.index.is_empty()
+    }
+
+    pub(super) fn advance_index(&mut self, before: &Rope, range: Range<usize>, after: &Rope) {
+        if !self.has_index() || !matches!(&self.source, Some(old) if old.is_instance(before)) {
+            return;
         }
 
         // A checkpoint describes the characters strictly before its boundary.
-        let start = buffer.offset_to_point(range.start);
+        let line = before.char_to_line(range.start);
+        let column = range.start - before.line_to_char(line);
         let end_line = if range.is_empty() {
-            start.line
+            line
         } else {
-            buffer.rope().char_to_line(range.end)
+            before.char_to_line(range.end)
         };
-        let old_lines = buffer.line_count();
-        let inserted = buffer.edit(range, text);
-
-        // Only complete rows beyond the old end are untouched. Compare actual
-        // line counts because either seam can split or form a CRLF pair.
-        let same_rows = buffer.line_count() == old_lines;
+        // Either seam can split or form a CRLF pair.
+        let same_rows = before.len_lines() == after.len_lines();
         let mut index = std::mem::take(&mut self.index);
         index.retain(|&row, blocks| {
-            if row == start.line {
-                blocks.truncate(start.column / BLOCK + 1);
+            if row == line {
+                blocks.truncate(column / BLOCK + 1);
             }
-            row <= start.line || (same_rows && row > end_line)
+            row <= line || (same_rows && row > end_line)
         });
         *self = Self {
-            source: Some(buffer.rope().clone()),
+            source: Some(after.clone()),
+            pending: self.pending,
             index,
             ..Self::default()
         };
-        inserted
     }
 }
 
@@ -398,8 +407,14 @@ impl Editor {
     }
 
     pub(super) fn clamp_horizontal(&mut self, cx: &mut Context<Self>) {
-        if self.left != 0 {
-            self.position(Target::Scroll(self.left));
+        // A previous edit may have temporarily moved the window to zero.
+        let left = match self.horizontal.pending {
+            Some(Target::Scroll(to) | Target::Keep(to)) => to,
+            _ => self.left,
+        };
+        self.horizontal.pending = None;
+        if left != 0 {
+            self.position(Target::Scroll(left));
         }
         self.sync_horizontal(cx);
     }
