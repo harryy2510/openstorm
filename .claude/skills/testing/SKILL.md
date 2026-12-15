@@ -87,3 +87,7 @@ For a real CRLF checkout, commit a file with `*.ts text eol=crlf` in `.gitattrib
 ## Closing a source editor
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).
+
+## Window notifications while typing
+
+Use `window.entity(cx)` and keep an `App::observe` subscription on the root view (`gpui-pre` 0.3.16 `src/window.rs:8439`, `src/app.rs:1578`). Reset a flag between simulated inputs. Check both the updates that must fire and the ones that should stay inside the editor. Verify the saved text too, so dropped input cannot pass as a performance improvement.

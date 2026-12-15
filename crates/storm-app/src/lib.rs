@@ -927,7 +927,11 @@ impl MainWindow {
             }
             None => return,
         };
-        if self.panes.set_modified(path, modified) || storm_analysis::is_supported(path) {
+        // Dirty buffers show only the filename in every breadcrumb. The editor
+        // paints each edit itself. Only a dirty transition or a clean buffer's
+        // caret can change the tab strip or the enclosing symbol.
+        let tab_changed = self.panes.set_modified(path, modified);
+        if tab_changed || (!modified && storm_analysis::is_supported(path)) {
             cx.notify();
         }
         if !modified {
@@ -1922,6 +1926,40 @@ mod tests {
             .unwrap();
         assert!(!modified);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn typing_in_a_dirty_document_only_notifies_the_editor(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        let root = temp_project("dirty-notifications");
+        let path = root.join("typing.ts");
+        std::fs::write(&path, "").unwrap();
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let shell = window.entity(cx).unwrap();
+        let notified = Rc::new(Cell::new(false));
+        let flag = notified.clone();
+        let _watch = cx.update(|cx| cx.observe(&shell, move |_, _| flag.set(true)));
+
+        cx.simulate_keystrokes(window.into(), "a");
+        assert!(notified.replace(false), "the tab became dirty");
+        cx.simulate_keystrokes(window.into(), "b c");
+        assert!(!notified.get(), "the dirty tab and breadcrumb did not change");
+
+        cx.dispatch_action(window.into(), SplitVertically);
+        cx.run_until_parked();
+        notified.set(false);
+        cx.simulate_keystrokes(window.into(), "cmd-down d e");
+        assert!(!notified.get(), "the split also shows only the filename");
+        cx.simulate_keystrokes(window.into(), "cmd-s");
+        assert!(notified.replace(false), "the shared document became clean");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcde");
+        cx.simulate_keystrokes(window.into(), "left");
+        assert!(notified.get(), "clean split navigation updates the breadcrumb");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
