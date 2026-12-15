@@ -81,3 +81,7 @@ Cover the ones your code claims to handle:
 ## Flaky tests
 
 A flaky test is fixed in the same PR, or marked `#[ignore = "flaky: <issue link>"]` with an issue opened and a task added. Never re-run CI hoping it passes, and never delete a test to get green.
+
+## Closing a source editor
+
+For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).

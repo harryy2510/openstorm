@@ -23,7 +23,10 @@ use storm_editor::{Editor, Painted};
 
 use crate::MainWindow;
 
+mod projects;
 mod search;
+
+pub use projects::run_projects;
 
 /// A separate process measures both index operations without opening a window.
 pub fn run_analysis(root: Option<&Path>) {

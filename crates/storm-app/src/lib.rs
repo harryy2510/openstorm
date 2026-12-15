@@ -36,6 +36,7 @@ pub mod perf;
 mod problems;
 mod project_find;
 mod project_replace;
+mod project_runtime;
 mod quick_fixes;
 mod refactor;
 mod run_panel;
@@ -121,6 +122,7 @@ pub fn app_menus() -> Vec<Menu> {
         Menu::new("File").items([
             MenuItem::action("Open File or Folder…", OpenFileOrFolder),
             MenuItem::action("Save All", SaveAll),
+            MenuItem::action("Local History", local_history::panel::ShowLocalHistory),
             MenuItem::action("Toggle Format on Save", ToggleFormatOnSave),
         ]),
         Menu::new("Search").items([
@@ -152,6 +154,7 @@ pub fn init(cx: &mut App) {
     storm_editor::init(cx);
     cx.bind_keys(key_bindings());
     storm_ui::init(cx);
+    project_runtime::init(cx);
     cx.bind_keys(search_picker::key_bindings());
     cx.bind_keys(navigation::key_bindings());
     cx.bind_keys(completion::key_bindings());
@@ -623,7 +626,9 @@ pub struct MainWindow {
     refactoring: refactor::Refactoring,
     quick_fixes: Option<quick_fixes::QuickFixContext>,
     language: language::ProjectLanguage,
+    runtime: project_runtime::ProjectRuntime,
     local_history: Option<std::sync::Arc<local_history::LocalHistory>>,
+    local_history_panel: Option<local_history::panel::Session>,
     format_on_save: bool,
     search: ProjectSearch,
     project_find: Option<(Entity<ProjectFind>, Subscription)>,
@@ -685,6 +690,9 @@ impl MainWindow {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_appearance(window.appearance(), cx);
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.project_activation_changed(window.is_window_active(), cx);
+        });
         // The window's watches end with it.
         let release = cx.on_release(|this: &mut MainWindow, cx: &mut App| {
             this.language.stop(cx);
@@ -704,9 +712,11 @@ impl MainWindow {
             refactoring: refactor::Refactoring::default(),
             quick_fixes: None,
             language: language::ProjectLanguage::configured(root.as_deref()),
+            runtime: project_runtime::ProjectRuntime::new(activation),
             local_history: root
                 .as_deref()
                 .and_then(local_history::LocalHistory::configured),
+            local_history_panel: None,
             format_on_save: false,
             search: ProjectSearch::default(),
             project_find: None,
@@ -1123,6 +1133,7 @@ impl MainWindow {
         if self.moving_file(&path) || !self.panes.close(pane, &path) {
             return;
         }
+        self.close_history_for_tab(pane, &path, cx);
         if let Some(editors) = self.pane_editors.get_mut(&pane) {
             editors.remove(&path);
             if editors.is_empty() {
@@ -1563,6 +1574,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::toggle_problems))
             .on_action(cx.listener(Self::toggle_git))
             .on_action(cx.listener(Self::refresh_git))
+            .on_action(cx.listener(Self::show_local_history))
             .on_action(cx.listener(Self::open_project_replace))
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::close_tab))
@@ -1794,6 +1806,10 @@ mod tests {
                 ("Quit OpenStorm".to_string(), Quit.name()),
                 ("Open File or Folder…".to_string(), OpenFileOrFolder.name()),
                 ("Save All".to_string(), SaveAll.name()),
+                (
+                    "Local History".to_string(),
+                    local_history::panel::ShowLocalHistory.name(),
+                ),
                 (
                     "Toggle Format on Save".to_string(),
                     ToggleFormatOnSave.name(),

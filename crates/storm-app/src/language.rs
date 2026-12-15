@@ -65,6 +65,7 @@ pub(super) struct ProjectLanguage {
     pending: BTreeMap<PathBuf, Option<Snapshot>>,
     requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
+    sync_on_focus: bool,
 }
 
 impl ProjectLanguage {
@@ -91,6 +92,14 @@ impl ProjectLanguage {
         }
     }
 
+    pub(super) fn has_work(&self) -> bool {
+        self.server.is_some() || self.running.is_some() || !self.versions.is_empty()
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.server.is_some()
+    }
+
     pub(super) fn handles(&self, path: &Path) -> bool {
         self.configuration
             .as_ref()
@@ -105,6 +114,42 @@ impl ProjectLanguage {
 }
 
 impl MainWindow {
+    pub(super) fn suspend_project_language(&mut self, cx: &mut Context<Self>) {
+        self.language.sync_on_focus |= self.language.has_work();
+        self.language.versions.clear();
+        self.language.pending.clear();
+        self.language.requests.clear();
+        self.language.stopped.store(true, Ordering::Release);
+        if let Some(server) = self.language.server.take() {
+            self.retire_language(server, cx);
+        }
+    }
+
+    fn retire_language(&mut self, server: ProjectSession, cx: &mut Context<Self>) {
+        let shutdown = cx.background_spawn(async move { server.shutdown(IO_TIMEOUT) });
+        self.language.running = Some(cx.spawn(async move |entity, cx| {
+            let _ = shutdown.await;
+            let _ = entity.update(cx, |view, cx| {
+                view.language.running = None;
+                view.flush_language(cx);
+            });
+        }));
+    }
+
+    pub(super) fn resume_project_language(&mut self, cx: &mut Context<Self>) {
+        if self.language.stopped.load(Ordering::Acquire) {
+            self.language.stopped = Arc::default();
+        }
+        let resume = std::mem::take(&mut self.language.sync_on_focus);
+        if resume || self.language.has_work() {
+            let paths: Vec<_> = self.editors.keys().cloned().collect();
+            for path in paths {
+                self.sync_language(&path, false, cx);
+            }
+            self.flush_language(cx);
+        }
+    }
+
     pub(super) fn request_language<R: Request>(
         &mut self,
         path: PathBuf,
@@ -130,6 +175,9 @@ impl MainWindow {
         + 'static,
         cx: &mut Context<Self>,
     ) -> Option<futures::channel::oneshot::Receiver<Started<T>>> {
+        if !self.runtime.active {
+            return None;
+        }
         self.sync_language(&path, true, cx);
         if !self.language.versions.contains_key(&path) {
             return None;
@@ -178,7 +226,7 @@ impl MainWindow {
     }
 
     fn run_language(&mut self, cx: &mut Context<Self>) {
-        if self.language.running.is_some() {
+        if !self.runtime.active || self.language.running.is_some() {
             return;
         }
         let Some(configuration) = self.language.configuration.clone() else {
@@ -188,6 +236,7 @@ impl MainWindow {
         let changes = std::mem::take(&mut self.language.pending);
         let requests = std::mem::take(&mut self.language.requests);
         let stopped = Arc::clone(&self.language.stopped);
+        let invalidated = Arc::clone(&stopped);
         let work = cx.background_spawn(async move {
             let mut session = match current {
                 Some(session) => session,
@@ -227,6 +276,14 @@ impl MainWindow {
             entity
                 .update(cx, |view, cx| {
                     view.language.running = None;
+                    if invalidated.load(Ordering::Acquire) {
+                        if let Ok(Some(server)) = result {
+                            view.retire_language(server, cx);
+                        } else {
+                            view.flush_language(cx);
+                        }
+                        return;
+                    }
                     match result {
                         Ok(session) => view.language.server = session,
                         Err(error) => {
@@ -234,12 +291,16 @@ impl MainWindow {
                             view.language.versions.clear();
                         }
                     }
-                    if !view.language.pending.is_empty() || !view.language.requests.is_empty() {
-                        view.run_language(cx);
-                    }
+                    view.flush_language(cx);
                 })
                 .ok();
         }));
+    }
+
+    fn flush_language(&mut self, cx: &mut Context<Self>) {
+        if !self.language.pending.is_empty() || !self.language.requests.is_empty() {
+            self.run_language(cx);
+        }
     }
 }
 
@@ -260,6 +321,60 @@ mod tests {
         std::fs::write(&typescript, "fixture").unwrap();
         assert_eq!(bundled_typescript(&executable), Some(typescript));
         assert_eq!(bundled_typescript(&contents.join("bin/openstorm")), None);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn background_language_grace_restarts_on_each_focus_change(cx: &mut TestAppContext) {
+        let project = temp_project("language-grace");
+        let file = project.join("a.ts");
+        cx.update(init);
+        let task = cx.update(|cx| open(Some(project.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let activate = |cx: &mut TestAppContext, active| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.project_activation_changed(active, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let stopped = window
+            .update(cx, |view, _, _| {
+                view.language.versions.insert(file, 1);
+                Arc::clone(&view.language.stopped)
+            })
+            .unwrap();
+
+        activate(cx, false);
+        cx.background_executor
+            .advance_clock(Duration::from_secs(299));
+        assert!(!stopped.load(Ordering::Acquire));
+        activate(cx, true);
+        activate(cx, false);
+        cx.background_executor
+            .advance_clock(Duration::from_secs(299));
+        assert!(!stopped.load(Ordering::Acquire));
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(stopped.load(Ordering::Acquire));
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.language.versions.is_empty());
+                assert!(view.language.sync_on_focus);
+            })
+            .unwrap();
+
+        activate(cx, true);
+        window
+            .update(cx, |view, window, _| {
+                assert!(!view.language.stopped.load(Ordering::Acquire));
+                assert!(!view.language.sync_on_focus);
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
         std::fs::remove_dir_all(project).unwrap();
     }
 

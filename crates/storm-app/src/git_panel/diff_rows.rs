@@ -1,4 +1,6 @@
+use gpui_kit::{Div, ParentElement as _, Styled as _, div, px, rgb};
 use std::ops::Range;
+use storm_editor::FONT_FAMILY;
 use storm_git::TextDiff;
 
 // Diff rows have no horizontal scrolling. Bound the text sent to GPUI even for a
@@ -6,25 +8,72 @@ use storm_git::TextDiff;
 const MAX_PREVIEW_CHARS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Context,
     Changed,
 }
 
-pub(super) struct Side {
+pub(crate) struct Side {
     pub number: usize,
     pub text: String,
 }
 
-pub(super) struct Row {
+pub(crate) struct Row {
     pub before: Option<Side>,
     pub after: Option<Side>,
     pub kind: Kind,
 }
 
+pub(crate) fn render(row: &Row) -> Div {
+    let changed = row.kind == Kind::Changed;
+    let old_color = if changed && row.before.is_some() {
+        0xdb6969
+    } else {
+        0x60656e
+    };
+    let new_color = if changed && row.after.is_some() {
+        0x53a66c
+    } else {
+        0x60656e
+    };
+    div()
+        .h(px(21.))
+        .flex()
+        .font_family(FONT_FAMILY)
+        .child(diff_side(row.before.as_ref(), old_color))
+        .child(diff_side(row.after.as_ref(), new_color))
+}
+
+fn diff_side(side: Option<&Side>, color: u32) -> Div {
+    div()
+        .w_1_2()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .border_color(rgb(color))
+        .border_l(px(3.))
+        .children(side.map(|side| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(52.))
+                        .text_right()
+                        .flex_none()
+                        .opacity(0.65)
+                        .child(side.number.to_string()),
+                )
+                .child(side.text.clone())
+        }))
+}
+
 /// Align both versions. Missing lines take up a row so positions never drift
 /// after an insertion or deletion.
-pub(super) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
+pub(crate) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     let before: Vec<_> = diff.before.as_deref().unwrap_or("").lines().collect();
     let after: Vec<_> = diff.after.as_deref().unwrap_or("").lines().collect();
     let mut rows = Vec::with_capacity(before.len().max(after.len()));

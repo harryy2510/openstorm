@@ -326,8 +326,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 - done when: golden fixtures cover captured bindings, parameters and unsupported control flow. App tests cover preview and undo.
 
 ### T45 Project resource limits
-- status: blocked
-- blocked by: [PR #23](https://github.com/harryy2510/openstorm/pull/23) reached its fix limit after the paired macOS scroll gate failed.
+- status: done
 - needs: T35, T36
 - crates: storm-analysis, storm-app, storm-lsp, storm-perf, storm-workspace
 - scope: pause background indexing, queue file events, stop background servers after the configured lifecycle interval, and shed caches on memory pressure.
@@ -447,7 +446,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: fixtures cover restart, concurrent saves, rename and deletion history, eviction, and partial writes. Unchanged saves produce no version.
 
 ### T61 Local History UI
-- status: todo
+- status: done
 - needs: T60, T50
 - crates: storm-app, storm-editor, storm-ui
 - scope: browse per-file Local History, open a comparison and restore a chosen version into the editor as an undoable edit.

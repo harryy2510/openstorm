@@ -1,7 +1,7 @@
 //! Runs the app's perf sessions as child processes and reads what they print.
 
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -71,7 +71,11 @@ impl Run {
         command
             .envs(env.iter().map(|(key, value)| (key, value)))
             .env(ENV, session)
-            .stdin(Stdio::null())
+            .stdin(if session == "projects" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(File::create(log)?);
         if let Some(file) = file {
@@ -101,6 +105,16 @@ impl Run {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Releases the project fixture after the harness samples the current application state.
+    pub fn continue_projects(&mut self) -> io::Result<()> {
+        let input = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the fixture has no stdin pipe"))?;
+        input.write_all(b"continue\n")
     }
 
     /// Waits for the perf event `name`, up to `timeout` from now. Other perf events are

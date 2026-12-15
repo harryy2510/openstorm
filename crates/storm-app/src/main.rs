@@ -22,6 +22,11 @@ fn main() {
         storm_app::perf::phase("run");
         storm_app::init(cx);
         storm_app::perf::phase("init");
+        if std::env::var(storm_app::perf::ENV).as_deref() == Ok("projects") {
+            storm_app::perf::run_projects(path, cx);
+            cx.activate(true);
+            return;
+        }
         let window = storm_app::open(path, cx);
         let perf = storm_app::perf::Session::from_env();
         cx.spawn(async move |cx| match window.await {
