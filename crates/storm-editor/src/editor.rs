@@ -1321,7 +1321,7 @@ impl Editor {
 
         let theme = syntax_theme(appearance);
 
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(visible.len());
         let mut folded_markers = Vec::new();
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
@@ -1332,8 +1332,14 @@ impl Editor {
         let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
         let mut hits = self.find_visible().peekable();
+        let folded = self.folds.has_folds();
+        let has_selection = !selection.is_empty() || !self.secondary.is_empty();
         for display in visible.clone() {
-            let line = self.folds.source_line(display);
+            let line = if folded {
+                self.folds.source_line(display)
+            } else {
+                display
+            };
             let y = px(layout.line_y(display));
             if self.breakpoints.as_ref().is_some_and(|lines| {
                 u32::try_from(line + 1).is_ok_and(|line| lines.contains(&line))
@@ -1343,7 +1349,7 @@ impl Editor {
                     size(px(7.), px(7.)),
                 ));
             }
-            if self.folds.begins_after(line) {
+            if folded && self.folds.begins_after(line) {
                 folded_markers.push(
                     origin
                         + point(
@@ -1361,8 +1367,6 @@ impl Editor {
                     error,
                 ));
             }
-            let start = rope.line_to_char(line);
-            let len = self.buffer.borrow().line_len(line);
             let StyledLine { text, runs } = self.styled_line(line, max_cells);
             let line_colors = runs
                 .into_iter()
@@ -1403,6 +1407,13 @@ impl Editor {
             );
             lines.push((display, shaped, number));
 
+            // Plain scrolling needs no character offsets for selection or find overlays.
+            // The primary caret is positioned separately below, at most once per frame.
+            if !has_selection && hits.peek().is_none() {
+                continue;
+            }
+            let start = rope.line_to_char(line);
+            let len = buffer.line_len(line);
             while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
                 if *hit_line != line {
                     continue;
