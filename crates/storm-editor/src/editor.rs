@@ -2989,24 +2989,24 @@ mod tests {
         select(&view, 1, 1, cx);
         owner.update(cx, |editor, cx| {
             editor.replace(0..0, "//é\r\n", cx);
-            // Row one now contains "a". Applying this first would destroy the fold
-            // and cut into the cached keyword instead.
-            editor.replace(5..8, "", cx);
+            // Delete only "a", keeping the CRLF before the fold header. Applying
+            // this first would destroy the fold and cut into the cached keyword.
+            editor.replace(5..6, "", cx);
             editor.select_to(0, false, cx);
         });
         cx.run_until_parked();
-        let changed = "//é\r\nfunction f() {\r\n  run();\r\n}\r\n";
+        let changed = "//é\r\n\r\nfunction f() {\r\n  run();\r\n}\r\n";
         assert_eq!(state(&owner, cx), (changed.into(), 0, 0));
         assert_eq!(state(&view, cx), (changed.into(), 5, 5));
         view.read_with(cx, |editor, _| {
-            assert!(editor.folds.begins_after(1));
-            assert_eq!(editor.folds.display_line(2), None);
+            assert!(editor.folds.begins_after(2));
+            assert_eq!(editor.folds.display_line(3), None);
             assert_eq!(editor.highlighter.as_ref().unwrap().version(), 2);
             assert_eq!(editor.shared_refreshes, 1);
         });
-        assert_eq!(kind_in(&view, cx, 1, "function"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&view, cx, 2, "function"), Some(TokenKind::Keyword));
         run_highlights(&view, cx);
-        assert_eq!(kind_in(&view, cx, 1, "function"), Some(TokenKind::Keyword));
+        assert_eq!(kind_in(&view, cx, 2, "function"), Some(TokenKind::Keyword));
     }
 
     #[gpui_kit::test]
