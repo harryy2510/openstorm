@@ -390,7 +390,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.left = self.left;
-            view.wrap.enabled = self.wrap.enabled;
+            view.wrap = self.split_wrap();
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
@@ -821,9 +821,9 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
-        self.wrap.set_pending_reveal(true);
         let caret = self.buffer.borrow().offset_to_point(self.head);
         self.folds.unfold(caret.line, false);
+        self.request_wrap_reveal();
         if let Some(display) = self.display_row(&self.buffer.borrow(), caret) {
             self.scroll_top = self.layout().scroll_to_reveal(display);
         }
@@ -3611,6 +3611,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn splitting_a_wrapped_view_keeps_its_source_and_fraction(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        owner.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.bounds.size.width = px(editor.layout().column_x(20));
+            editor.set_soft_wrap(true, cx);
+        });
+        cx.run_until_parked();
+        owner.update(cx, |editor, cx| {
+            editor.select_to(1020, false, cx);
+            editor.scroll_by(1007.5 - editor.scroll_top(), cx);
+        });
+        for width in [20, 10, 4] {
+            let child = owner.update(cx, |editor, cx| editor.split(cx));
+            child.update(cx, |editor, cx| {
+                narrow_view(editor);
+                let mut bounds = editor.bounds;
+                bounds.size.width = px(editor.layout().column_x(width));
+                editor.update_bounds(bounds, cx);
+            });
+            cx.run_until_parked();
+            child.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                assert_eq!(editor.caret(), 1020);
+                let layout = editor.layout();
+                let buffer = editor.buffer();
+                let row = editor.display_row(&buffer, Point::new(0, 1020)).unwrap();
+                assert_eq!(row, 1020 / width);
+                assert!(layout.visible_lines().contains(&row));
+                let top = editor.visual_row(&buffer, layout.line_at_y(0.));
+                if width == 4 {
+                    // The caret no longer fits. Scroll just enough to show it.
+                    assert_eq!(top.columns.start, 1004);
+                } else {
+                    assert_eq!(top.columns.start, 1000);
+                    assert_eq!(editor.scroll_top() % 20., 7.5);
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn wrapped_receiver_keeps_source_and_pixels_across_shared_edits(cx: &mut TestAppContext) {
         let text = "x".repeat(4096);
         let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
@@ -3702,6 +3745,55 @@ mod tests {
             let hit = boundary - 1..boundary + 1;
             assert_eq!(editor.find_hits(0), &[(0, hit.clone())]);
             assert_eq!(editor.find_hits(1), &[(1, hit)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn wrapped_find_reveals_the_match_after_unfolding(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let padding = "x".repeat(65_536);
+        let text = format!("function f() {{\n  run(); // {padding}needle\n}}\n");
+        let body = text.find("run").unwrap();
+        let hit = text.find("needle").unwrap();
+        let (editor, cx) = open_ts(cx, &text);
+        run_highlights(&editor, cx);
+        select(&editor, body, body, cx);
+        cx.simulate_keystrokes("alt-z cmd--");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout_ready());
+            assert_eq!(editor.folds.display_line(1), None);
+        });
+        cx.simulate_keystrokes("cmd-f n e e d l e");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout_ready());
+            assert_eq!(editor.selection(), hit..hit + 6);
+            let buffer = editor.buffer();
+            let point = buffer.offset_to_point(editor.caret());
+            let row = editor.display_row(&buffer, point).unwrap();
+            assert!(editor.layout().visible_lines().contains(&row));
+            assert!(editor.scroll_top() > 0.);
+        });
+
+        // A scroll between navigation and paint must cancel the deferred reveal.
+        cx.simulate_keystrokes("escape");
+        select(&editor, body, body, cx);
+        cx.simulate_keystrokes("cmd--");
+        cx.run_until_parked();
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.folds.display_line(1), None);
+            editor.select_to(hit, false, cx);
+            editor.select_to(hit + 6, true, cx);
+            editor.scroll_by(-100., cx);
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout_ready());
+            assert_eq!(editor.selection(), hit..hit + 6);
+            assert_eq!(editor.scroll_top(), 0.);
         });
     }
 

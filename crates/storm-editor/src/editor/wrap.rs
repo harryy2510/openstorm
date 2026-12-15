@@ -404,33 +404,23 @@ pub(super) struct Wrap {
     pub(super) enabled: bool,
     ready: Option<(Geometry, WrapMap)>,
     pending: Option<Pending>,
+    // Navigation may open a fold before paint schedules the next reflow.
+    reveal_caret: bool,
     // Character offset in the latest delivered revision and pixel displacement.
     shared_anchor: Option<(usize, f64)>,
 }
 
 impl Wrap {
-    fn pending_reveal(&self) -> bool {
-        self.pending.as_ref().is_some_and(|job| job.reveal_caret)
-    }
-
     pub(super) fn reset_source(&mut self) {
+        self.reveal_caret = false;
         self.shared_anchor = None;
         self.ready = None;
     }
 
     pub(super) fn manual_scroll(&mut self, delta: f64) {
-        self.set_pending_reveal(false);
+        self.reveal_caret = false;
         if let Some((_, pixels)) = &mut self.shared_anchor {
             *pixels += delta;
-        }
-    }
-
-    pub(super) fn set_pending_reveal(&mut self, reveal: bool) {
-        if reveal {
-            self.shared_anchor = None;
-        }
-        if let Some(pending) = &mut self.pending {
-            pending.reveal_caret = reveal;
         }
     }
 }
@@ -453,7 +443,6 @@ impl Geometry {
 
 struct Pending {
     geometry: Geometry,
-    reveal_caret: bool,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -510,6 +499,35 @@ fn map_anchor(anchor: usize, range: Range<usize>, inserted: usize) -> usize {
 }
 
 impl Editor {
+    pub(super) fn request_wrap_reveal(&mut self) {
+        self.wrap.shared_anchor = None;
+        self.wrap.reveal_caret = self.wrap.enabled && !self.layout_ready();
+    }
+
+    /// The new pane has no row map yet, and its width can differ from ours.
+    /// Copy the source location before its temporary layout clamps the scroll.
+    pub(super) fn split_wrap(&self) -> Wrap {
+        if !self.wrap.enabled {
+            return Wrap::default();
+        }
+        let buffer = self.buffer.borrow();
+        let anchor = self.wrap.shared_anchor.unwrap_or_else(|| {
+            let (point, pixels) = self.wrap_anchor();
+            (buffer.point_to_offset(point), pixels)
+        });
+        let layout = self.layout();
+        let caret = buffer.offset_to_point(self.head);
+        let visible = self
+            .display_row(&buffer, caret)
+            .is_some_and(|row| layout.scroll_to_reveal(row) == layout.scroll_top);
+        Wrap {
+            enabled: true,
+            shared_anchor: Some(anchor),
+            reveal_caret: self.wrap.reveal_caret || (self.layout_ready() && visible),
+            ..Wrap::default()
+        }
+    }
+
     /// Reflow just this view. The document and the other splits are untouched.
     pub fn set_soft_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.wrap.enabled == enabled {
@@ -695,6 +713,7 @@ impl Editor {
     pub(super) fn sync_wrap(&mut self, cx: &mut Context<Self>) {
         let enabled = self.wrap.enabled;
         if !enabled {
+            self.wrap.reveal_caret = false;
             self.wrap.shared_anchor = None;
             if self.wrap.ready.is_some() {
                 let anchor = self.wrap_anchor();
@@ -716,6 +735,7 @@ impl Editor {
             .is_some_and(|(key, _)| key.matches(source, width, enabled, folds))
         {
             self.wrap.pending = None;
+            self.wrap.reveal_caret = false;
             return;
         }
         if self
@@ -749,7 +769,6 @@ impl Editor {
         let task = cx.spawn(async move |entity, cx| {
             let map = work.await;
             let _ = entity.update(cx, |editor, cx| {
-                let reveal = editor.wrap.pending_reveal();
                 editor.wrap.pending = None;
                 if result_key.matches(
                     editor.buffer.borrow().rope(),
@@ -758,18 +777,15 @@ impl Editor {
                     editor.folds.generation(),
                 ) {
                     editor.install_wrap(result_key, map);
-                    if reveal {
+                    if editor.wrap.reveal_caret {
                         editor.reveal_caret();
                     }
                     cx.notify();
                 }
             });
         });
-        // A resize can supersede an edit's reflow before it finishes.
-        let reveal_caret = self.wrap.pending_reveal();
         self.wrap.pending = Some(Pending {
             geometry,
-            reveal_caret,
             cancel,
             _task: task,
         });
