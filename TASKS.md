@@ -530,15 +530,37 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: pass every T74 check above and retain #50's tests for Find, highlighting, manual scroll and resize, queued edits, single and multi-caret typing and deletion, narrow and wide replacements, grouped history and reload. Add the [two-pane Enter regression](https://github.com/harryy2510/openstorm/pull/50#issuecomment-7731295509) with `abc\n`, `N + 8` x characters (`N = 5 * 1024 * 1024`), `\tY` and 50 more x characters. With the first caret at offset 1 and the second just after Y at scroll column N, press Enter twice in the first pane and undo each edit. Check both panes immediately and after each executor drain for correct text, caret and click offsets, bounded character visits and no launches beyond the initial index. The second pane must stay at N and show `xxxxxxxx    Y` with the shifted caret and hit after Y.
 
 ### T70 Visual soft wrap
-- status: todo
+- status: blocked
+- reason: [PR #56](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738202810) reached four fix rounds. The [review](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738192396) confirmed nine earlier fixes but found that a later mouse drag can enlarge an earlier queued replacement. [Linux formatting](https://github.com/harryy2510/openstorm/actions/runs/49561802298/job/152603557760) also failed. Preserve the branch and its tests for T78 through T80.
 - needs: T59, T64, T77
 - crates: storm-editor
 - scope: add a wrap toggle, cancellable layout and visual row navigation without changing file contents. Keep gutter actions, folding and search aligned with the text.
 - done when: headless tests cover wrapped clicks, vertical movement, combining marks, selection, editing, undo, resize, split views, gutter actions, folds and find. Verify caret reveal respects manual scrolling and unchanged frames schedule no further reflow.
 
+### T78 Compact visual row geometry
+- status: todo
+- needs: T59, T64, T77
+- crates: storm-editor
+- scope: extract the [row map from #56](https://github.com/harryy2510/openstorm/blob/a302cf7f9f2efaf7eaa40aff81ab246d19dda825/crates/storm-editor/src/editor/wrap.rs) into a layout module. Share cell measurement with unwrapped layout. Keep wrap-only helpers in the test build until T80 consumes them. Support cancellation, bounded edit patches and compact storage for dense breaks.
+- done when: retain the row mapping and storage tests from #56. Check round trips at boundaries, folds, CRLF, tabs, wide glyphs and combining marks, including a narrow view with over 128k breaks. Check constant storage for a uniform 5 MiB line, bounded buffer counts and disposal on dense tabbed rows, cancellation and equivalence of patched and rebuilt maps.
+
+### T79 Keep keyboard and pointer input in order during layout changes
+- status: todo
+- needs: T59, T64, T77
+- crates: storm-editor, storm-app
+- scope: serialize pending actions, text, clicks, drag extensions, release and autoscroll in the editor. Coalesce redundant pointer moves without losing the final endpoint or crossing another action. Protect queued edits across panes, reload, close, save and quit. Exercise the pending path with a controlled layout delay in headless tests, keeping ordinary input immediate. Apply the [multiline tuple fix](https://github.com/harryy2510/openstorm/actions/runs/49561802298/job/152603557760) in storm-app and pass Linux formatting.
+- done when: compare queued and immediate input using a ten-cell row step. From offset zero on 4,096 x characters, issue Shift+Down, type `b`, then drag from cell 2 to 7 and release. Replace exactly ten characters and verify undo. Also issue Down, drag, release and type before draining. Replace only the dragged range. Check bounded drag storage, autoscroll and cancellation. Retain the split reload, save, close and last-tab save or discard tests from #56, including two successive layout waits without paint. Check disk contents after save.
+
+### T80 Integrate visual soft wrap with ordered input
+- status: todo
+- needs: T78, T79
+- crates: storm-editor, storm-app, docs, .claude/skills
+- scope: integrate the [per-pane wrap toggle and tests from #56](https://github.com/harryy2510/openstorm/tree/a302cf7f9f2efaf7eaa40aff81ab246d19dda825) with the compact map and ordered input. Run cancellable reflow off the UI thread, reject stale results and preserve T77 when wrap is off.
+- done when: meet every T70 criterion above and retain all #56 regressions. Repeat both [drag sequences](https://github.com/harryy2510/openstorm/pull/56#issuecomment-7738192396) while narrowing a real wrapped view from 20 to 10 cells before reflow completes. Verify text, selection, undo, reload and close. Check both split anchors and fractional scroll through shared edits, visible carets on resize and exact-fit final rows, Find after unfolding, manual scroll overrides, gutter alignment and idle frames.
+
 ### T71 Large-file input and paint evidence
 - status: todo
-- needs: T69, T70
+- needs: T69, T80
 - crates: storm-app, storm-perf, .github/workflows
 - scope: exercise real typing and scrolling with wrap off and on for a 100 MiB file and a 5 MiB single line. Measure horizontal movement on an unwrapped single line. Preserve the existing paired and Git and Run workloads.
 - done when: tests reject missing, malformed or short sessions. Each case records 1,000 typing and 1,000 scrolling attempts with actual movement and paint. The paired gate including idle CPU passes, and the fixtures meet SPEC input and paint limits with reference evidence where D15 requires it.
