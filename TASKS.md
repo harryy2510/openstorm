@@ -341,7 +341,7 @@ Start with T33 (Oxc file facts) and T34 (TypeScript transport). Build T35 and T3
 
 ### T47 M2 reference gate
 - status: todo
-- needs: T38, T40, T41, T43, T44, T45, T46
+- needs: T38, T40, T41, T43, T44, T45, T46, T87
 - crates: docs
 - scope: record the reference Mac results for the existing budgets, project resource and analysis budgets, and the manual M2 checklist.
 - done when: the exact main binaries pass all applicable SPEC budgets on the reference MacBook and HANDOFF records the results and owner validation status.
@@ -593,6 +593,42 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - crates: storm-app, storm-analysis, storm-debug, storm-lsp, storm-run, storm-workspace (watch teardown), storm-perf
 - scope: validate five projects, switching focus, memory pressure and repeated open and close, including user run and debug sessions.
 - done when: lifecycle tests demonstrate no leaked background servers, watchers, terminal or debug processes. Mac sessions cover active and inactive CPU, startup, typing, scroll, index, search and per-project RSS.
+
+### Reference evidence for T47, T57 and T66
+
+T84 through T86 can start together. T87 joins them. T84 and T86 keep tests beside their scripts and register separate calls at opposite ends of the test cases in `scripts/agent/test.sh`. Only GitHub Actions runs tests and measurements. Hosted CI keeps its paired regression gate and `--budgets show` (D15). Its conditional five-project run skips main.
+
+No reference runner is registered. Before collecting evidence the owner must authorize a separate restricted private Actions context, reviewed workflow and helpers, read-only access to the public build artifacts and an isolated M-series MacBook with a graphical session, Git and Node. Keep the runner inaccessible to this public repo, forks and untrusted workflows. No provisioning or live workflow changes belong to these tasks.
+
+T47 waits for a successful private run and review of inactive CPU against SPEC's approximate zero target. T47, T57 and T66 may cite the same complete evidence only for the same measured revision and package. Record the run links, hashes, Mac model, results and each manual checklist in HANDOFF. Recheck the published candidate at T66 and repeat measurement for a replacement. Owner passes and ordered closure remain separate (D17, T67).
+
+### T84 Verify the two published inputs
+- status: todo
+- needs: T9, T11
+- crates: scripts
+- scope: Add a read-only resolver under `scripts/reference/inputs` for one full main SHA in `harryy2510/openstorm`. Require successful main push runs of `ci.yml` and `nightly.yml` at that SHA, fetch CI's unexpired `macos-binaries` and the published `nightly` prerelease's `OpenStorm-macos-arm64.zip` by ID, and write a manifest with SHA, run IDs, artifact and asset IDs and verified SHA-256 digests.
+- done when: Hosted `agent-scripts` tests use a fake API and archives. `exact_inputs` checks both downloads against GitHub digests and matches main, tag and release notes before and after download. `reject_inputs` fails on a fork, PR, wrong workflow, branch or SHA, failed or skipped publication, missing, expired or duplicate input, absent digest, corrupt bytes, API failure or moving release. Never fall back to latest or run downloaded code here.
+
+### T85 Reject incomplete reference samples
+- status: todo
+- needs: T46, T56, T69
+- crates: storm-perf
+- scope: In `session.rs`, `main.rs` and `tool_workload.rs`, reject malformed samples and absent frame counts before aggregation. Use the existing metric table in `lib.rs` to enforce SPEC's strict upper bounds in gate mode while keeping zero valid for zero-count budgets and preserving hosted regression rules.
+- done when: Hosted workspace tests `complete_sessions` require 1,000 typing attempts including misses, nonempty scrolling through completion on the 10,000-line fixture, 100 Search Everywhere queries and one Find in Files result on 50,000 files and both 5,000-file Oxc timings per round as applicable. Reject short, extra or malformed payloads, negative timings, missing or fractional misses and premature exit in ordinary and Git and Run sessions. `reference_limits` tests below, at and above each limit, zero versus one miss or drop, missing metrics and unchanged D15 comparisons.
+
+### T86 Collect the full MacBook report
+- status: todo
+- needs: T65, T71
+- crates: scripts
+- scope: Add a driver under `scripts/reference/measure` taking verified `storm-perf`, the extracted Nightly app, revision and Nightly run ID. Probe the actual Mac model, chip, architecture and macOS version, check the owner-approved physical MacBook profile and GUI, then use a fresh directory for full `run --revision … --run-id … --idle-secs 60`, `compare --require-idle --budgets gate`, and unconditional `tools`, `large` and `projects` with `--budgets gate` and bundled TypeScript.
+- done when: Hosted `agent-scripts` tests with fake probes and harness check `reference_commands` for exact app paths, arguments and failure propagation. `complete_reports` requires all four fresh JSON reports, matching idle provenance, startup, highlight, typing, scroll, RSS, search and Oxc metrics, Git and Run frames, all eight D23 sessions for 100 MiB and a 5 MiB line in both wrap modes, five RSS increments, server lifecycle through cleanup and both 60 s CPU samples. Reject hosted VMs, unknown hardware, stale, malformed, missing or duplicate data and any failed gate. Retain diagnostics and flag inactive CPU for manual assessment.
+
+### T87 Connect the private reference Actions job
+- status: todo
+- needs: T84, T85, T86
+- crates: scripts, docs
+- scope: Supply an inert template under `scripts/reference` and an owner runbook in `docs` following GitHub's [runner isolation](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) and [dispatch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). Allow only owner `workflow_dispatch` on the protected private default branch, restrict runner access to that workflow and ref, pin actions and reviewed helpers, and pass only the candidate SHA to T84 with a scoped read token confined to retrieval.
+- done when: Hosted `agent-scripts` tests parse the template and simulate the job offline. `private_only` rejects public, PR, alternate ref and unauthorized dispatch before Mac scheduling, arbitrary checkout or artifact selection and credentials in measurement steps. `verified_bundle` rejects unsafe archive paths, links, non-arm64 executables, invalid plist or bundle ID, failed deep strict signature verification or missing TypeScript or js-debug resources before T86. Only CI's `storm-perf` and Nightly's `OpenStorm.app/Contents/MacOS/openstorm` supply the measured pair. `evidence_upload` ties their hashes, T84 manifest, reference run ID, hardware, reports, summary and logs to one attempt, preserves diagnostics on failure and fails on missing evidence or upload errors. No real Mac result is required to ship the template.
 
 ### T66 M4 engineering and candidate gate
 - status: todo
