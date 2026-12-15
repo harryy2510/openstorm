@@ -555,6 +555,25 @@ pub fn style_line(
     spans: &[HighlightSpan],
     max_cells: usize,
 ) -> StyledLine {
+    style_line_from(chars, line_start, spans, max_cells, 0)
+}
+
+pub(crate) fn style_line_from(
+    chars: impl Iterator<Item = char>,
+    line_start: usize,
+    spans: &[HighlightSpan],
+    max_cells: usize,
+    origin: usize,
+) -> StyledLine {
+    if spans.is_empty() {
+        let text = crate::layout::clip_line_from(chars, max_cells, origin);
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(text.len(), None)]
+        };
+        return StyledLine { text, runs };
+    }
     let mut text = String::new();
     let mut runs: Vec<(usize, Option<TokenKind>)> = Vec::new();
     let mut display = 0;
@@ -562,7 +581,7 @@ pub fn style_line(
     let mut byte = line_start;
     let mut at = 0;
     for ch in chars {
-        let next = advance(display, ch);
+        let next = advance(origin + display, ch) - origin;
         if next == display {
             zero_run += 1;
             if zero_run > MAX_ZERO_WIDTH_RUN {
@@ -1134,6 +1153,14 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_highlight_runs_use_the_same_tab_stops_as_plain_text() {
+        let spans = [span(2..3, TokenKind::Keyword)];
+        let line = style_line_from("\tb".chars(), 1, &spans, 4, 1);
+        assert_eq!(line.text, "   b");
+        assert_eq!(line.runs, vec![(3, None), (1, Some(TokenKind::Keyword))]);
+    }
+
+    #[test]
     fn style_line_clips_like_clip_line() {
         let lines = [
             "",
@@ -1147,6 +1174,13 @@ mod tests {
             let spans = [span(0..3, TokenKind::Keyword)];
             for max_cells in 0..14 {
                 let styled = style_line(line.chars(), 0, &spans, max_cells);
+                let plain = style_line(line.chars(), 1234, &[], max_cells);
+                assert_eq!(plain.text, styled.text);
+                if plain.text.is_empty() {
+                    assert!(plain.runs.is_empty());
+                } else {
+                    assert_eq!(plain.runs, vec![(plain.text.len(), None)]);
+                }
                 assert_eq!(
                     styled.text,
                     clip_line(line.chars(), max_cells),

@@ -11,7 +11,7 @@ use storm_buffer::Rope;
 use super::{Editor, EditorColors};
 use crate::actions::Command;
 use crate::find::{MatchIndex, Pattern, Query};
-use crate::layout::{Layout, char_column};
+use crate::layout::{Layout, char_column_from, window_start};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -27,6 +27,7 @@ struct Matches {
 
 struct Viewport {
     lines: Vec<Range<usize>>,
+    left: usize,
     cells: usize,
     matches: Vec<(usize, Range<usize>)>,
 }
@@ -268,7 +269,7 @@ impl Editor {
 
     pub(super) fn sync_find_viewport(
         &mut self,
-        layout: Layout,
+        layout: &Layout,
         cells: usize,
         cx: &mut Context<Self>,
     ) {
@@ -277,20 +278,22 @@ impl Editor {
             return;
         };
         let lines = self.folds.visible_source_lines(layout.visible_lines());
+        let left = layout.left;
         if bar.view_task.is_some()
             || bar
                 .viewport
                 .as_ref()
-                .is_some_and(|view| view.lines == lines && view.cells == cells)
+                .is_some_and(|view| view.lines == lines && view.left == left && view.cells == cells)
         {
             return;
         }
         let rope = self.buffer.borrow().rope().clone();
         let cancel = bar.cancel.clone();
         let view_cancel = cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { visible_matches(&rope, &matches, lines, cells, &view_cancel) });
+        let layout = layout.clone();
+        let work = cx.background_executor().spawn(async move {
+            visible_matches(&rope, &matches, lines, &layout, cells, &view_cancel)
+        });
         bar.view_task = Some(cx.spawn(async move |entity, cx| {
             let result = work.await;
             entity
@@ -560,16 +563,21 @@ fn visible_matches(
     rope: &Rope,
     matches: &Matches,
     lines: Vec<Range<usize>>,
+    layout: &Layout,
     cells: usize,
     cancel: &AtomicBool,
 ) -> Option<Viewport> {
+    let left = layout.left;
     let mut visible = Vec::new();
     for line in lines.iter().cloned().flatten() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let start = rope.line_to_char(line);
-        let column = char_column(rope.line(line).chars(), cells as f32 + 0.5);
+        let slice = rope.line(line);
+        let first = window_start(slice, left);
+        let start = rope.line_to_char(line) + first;
+        let chars = slice.chars_at(first);
+        let column = char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
         let end = start + column;
         let bytes = rope.char_to_byte(start)..rope.char_to_byte(end);
         for hit in matches
@@ -584,6 +592,7 @@ fn visible_matches(
     }
     Some(Viewport {
         lines,
+        left,
         cells,
         matches: visible,
     })
@@ -594,6 +603,35 @@ mod tests {
     use super::*;
     use crate::editor::tests::open;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn find_window_uses_the_hidden_wide_glyphs_phase() {
+        let text = "界X\tY".to_owned();
+        let rope = Rope::from_str(&text);
+        let cancel = AtomicBool::new(false);
+        let query = Query {
+            text: "Y".into(),
+            ..Query::default()
+        };
+        let pattern = query.compile().unwrap().unwrap();
+        let index = pattern.index(&text, &cancel).unwrap();
+        let matches = Matches {
+            text,
+            pattern,
+            index,
+        };
+        let metrics = crate::layout::Metrics {
+            cell_width: 8.,
+            line_height: 20.,
+        };
+        let origins = Arc::new(std::collections::BTreeMap::from([(0, 3)]));
+        let layout = Layout::new(metrics, 1, 0., 20.)
+            .with_left(2)
+            .with_origins(&origins);
+        let lines = std::iter::once(0..1).collect();
+        let view = visible_matches(&rope, &matches, lines, &layout, 1, &cancel).unwrap();
+        assert_eq!(view.matches, [(0, 3..4)]);
+    }
 
     #[gpui_kit::test]
     fn find_keys_select_matches_wrap_and_keep_the_document_unchanged(cx: &mut TestAppContext) {

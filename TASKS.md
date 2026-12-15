@@ -523,7 +523,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: row mapping tests compare surviving keys and values with fresh rope positions after insertions, deletions, replacements and CRLF boundary changes, including a zero net change in line count. A headless split test checks the same mapping in delivery order for queued edits, undo and redo, with one final refresh per group and no retained rope per edit.
 
 ### T77 Keep horizontal navigation stable when rows move
-- status: todo
+- status: done
 - needs: T72, T76
 - crates: storm-editor, .claude/skills
 - scope: integrate the [horizontal navigation and tests from #50](https://github.com/harryy2510/openstorm/tree/5711b103ab70c6bca84deb086f64e05e0a9e7899/crates/storm-editor/src) with T76. Rekey unaffected tab checkpoints and viewport origins in both panes, repair bounded inline edits and discard stale work.
