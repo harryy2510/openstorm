@@ -16,6 +16,7 @@ storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
 storm-debug = { path = "../storm-debug" }
 storm-editor = { path = "../storm-editor" }
+storm-git = { path = "../storm-git" }
 storm-history = { path = "../storm-history" }
 storm-lsp = { path = "../storm-lsp" }
 storm-run = { path = "../storm-run" }

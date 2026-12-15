@@ -383,7 +383,7 @@ impl MainWindow {
     fn refactor_picker_is_open(&self) -> bool {
         matches!(
             self.search.popup.as_ref().map(|popup| popup.mode),
-            Some(Mode::MovePath | Mode::Refactor | Mode::QuickFix)
+            Some(Mode::MovePath | Mode::Rename | Mode::Refactor | Mode::QuickFix)
         )
     }
 
@@ -406,7 +406,7 @@ impl MainWindow {
         }
         if popup.mode == Mode::Rename {
             let query = popup.picker.read(cx).query().trim().to_owned();
-            self.build_rename_preview(query, window, cx);
+            self.build_named_refactor_preview(query, window, cx);
             return;
         }
         if popup.mode == Mode::Refactor {

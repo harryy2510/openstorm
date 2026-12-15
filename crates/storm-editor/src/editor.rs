@@ -178,6 +178,13 @@ pub enum TextChanged {
     Reload,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineChange {
+    Added,
+    Modified,
+    Deleted,
+}
+
 impl EventEmitter<TextChanged> for Editor {}
 
 /// A text editor over one buffer: caret, selection and vertical scrolling.
@@ -187,6 +194,7 @@ pub struct Editor {
     type_information: Option<(Rope, usize, SharedString)>,
     inlay_hints: Option<(Rope, BTreeMap<usize, SharedString>)>,
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
+    changed_lines: Option<(Rope, Arc<BTreeMap<usize, LineChange>>)>,
     test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
     breakpoints: Option<Arc<BTreeSet<u32>>>,
     /// A signal is only needed once there is a second view of this buffer.
@@ -252,6 +260,7 @@ impl Editor {
             type_information: None,
             inlay_hints: None,
             problem_lines: None,
+            changed_lines: None,
             test_lines: None,
             breakpoints: None,
             document_changes: None,
@@ -310,6 +319,7 @@ impl Editor {
             view.head = self.head;
             view.scroll_top = self.scroll_top;
             view.problem_lines = self.problem_lines.clone();
+            view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
             view.breakpoints = self.breakpoints.clone();
             view.subscribe_document(&changes, cx);
@@ -477,6 +487,32 @@ impl Editor {
 
     fn current_problem_lines(&self) -> Option<&BTreeMap<usize, bool>> {
         let (source, lines) = self.problem_lines.as_ref()?;
+        self.buffer
+            .borrow()
+            .rope()
+            .is_instance(source)
+            .then_some(lines)
+    }
+
+    pub fn set_changed_lines(
+        &mut self,
+        source: Rope,
+        lines: Arc<BTreeMap<usize, LineChange>>,
+        cx: &mut Context<Self>,
+    ) {
+        if lines.is_empty() && self.changed_lines.is_none() {
+            return;
+        }
+        self.changed_lines = (!lines.is_empty()).then_some((source, lines));
+        cx.notify();
+    }
+
+    pub fn changed_line(&self, line: usize) -> Option<LineChange> {
+        self.current_changed_lines()?.get(&line).copied()
+    }
+
+    fn current_changed_lines(&self) -> Option<&BTreeMap<usize, LineChange>> {
+        let (source, lines) = self.changed_lines.as_ref()?;
         self.buffer
             .borrow()
             .rope()
@@ -1325,6 +1361,7 @@ struct Frame {
     folded_markers: Vec<gpui_kit::Point<Pixels>>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     problems: Vec<(Bounds<Pixels>, bool)>,
+    changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
     breakpoints: Vec<Bounds<Pixels>>,
     selection: Vec<Bounds<Pixels>>,
     brackets: [Option<Bounds<Pixels>>; 2],
@@ -1412,6 +1449,8 @@ impl Editor {
         let hints = self.current_hints();
         let problem_lines = self.current_problem_lines();
         let mut problems = Vec::new();
+        let changes = self.current_changed_lines();
+        let mut changed_lines = Vec::new();
         let mut breakpoints = Vec::new();
         let mut selection_rects = Vec::new();
         let mut secondary_carets = Vec::new();
@@ -1433,6 +1472,17 @@ impl Editor {
                 plain.next().unwrap()
             };
             let y = px(layout.line_y(display));
+            if let Some(&change) = changes.and_then(|changes| changes.get(&line)) {
+                let height = if change == LineChange::Deleted {
+                    px(3.)
+                } else {
+                    line_height
+                };
+                changed_lines.push((
+                    Bounds::new(origin + point(px(0.), y), size(px(3.), height)),
+                    change,
+                ));
+            }
             if self.breakpoints.as_ref().is_some_and(|lines| {
                 u32::try_from(line + 1).is_ok_and(|line| lines.contains(&line))
             }) {
@@ -1453,7 +1503,7 @@ impl Editor {
             if let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
                 problems.push((
                     Bounds::new(
-                        origin + point(px(2.), y + line_height * 0.3),
+                        origin + point(px(3.), y + line_height * 0.3),
                         size(px(3.), line_height * 0.4),
                     ),
                     error,
@@ -1585,6 +1635,7 @@ impl Editor {
             folded_markers,
             inlay_hints,
             problems,
+            changed_lines,
             breakpoints,
             selection: selection_rects,
             brackets,
@@ -1641,6 +1692,7 @@ fn paint(
         folded_markers,
         inlay_hints,
         problems,
+        changed_lines,
         breakpoints,
         selection,
         brackets,
@@ -1683,6 +1735,14 @@ fn paint(
         for (marker, error) in problems {
             let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
             window.paint_quad(fill(marker, color));
+        }
+        for (marker, change) in changed_lines {
+            let color = match change {
+                LineChange::Added => 0x46a758,
+                LineChange::Modified => 0x4c8ee8,
+                LineChange::Deleted => 0xe14f55,
+            };
+            window.paint_quad(fill(marker, rgb(color)));
         }
         for marker in breakpoints {
             window.paint_quad(fill(marker, rgb(0xe14f55)).corner_radii(px(3.5)));

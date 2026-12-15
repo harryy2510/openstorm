@@ -10,6 +10,7 @@ use oxc_syntax::module_record::{
     ExportExportName, ExportImportName, ExportLocalName, ImportImportName, NameSpan,
 };
 
+mod extract;
 mod move_imports;
 mod navigation;
 mod optimize_imports;
@@ -17,6 +18,7 @@ mod project;
 mod rename;
 mod vitest;
 
+pub use extract::{ExtractKind, extract_expression};
 pub use move_imports::ImportMoveEdits;
 pub use navigation::{NavigationSnapshot, SymbolLocation};
 pub use optimize_imports::optimize_imports;

@@ -8796,6 +8796,7 @@ dependencies = [
  "storm-buffer",
  "storm-debug",
  "storm-editor",
+ "storm-git",
  "storm-history",
  "storm-lsp",
  "storm-run",
