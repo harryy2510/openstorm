@@ -479,7 +479,8 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: app tests update and reload preferences, confirm shared styling across tool windows, and keep a valid default when a saved keymap or font cannot load.
 
 ### T68 Bounded large-file editing
-- status: todo
+- status: blocked
+- reason: [PR #45](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440) exhausted four rounds. Linux formatting failed. Shared edits can cancel a pending End jump or cause a distant tab to trigger reindexing per key. Keep the failed head open. T72 to T74 cover this scope.
 - needs: T62
 - crates: storm-editor
 - scope: keep editing, highlighting and paint bounded for large documents and minified lines with visual wrap off. Clip work to the viewport and preserve logical line positions.
@@ -492,9 +493,30 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - scope: include each binary's revision, baseline run ID, process CPU time and sample duration in the macOS performance artifact. Keep the current sample, comparison, thresholds and failure behavior.
 - done when: report tests distinguish baseline and candidate samples and catch missing or malformed measurements. CI preserves diagnostic data on a failed comparison and a planted idle CPU regression still fails the gate.
 
+### T72 Bounded syntax windows
+- status: todo
+- needs: T62
+- crates: storm-editor
+- scope: cap syntax work in highlight.rs for oversized visible lines and margins. Keep the tree, edits and cached spans usable on return. Leave horizontal geometry to T74.
+- done when: tests cover a 5 MiB row between short rows, repeated viewport changes, UTF-8 boundaries, CRLF and pending edits. Verify no oversized parse starts and returning applies the edits incrementally.
+
+### T73 Shared edit delivery
+- status: todo
+- needs: T62
+- crates: storm-editor
+- scope: update split views in editor.rs from ordered shared edits. Apply cursor, fold and syntax deltas in order and refresh layout and search once for the current snapshot. Avoid retaining a rope version per edit in large groups.
+- done when: headless tests cover two queued edits, grouped replacements, undo and redo across CRLF, reload and independent split carets. Assert one final refresh per group and bounded snapshot retention.
+
+### T74 Horizontal navigation on long lines
+- status: todo
+- needs: T72, T73
+- crates: storm-editor
+- scope: clip paint, selection, Find, hit testing and caret reveal to the unwrapped viewport. Use cancellable tab indexing and preserve unaffected checkpoints across shared edits. Retry pending End from the shifted caret and avoid searching the distant suffix when the current scroll already fits.
+- done when: retain the [T68 regressions](https://github.com/harryy2510/openstorm/pull/45) for scrolling, clicks, movement, selection, edits and undo on 100 MiB and a 5 MiB line, CRLF, wide and combining characters, and bounded walks at both ends. Test two narrow panes before and after indexing, including [End during an edit](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853223) and [typing near the start with a distant tab](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440). Require correct text, caret and hit positions without per-key rescans.
+
 ### T70 Visual soft wrap
 - status: todo
-- needs: T59, T64, T68
+- needs: T59, T64, T74
 - crates: storm-editor
 - scope: add a wrap toggle, cancellable layout and visual row navigation without changing file contents. Keep gutter actions, folding and search aligned with the text.
 - done when: headless tests cover wrapped clicks, vertical movement, combining marks, selection, editing, undo, resize, split views, gutter actions, folds and find. Verify caret reveal respects manual scrolling and unchanged frames schedule no further reflow.
