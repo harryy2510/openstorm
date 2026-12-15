@@ -25,7 +25,7 @@ Write tests alongside code. GitHub Actions runs all checks in `.github/workflows
 
 ## Patterns in use
 
-- For a real Chrome debug session on Linux, set `OPENSTORM_JS_DEBUG` to the pinned bundle's `src/flatSessionLauncher.js` and `OPENSTORM_CHROME` to the Chrome executable. Run `OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored` with Xvfb and xauth installed. This starts the normal browser on a virtual display with its sandbox enabled. Without that variable the fixture uses headless Chrome. Both paths check the mapped breakpoint, watch, step, console result and process teardown.
+- For a real Chrome debug session on Linux, set `OPENSTORM_JS_DEBUG` to the pinned bundle's `src/flatSessionLauncher.js` and `OPENSTORM_CHROME` to the Chrome executable. Run `OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored` with Xvfb and xauth installed. This starts sandboxed Chrome on X11 with automation enabled and no desktop keyring or search-choice prompt in the disposable test profile (`crates/storm-debug/src/client.rs:1110`). The pinned js-debug launcher waits for a page before navigating (`src/targets/browser/browserLauncher.ts:286–305`). CI prints the Chrome version and tails `CHROME_LOG_FILE` on failure, preserving the original exit status. Without `OPENSTORM_TEST_CHROME_WINDOWED` the fixture uses headless Chrome. Both paths check the mapped breakpoint, watch, step, console result and process teardown.
 
 Headless GPUI test (storm-app, `src/lib.rs`). The crate needs `gpui-kit = { workspace = true, features = ["test-support"] }` under `[dev-dependencies]`.
 

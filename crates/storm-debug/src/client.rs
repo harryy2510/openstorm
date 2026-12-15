@@ -1107,10 +1107,16 @@ mod tests {
         });
         let marker = format!("--openstorm-fixture={}", project.display());
         let executable = env::var_os("OPENSTORM_CHROME").map(PathBuf::from);
-        // Exercise the same windowed Chrome target as the IDE on CI's virtual display.
-        // Keep the headless path for developers running without a display.
         let mut arguments = vec![marker.clone()];
-        if env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_none() {
+        if env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_some() {
+            // js-debug waits for the initial page before navigating. Xvfb has no
+            // desktop keyring or user to dismiss a first-profile prompt.
+            arguments.push("--ozone-platform=x11".into());
+            arguments.push("--enable-automation".into());
+            arguments.push("--disable-search-engine-choice-screen".into());
+            arguments.push("--password-store=basic".into());
+            arguments.push("--enable-logging".into());
+        } else {
             arguments.push("--headless".into());
         }
         let session = launch(

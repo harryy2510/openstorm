@@ -86,8 +86,13 @@ jobs:
           OPENSTORM_CHROME="$(command -v google-chrome)"
           test -x "$OPENSTORM_CHROME"
           export OPENSTORM_CHROME
-          OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
-            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored
+          "$OPENSTORM_CHROME" --version
+          CHROME_LOG_FILE="$scratch/chrome.log" OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
+            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored || {
+              status=$?
+              if [[ -f "$scratch/chrome.log" ]]; then tail -n 40 "$scratch/chrome.log"; fi
+              exit "$status"
+            }
           OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
             cargo test --locked -p storm-app js_debug_ui_ -- --ignored
       - uses: actions/cache@v4
