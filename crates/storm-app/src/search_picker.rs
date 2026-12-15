@@ -66,6 +66,7 @@ pub(super) enum Mode {
     Rename,
     Refactor,
     QuickFix,
+    GitText(crate::git_panel::GitText),
 }
 
 impl Mode {
@@ -85,6 +86,7 @@ enum Target {
 
 struct Popup {
     mode: Mode,
+    git_root: Option<PathBuf>,
     picker: Entity<Picker>,
     _events: Subscription,
     targets: Vec<Target>,
@@ -320,10 +322,11 @@ impl MainWindow {
                 Mode::Rename => "Enter the new name and press Return",
                 Mode::Refactor => "Refactor Preview",
                 Mode::QuickFix => "Choose an intention or quick fix",
+                Mode::GitText(kind) => kind.placeholder(),
                 _ => "Type to search",
             };
             let picker = Picker::new(theme, cx).with_placeholder(placeholder);
-            if matches!(mode, Mode::Rename | Mode::MovePath) {
+            if matches!(mode, Mode::Rename | Mode::MovePath | Mode::GitText(_)) {
                 picker.input_only()
             } else {
                 picker
@@ -336,8 +339,13 @@ impl MainWindow {
                 PickerEvent::Dismissed => view.close_search(window, cx),
             });
         let focus = picker.read(cx).focus_handle().clone();
+        let git_root = match mode {
+            Mode::GitText(_) => self.git.root().map(Path::to_path_buf),
+            _ => None,
+        };
         self.search.popup = Some(Popup {
             mode,
+            git_root,
             picker,
             _events: subscription,
             targets: Vec::new(),
@@ -434,6 +442,24 @@ impl MainWindow {
             self.build_move_preview(&query, window, cx);
             return;
         }
+        if let Mode::GitText(kind) = popup.mode {
+            if popup.git_root.is_none() || popup.git_root.as_deref() != self.git.root() {
+                self.close_search(window, cx);
+                drop(window.prompt(
+                    gpui_kit::PromptLevel::Warning,
+                    "The Git repository changed",
+                    Some("No action was taken. Check the Git panel and choose the action again."),
+                    &["OK"],
+                    cx,
+                ));
+                return;
+            }
+            let query = popup.picker.read(cx).query().trim().to_owned();
+            if !query.is_empty() && self.confirm_git_text(kind, query, cx) {
+                self.close_search(window, cx);
+            }
+            return;
+        }
         if popup.mode == Mode::Rename {
             let query = popup.picker.read(cx).query().trim().to_owned();
             self.build_named_refactor_preview(query, window, cx);
@@ -506,7 +532,7 @@ impl MainWindow {
             });
             return;
         }
-        if matches!(mode, Mode::Refactor | Mode::QuickFix) {
+        if matches!(mode, Mode::Refactor | Mode::QuickFix | Mode::GitText(_)) {
             return;
         }
         if mode == Mode::Completion {
