@@ -2,7 +2,10 @@
 
 mod diff;
 
-pub use diff::{ContentDiff, DiffLayer, DiffSelection, Hunk, TextDiff, diff_file};
+pub use diff::{
+    ContentDiff, DiffLayer, DiffSelection, Hunk, MAX_COMPARISON_BYTES, TextDiff,
+    compare_text_versions, diff_file,
+};
 
 use std::{
     collections::BTreeMap,

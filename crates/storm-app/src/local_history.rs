@@ -14,6 +14,8 @@ use storm_workspace::{ChangeKind, FileChange, is_excluded_path};
 
 use crate::MainWindow;
 
+pub(super) mod panel;
+
 pub(super) struct LocalHistory {
     root: PathBuf,
     database: PathBuf,

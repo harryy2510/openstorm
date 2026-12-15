@@ -13,7 +13,7 @@ use gix_imara_diff::{Algorithm, Diff, InternedInput};
 
 use crate::{Error, Result, check_cancelled, open_for_reading};
 
-const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 25_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,7 +117,7 @@ impl Content {
             Self::Bytes(bytes) if bytes.contains(&0) => Err(ContentDiff::Binary),
             Self::Bytes(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| ContentDiff::Binary)?;
-                if text.lines().take(MAX_LINES + 1).count() > MAX_LINES {
+                if exceeds_line_limit(&text) {
                     return Err(ContentDiff::TooLarge);
                 }
                 Ok(Some(text))
@@ -186,30 +186,64 @@ pub fn diff_file(
         }
         DiffLayer::Unstaged => (Ok(index_text), worktree_file(root, path)?.text()),
     };
+    compare_content(before, after, cancel)
+}
+
+/// Compare editor snapshots off the UI thread, using the same limits as Git diffs.
+pub fn compare_text_versions(
+    before: String,
+    after: String,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
+    check_cancelled(cancel)?;
+    let bounded = |text: String| {
+        if text.len() > MAX_COMPARISON_BYTES || exceeds_line_limit(&text) {
+            Err(ContentDiff::TooLarge)
+        } else if text.contains('\0') {
+            Err(ContentDiff::Binary)
+        } else {
+            Ok(Some(text))
+        }
+    };
+    compare_content(bounded(before), bounded(after), cancel)
+}
+
+fn compare_content(
+    before: std::result::Result<Option<String>, ContentDiff>,
+    after: std::result::Result<Option<String>, ContentDiff>,
+    cancel: &AtomicBool,
+) -> Result<ContentDiff> {
     let (before, after) = match (before, after) {
         (Ok(before), Ok(after)) => (before, after),
         (Err(reason), _) | (_, Err(reason)) => return Ok(reason),
     };
     check_cancelled(cancel)?;
-    let input = InternedInput::new(
+    let hunks = text_hunks(
         before.as_deref().unwrap_or(""),
         after.as_deref().unwrap_or(""),
     );
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
-    let hunks = diff
-        .hunks()
-        .map(|hunk| Hunk {
-            before: hunk.before,
-            after: hunk.after,
-        })
-        .collect();
     check_cancelled(cancel)?;
     Ok(ContentDiff::Text(TextDiff {
         before,
         after,
         hunks,
     }))
+}
+
+pub(super) fn exceeds_line_limit(text: &str) -> bool {
+    text.lines().take(MAX_LINES + 1).count() > MAX_LINES
+}
+
+pub(super) fn text_hunks(before: &str, after: &str) -> Vec<Hunk> {
+    let input = InternedInput::new(before, after);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    diff.hunks()
+        .map(|hunk| Hunk {
+            before: hunk.before,
+            after: hunk.after,
+        })
+        .collect()
 }
 
 fn check_path(path: &Path) -> io::Result<()> {
@@ -227,7 +261,7 @@ fn check_path(path: &Path) -> io::Result<()> {
 }
 
 fn blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<Content> {
-    if repo.find_header(id)?.size() > MAX_BYTES as u64 {
+    if repo.find_header(id)?.size() > MAX_COMPARISON_BYTES as u64 {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(repo.find_blob(id)?.take_data()))
@@ -244,15 +278,43 @@ fn worktree_file(root: &Path, path: &Path) -> io::Result<Content> {
     if !metadata.is_file() || !path.canonicalize()?.starts_with(&root) {
         return Ok(Content::Unavailable(ContentDiff::Unsupported));
     }
-    if metadata.len() > MAX_BYTES as u64 {
+    if metadata.len() > MAX_COMPARISON_BYTES as u64 {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
+        .take(MAX_COMPARISON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > MAX_COMPARISON_BYTES {
         return Ok(Content::Unavailable(ContentDiff::TooLarge));
     }
     Ok(Content::Bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_comparison_detects_line_endings_and_obeys_limits_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let compare = |text: &str| compare_text_versions("a\n".into(), text.into(), &cancel);
+        for text in ["a\r\n", "a"] {
+            let ContentDiff::Text(diff) = compare(text).unwrap() else {
+                panic!("expected a text comparison");
+            };
+            assert_eq!(diff.hunks.len(), 1);
+        }
+        assert_eq!(compare("a\0b").unwrap(), ContentDiff::Binary);
+        assert_eq!(
+            compare(&"a".repeat(MAX_COMPARISON_BYTES + 1)).unwrap(),
+            ContentDiff::TooLarge
+        );
+        assert_eq!(
+            compare(&"\n".repeat(MAX_LINES + 1)).unwrap(),
+            ContentDiff::TooLarge
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(compare("b"), Err(Error::Cancelled)));
+    }
 }
