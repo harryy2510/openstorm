@@ -3,6 +3,7 @@
 //! metrics, and compares a report with the SPEC budgets and with main measured on the same
 //! machine (D14, D15).
 
+pub mod idle;
 pub mod process;
 pub mod session;
 
@@ -23,6 +24,9 @@ pub struct Report {
     /// Whether this report came from an interleaved side-by-side run.
     #[serde(default)]
     pub paired_launches: bool,
+    /// CI provenance for the focused empty-window sample. Older reports and probes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<idle::Sample>,
 }
 
 impl Report {

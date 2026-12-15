@@ -7,8 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use storm_perf::idle::{Role, Sample};
 use storm_perf::session::{self, Run};
 use storm_perf::{
     Budgets, FRAME_MS_120HZ, Report, compare, markdown, median, passed, percentile, process,
@@ -21,6 +22,7 @@ mod tool_workload;
 const USAGE: &str = "usage:
   storm-perf run --app <openstorm binary> [--out perf-report.json]
                  [--base <main's openstorm binary> --base-out perf-main.json]
+                 [--revision SHA --run-id ID [--base-revision SHA --base-run-id ID]]
                  [--app-env KEY=VALUE] [--work <dir>] [--runs 3] [--launches 3] [--idle-secs 60]
                  [--search-only | --analysis-only] [--search-cache <dir>]
   storm-perf projects --app <openstorm binary> [--typescript <native TypeScript binary>]
@@ -28,7 +30,7 @@ const USAGE: &str = "usage:
   storm-perf tools --app <openstorm binary> [--out tools-report.json]
                    [--work <dir>] [--budgets gate|show]
   storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]
-                     [--search-only | --analysis-only]";
+                     [--search-only | --analysis-only] [--require-idle]";
 
 /// How long one session may take before the run fails.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -94,7 +96,7 @@ struct Samples {
     scroll_sessions: Vec<Vec<f64>>,
     scroll_over: Vec<f64>,
     rss_mb: Option<f64>,
-    idle_cpu: Option<f64>,
+    idle_cpu: Option<(Duration, Duration, Duration)>,
     file_search: Vec<f64>,
     file_search_sessions: Vec<Vec<f64>>,
     text_search: Vec<f64>,
@@ -173,9 +175,10 @@ impl Target {
         let pid = run.pid();
         self.samples.rss_mb = Some(process::rss_bytes(pid)? as f64 / (1024. * 1024.));
         let before = process::cpu_time(pid)?;
+        let start = Instant::now();
         thread::sleep(idle);
         let used = process::cpu_time(pid)?.saturating_sub(before);
-        self.samples.idle_cpu = Some(used.as_secs_f64() / idle.as_secs_f64().max(1.) * 100.);
+        self.samples.idle_cpu = Some((used, idle, start.elapsed()));
         Ok(())
     }
 
@@ -278,6 +281,34 @@ impl Target {
         }
     }
 
+    fn report_with_idle(
+        &self,
+        args: &[String],
+        paired: bool,
+        probe_only: bool,
+    ) -> io::Result<Report> {
+        let mut report = self.report(paired, probe_only);
+        if let Some((used, interval, elapsed)) = self.samples.idle_cpu {
+            let (role, rev, id) = if self.name == "pr" {
+                (Role::Candidate, "--revision", "--run-id")
+            } else {
+                (Role::Baseline, "--base-revision", "--base-run-id")
+            };
+            if let Some(revision) = flag(args, rev) {
+                report.idle = Some(Sample {
+                    role,
+                    revision: revision.to_owned(),
+                    run_id: number(args, id, 0)?,
+                    process_cpu_seconds: used.as_secs_f64(),
+                    sample_seconds: interval.as_secs_f64(),
+                    elapsed_seconds: elapsed.as_secs_f64(),
+                });
+                report.check_idle(role)?;
+            }
+        }
+        Ok(report)
+    }
+
     fn report(&self, paired: bool, probe_only: bool) -> Report {
         let s = &self.samples;
         let mut report = Report::new();
@@ -352,8 +383,9 @@ impl Target {
         if let Some(rss) = s.rss_mb {
             record(&mut report, "empty_window_rss_mb", rss);
         }
-        if let Some(idle) = s.idle_cpu {
-            record(&mut report, "idle_cpu_percent", idle);
+        if let Some((used, idle, _)) = s.idle_cpu {
+            let percent = used.as_secs_f64() / idle.as_secs_f64().max(1.) * 100.;
+            record(&mut report, "idle_cpu_percent", percent);
         }
         for (name, samples) in [
             ("cold_start_ms", &s.starts),
@@ -445,9 +477,8 @@ fn run(args: &[String]) -> io::Result<bool> {
     }
     for target in &targets {
         let path = if target.name == "pr" { &out } else { &base_out };
-        let json =
-            serde_json::to_string_pretty(&target.report(paired, search_only || analysis_only))
-                .map_err(io::Error::other)?;
+        let report = target.report_with_idle(args, paired, search_only || analysis_only)?;
+        let json = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
         std::fs::write(path, json + "\n")?;
         eprintln!("storm-perf: wrote {}", path.display());
     }
@@ -588,6 +619,12 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
     let baseline = flag(args, "--baseline")
         .map(|path| read_report(Path::new(path)))
         .transpose()?;
+    if args.iter().any(|arg| arg == "--require-idle") {
+        report.check_idle(Role::Candidate)?;
+        if let Some(base) = &baseline {
+            base.check_idle(Role::Baseline)?;
+        }
+    }
     // A baseline from another kind of machine says nothing about this one.
     let baseline = baseline.filter(|baseline| {
         let same = baseline.host == report.host;
@@ -628,4 +665,56 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
         std::fs::write(summary, &table)?;
     }
     Ok(passed(&rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_target_uses_its_own_run_and_configured_idle_interval() {
+        let args = [
+            "--revision".to_owned(),
+            "a".repeat(40),
+            "--run-id".to_owned(),
+            "101".to_owned(),
+            "--base-revision".to_owned(),
+            "b".repeat(40),
+            "--base-run-id".to_owned(),
+            "102".to_owned(),
+        ];
+        let measure = |name: &'static str, cpu_ms| {
+            let target = Target {
+                name,
+                app: PathBuf::new(),
+                env: Vec::new(),
+                work: PathBuf::new(),
+                samples: Samples {
+                    idle_cpu: Some((
+                        Duration::from_millis(cpu_ms),
+                        Duration::from_secs(30),
+                        Duration::from_secs(31),
+                    )),
+                    ..Samples::default()
+                },
+            };
+            target.report_with_idle(&args, true, false).unwrap()
+        };
+        let now = measure("pr", 100);
+        let base = measure("main", 20);
+        let candidate = now.idle.unwrap();
+        let baseline = base.idle.unwrap();
+        assert_eq!(candidate.role, Role::Candidate);
+        assert_eq!(candidate.revision, args[1]);
+        assert_eq!(candidate.run_id, 101);
+        assert_eq!(candidate.process_cpu_seconds, 0.1);
+        assert_eq!(candidate.elapsed_seconds, 31.);
+        assert_eq!(baseline.role, Role::Baseline);
+        assert_eq!(baseline.revision, args[5]);
+        assert_eq!(baseline.run_id, 102);
+        assert_eq!(baseline.process_cpu_seconds, 0.02);
+        assert_eq!(baseline.sample_seconds, 30.);
+        assert_eq!(now.metrics["idle_cpu_percent"], 0.1 / 30. * 100.);
+        assert_eq!(base.metrics["idle_cpu_percent"], 0.02 / 30. * 100.);
+    }
 }

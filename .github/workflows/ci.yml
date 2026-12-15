@@ -147,16 +147,21 @@ jobs:
             done
             "$@"
           }
-          run_id=$(retry gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          run_info=$(retry gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0] | select(. != null) | [.id, .head_sha] | @tsv')
+          IFS=$'\t' read -r run_id revision <<< "$run_info"
           if [ -n "$run_id" ]; then
             retry gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name macos-binaries --dir perf-main
             test -f perf-main/openstorm && test -f perf-main/storm-perf || exit 1
             chmod +x perf-main/openstorm perf-main/storm-perf
             echo "app=perf-main/openstorm" >> "$GITHUB_OUTPUT"
-            echo "Main's binaries: CI run $run_id"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            echo "Main's binaries: CI run $run_id ($revision)"
           else
             echo "::warning::No perf-capable main binaries: comparing the PR with itself, plus the gate self-check"
             echo "app=target/release/openstorm" >> "$GITHUB_OUTPUT"
+            echo "run_id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "revision=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             echo "self_check=1" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache@v4
@@ -166,15 +171,21 @@ jobs:
             target/search-fixture/search-fixture-v1.ready
           key: search-fixture-v1-${{ hashFiles('crates/storm-perf/src/search_fixture.rs') }}
       - name: Perf run
+        env:
+          BASE_APP: ${{ steps.main.outputs.app }}
+          BASE_REVISION: ${{ steps.main.outputs.revision }}
+          BASE_RUN_ID: ${{ steps.main.outputs.run_id }}
         run: |
           base=()
-          if [ -n "${{ steps.main.outputs.app }}" ]; then base=(--base "${{ steps.main.outputs.app }}" --base-out perf-main.json); fi
-          target/release/storm-perf run --app target/release/openstorm "${base[@]}" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf --search-cache target/search-fixture
+          if [ -n "$BASE_APP" ]; then
+            base=(--base "$BASE_APP" --base-out perf-main.json --base-revision "$BASE_REVISION" --base-run-id "$BASE_RUN_ID")
+          fi
+          target/release/storm-perf run --app target/release/openstorm "${base[@]}" --revision "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf --search-cache target/search-fixture
       - name: Perf gate
         run: |
           baseline=()
-          if [ -f perf-main.json ]; then baseline=(--baseline perf-main.json); fi
-          target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --budgets show --summary "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then baseline=(--baseline perf-main.json); fi
+          target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --require-idle --budgets show --summary "$GITHUB_STEP_SUMMARY"
       - name: Node for the Git and Run workload
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
