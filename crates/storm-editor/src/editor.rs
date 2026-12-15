@@ -2302,6 +2302,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn typing_keeps_next_row_tabs_aligned_without_reindexing(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            assert_eq!(editor.layout().visible_lines(), 0..2);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert!(editor.horizontal.is_indexing());
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, n);
+            assert!(!editor.horizontal.is_indexing());
+            editor.set_caret(n + 2, cx);
+            // Keep both keys in one update so background work cannot repair a reset.
+            for (key, visible) in [("a", "xxa"), ("b", "xxab")] {
+                editor.insert_text(key, cx);
+                assert!(!editor.horizontal.is_indexing());
+                assert_eq!(editor.left, n);
+                assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+                assert_eq!(editor.styled_line(1, 5).text, "    Y");
+                assert_eq!(editor.caret(), n + visible.len());
+                let layout = editor.layout().for_line(0);
+                let buffer = editor.buffer();
+                let chars = buffer.rope().line(0).chars_at(n);
+                let x = layout.column_x(visible.len());
+                assert_eq!(layout.caret_x(chars, visible.len(), 40), x);
+                assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
     fn split_clamps_horizontal_scroll_after_replacement_and_reload(cx: &mut TestAppContext) {
         for reload in [false, true] {
             let text = "x".repeat(4096);

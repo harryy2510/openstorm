@@ -58,5 +58,7 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 ## Active window scroll and search
 
+- Ropey 1.6.1 checks snapshot identity in constant time (`src/rope.rs:1193-1196`) and seeks with `RopeSlice::chars_at` in logarithmic time (`src/slice.rs:786-792`). For row-relative tab checkpoints, compare `len_lines` before and after editing (`src/rope.rs:247`). This accounts for CRLF joins and splits. When the count is unchanged, complete rows after the old end row keep their indices.
+
 - Ropey 1.6.1 `src/rope.rs:731-746,1064` permits a one-past-end line for byte offsets. Bound the visible byte range before using `lines_at`. Its iterator walks the entire line (`src/iter.rs:1219-1233`), so keep indexed access for very long lines.
 - grep-searcher 0.1.18 `src/searcher/mod.rs:819-846` can search a short byte slice directly. Restrict this to complete inputs within the file size limit and the binary scan prefix (`src/searcher/glue.rs:117-127`, `src/line_buffer.rs:6`). Stream a short read together with the unread tail.

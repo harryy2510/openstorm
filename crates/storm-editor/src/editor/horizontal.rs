@@ -45,6 +45,11 @@ pub(super) struct Horizontal {
 }
 
 impl Horizontal {
+    #[cfg(test)]
+    pub(super) fn is_indexing(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub(super) fn edit(
         &mut self,
         buffer: &mut Buffer,
@@ -57,16 +62,25 @@ impl Horizontal {
         }
 
         // A checkpoint describes the characters strictly before its boundary.
-        // Keep only proven prefixes, and recompute origins even at the same left.
         let start = buffer.offset_to_point(range.start);
+        let end_line = if range.is_empty() {
+            start.line
+        } else {
+            buffer.rope().char_to_line(range.end)
+        };
+        let old_lines = buffer.line_count();
+        let inserted = buffer.edit(range, text);
+
+        // Only complete rows beyond the old end are untouched. Compare actual
+        // line counts because either seam can split or form a CRLF pair.
+        let same_rows = buffer.line_count() == old_lines;
         let mut index = std::mem::take(&mut self.index);
         index.retain(|&row, blocks| {
             if row == start.line {
                 blocks.truncate(start.column / BLOCK + 1);
             }
-            row <= start.line
+            row <= start.line || (same_rows && row > end_line)
         });
-        let inserted = buffer.edit(range, text);
         *self = Self {
             source: Some(buffer.rope().clone()),
             index,
@@ -415,6 +429,37 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crlf_edits_discard_changed_and_shifted_rows() {
+        let tail = format!("界{}\tY", "x".repeat(BLOCK - 1));
+        for (prefix, range, replacement) in [("a\r\n", 2..2, "b"), ("a\rb\n", 2..3, "")] {
+            let mut buffer = Buffer::new(&format!("{prefix}{tail}"));
+            let row = buffer.line_count() - 1;
+            let mut state = Horizontal {
+                source: Some(buffer.rope().clone()),
+                index: BTreeMap::from([(row, vec![0, 1])]),
+                ..Horizontal::default()
+            };
+            state.edit(&mut buffer, range, replacement);
+            assert!(state.index.is_empty());
+        }
+    }
+
+    #[test]
+    fn moving_a_break_invalidates_the_end_row_but_keeps_the_next_phase() {
+        let tail = format!("界{}\tY", "x".repeat(BLOCK - 1));
+        let mut buffer = Buffer::new(&format!("a\r\n{tail}\r\n{tail}"));
+        let mut state = Horizontal {
+            source: Some(buffer.rope().clone()),
+            index: BTreeMap::from([(1, vec![0, 1]), (2, vec![0, 1])]),
+            ..Horizontal::default()
+        };
+        state.edit(&mut buffer, 1..4, "界\r\nx");
+        assert!(!state.index.contains_key(&1));
+        let line = buffer.rope().line(2);
+        assert_eq!(phase(line, BLOCK, Some(&state.index[&2])), Some(1));
+    }
 
     #[test]
     fn edit_invalidates_later_checkpoints_and_row_origins() {
