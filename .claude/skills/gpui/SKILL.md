@@ -70,6 +70,14 @@ Verified by PR 9 fix round 1 (paths under `gpui-pre` 0.3.16 `src/`; built, clipp
 - Long lists use `uniform_list(id, item_count, f)` with `f: Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>` (elements/uniform_list.rs:22-26). It calls `f` for the visible range only (first row is `floor(scroll_top / item_height)`, last is `ceil((scroll_top + height) / item_height)`, elements/uniform_list.rs:474-493), plus `0..1` once to measure the row height (elements/uniform_list.rs:660-672). Give it a definite height (`.size_full()`; `UniformList` is `Styled`, line 257). Keep the rows in the view and build them in `cx.processor(|this, range, window, cx| ...)` (app/context.rs:255), which gives the closure `&mut Self`. `track_scroll(&UniformListScrollHandle)` (line 679) and `handle.scroll_to_item(ix, ScrollStrategy::Bottom)` (`UniformListScrollHandle::scroll_to_item`, near line 146) scroll it from code.
 - In tests a dirty window is redrawn on every effect flush (app.rs:2435-2450), so `window.update(cx, |view, _, cx| cx.notify())` then `cx.run_until_parked()` draws the list once. Count the elements the row closure builds in a `#[cfg(test)]` field to test that a frame does not scale with the item count.
 
+Verified by T59 with gpui-pre 0.3.16:
+
+- A key predicate can match any ancestor. A matched action consumes the key before the terminal receives its raw key event (`src/window.rs:7114–7141,7526–7547`). Use `Editor && !EditorPrompt` for file-only shortcuts. Negation checks the entire focus path, including a focused Find field inside the editor (`src/keymap/context.rs:257–297`).
+
+- For rounded gutter dots, count distinct `quad.bounds` of the marker color in `window.painted_quads()`. `Window::insert_quad` records an interior and four masked strips with the same outer bounds for a 7 px dot (`src/window.rs:5441–5521`).
+
+- Input-only prompts have no selected result. Submit nonblank text on Return even when the row count is zero. Keep the row check for search results (`crates/storm-ui/src/picker.rs:219`). Exercise both the prompt and the consuming action in a window test.
+
 Verified by T51 against `gpui-pre` 0.3.16 `src/`
 
 - Use `cx.subscribe_in(&panel, window, callback)` for panel events that need to focus another view or open a prompt. The callback receives the owning window before the context (`app/context.rs:336`). `window.prompt(level, title, detail, &["OK"], cx)` returns a receiver for the selected answer (`window.rs:7642`).
@@ -78,8 +86,12 @@ Verified by T64 with gpui-pre 0.3.16
 
 - For editable shortcuts, save the original bindings once. Use `KeyBinding::load` with the original context predicate to validate replacement keys (`src/keymap/binding.rs:51-99,137`). Reject empty sequences first because parsing splits on whitespace. Rebuild the app keymap with `clear_key_bindings` and `bind_keys` (`src/app.rs:2995-3004`), then refresh the menus.
 
+Verified by T59 with gpui-pre 0.3.16
+
+- To check which action a gutter click dispatches in an isolated editor, register `App::on_action` before opening the window. It receives unhandled actions at the end of bubbling (`src/app.rs:3014-3029`). Send mouse down and up at the editor origin plus the local marker position (`src/app/test_context.rs:981-1009`).
+
 ## Linux build
 
 The system packages GPUI needs on Linux, kept in sync with `.github/workflows/ci.yml`:
 
-`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev`
+`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth`

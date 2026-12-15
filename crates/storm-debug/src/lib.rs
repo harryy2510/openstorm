@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storm_lsp::frame;
 
+mod client;
+
+pub use client::{
+    Breakpoints, DebugCommand, DebugLaunch, DebugSession, DebugState, DebugStatus, MAX_BREAKPOINTS,
+    MAX_SOURCES, MAX_WATCHES, SourceFrame, ValueRow,
+};
+
 const QUEUE_LIMIT: usize = 32;
 const REQUEST_LIMIT: usize = 64;
 
@@ -192,7 +199,14 @@ impl Session {
         command: &str,
         arguments: Value,
     ) -> Result<u64, Error> {
-        if self.pending.len() >= REQUEST_LIMIT {
+        // A paused adapter can defer every evaluation until termination. Keep
+        // outstanding replies routable and reserve one disconnect per target.
+        let limit = if command == "disconnect" {
+            REQUEST_LIMIT + client::MAX_TARGETS
+        } else {
+            REQUEST_LIMIT
+        };
+        if self.pending.len() >= limit {
             return Err(Error::Busy);
         }
         let seq = self.send(

@@ -142,6 +142,74 @@ mod tests {
     use storm_ui::Slot;
 
     #[gpui_kit::test]
+    async fn debugger_keys_reach_the_focused_terminal(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("editor.js");
+        fs::write(&path, "const n = 1;\n").unwrap();
+        // Only EOF can advance cat. Then read the four function keys without line buffering.
+        fs::write(
+            root.path().join("keys"),
+            r#"printf '\nwaiting-for-eof\n'
+cat >/dev/null
+stty raw -echo
+printf 'waiting-for-keys\r\n'
+keys=$(dd bs=1 count=22 2>/dev/null)
+stty sane
+expected=$(printf '\033[18~\033[19~\033[19;2~\033[20~')
+[ "$keys" = "$expected" ] && echo received-keys
+"#,
+        )
+        .unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(path), cx));
+        cx.run_until_parked();
+        let handle = open.await.unwrap();
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.simulate_keystrokes("cmd-f ctrl-d escape cmd-l ctrl-d escape");
+        handle
+            .update(&mut cx, |view, _, cx| {
+                if let Some(dock) = &view.dock {
+                    assert_ne!(dock.read(cx).state().panel(Slot::Bottom), Some("debug"));
+                }
+            })
+            .unwrap();
+        cx.simulate_keystrokes("alt-f12");
+        let terminal = handle
+            .update(&mut cx, |view, _, cx| {
+                view.terminal.as_ref().unwrap().read(cx).tabs[0].1.clone()
+            })
+            .unwrap();
+        let wait_for = |cx: &mut VisualTestContext, marker: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                cx.run_until_parked();
+                let text = terminal.read_with(cx, |terminal, _| terminal.visible_text());
+                if let Some(text) = &text
+                    && !text.trim().is_empty()
+                    && text.contains(marker)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "waiting for {marker}: {text:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut cx, "");
+        cx.simulate_keystrokes("s h space k e y s enter");
+        wait_for(&mut cx, "waiting-for-eof");
+        cx.simulate_keystrokes("ctrl-d");
+        wait_for(&mut cx, "waiting-for-keys");
+        cx.simulate_keystrokes("f7 f8 shift-f8 f9");
+        wait_for(&mut cx, "received-keys");
+        handle
+            .update(&mut cx, |view, _, cx| {
+                let dock = view.dock.as_ref().unwrap().read(cx);
+                assert_eq!(dock.state().panel(Slot::Bottom), Some("terminal"));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn terminal_shortcuts_open_shells_and_restore_editor_focus(cx: &mut TestAppContext) {
         let root = crate::tests::temp_project("terminal-tools");
         let path = root.join("editor.ts");

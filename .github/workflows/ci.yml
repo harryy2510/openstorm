@@ -33,7 +33,7 @@ jobs:
       - name: GPUI system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -82,20 +82,19 @@ jobs:
         run: |
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
-          curl --fail --silent --show-error --location \
-            'https://codeload.github.com/microsoft/vscode-js-debug/tar.gz/2509223932b4728cba8e46a0934ef6b48302b45c' \
-            --output "$scratch/js-debug.tgz"
-          printf '%s  %s\n' \
-            'f6ec78b0e25e385755e63ef0d240d2df9840542d1b2404f20a451628efeb20c1' \
-            "$scratch/js-debug.tgz" | sha256sum -c
-          tar -xzf "$scratch/js-debug.tgz" -C "$scratch" --strip-components=1
-          (
-            cd "$scratch"
-            npm ci --ignore-scripts --no-audit --no-fund
-            node_modules/.bin/gulp flatSessionBundle
-          )
+          bash scripts/release/build-js-debug.sh "$scratch/dist"
+          OPENSTORM_CHROME="$(command -v google-chrome)"
+          test -x "$OPENSTORM_CHROME"
+          export OPENSTORM_CHROME
+          "$OPENSTORM_CHROME" --version
+          CHROME_LOG_FILE="$scratch/chrome.log" OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
+            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored || {
+              status=$?
+              if [[ -f "$scratch/chrome.log" ]]; then tail -n 40 "$scratch/chrome.log"; fi
+              exit "$status"
+            }
           OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
-            cargo test --locked -p storm-debug js_debug_ -- --ignored
+            cargo test --locked -p storm-app js_debug_ui_ -- --ignored
       - uses: actions/cache@v4
         with:
           path: fixtures
@@ -120,8 +119,17 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release --bin openstorm --bin storm-perf
+      - name: Node for the pinned JavaScript adapter
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.24.0'
       - name: Verify the Mac Nightly bundle
-        run: bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
+        run: |
+          bash scripts/release/build-js-debug.sh "$RUNNER_TEMP/js-debug"
+          OPENSTORM_JS_DEBUG="$RUNNER_TEMP/js-debug/src/flatSessionLauncher.js" \
+            cargo test --locked -p storm-debug js_debug_steps_through_mapped_node -- --ignored
+          OPENSTORM_JS_DEBUG_BUNDLE="$RUNNER_TEMP/js-debug" \
+            bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
       # T9: the perf gate (D15). This VM is not the reference MacBook, so SPEC budgets are only
       # shown here; the gate fails when the PR is slower than main measured side by side on this
       # same VM, from main's last macos-binaries artifact. See .claude/skills/perf/SKILL.md.
