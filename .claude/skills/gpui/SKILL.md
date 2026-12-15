@@ -71,6 +71,8 @@ Verified by PR 9 fix round 1 (paths under `gpui-pre` 0.3.16 `src/`; built, clipp
 
 Verified by T59 with gpui-pre 0.3.16:
 
+- A key predicate can match any ancestor. A matched action consumes the key before the terminal receives its raw key event (`src/window.rs:7114–7141,7526–7547`). Use `Editor && !EditorPrompt` for file-only shortcuts. Negation checks the entire focus path, including a focused Find field inside the editor (`src/keymap/context.rs:257–297`).
+
 - For rounded gutter dots, count distinct `quad.bounds` of the marker color in `window.painted_quads()`. `Window::insert_quad` records an interior and four masked strips with the same outer bounds for a 7 px dot (`src/window.rs:5441–5521`).
 
 - Input-only prompts have no selected result. Submit nonblank text on Return even when the row count is zero. Keep the row check for search results (`crates/storm-ui/src/picker.rs:219`). Exercise both the prompt and the consuming action in a window test.

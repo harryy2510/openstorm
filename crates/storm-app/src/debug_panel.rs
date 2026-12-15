@@ -37,10 +37,10 @@ actions!(
 );
 
 pub(super) fn key_bindings() -> Vec<KeyBinding> {
-    let context = Some(MainWindow::KEY_CONTEXT);
+    let context = Some("Editor && !EditorPrompt");
     vec![
         KeyBinding::new("ctrl-d", DebugCurrentFile, context),
-        KeyBinding::new("cmd-5", ShowDebugger, context),
+        KeyBinding::new("cmd-5", ShowDebugger, Some(MainWindow::KEY_CONTEXT)),
         KeyBinding::new("cmd-f8", ToggleBreakpoint, context),
         KeyBinding::new("f9", DebugContinue, context),
         KeyBinding::new("f8", DebugStepOver, context),
@@ -749,7 +749,7 @@ mod tests {
         cx.dispatch_action(AddDebugWatch);
         cx.simulate_input("answer + 1");
         cx.simulate_keystrokes("enter");
-        cx.dispatch_action(DebugCurrentFile);
+        cx.simulate_keystrokes("ctrl-d");
         let panel = window
             .update(&mut cx, |view, _, _| {
                 view.debug.panel.as_ref().unwrap().0.clone()

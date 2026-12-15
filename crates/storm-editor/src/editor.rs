@@ -1722,7 +1722,11 @@ impl Render for Editor {
             .relative()
             .flex()
             .flex_col()
-            .key_context(actions::KEY_CONTEXT)
+            .key_context(if self.go_to_input.is_some() {
+                "Editor EditorPrompt"
+            } else {
+                actions::KEY_CONTEXT
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::key_down));
