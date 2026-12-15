@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::{Context, Task};
 use storm_buffer::{Buffer, Point, Rope};
 
-use super::{DocumentEdit, Editor};
+use super::{DocumentEdit, Editor, WrapInput};
 use crate::layout::{MAX_ZERO_WIDTH_RUN, TAB_WIDTH, advance};
 
 /// Measure longer rows only on the executor. A one-cell edit on an indexed
@@ -504,6 +504,14 @@ impl Editor {
         self.wrap.reveal_caret = self.wrap.enabled && !self.layout_ready();
     }
 
+    pub(super) fn wrap_caret_visible(&self) -> bool {
+        let buffer = self.buffer.borrow();
+        let layout = self.layout();
+        let caret = buffer.offset_to_point(self.head);
+        self.display_row(&buffer, caret)
+            .is_some_and(|row| layout.scroll_to_reveal(row) == layout.scroll_top)
+    }
+
     /// The new pane has no row map yet, and its width can differ from ours.
     /// Copy the source location before its temporary layout clamps the scroll.
     pub(super) fn split_wrap(&self) -> Wrap {
@@ -515,11 +523,7 @@ impl Editor {
             let (point, pixels) = self.wrap_anchor();
             (buffer.point_to_offset(point), pixels)
         });
-        let layout = self.layout();
-        let caret = buffer.offset_to_point(self.head);
-        let visible = self
-            .display_row(&buffer, caret)
-            .is_some_and(|row| layout.scroll_to_reveal(row) == layout.scroll_top);
+        let visible = self.wrap_caret_visible();
         Wrap {
             enabled: true,
             shared_anchor: Some(anchor),
@@ -530,6 +534,10 @@ impl Editor {
 
     /// Reflow just this view. The document and the other splits are untouched.
     pub fn set_soft_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.wrap_input.is_empty() {
+            self.wrap_input.push_back(WrapInput::Mode(enabled));
+            return;
+        }
         if self.wrap.enabled == enabled {
             return;
         }
@@ -722,6 +730,9 @@ impl Editor {
                 self.invalidate_find_viewport();
             }
             self.wrap.pending = None;
+            if !self.wrap_input.is_empty() {
+                self.drain_wrap_input(cx);
+            }
             return;
         }
         let width = self.wrap_width();
@@ -736,6 +747,10 @@ impl Editor {
         {
             self.wrap.pending = None;
             self.wrap.reveal_caret = false;
+            drop(buffer);
+            if !self.wrap_input.is_empty() {
+                self.drain_wrap_input(cx);
+            }
             return;
         }
         if self
@@ -780,7 +795,10 @@ impl Editor {
                     if editor.wrap.reveal_caret {
                         editor.reveal_caret();
                     }
+                    editor.drain_wrap_input(cx);
                     cx.notify();
+                } else if !editor.wrap_input.is_empty() {
+                    editor.sync_wrap(cx);
                 }
             });
         });

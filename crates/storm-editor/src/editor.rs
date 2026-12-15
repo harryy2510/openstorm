@@ -1,5 +1,5 @@
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::ops::Bound::{Excluded, Included};
@@ -227,6 +227,15 @@ pub enum LineChange {
 
 impl EventEmitter<TextChanged> for Editor {}
 
+// A vertical motion needs the layout for the current edit. Keep later input
+// behind it so a replacement uses the resulting selection, even across reflows.
+enum WrapInput {
+    Command(Command),
+    Text(String),
+    Select(usize, bool),
+    Mode(bool),
+}
+
 /// A text editor over one buffer: caret, selection and vertical scrolling.
 pub struct Editor {
     buffer: Rc<RefCell<Buffer>>,
@@ -255,6 +264,7 @@ pub struct Editor {
     horizontal: horizontal::Horizontal,
     horizontal_remainder: f32,
     wrap: Wrap,
+    wrap_input: VecDeque<WrapInput>,
     /// The column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
@@ -342,6 +352,7 @@ impl Editor {
             horizontal: horizontal::Horizontal::default(),
             horizontal_remainder: 0.,
             wrap: Wrap::default(),
+            wrap_input: VecDeque::new(),
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -744,7 +755,7 @@ impl Editor {
 
     /// Replaces the buffer from disk when no unsaved change or in-flight save would be lost.
     pub fn reload_from_disk(&mut self, buffer: Buffer, cx: &mut Context<Self>) -> bool {
-        if self.buffer.borrow().is_modified() || self.saving {
+        if self.buffer.borrow().is_modified() || self.saving || !self.wrap_input.is_empty() {
             return false;
         }
         let length = buffer.len_chars();
@@ -803,6 +814,11 @@ impl Editor {
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
     pub fn select_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        if !self.wrap_input.is_empty() {
+            let selection = WrapInput::Select(offset, extend);
+            self.wrap_input.push_back(selection);
+            return;
+        }
         self.secondary.clear();
         self.set_head(offset, extend);
         self.selection_history.clear();
@@ -837,6 +853,34 @@ impl Editor {
             return;
         }
         if self.find_action(command, window, cx) {
+            return;
+        }
+        self.editor_command(command, cx);
+    }
+
+    fn drain_wrap_input(&mut self, cx: &mut Context<Self>) {
+        let mut input = std::mem::take(&mut self.wrap_input);
+        while let Some(next) = input.pop_front() {
+            match next {
+                WrapInput::Command(command) if self.go_to_input.is_some() => {
+                    self.run_go_to_command(command, cx);
+                }
+                WrapInput::Command(command) => self.editor_command(command, cx),
+                WrapInput::Text(text) => self.type_text(&text, cx),
+                WrapInput::Select(offset, extend) => self.select_to(offset, extend, cx),
+                WrapInput::Mode(enabled) => self.set_soft_wrap(enabled, cx),
+            }
+            // A second motion after another edit may need a new map.
+            if !self.wrap_input.is_empty() {
+                self.wrap_input.append(&mut input);
+                break;
+            }
+        }
+    }
+
+    fn editor_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if !self.wrap_input.is_empty() {
+            self.wrap_input.push_back(WrapInput::Command(command));
             return;
         }
         match command {
@@ -996,6 +1040,15 @@ impl Editor {
     }
 
     fn move_caret(&mut self, motion: Motion, select: bool, cx: &mut Context<Self>) {
+        let visual = self.wrap.enabled && matches!(motion, Motion::Up | Motion::Down);
+        if visual && !self.layout_ready() {
+            self.sync_wrap(cx);
+        }
+        if !self.wrap_input.is_empty() || (visual && !self.layout_ready()) {
+            let command = Command::Move(motion, select);
+            self.wrap_input.push_back(WrapInput::Command(command));
+            return;
+        }
         if !self.secondary.is_empty() {
             self.move_secondary_cursors(motion, select, cx);
             return;
@@ -1077,6 +1130,11 @@ impl Editor {
 
     /// Types `text` over the selection.
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.wrap_input.is_empty() {
+            let input = WrapInput::Text(text.to_owned());
+            self.wrap_input.push_back(input);
+            return;
+        }
         self.replace(self.selection(), text, cx);
     }
 
@@ -1269,7 +1327,15 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if let Some(input) = &mut self.go_to_input {
+        self.type_text(text, cx);
+        cx.stop_propagation();
+    }
+
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.wrap_input.is_empty() {
+            let input = WrapInput::Text(text.to_owned());
+            self.wrap_input.push_back(input);
+        } else if let Some(input) = &mut self.go_to_input {
             input.extend(
                 text.chars()
                     .filter(|ch| ch.is_ascii_digit() || *ch == ':')
@@ -1284,7 +1350,6 @@ impl Editor {
         } else {
             self.insert_text(text, cx);
         }
-        cx.stop_propagation();
     }
 
     /// Saves the buffer to its path on the background executor. Saves of one
@@ -1383,9 +1448,16 @@ impl Editor {
 
     fn update_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         let old = self.bounds.size;
+        let keep_visible = self.wrap.enabled
+            && old != bounds.size
+            && self.layout_ready()
+            && self.wrap_caret_visible();
         self.bounds = bounds;
         self.sync_wrap(cx);
         if self.wrap.enabled {
+            if keep_visible {
+                self.reveal_caret();
+            }
             return;
         }
         if old != bounds.size {
@@ -3560,6 +3632,120 @@ mod tests {
             assert_eq!(editor.buffer().rope().to_string(), text);
             assert_eq!(editor.visual_row(&editor.buffer(), 0).columns, 0..next);
         });
+    }
+
+    #[gpui_kit::test]
+    fn pending_wrap_moves_before_replacement_and_undo(cx: &mut TestAppContext) {
+        let text = format!("{}\tY", "x".repeat(4096));
+        let mut edited = text.clone();
+        edited.insert(1020, 'a');
+        let mut replaced = edited.clone();
+        replaced.replace_range(1021..1041, "b");
+        for immediate in [false, true] {
+            let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.bounds.size.width = px(editor.layout().column_x(20));
+                editor.set_soft_wrap(true, cx);
+            });
+            cx.run_until_parked();
+            view.update(cx, |editor, cx| {
+                editor.select_to(1020, false, cx);
+                editor.type_text("a", cx);
+                assert!(!editor.layout_ready());
+                editor.move_caret(Motion::Down, true, cx);
+                if immediate {
+                    editor.type_text("b", cx);
+                    // The next motion also needs fresh geometry after replacing.
+                    editor.editor_command(Command::Move(Motion::Up, true), cx);
+                }
+            });
+            cx.run_until_parked();
+            view.update(cx, |editor, cx| {
+                assert!(editor.layout_ready());
+                if immediate {
+                    assert_eq!(editor.selection(), 1002..1022);
+                } else {
+                    assert_eq!(editor.selection(), 1021..1041);
+                    editor.type_text("b", cx);
+                }
+                assert_eq!(editor.buffer().rope().to_string(), replaced);
+                editor.editor_command(Command::Undo, cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                assert_eq!(editor.buffer().rope().to_string(), edited);
+                assert_eq!(editor.caret(), 1041);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_wrap_motion_survives_resize_cancellation_and_toggle(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        for revert in [false, true] {
+            let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.bounds.size.width = px(editor.layout().column_x(20));
+                editor.set_soft_wrap(true, cx);
+            });
+            cx.run_until_parked();
+            view.update(cx, |editor, cx| {
+                let original = editor.bounds;
+                let mut narrow = original;
+                narrow.size.width = px(editor.layout().column_x(10));
+                editor.update_bounds(narrow, cx);
+                editor.move_caret(Motion::Down, true, cx);
+                editor.set_soft_wrap(false, cx);
+                editor.type_text("b", cx);
+                if revert {
+                    editor.update_bounds(original, cx);
+                }
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(!editor.soft_wrap());
+                assert_eq!(editor.caret(), 1);
+                let removed = if revert { 20 } else { 10 };
+                let expected = format!("b{}", &text[removed..]);
+                assert_eq!(editor.buffer().rope().to_string(), expected);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn resizing_wrapped_pane_keeps_visible_caret_unless_scrolled(cx: &mut TestAppContext) {
+        let text = "x".repeat(4096);
+        for scroll in [false, true] {
+            let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.bounds.size.width = px(editor.layout().column_x(20));
+                editor.set_soft_wrap(true, cx);
+            });
+            cx.run_until_parked();
+            view.update(cx, |editor, cx| {
+                editor.select_to(1080, false, cx);
+                assert_eq!(editor.layout().visible_lines(), 50..55);
+                let mut bounds = editor.bounds;
+                bounds.size.width = px(editor.layout().column_x(10));
+                editor.update_bounds(bounds, cx);
+                assert!(!editor.layout_ready());
+                if scroll {
+                    editor.scroll_by(-20., cx);
+                }
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(editor.layout_ready());
+                assert_eq!(editor.caret(), 1080);
+                let visible = editor.layout().visible_lines();
+                assert_eq!(visible, if scroll { 98..103 } else { 104..109 });
+                assert_eq!(visible.contains(&108), !scroll);
+            });
+        }
     }
 
     #[gpui_kit::test]
