@@ -52,6 +52,11 @@ def ordinary(report, revision, nightly):
     launches = {'cold_start_ms', 'open_to_highlight_ms'}
     for key in METRICS - {'idle_cpu_percent', 'empty_window_rss_mb'}:
         check(vector(samples[key], 9 if key in launches else 3), key)
+        if key in ('analysis_index_cold_ms', 'analysis_saved_file_ms'):
+            check(min(samples[key]) > 0, key)
+        if key in ('search_everywhere_p50_ms', 'search_everywhere_p99_ms'):
+            # Equal 100-query rounds bound the pooled nearest rank, but their median need not equal it.
+            check(min(samples[key]) <= metrics[key] <= max(samples[key]), key)
         if key in COUNTS:
             check(metrics[key] == 0 and not any(samples[key]), key)
         if key in launches | {'find_in_files_first_ms', 'analysis_index_cold_ms', 'analysis_saved_file_ms'}:

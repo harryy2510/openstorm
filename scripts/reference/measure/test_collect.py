@@ -167,7 +167,19 @@ class Reference(unittest.TestCase):
                 collect.decode(text)
 
     def test_complete_reports(self):
+        # Three constant 100-query rounds at 2, 3 and 4 ms pool to p50 3 and p99 4.
+        valid = reports()['run']
+        valid['samples'].update(search_everywhere_p50_ms=[2., 3., 4.],
+                                search_everywhere_p99_ms=[2., 3., 4.])
+        collect.validate('run', valid, SHA, 123)
+
         cases = [
+            ('run', lambda r: r['samples'].update(search_everywhere_p50_ms=[2.] * 3)),
+            ('run', lambda r: r['samples'].update(search_everywhere_p50_ms=[3.5] * 3)),
+            ('run', lambda r: r['samples'].update(search_everywhere_p99_ms=[3.5] * 3)),
+            ('run', lambda r: r['samples'].update(search_everywhere_p99_ms=[40.] * 3)),
+            ('run', lambda r: r['samples'].update(analysis_index_cold_ms=[124., 0., 124.])),
+            ('run', lambda r: r['samples'].update(analysis_saved_file_ms=[1., 0., 1.])),
             ('run', lambda r: r['idle'].update(revision='b' * 40)),
             ('run', lambda r: r['idle'].update(run_id=124)),
             ('run', lambda r: r['idle'].update(sample_seconds=30)),
