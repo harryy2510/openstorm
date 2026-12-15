@@ -1,7 +1,8 @@
 use std::cell::{Ref, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
+use std::ops::Bound::{Excluded, Included};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -198,6 +199,7 @@ pub struct Editor {
     problem_lines: Option<(Rope, Arc<BTreeMap<usize, bool>>)>,
     changed_lines: Option<(Rope, Arc<BTreeMap<usize, LineChange>>)>,
     test_lines: Option<(Rope, Arc<BTreeMap<usize, SharedString>>)>,
+    breakpoints: Option<Arc<BTreeSet<u32>>>,
     /// A signal is only needed once there is a second view of this buffer.
     document_changes: Option<Entity<DocumentChanges>>,
     document_subscription: Option<Subscription>,
@@ -264,6 +266,7 @@ impl Editor {
             problem_lines: None,
             changed_lines: None,
             test_lines: None,
+            breakpoints: None,
             document_changes: None,
             document_subscription: None,
             save_owner: None,
@@ -324,6 +327,7 @@ impl Editor {
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
+            view.breakpoints = self.breakpoints.clone();
             view.subscribe_document(&changes, cx);
             view
         })
@@ -543,6 +547,20 @@ impl Editor {
             .get(&line)
             .cloned()
             .map(|name| (line, name))
+    }
+
+    pub fn supports_breakpoints(&self) -> bool {
+        matches!(
+            self.path.as_deref().and_then(Language::from_path),
+            Some(Language::JavaScript | Language::TypeScript | Language::Tsx)
+        )
+    }
+
+    pub fn set_breakpoints(&mut self, lines: Option<Arc<BTreeSet<u32>>>, cx: &mut Context<Self>) {
+        if self.breakpoints != lines {
+            self.breakpoints = lines;
+            cx.notify();
+        }
     }
 
     /// Apply replacements prepared from a clone of the current text as a single undo step.
@@ -1265,10 +1283,6 @@ impl Editor {
             })
     }
 
-    fn fold_marker_span(layout: Layout) -> Range<f32> {
-        layout.gutter_width() - layout.metrics.cell_width..layout.gutter_width()
-    }
-
     fn hit_test_row(&self, layout: Layout, x: f32, y: f32) -> (usize, usize, bool) {
         let buffer = self.buffer.borrow();
         let row = self.visual_row(&buffer, layout.line_at_y(y));
@@ -1285,12 +1299,22 @@ impl Editor {
         let (x, y) = self.local(event.position);
         let layout = self.layout();
         let (offset, line, first) = self.hit_test_row(layout, x, y);
+        let display = layout.line_at_y(y);
+        if first
+            && Layout::BREAKPOINT_LANE.contains(&x)
+            && self.supports_breakpoints()
+            && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
+        {
+            self.select_to(offset, false, cx);
+            window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+            return;
+        }
         if self.test_gutter_hit(layout, x, y) {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
             return;
         }
-        if first && Self::fold_marker_span(layout).contains(&x) && self.folds.begins_after(line) {
+        if first && layout.fold_marker_span().contains(&x) && self.folds.begins_after(line) {
             self.select_to(offset, false, cx);
             self.unfold_scope(cx);
             return;
@@ -1420,11 +1444,9 @@ impl Editor {
 struct Frame {
     layout: Layout,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, Option<ShapedLine>, bool)>,
-    folded_markers: Vec<gpui_kit::Point<Pixels>>,
+    lines: Vec<(usize, ColoredLine, Option<ShapedLine>)>,
+    gutter: Vec<(usize, GutterMarker)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
-    problems: Vec<(Bounds<Pixels>, bool)>,
-    changed_lines: Vec<(Bounds<Pixels>, LineChange)>,
     selection: Vec<Bounds<Pixels>>,
     brackets: [Option<Bounds<Pixels>>; 2],
     find_hits: Vec<Bounds<Pixels>>,
@@ -1432,6 +1454,86 @@ struct Frame {
     secondary_carets: Vec<Bounds<Pixels>>,
     caret_row: Option<Bounds<Pixels>>,
     probe: Option<(PaintProbe, Painted)>,
+}
+
+enum GutterMarker {
+    Problem(bool),
+    Change(LineChange),
+    Breakpoint,
+    Test,
+    Fold,
+}
+
+impl Editor {
+    /// A plain viewport skips the entire gutter pass. For annotated files,
+    /// walk only visible entries, sharing one sparse list across all lanes.
+    fn gutter_markers(
+        &self,
+        buffer: &Buffer,
+        ranges: &[Range<usize>],
+        visible: &Range<usize>,
+        wrapped: bool,
+    ) -> Vec<(usize, GutterMarker)> {
+        let problems = self.current_problem_lines();
+        let changes = self.current_changed_lines();
+        let tests = self.current_test_lines();
+        let folded = self.folds.has_folds();
+        let mut gutter = Vec::new();
+        if !folded
+            && problems.is_none()
+            && changes.is_none()
+            && tests.is_none()
+            && self.breakpoints.is_none()
+        {
+            return gutter;
+        }
+        let mut first_display = visible.start;
+        for range in ranges {
+            let mut push = |line: usize, marker| {
+                let display = if wrapped {
+                    let Some(row) = self.display_row(buffer, Point::new(line, 0)) else {
+                        return;
+                    };
+                    // The viewport can start on a continuation of this line.
+                    if !visible.contains(&row) {
+                        return;
+                    }
+                    row
+                } else {
+                    first_display + (line - range.start)
+                };
+                gutter.push((display, marker));
+            };
+            if let Some(problems) = problems {
+                for (&line, &error) in problems.range(range.clone()) {
+                    push(line, GutterMarker::Problem(error));
+                }
+            }
+            if let Some(changes) = changes {
+                for (&line, &change) in changes.range(range.clone()) {
+                    push(line, GutterMarker::Change(change));
+                }
+            }
+            if let Some(markers) = &self.breakpoints {
+                // DAP lines are one-based. Exclude lines hidden by folds.
+                let first = u32::try_from(range.start).unwrap_or(u32::MAX);
+                let last = u32::try_from(range.end).unwrap_or(u32::MAX);
+                for &line in markers.range((Excluded(first), Included(last))) {
+                    push(line as usize - 1, GutterMarker::Breakpoint);
+                }
+            }
+            if let Some(tests) = tests {
+                for (&line, _) in tests.range(range.clone()) {
+                    push(line, GutterMarker::Test);
+                }
+            }
+            if folded && !range.is_empty() && self.folds.begins_after(range.end - 1) {
+                push(range.end - 1, GutterMarker::Fold);
+            }
+            first_display += range.len();
+        }
+        gutter
+    }
 }
 
 /// A line shaped once in one run, with its syntax colors kept aside as `(bytes, color)` runs.
@@ -1509,19 +1611,13 @@ impl Editor {
         let theme = syntax_theme(appearance);
 
         let mut lines = Vec::with_capacity(visible.len());
-        let mut folded_markers = Vec::new();
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
-        let problem_lines = self.current_problem_lines();
-        let mut problems = Vec::new();
-        let changes = self.current_changed_lines();
-        let mut changed_lines = Vec::new();
         let mut selection_rects = Vec::new();
         let mut secondary_carets = Vec::new();
         let mut find_rects = Vec::new();
         let folded = self.folds.has_folds();
         let has_selection = !selection.is_empty() || !self.secondary.is_empty();
-        let markers = self.current_test_lines();
         let rope = buffer.rope();
         let wrapped = self.wrap_map(&buffer).is_some_and(WrapMap::has_breaks);
         // A plain viewport borrows one range. Start a new rope cursor only
@@ -1529,51 +1625,7 @@ impl Editor {
         let map_rows = folded || wrapped;
         let ranges = map_rows.then(|| self.visible_source_lines(&buffer, visible.clone()));
         let ranges = ranges.as_deref().unwrap_or(std::slice::from_ref(&visible));
-        let mut first_display = visible.start;
-        for range in ranges {
-            if let Some(changes) = changes {
-                for (&line, &change) in changes.range(range.clone()) {
-                    let display = if wrapped {
-                        self.display_row(&buffer, Point::new(line, 0)).unwrap()
-                    } else {
-                        first_display + (line - range.start)
-                    };
-                    if !visible.contains(&display) {
-                        continue;
-                    }
-                    let y = px(layout.line_y(display));
-                    let height = if change == LineChange::Deleted {
-                        px(3.)
-                    } else {
-                        line_height
-                    };
-                    changed_lines.push((
-                        Bounds::new(origin + point(px(7.), y), size(px(3.), height)),
-                        change,
-                    ));
-                }
-            }
-            first_display += range.len();
-            if folded && !range.is_empty() && self.folds.begins_after(range.end - 1) {
-                let display = if wrapped {
-                    let at = Point::new(range.end - 1, 0);
-                    self.display_row(&buffer, at).unwrap()
-                } else {
-                    first_display - 1
-                };
-                if !visible.contains(&display) {
-                    continue;
-                }
-                let y = px(layout.line_y(display));
-                folded_markers.push(
-                    origin
-                        + point(
-                            px(Self::fold_marker_span(layout).start + 1.),
-                            y + line_height * 0.5,
-                        ),
-                );
-            }
-        }
+        let gutter = self.gutter_markers(&buffer, ranges, &visible, wrapped);
         let mut whole_rows = ranges
             .iter()
             .flat_map(|range| self.styled_rows(rope, range.clone(), max_cells));
@@ -1592,15 +1644,6 @@ impl Editor {
                 .is_none_or(|(row, _)| row.columns.start == 0);
             let last = segment.as_ref().is_none_or(|(row, _)| row.last);
             let y = px(layout.line_y(display));
-            if first && let Some(&error) = problem_lines.and_then(|lines| lines.get(&line)) {
-                problems.push((
-                    Bounds::new(
-                        origin + point(px(2.), y + line_height * 0.3),
-                        size(px(3.), line_height * 0.4),
-                    ),
-                    error,
-                ));
-            }
             let StyledLine { text, runs } = styled;
             let line_colors = runs
                 .into_iter()
@@ -1630,8 +1673,7 @@ impl Editor {
                 run[0].len = number.len();
                 text_system.shape_line(number, font_size, &run, None)
             });
-            let test = first && markers.is_some_and(|lines| lines.contains_key(&line));
-            lines.push((display, shaped, number, test));
+            lines.push((display, shaped, number));
 
             let hits = self.find_hits(display);
             if !has_selection && hits.is_empty() {
@@ -1710,10 +1752,8 @@ impl Editor {
             layout,
             colors,
             lines,
-            folded_markers,
+            gutter,
             inlay_hints,
-            problems,
-            changed_lines,
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
@@ -1767,10 +1807,8 @@ fn paint(
         layout,
         colors,
         lines,
-        folded_markers,
+        gutter,
         inlay_hints,
-        problems,
-        changed_lines,
         selection,
         brackets,
         find_hits,
@@ -1793,50 +1831,66 @@ fn paint(
         for rect in selection {
             window.paint_quad(fill(rect, colors.selection));
         }
-        for marker in folded_markers {
-            let marker = marker - point(px(0.), px(0.75));
-            window.paint_quad(fill(
-                Bounds::new(marker, size(px(5.), px(1.5))),
-                colors.line_number,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(marker + point(px(1.75), px(-1.75)), size(px(1.5), px(5.))),
-                colors.line_number,
-            ));
-        }
         for mut rect in brackets.into_iter().flatten() {
             rect.origin.y += rect.size.height - px(2.);
             rect.size.height = px(2.);
             window.paint_quad(fill(rect, rgb(0x548af7)));
         }
-        for (marker, error) in problems {
-            let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
-            window.paint_quad(fill(marker, color));
-        }
-        for (marker, change) in changed_lines {
-            let color = match change {
-                LineChange::Added => 0x46a758,
-                LineChange::Modified => 0x4c8ee8,
-                LineChange::Deleted => 0xe14f55,
-            };
-            window.paint_quad(fill(marker, rgb(color)));
-        }
-        let gutter_right = layout.gutter_width() - layout.metrics.cell_width;
-        for (line, text, number, test) in lines {
+        for (line, marker) in gutter {
             let y = px(layout.line_y(line));
-            if test {
-                let step = px(layout.metrics.cell_width / 6.);
-                let origin =
-                    bounds.origin + point(px(layout.gutter_width()), y + line_height * 0.5);
-                for column in 0..5 {
-                    let half_height = px((5 - column) as f32 * 0.9);
-                    let marker = Bounds::new(
-                        origin + point(step * column as f32, -half_height),
-                        size(step, half_height * 2.),
+            match marker {
+                GutterMarker::Problem(error) => {
+                    let color = if error { rgb(0xe14f55) } else { rgb(0xce941f) };
+                    let rect = Bounds::new(
+                        bounds.origin + point(px(3.), y + line_height * 0.3),
+                        size(px(3.), line_height * 0.4),
                     );
-                    window.paint_quad(fill(marker, rgb(0x5ca86b)));
+                    window.paint_quad(fill(rect, color));
+                }
+                GutterMarker::Change(change) => {
+                    let (color, height) = match change {
+                        LineChange::Added => (0x46a758, line_height),
+                        LineChange::Modified => (0x4c8ee8, line_height),
+                        LineChange::Deleted => (0xe14f55, px(3.)),
+                    };
+                    let at = bounds.origin + point(px(0.), y);
+                    let rect = Bounds::new(at, size(px(3.), height));
+                    window.paint_quad(fill(rect, rgb(color)));
+                }
+                GutterMarker::Breakpoint => {
+                    let center = y + line_height * 0.5;
+                    let x = px(Layout::BREAKPOINT_LANE.start);
+                    let at = bounds.origin + point(x, center - px(3.5));
+                    let rect = Bounds::new(at, size(px(7.), px(7.)));
+                    window.paint_quad(fill(rect, rgb(0xe14f55)).corner_radii(px(3.5)));
+                }
+                GutterMarker::Fold => {
+                    let x = px(layout.fold_marker_span().start + 1.);
+                    let at = bounds.origin + point(x, y + line_height * 0.5 - px(0.75));
+                    let across = Bounds::new(at, size(px(5.), px(1.5)));
+                    let above = at + point(px(1.75), px(-1.75));
+                    let down = Bounds::new(above, size(px(1.5), px(5.)));
+                    window.paint_quad(fill(across, colors.line_number));
+                    window.paint_quad(fill(down, colors.line_number));
+                }
+                GutterMarker::Test => {
+                    let step = px(layout.metrics.cell_width / 6.);
+                    let x = px(layout.gutter_width());
+                    let at = bounds.origin + point(x, y + line_height * 0.5);
+                    for column in 0..5 {
+                        let half_height = px((5 - column) as f32 * 0.9);
+                        let rect = Bounds::new(
+                            at + point(step * column as f32, -half_height),
+                            size(step, half_height * 2.),
+                        );
+                        window.paint_quad(fill(rect, rgb(0x5ca86b)));
+                    }
                 }
             }
+        }
+        let gutter_right = layout.fold_marker_span().start;
+        for (line, text, number) in lines {
+            let y = px(layout.line_y(line));
             if let Some(number) = number {
                 let number_x = px(gutter_right) - number.width();
                 report(number.paint(
@@ -2019,7 +2073,11 @@ impl Render for Editor {
             .relative()
             .flex()
             .flex_col()
-            .key_context(actions::KEY_CONTEXT)
+            .key_context(if self.go_to_input.is_some() {
+                "Editor EditorPrompt"
+            } else {
+                actions::KEY_CONTEXT
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::key_down));
@@ -2863,6 +2921,102 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn breakpoint_clicks_stay_clear_of_full_width_numbers(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let toggles = Rc::new(Cell::new(0));
+        let runs = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            crate::init(cx);
+            let count = toggles.clone();
+            cx.on_action::<actions::ToggleBreakpoint>(move |_, _| count.set(count.get() + 1));
+            let count = runs.clone();
+            cx.on_action::<actions::RunCurrentTest>(move |_, _| count.set(count.get() + 1));
+        });
+        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        for size in [8., FONT_SIZE] {
+            editor.update(cx, |editor, cx| {
+                // Reproduce JetBrains Mono advances even on the headless text system.
+                editor.font.size = size;
+                editor.measured = true;
+                editor.metrics.cell_width = size * 0.6;
+                editor.metrics.line_height = size * LINE_SPACING;
+                editor.scroll_top = 245. * f64::from(editor.metrics.line_height);
+                let source = editor.buffer().rope().clone();
+                let tests = Arc::new(BTreeMap::from([(249, "test".into())]));
+                editor.set_test_lines(source, tests, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (origin, layout) = editor.read_with(cx, |e, _| (e.bounds.origin, e.layout()));
+            let fold = layout.fold_marker_span();
+            let cell = layout.metrics.cell_width;
+            let first_digit = fold.start - 3. * cell;
+            assert!(first_digit >= Layout::BREAKPOINT_LANE.end);
+            assert!(fold.start + 6. <= layout.gutter_width());
+            let y = layout.line_y(249) + layout.metrics.line_height / 2.;
+            let mut click = |x| {
+                let at = origin + point(px(x), px(y));
+                cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+            };
+            toggles.set(0);
+            runs.set(0);
+            click(first_digit + cell / 2.);
+            click(fold.start + 2.);
+            assert_eq!((toggles.get(), runs.get()), (0, 0));
+            click(layout.gutter_width() + 1.);
+            assert_eq!((toggles.get(), runs.get()), (0, 1));
+            click(9.5);
+            assert_eq!((toggles.get(), runs.get()), (1, 1));
+            editor.read_with(cx, |e, _| {
+                assert_eq!(e.buffer().offset_to_point(e.caret()).line, 249);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn only_visible_one_based_breakpoints_paint_gutter_markers(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, &"// x\n".repeat(500));
+        let markers = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                let red = gpui_kit::solid_background(rgb(0xe14f55));
+                // GPUI masks a round fill into a center and four strips, all
+                // sharing the original bounds. Count each painted position once.
+                let mut bounds = Vec::new();
+                for quad in window.painted_quads() {
+                    if quad.background == red && !bounds.contains(&quad.bounds) {
+                        bounds.push(quad.bounds);
+                    }
+                }
+                bounds
+            })
+        };
+        assert!(markers(cx).is_empty());
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([401]))), cx);
+        });
+        assert!(markers(cx).is_empty());
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([1, 401]))), cx);
+        });
+        let first = markers(cx);
+        assert_eq!(first.len(), 1);
+        editor.update(cx, |editor, cx| {
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([1, 2, 401]))), cx);
+        });
+        let both = markers(cx);
+        assert_eq!(both.len(), 2);
+        assert!(both.contains(&first[0]));
+        assert!(both.iter().any(|rect| rect.origin.y > first[0].origin.y));
+        editor.update(cx, |editor, cx| editor.set_breakpoints(None, cx));
+        assert!(markers(cx).is_empty());
+    }
+
+    #[gpui_kit::test]
     fn only_visible_saved_tests_paint_gutter_markers(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let text = format!("// {}\r\n{}", "a".repeat(4096), "// x\n".repeat(500));
@@ -3052,6 +3206,9 @@ mod tests {
             let source = editor.buffer().rope().clone();
             let changes = BTreeMap::from([(1, LineChange::Added), (10_002, LineChange::Modified)]);
             let tests = BTreeMap::from([(1, "hidden".into()), (10_002, "visible".into())]);
+            let problems = BTreeMap::from([(1, false), (10_002, false)]);
+            editor.set_problem_lines(source.clone(), Arc::new(problems), cx);
+            editor.set_breakpoints(Some(Arc::new(BTreeSet::from([2, 10_003]))), cx);
             editor.set_changed_lines(source.clone(), Arc::new(changes), cx);
             editor.set_test_lines(source, Arc::new(tests), cx);
         });
@@ -3069,6 +3226,14 @@ mod tests {
             assert_eq!(markers(0x4c8ee8).count(), 1);
             assert_eq!(markers(0x4c8ee8).next().unwrap().bounds.origin.y, y);
             assert_eq!(markers(0x5ca86b).count(), 5);
+            assert_eq!(markers(0xce941f).count(), 1);
+            let layout = editor.layout();
+            let center = px(layout.line_y(2)) + px(layout.metrics.line_height) * 0.5;
+            let top = editor.bounds.origin.y + (center - px(3.5));
+            let top = window.pixel_snap(top).scale(window.scale_factor());
+            let mut dots = markers(0xe14f55).peekable();
+            assert!(dots.peek().is_some());
+            assert!(dots.all(|quad| quad.bounds.origin.y == top));
         });
         assert_eq!(
             kind_in(&editor, cx, 10_002, "const"),

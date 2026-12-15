@@ -169,10 +169,19 @@ impl Layout {
         scroll_top.clamp(0., self.max_scroll_top())
     }
 
-    /// Line numbers right-aligned with one cell of padding on each side.
-    pub fn gutter_width(&self) -> f32 {
+    /// Git and diagnostics use the first six pixels, then the breakpoint dot.
+    pub(crate) const BREAKPOINT_LANE: Range<f32> = 6.0..14.0;
+
+    /// Keep a two-pixel gap between the dot and the widest line number.
+    pub(crate) fn fold_marker_span(&self) -> Range<f32> {
         let digits = self.gutter_lines.ilog10() as usize + 1;
-        (digits.max(MIN_GUTTER_DIGITS) + 2) as f32 * self.metrics.cell_width
+        let left = Self::BREAKPOINT_LANE.end + 2.;
+        let right = left + digits.max(MIN_GUTTER_DIGITS) as f32 * self.metrics.cell_width;
+        right..right + self.metrics.cell_width.max(8.)
+    }
+
+    pub fn gutter_width(&self) -> f32 {
+        self.fold_marker_span().end
     }
 
     /// Left edge of column 0.
@@ -335,12 +344,12 @@ mod tests {
 
     #[test]
     fn gutter_grows_with_digits() {
-        assert_eq!(Layout::new(METRICS, 9, 0., 100.).gutter_width(), 50.);
-        assert_eq!(Layout::new(METRICS, 999, 0., 100.).gutter_width(), 50.);
-        assert_eq!(Layout::new(METRICS, 1000, 0., 100.).gutter_width(), 60.);
+        assert_eq!(Layout::new(METRICS, 9, 0., 100.).gutter_width(), 56.);
+        assert_eq!(Layout::new(METRICS, 999, 0., 100.).gutter_width(), 56.);
+        assert_eq!(Layout::new(METRICS, 1000, 0., 100.).gutter_width(), 66.);
         let layout = Layout::new(METRICS, 10, 0., 100.);
-        assert_eq!(layout.text_left(), 60.);
-        assert_eq!(layout.column_x(4), 100.);
+        assert_eq!(layout.text_left(), 66.);
+        assert_eq!(layout.column_x(4), 106.);
     }
 
     #[test]
@@ -439,7 +448,7 @@ mod tests {
         assert_eq!(clip_line("éééé".chars(), 2), "éé");
 
         let layout = layout(&Buffer::new(""));
-        // 100 px wide: (100 - 60) / 10 = 4 cells after the gutter, plus one.
+        // 100 px wide: ceil((100 - 66) / 10) = 4 cells after the gutter, plus one.
         assert_eq!(layout.cells_in(100.), 5);
         assert_eq!(layout.cells_in(10.), 0);
     }

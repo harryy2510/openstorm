@@ -550,6 +550,7 @@ impl Editor {
             );
         Some(
             div()
+                .key_context("EditorPrompt")
                 .track_focus(&bar.focus)
                 .border_1()
                 .border_color(colors.line_number)
