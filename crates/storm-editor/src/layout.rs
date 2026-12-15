@@ -7,9 +7,11 @@
 //! that walks a line stops once it is past the visible width, so per-frame
 //! cost does not grow with line length.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
-use storm_buffer::{Buffer, Point};
+use storm_buffer::{Buffer, Point, RopeSlice};
 use unicode_width::UnicodeWidthChar as _;
 
 /// Fewest digits the gutter makes room for, so it does not jump while a
@@ -28,6 +30,25 @@ pub struct Metrics {
 /// The chars of `line` without its line break.
 pub fn line_chars(buffer: &Buffer, line: usize) -> impl Iterator<Item = char> + Clone {
     buffer.rope().line(line).chars().take(buffer.line_len(line))
+}
+
+/// Seek by source column, never by walking the hidden prefix. Pull the
+/// base of a combining sequence back into view at the left edge.
+pub(crate) fn window_start(line: RopeSlice<'_>, left: usize) -> usize {
+    if left == 0 {
+        return 0;
+    }
+    let mut at = left.min(line.len_chars());
+    while at > 0 && matches!(line.char(at - 1), '\r' | '\n') {
+        at -= 1;
+    }
+    for _ in 0..MAX_ZERO_WIDTH_RUN {
+        if at == 0 || at == line.len_chars() || advance(0, line.char(at)) != 0 {
+            break;
+        }
+        at -= 1;
+    }
+    at
 }
 
 /// Longest run of zero-width chars (combining marks) a walk follows past the
@@ -49,13 +70,22 @@ pub(crate) fn advance(column: usize, ch: char) -> usize {
 /// The display column of the char column `column`, or the first display
 /// column at or past `cap` if the walk reaches it earlier.
 pub fn display_column(chars: impl Iterator<Item = char>, column: usize, cap: usize) -> usize {
+    display_column_from(chars, column, cap, 0)
+}
+
+pub(crate) fn display_column_from(
+    chars: impl Iterator<Item = char>,
+    column: usize,
+    cap: usize,
+    origin: usize,
+) -> usize {
     let mut display = 0;
     let mut zero_run = 0;
     for ch in chars.take(column) {
         if display >= cap {
             break;
         }
-        let next = advance(display, ch);
+        let next = advance(origin + display, ch) - origin;
         if next == display {
             zero_run += 1;
             if zero_run > MAX_ZERO_WIDTH_RUN {
@@ -73,11 +103,19 @@ pub fn display_column(chars: impl Iterator<Item = char>, column: usize, cap: usi
 /// display cells: a click on the right half of a char lands after it. A
 /// click never lands between a char and the combining marks that follow it.
 pub fn char_column(chars: impl Iterator<Item = char>, cell: f32) -> usize {
+    char_column_from(chars, cell, 0)
+}
+
+pub(crate) fn char_column_from(
+    chars: impl Iterator<Item = char>,
+    cell: f32,
+    origin: usize,
+) -> usize {
     let mut display = 0;
     let mut column = 0;
     let mut zero_run = 0;
     for ch in chars {
-        let next = advance(display, ch);
+        let next = advance(origin + display, ch) - origin;
         if next == display {
             zero_run += 1;
             if zero_run > MAX_ZERO_WIDTH_RUN {
@@ -100,11 +138,19 @@ pub fn char_column(chars: impl Iterator<Item = char>, cell: f32) -> usize {
 /// straddles the limit is kept whole, and so are the combining marks after
 /// the last char.
 pub fn clip_line(chars: impl Iterator<Item = char>, max_cells: usize) -> String {
+    clip_line_from(chars, max_cells, 0)
+}
+
+pub(crate) fn clip_line_from(
+    chars: impl Iterator<Item = char>,
+    max_cells: usize,
+    origin: usize,
+) -> String {
     let mut text = String::new();
     let mut display = 0;
     let mut zero_run = 0;
     for ch in chars {
-        let next = advance(display, ch);
+        let next = advance(origin + display, ch) - origin;
         if next == display {
             zero_run += 1;
             if zero_run > MAX_ZERO_WIDTH_RUN {
@@ -126,11 +172,14 @@ pub fn clip_line(chars: impl Iterator<Item = char>, max_cells: usize) -> String 
     text
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub metrics: Metrics,
     pub line_count: usize,
     gutter_lines: usize,
+    pub(crate) left: usize,
+    origins: Option<Arc<BTreeMap<usize, usize>>>,
+    origin: usize,
     /// Kept in f64: at millions of lines an f32 offset loses whole pixels.
     pub scroll_top: f64,
     pub viewport_height: f32,
@@ -143,6 +192,9 @@ impl Layout {
             metrics,
             line_count: line_count.max(1),
             gutter_lines: line_count.max(1),
+            left: 0,
+            origins: None,
+            origin: 0,
             scroll_top: 0.,
             viewport_height,
         };
@@ -153,6 +205,35 @@ impl Layout {
     pub(crate) fn with_gutter_lines(mut self, count: usize) -> Self {
         self.gutter_lines = count.max(1);
         self
+    }
+
+    pub(crate) fn with_left(mut self, left: usize) -> Self {
+        self.left = left;
+        self
+    }
+
+    pub(crate) fn with_origins(mut self, origins: &Arc<BTreeMap<usize, usize>>) -> Self {
+        if self.left != 0 {
+            self.origin = origins.values().next().copied().unwrap_or(0);
+            self.origins = Some(origins.clone());
+        }
+        self
+    }
+
+    pub(crate) fn origin(&self, line: usize) -> usize {
+        self.origins
+            .as_ref()
+            .and_then(|origins| origins.get(&line))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Use this source row's tab stops for caret and selection geometry.
+    /// The unqualified layout uses the first visible row.
+    pub fn for_line(&self, line: usize) -> Self {
+        let mut layout = self.clone();
+        layout.origin = self.origin(line);
+        layout
     }
 
     fn line_height(&self) -> f64 {
@@ -228,7 +309,10 @@ impl Layout {
 
     pub(crate) fn hit_test_line(&self, buffer: &Buffer, x: f32, line: usize) -> usize {
         let cell = (x - self.text_left()) / self.metrics.cell_width;
-        let column = char_column(line_chars(buffer, line), cell);
+        let slice = buffer.rope().line(line);
+        let start = window_start(slice, self.left);
+        let chars = slice.chars_at(start).take(buffer.line_len(line) - start);
+        let column = start + char_column_from(chars, cell, self.origin(line));
         buffer.point_to_offset(Point::new(line, column))
     }
 
@@ -240,7 +324,7 @@ impl Layout {
         column: usize,
         max_cells: usize,
     ) -> f32 {
-        self.column_x(display_column(line, column, max_cells))
+        self.column_x(display_column_from(line, column, max_cells, self.origin))
     }
 
     /// The horizontal extent of the selection on one line, or `None` when it
@@ -264,8 +348,8 @@ impl Layout {
         }
         let from = selection.start.max(line_start) - line_start;
         let to = selection.end.min(line_end) - line_start;
-        let from_cell = display_column(line.clone(), from, max_cells);
-        let mut to_cell = display_column(line, to, max_cells);
+        let from_cell = display_column_from(line.clone(), from, max_cells, self.origin);
+        let mut to_cell = display_column_from(line, to, max_cells, self.origin);
         if selection.end > line_end {
             to_cell += 1;
         }
@@ -299,6 +383,17 @@ mod tests {
 
     fn layout(buffer: &Buffer) -> Layout {
         Layout::new(METRICS, buffer.line_count(), 0., 100.)
+    }
+
+    #[test]
+    fn horizontal_window_starts_on_a_base_and_stops_before_crlf() {
+        let buffer = Buffer::new("abcde\u{301}z\r\nshort");
+        let layout = layout(&buffer).with_left(5);
+        assert_eq!(layout.hit_test(&buffer, layout.text_left(), 1.), 4);
+        assert_eq!(layout.hit_test(&buffer, layout.column_x(1), 1.), 6);
+        let far = layout.with_left(500);
+        assert_eq!(far.hit_test(&buffer, far.column_x(1), 1.), 7);
+        assert_eq!(far.hit_test(&buffer, far.column_x(1), 21.), 14);
     }
 
     #[test]

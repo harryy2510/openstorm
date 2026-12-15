@@ -24,14 +24,15 @@ use storm_syntax::{Appearance, Language, TextEdit, Theme, TokenKind};
 use crate::actions::{self, Command};
 use crate::edit::{self, Change};
 use crate::highlight::{
-    Highlighter, JobOutput, StyledLine, history_text_edit, style_line, text_edit,
+    Highlighter, JobOutput, StyledLine, history_text_edit, style_line_from, text_edit,
 };
-use crate::layout::{Layout, Metrics, line_chars};
+use crate::layout::{Layout, Metrics, window_start};
 use crate::motion::{self, Motion};
 
 mod cursors;
 mod find_bar;
 mod fold;
+mod horizontal;
 mod reformat;
 mod structure;
 
@@ -150,6 +151,8 @@ struct DocumentEdit {
     end: usize,
     inserted: usize,
     syntax: TextEdit,
+    column: usize,
+    same_rows: bool,
 }
 
 fn move_offset(offset: usize, start: usize, end: usize, inserted: usize) -> usize {
@@ -215,6 +218,8 @@ pub struct Editor {
     document_subscription: Option<Subscription>,
     #[cfg(test)]
     shared_refreshes: usize,
+    #[cfg(test)]
+    horizontal_launches: usize,
     /// Saving is serialized by the window's original editor for this path.
     save_owner: Option<WeakEntity<Editor>>,
     path: Option<PathBuf>,
@@ -222,6 +227,9 @@ pub struct Editor {
     head: usize,
     secondary: Vec<cursors::Cursor>,
     scroll_top: f64,
+    left: usize,
+    horizontal: horizontal::Horizontal,
+    horizontal_remainder: f32,
     /// The char column that up and down aim for, kept across a run of them.
     goal_column: Option<usize>,
     selection_history: Vec<(usize, usize)>,
@@ -258,6 +266,21 @@ pub struct Editor {
     paint_probe: Option<PaintProbe>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Instrument the rope cursor before clipping or any iterator adapters.
+fn row_chars(slice: storm_buffer::RopeSlice<'_>, left: usize) -> impl Iterator<Item = char> {
+    slice.chars_at(left).inspect(count_row_char)
+}
+
+fn count_row_char(_: &char) {
+    #[cfg(test)]
+    ROW_VISITS.set(ROW_VISITS.get() + 1);
+}
+
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self::with_document(Rc::new(RefCell::new(buffer)), path, cx)
@@ -282,12 +305,17 @@ impl Editor {
             document_subscription: None,
             #[cfg(test)]
             shared_refreshes: 0,
+            #[cfg(test)]
+            horizontal_launches: 0,
             save_owner: None,
             path,
             anchor: 0,
             head: 0,
             secondary: Vec::new(),
             scroll_top: 0.,
+            left: 0,
+            horizontal: horizontal::Horizontal::default(),
+            horizontal_remainder: 0.,
             goal_column: None,
             selection_history: Vec::new(),
             go_to_input: None,
@@ -335,6 +363,7 @@ impl Editor {
             view.anchor = self.anchor;
             view.head = self.head;
             view.scroll_top = self.scroll_top;
+            view.left = self.left;
             view.problem_lines = self.problem_lines.clone();
             view.changed_lines = self.changed_lines.clone();
             view.test_lines = self.test_lines.clone();
@@ -376,6 +405,7 @@ impl Editor {
         self.emit_text_change(change, cx);
         match change {
             DocumentChange::Edit(edit) => {
+                self.horizontal.advance_index(edit);
                 self.shift_cursors(edit.start, edit.end, edit.inserted);
                 self.folds.edit(edit.syntax);
                 if let Some(highlighter) = &mut self.highlighter {
@@ -383,6 +413,7 @@ impl Editor {
                 }
             }
             DocumentChange::Reload { length } => {
+                self.horizontal = horizontal::Horizontal::default();
                 self.folds.reset();
                 self.secondary.clear();
                 self.formatting = None;
@@ -408,6 +439,8 @@ impl Editor {
             self.shared_refreshes += 1;
         }
         self.scroll_top = self.layout().clamp_scroll(self.scroll_top);
+        self.horizontal.finish_edit(self.buffer.borrow().rope());
+        self.clamp_horizontal(cx);
         self.selection_history.clear();
         self.goal_column = None;
         self.restart_find(cx);
@@ -636,23 +669,20 @@ impl Editor {
         let highlighter = &mut self.highlighter;
         let folds = &mut self.folds;
         let shared = self.document_changes.is_some();
+        let track = shared || self.horizontal.has_index();
         let mut edits = Vec::new();
         let record = |rope: &storm_buffer::Rope,
                       range: Range<usize>,
                       inserted: storm_buffer::RopeSlice<'_>| {
-            if highlighter.is_some() || shared {
+            if highlighter.is_some() || track {
                 let syntax = history_text_edit(rope, range.clone(), inserted);
                 folds.edit(syntax);
                 if let Some(highlighter) = highlighter {
                     highlighter.record_edit(syntax);
                 }
-                if shared {
-                    edits.push(DocumentEdit {
-                        start: range.start,
-                        end: range.end,
-                        inserted: inserted.len_chars(),
-                        syntax,
-                    });
+                if track {
+                    let column = range.start - rope.line_to_char(syntax.start.row);
+                    edits.push((range, inserted.len_chars(), syntax, column, rope.len_lines()));
                 }
             }
         };
@@ -661,10 +691,29 @@ impl Editor {
         } else {
             self.buffer.borrow_mut().redo_with(record)
         };
-        for edit in edits {
-            self.publish_document(DocumentChange::Edit(edit), cx);
+        // The next callback sees the previous edit's result, including CRLF joins.
+        // Keep only counts and coordinates, even for large undo groups.
+        let mut edits = edits.into_iter().peekable();
+        while let Some((range, inserted, syntax, column, rows)) = edits.next() {
+            let after = match edits.peek() {
+                Some((_, _, _, _, count)) => *count,
+                None => self.buffer.borrow().line_count(),
+            };
+            let edit = DocumentEdit {
+                start: range.start,
+                end: range.end,
+                inserted,
+                syntax,
+                column,
+                same_rows: rows == after,
+            };
+            self.horizontal.advance_index(edit);
+            if shared {
+                self.publish_document(DocumentChange::Edit(edit), cx);
+            }
         }
         if let Some(range) = changed {
+            self.horizontal.finish_edit(self.buffer.borrow().rope());
             self.set_caret(range.end, cx);
         }
     }
@@ -676,6 +725,7 @@ impl Editor {
         }
         let length = buffer.len_chars();
         *self.buffer.borrow_mut() = buffer;
+        self.horizontal = horizontal::Horizontal::default();
         self.folds.reset();
         self.secondary.clear();
         self.publish_document(DocumentChange::Reload { length }, cx);
@@ -721,6 +771,8 @@ impl Editor {
             self.bounds.size.height.as_f32(),
         )
         .with_gutter_lines(lines)
+        .with_left(self.left)
+        .with_origins(&self.horizontal.origins)
     }
 
     /// Moves the caret to `offset`. With `extend`, the selection anchor stays.
@@ -730,6 +782,7 @@ impl Editor {
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         cx.notify();
     }
 
@@ -742,11 +795,13 @@ impl Editor {
 
     /// Scrolls the least that shows the caret's line.
     fn reveal_caret(&mut self) {
-        let line = self.buffer.borrow().offset_to_point(self.head).line;
+        let caret = self.buffer.borrow().offset_to_point(self.head);
+        let line = caret.line;
         self.folds.unfold(line, false);
         if let Some(display) = self.folds.display_line(line) {
             self.scroll_top = self.layout().scroll_to_reveal(display);
         }
+        self.reveal_column(caret);
     }
 
     /// Runs one editor action.
@@ -882,6 +937,7 @@ impl Editor {
         }
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         cx.notify();
     }
 
@@ -928,6 +984,7 @@ impl Editor {
         self.set_head(to, select);
         self.selection_history.clear();
         self.reveal_caret();
+        self.sync_horizontal(cx);
         self.goal_column = matches!(motion, Motion::Up | Motion::Down).then_some(goal);
         cx.notify();
     }
@@ -984,25 +1041,38 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Range<usize> {
         let mut buffer = self.buffer.borrow_mut();
-        let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
-            && !(range.is_empty() && text.is_empty()))
-        .then(|| text_edit(buffer.rope(), range.clone(), text));
+        let shared = self.document_changes.is_some();
+        let track = shared || self.horizontal.has_index();
+        let changed = !range.is_empty() || !text.is_empty();
+        let record = changed && (self.highlighter.is_some() || track);
+        let syntax = record.then(|| text_edit(buffer.rope(), range.clone(), text));
+        let rows = buffer.line_count();
+        let column = syntax
+            .filter(|_| track)
+            .map(|edit| range.start - buffer.rope().line_to_char(edit.start.row));
         let inserted = buffer.edit(range.clone(), text);
-        drop(buffer);
+        let same_rows = rows == buffer.line_count();
         if let Some(syntax) = syntax {
             self.folds.edit(syntax);
             if let Some(highlighter) = &mut self.highlighter {
                 highlighter.record_edit(syntax);
             }
-            self.publish_document(
-                DocumentChange::Edit(DocumentEdit {
+            if let Some(column) = column {
+                let edit = DocumentEdit {
                     start: range.start,
                     end: range.end,
                     inserted: inserted.len(),
                     syntax,
-                }),
-                cx,
-            );
+                    column,
+                    same_rows,
+                };
+                self.horizontal.advance_index(edit);
+                self.horizontal.finish_edit(buffer.rope());
+                drop(buffer);
+                self.publish_document(DocumentChange::Edit(edit), cx);
+            } else if self.emit_text_changes {
+                cx.emit(TextChanged::Edit);
+            }
         }
         inserted
     }
@@ -1064,14 +1134,20 @@ impl Editor {
                 Some(rows) => rows.next().expect("visible lines are inside the rope"),
                 None => rope.line(line),
             };
-            let start = byte;
+            let left = window_start(slice, self.left);
+            let start = if left == 0 {
+                byte
+            } else {
+                byte + slice.char_to_byte(left)
+            };
             byte += slice.len_bytes();
             let spans = match &self.highlighter {
                 Some(highlighter) => highlighter.spans_for(start..byte),
                 None => &[],
             };
-            let chars = slice.chars().take_while(|&ch| !matches!(ch, '\r' | '\n'));
-            (line, style_line(chars, start, spans, max_cells))
+            let chars = row_chars(slice, left).take_while(|&ch| !matches!(ch, '\r' | '\n'));
+            let phase = self.horizontal.origins.get(&line).copied().unwrap_or(0);
+            (line, style_line_from(chars, start, spans, max_cells, phase))
         })
     }
 
@@ -1093,6 +1169,7 @@ impl Editor {
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();
+        self.sync_horizontal(cx);
         self.restart_find(cx);
         self.cancel_edited_format();
         cx.notify();
@@ -1224,6 +1301,9 @@ impl Editor {
         let scroll_top = self.layout().clamp_scroll(self.scroll_top + delta);
         if scroll_top != self.scroll_top {
             self.scroll_top = scroll_top;
+            if self.left != 0 {
+                self.clamp_horizontal(cx);
+            }
             cx.notify();
         }
     }
@@ -1235,7 +1315,7 @@ impl Editor {
 
     // Use the gap between the numbered gutter and the text. Breakpoints and
     // fold controls occupy the gutter itself. Reject blank space below EOF.
-    fn test_gutter_hit(&self, layout: Layout, x: f32, y: f32) -> bool {
+    fn test_gutter_hit(&self, layout: &Layout, x: f32, y: f32) -> bool {
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
         (layout.gutter_width()..layout.text_left()).contains(&x)
@@ -1251,6 +1331,7 @@ impl Editor {
         let layout = self.layout();
         let display = layout.line_at_y(y);
         let line = self.folds.source_line(display);
+        let x = x.min(self.bounds.size.width.as_f32());
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
         if Layout::BREAKPOINT_LANE.contains(&x)
             && self.supports_breakpoints()
@@ -1260,7 +1341,7 @@ impl Editor {
             window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
             return;
         }
-        if self.test_gutter_hit(layout, x, y) {
+        if self.test_gutter_hit(&layout, x, y) {
             self.select_to(offset, false, cx);
             window.dispatch_action(Box::new(actions::RunCurrentTest), cx);
             return;
@@ -1313,6 +1394,7 @@ impl Editor {
         let (x, y) = self.local(self.pointer);
         let layout = self.layout();
         let line = self.folds.source_line(layout.line_at_y(y));
+        let x = x.min(self.bounds.size.width.as_f32());
         let offset = layout.hit_test_line(&self.buffer.borrow(), x, line);
         self.set_head(offset, true);
         self.goal_column = None;
@@ -1360,6 +1442,7 @@ impl Editor {
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.metrics.line_height));
         self.scroll_by(-f64::from(delta.y.as_f32()), cx);
+        self.scroll_horizontal(-delta.x.as_f32(), cx);
     }
 
     /// Measures the active font and keeps the first visible row when it changes.
@@ -1528,12 +1611,13 @@ impl Editor {
                 if !visible.contains(&display) {
                     return None;
                 }
-                let chars = line_chars(&buffer, at.line);
-                let start = rope.line_to_char(at.line);
-                let span = layout.selection_span(
-                    chars,
+                let slice = rope.line(at.line);
+                let left = window_start(slice, self.left);
+                let start = rope.line_to_char(at.line) + left;
+                let span = layout.for_line(at.line).selection_span(
+                    slice.chars_at(left),
                     start,
-                    buffer.line_len(at.line),
+                    buffer.line_len(at.line) - left,
                     &(offset..offset + 1),
                     max_cells,
                 )?;
@@ -1580,7 +1664,9 @@ impl Editor {
                 colors: line_colors,
             };
             run[0].color = colors.line_number;
-            if let Some(hint) = hints.and_then(|hints| hints.get(&line)) {
+            if let Some(hint) = hints.and_then(|hints| hints.get(&line))
+                && self.left <= buffer.line_len(line)
+            {
                 let x =
                     px(layout.text_left() + layout.metrics.cell_width * 2.) + shaped.layout.width;
                 if x < width {
@@ -1599,24 +1685,27 @@ impl Editor {
             if !has_selection && hits.peek().is_none() {
                 continue;
             }
-            let start = rope.line_to_char(line);
-            let len = buffer.line_len(line);
+            let slice = rope.line(line);
+            let left = window_start(slice, self.left);
+            let start = rope.line_to_char(line) + left;
+            let len = buffer.line_len(line) - left;
+            if self.left > left + len {
+                continue;
+            }
+            let layout = layout.for_line(line);
+            let chars = || slice.chars_at(left).take(len);
+            let span_for =
+                |range: &Range<usize>| layout.selection_span(chars(), start, len, range, max_cells);
             while let Some((hit_line, range)) = hits.next_if(|(hit_line, _)| *hit_line <= line) {
-                if *hit_line != line {
+                if *hit_line != line || range.end < start {
                     continue;
                 }
                 let span = if range.is_empty() {
                     let column = range.start.saturating_sub(start);
-                    let x = layout.caret_x(line_chars(&buffer, line), column, max_cells);
+                    let x = layout.caret_x(chars(), column, max_cells);
                     Some(x..x + CARET_WIDTH)
                 } else {
-                    layout.selection_span(
-                        line_chars(&self.buffer.borrow(), line),
-                        start,
-                        len,
-                        range,
-                        max_cells,
-                    )
+                    span_for(range)
                 };
                 if let Some(span) = span {
                     find_rects.push(Bounds::new(
@@ -1625,13 +1714,7 @@ impl Editor {
                     ));
                 }
             }
-            if let Some(span) = layout.selection_span(
-                line_chars(&self.buffer.borrow(), line),
-                start,
-                len,
-                &selection,
-                max_cells,
-            ) {
+            if let Some(span) = span_for(&selection) {
                 selection_rects.push(Bounds::new(
                     origin + point(px(span.start), y),
                     size(px(span.end - span.start), line_height),
@@ -1645,21 +1728,14 @@ impl Editor {
                 if selection.start > start + len {
                     break;
                 }
-                if let Some(span) = layout.selection_span(
-                    line_chars(&buffer, line),
-                    start,
-                    len,
-                    &selection,
-                    max_cells,
-                ) {
+                if let Some(span) = span_for(&selection) {
                     selection_rects.push(Bounds::new(
                         origin + point(px(span.start), y),
                         size(px(span.end - span.start), line_height),
                     ));
                 }
                 if focused && (start..=start + len).contains(&cursor.head) {
-                    let x =
-                        layout.caret_x(line_chars(&buffer, line), cursor.head - start, max_cells);
+                    let x = layout.caret_x(chars(), cursor.head - start, max_cells);
                     secondary_carets.push(Bounds::new(
                         origin + point(px(x), y),
                         size(px(CARET_WIDTH), line_height),
@@ -1673,7 +1749,7 @@ impl Editor {
             .display_line(caret.line)
             .filter(|line| visible.contains(line));
         Frame {
-            layout,
+            layout: layout.clone(),
             colors,
             lines,
             gutter,
@@ -1681,16 +1757,19 @@ impl Editor {
             selection: selection_rects,
             brackets,
             find_hits: find_rects,
-            caret: caret_display.filter(|_| focused).map(|display| {
-                let x = layout.caret_x(
-                    line_chars(&self.buffer.borrow(), caret.line),
-                    caret.column,
-                    max_cells,
-                );
-                Bounds::new(
+            caret: caret_display.filter(|_| focused).and_then(|display| {
+                let slice = rope.line(caret.line);
+                let left = window_start(slice, self.left);
+                let column = caret.column.checked_sub(left)?;
+                if self.left > buffer.line_len(caret.line) {
+                    return None;
+                }
+                let layout = layout.for_line(caret.line);
+                let x = layout.caret_x(slice.chars_at(left), column, max_cells);
+                Some(Bounds::new(
                     origin + point(px(x), px(layout.line_y(display))),
                     size(px(CARET_WIDTH), line_height),
-                )
+                ))
             }),
             secondary_carets,
             caret_row: caret_display.map(row),
@@ -2012,13 +2091,19 @@ impl Render for Editor {
                 canvas(
                     move |bounds, window, cx| {
                         entity.update(cx, |editor, cx| {
+                            let resized = editor.bounds.size.width != bounds.size.width;
                             editor.bounds = bounds;
+                            if resized {
+                                let caret = editor.buffer.borrow().offset_to_point(editor.head);
+                                editor.reveal_column(caret);
+                            }
+                            editor.sync_horizontal(cx);
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);
                             editor.sync_highlights(cx);
                             let layout = editor.layout();
                             editor.sync_find_viewport(
-                                layout,
+                                &layout,
                                 layout.cells_in(bounds.size.width.as_f32()),
                                 cx,
                             );
@@ -2077,13 +2162,13 @@ mod tests {
             let layout = editor.layout();
             let x = layout.gutter_width() + 1.;
             let y = layout.line_y(1) + 1.;
-            assert!(editor.test_gutter_hit(layout, x, y));
-            assert!(!editor.test_gutter_hit(layout, x, 0.));
-            assert!(!editor.test_gutter_hit(layout, x, layout.line_y(2)));
-            assert!(!editor.test_gutter_hit(layout, x - 2., y));
-            assert!(!editor.test_gutter_hit(layout, layout.text_left(), y));
+            assert!(editor.test_gutter_hit(&layout, x, y));
+            assert!(!editor.test_gutter_hit(&layout, x, 0.));
+            assert!(!editor.test_gutter_hit(&layout, x, layout.line_y(2)));
+            assert!(!editor.test_gutter_hit(&layout, x - 2., y));
+            assert!(!editor.test_gutter_hit(&layout, layout.text_left(), y));
             editor.apply_replacements(&source, vec![(0..0, "\n".into())], cx);
-            assert!(!editor.test_gutter_hit(layout, x, y));
+            assert!(!editor.test_gutter_hit(&layout, x, y));
         });
     }
 
@@ -2136,6 +2221,513 @@ mod tests {
             assert_eq!(editor.scroll_top(), 0.);
             editor.scroll_by(1e6, cx);
             assert_eq!(editor.scroll_top(), editor.layout().max_scroll_top());
+        });
+    }
+
+    fn narrow_view(editor: &mut Editor) {
+        editor.metrics.cell_width = 8.;
+        editor.metrics.line_height = 20.;
+        editor.bounds.size = size(px(editor.layout().column_x(40)), px(100.));
+    }
+
+    #[gpui_kit::test]
+    fn edit_and_undo_across_crlf_at_the_bottom_of_100_mib(cx: &mut TestAppContext) {
+        let rows = 100 * 1024;
+        let text = format!("{}\r\n", "a".repeat(1022)).repeat(rows);
+        let path = Some(PathBuf::from("large.ts"));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
+        drop(text);
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            let last = rows - 1;
+            editor.scroll_by(last as f64 * 20., cx);
+            let layout = editor.layout();
+            assert_eq!(layout.visible_lines(), last..rows + 1);
+            let hit = layout.hit_test(&editor.buffer(), layout.column_x(3), 5.);
+            assert_eq!(hit, last * 1024 + 3);
+            editor.select_to(hit, false, cx);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            let end = last * 1024 + 1022;
+            assert_eq!(editor.caret(), end);
+            editor.move_caret(Motion::Right, true, cx);
+            assert_eq!(editor.selection(), end..end + 2);
+            editor.insert_text("!", cx);
+            assert_eq!(editor.buffer().line_count(), rows);
+            assert_eq!(editor.buffer().rope().char(end), '!');
+            editor.edit_history(false, cx);
+            assert_eq!(editor.buffer().line_count(), rows + 1);
+            assert_eq!(editor.buffer().rope().slice(end..), "\r\n");
+            editor.sync_highlights(cx);
+            assert!(editor.highlighter.is_some());
+            assert!(editor.highlight_task.is_none());
+            editor.scroll_by(-1e9, cx);
+            assert_eq!(editor.layout().visible_lines(), 0..5);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn scrolled_tabs_align_paint_caret_selection_and_hits(cx: &mut TestAppContext) {
+        let text = format!("a\tb{}\r\n", "x".repeat(100));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.scroll_horizontal(8., cx);
+            let layout = editor.layout();
+            assert_eq!(layout.left, 1);
+            assert_eq!(editor.styled_line(0, 4).text, "   b");
+            let buffer = editor.buffer();
+            let line = buffer.rope().line(0);
+            let chars = || line.chars_at(layout.left);
+            let x = layout.column_x(3);
+            assert_eq!(layout.caret_x(chars(), 1, 40), x);
+            assert_eq!(layout.hit_test(&buffer, x + 3., 5.), 2);
+            assert_eq!(layout.hit_test(&buffer, x + 5., 5.), 3);
+            assert_eq!(
+                layout.selection_span(chars(), 1, 102, &(2..3), 40),
+                Some(x..layout.column_x(4))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_prefixes_set_each_rows_tab_stops(cx: &mut TestAppContext) {
+        let tail = "x".repeat(100);
+        let text = format!("\tX\tY{tail}\r\n界X\tY{tail}\r\ne\u{301}\tY{tail}");
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.scroll_horizontal(16., cx);
+            let buffer = editor.buffer();
+            for (row, spaces) in [(0, 3), (1, 1), (2, 3)] {
+                let layout = editor.layout().for_line(row);
+                assert_eq!(layout.left, 2);
+                let text = editor.styled_line(row, spaces + 1).text;
+                assert_eq!(text, format!("{}Y", " ".repeat(spaces)));
+                let line = buffer.rope().line(row);
+                let chars = || line.chars_at(2);
+                let start = buffer.rope().line_to_char(row) + 2;
+                let x = layout.column_x(spaces);
+                assert_eq!(layout.caret_x(chars(), 1, 40), x);
+                assert_eq!(layout.hit_test_line(&buffer, x, row), start + 1);
+                let hit = start + 1..start + 2;
+                assert_eq!(
+                    layout.selection_span(chars(), start, 102, &hit, 40),
+                    Some(x..layout.column_x(spaces + 1))
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn distant_tab_jump_rejects_an_old_prefix_after_edit_and_undo(cx: &mut TestAppContext) {
+        let tab = 5 * 1024 * 1024;
+        let text = format!("界{}\tY{}", "x".repeat(tab - 1), "z".repeat(35));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            // The first jump needs a checkpoint. Edit before it can return.
+            assert_eq!(editor.left, 0);
+            editor.replace(0..1, "a", cx);
+            editor.move_caret(Motion::LineEnd, false, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, tab + 1);
+            assert_eq!(editor.clamped_left(usize::MAX), Some(tab + 1));
+            editor.edit_history(false, cx);
+            editor.scroll_horizontal(1e8, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, tab);
+            assert_eq!(editor.clamped_left(usize::MAX), Some(tab));
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.left, tab);
+            let layout = editor.layout();
+            let buffer = editor.buffer();
+            let line = buffer.rope().line(0);
+            let x = layout.column_x(39);
+            assert_eq!(layout.caret_x(line.chars_at(tab), 37, 40), x);
+            assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            drop(buffer);
+            for _ in 0..3 {
+                ROW_VISITS.set(0);
+                editor.sync_horizontal(cx);
+                assert_eq!(editor.styled_line(0, 4).text, "   Y");
+                assert!(ROW_VISITS.get() <= 3);
+            }
+
+            // Both keystrokes must paint before any background work can run.
+            editor.set_caret(tab + 2, cx);
+            for (key, visible) in [("a", "   Ya"), ("b", "   Yab")] {
+                editor.insert_text(key, cx);
+                assert_eq!(editor.left, tab);
+                assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+                let layout = editor.layout().for_line(0);
+                let buffer = editor.buffer();
+                let line = buffer.rope().line(0);
+                let column = editor.caret() - tab;
+                let x = layout.column_x(visible.len());
+                assert_eq!(layout.caret_x(line.chars_at(tab), column, 40), x);
+                assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn typing_keeps_next_row_tabs_aligned_without_reindexing(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            assert_eq!(editor.layout().visible_lines(), 0..2);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert!(editor.horizontal.is_indexing());
+        });
+        cx.run_until_parked();
+        view.update(cx, |editor, cx| {
+            assert_eq!(editor.left, n);
+            assert!(!editor.horizontal.is_indexing());
+            editor.set_caret(n + 2, cx);
+            // Keep both keys in one update so background work cannot repair a reset.
+            for (key, visible) in [("a", "xxa"), ("b", "xxab")] {
+                editor.insert_text(key, cx);
+                assert!(!editor.horizontal.is_indexing());
+                assert_eq!(editor.left, n);
+                assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+                assert_eq!(editor.styled_line(1, 5).text, "    Y");
+                assert_eq!(editor.caret(), n + visible.len());
+                let layout = editor.layout().for_line(0);
+                let buffer = editor.buffer();
+                let chars = buffer.rope().line(0).chars_at(n);
+                let x = layout.column_x(visible.len());
+                assert_eq!(layout.caret_x(chars, visible.len(), 40), x);
+                assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            }
+        });
+    }
+
+    fn indexed_splits(
+        cx: &mut TestAppContext,
+        text: &str,
+        n: usize,
+    ) -> (Entity<Editor>, Entity<Editor>) {
+        let owner = cx.new(|cx| Editor::new(Buffer::new(text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| editor.split(cx));
+        for view in [&owner, &sibling] {
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                assert_eq!(editor.layout().visible_lines(), 0..2);
+                editor.move_caret(Motion::LineEnd, false, cx);
+                assert!(editor.horizontal.is_indexing());
+            });
+        }
+        cx.run_until_parked();
+        for (view, column) in [(&owner, 2), (&sibling, 10)] {
+            view.update(cx, |editor, cx| {
+                assert_eq!(editor.left, n);
+                assert!(!editor.horizontal.is_indexing());
+                editor.set_caret(n + column, cx);
+            });
+        }
+        (owner, sibling)
+    }
+
+    fn assert_ascii_window(editor: &Editor, n: usize, column: usize, visible: &str) {
+        assert_eq!(editor.left, n);
+        assert!(!editor.horizontal.is_indexing());
+        assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+        assert_eq!(editor.caret(), n + column);
+        let layout = editor.layout().for_line(0);
+        let buffer = editor.buffer();
+        let chars = buffer.rope().line(0).chars_at(n);
+        let x = layout.column_x(column);
+        assert_eq!(layout.caret_x(chars, column, 40), x);
+        assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+    }
+
+    fn assert_split_window(editor: &Editor, n: usize, column: usize, visible: &str, tab: &str) {
+        assert_ascii_window(editor, n, column, visible);
+        assert_eq!(editor.styled_line(1, 5).text, tab);
+    }
+
+    #[gpui_kit::test]
+    fn split_end_retries_from_the_shifted_caret(cx: &mut TestAppContext) {
+        let text = format!("{}\t{}", "x".repeat(1027), "x".repeat(38));
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.split(cx)
+        });
+        sibling.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.caret(), 1066);
+            assert_eq!(editor.horizontal_launches, 1);
+            assert!(editor.horizontal.is_indexing());
+        });
+        owner.update(cx, |editor, cx| editor.insert_text("a", cx));
+        sibling.read_with(cx, |editor, _| {
+            assert_eq!(editor.caret(), 1067);
+            assert_eq!(editor.left, 0);
+            assert_eq!(editor.styled_line(0, 3).text, "axx");
+            assert!(editor.horizontal.is_indexing());
+        });
+        cx.run_until_parked();
+        // The shifted tab takes four cells, so only the 38 trailing x's fit.
+        sibling.read_with(cx, |editor, _| {
+            assert_ascii_window(editor, 1029, 38, &"x".repeat(38));
+            assert_eq!(editor.styled_line(0, 40).text, "x".repeat(38));
+        });
+        owner.read_with(cx, |editor, _| assert_ascii_window(editor, 0, 1, "axx"));
+    }
+
+    #[gpui_kit::test]
+    fn split_end_waiting_on_another_row_follows_queued_edits(cx: &mut TestAppContext) {
+        let text = format!("{}\r\n{}\tY", "x".repeat(1063), "x".repeat(1026));
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.split(cx)
+        });
+        sibling.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert!(editor.horizontal.is_indexing());
+        });
+        owner.update(cx, |editor, cx| {
+            editor.insert_text("a", cx);
+            editor.insert_text("b", cx);
+        });
+        sibling.read_with(cx, |editor, _| {
+            assert_eq!(editor.caret(), 1065);
+            assert_eq!(editor.shared_refreshes, 1);
+            assert!(editor.horizontal.is_indexing());
+        });
+        cx.run_until_parked();
+        sibling.read_with(cx, |editor, _| {
+            assert_split_window(editor, 1026, 39, &"x".repeat(39), "  Y");
+        });
+        owner.read_with(cx, |editor, _| assert_ascii_window(editor, 0, 2, "abx"));
+    }
+
+    #[gpui_kit::test]
+    fn split_typing_near_the_start_never_reindexes_a_distant_tab(cx: &mut TestAppContext) {
+        let text = format!("{}\tY", "x".repeat(5 * 1024 * 1024));
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| editor.split(cx));
+        for (view, caret) in [(&owner, 12), (&sibling, 20)] {
+            view.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.scroll_horizontal(80., cx);
+                editor.set_caret(caret, cx);
+            });
+        }
+        cx.run_until_parked();
+        let check = |cx: &TestAppContext, prefix: &str| {
+            let visible = format!("{prefix}{}", "x".repeat(39 - prefix.len()));
+            for (view, column) in [(&owner, prefix.len()), (&sibling, prefix.len() + 8)] {
+                view.read_with(cx, |editor, _| {
+                    assert_ascii_window(editor, 10, column, &visible);
+                    assert_eq!(editor.horizontal_launches, 0);
+                });
+            }
+        };
+        check(cx, "xx");
+        for (key, prefix) in [("a", "xxa"), ("b", "xxab")] {
+            ROW_VISITS.set(0);
+            owner.update(cx, |editor, cx| editor.insert_text(key, cx));
+            check(cx, prefix);
+            cx.run_until_parked();
+            check(cx, prefix);
+            // Four paints, short prefixes and one bounded suffix probe.
+            assert!(ROW_VISITS.get() <= 256);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn shared_typing_keeps_both_windows_before_and_after_indexing(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        let check = |cx: &TestAppContext, visible: &str| {
+            for (view, column) in [(&owner, visible.len()), (&sibling, visible.len() + 8)] {
+                view.read_with(cx, |editor, _| {
+                    assert_split_window(editor, n, column, visible, "    Y");
+                });
+            }
+        };
+        // Flush each document event without running the background executor.
+        for (key, visible) in [("a", "xxa"), ("b", "xxab")] {
+            owner.update(cx, |editor, cx| editor.insert_text(key, cx));
+            check(cx, visible);
+        }
+        cx.run_until_parked();
+        check(cx, "xxab");
+    }
+
+    #[gpui_kit::test]
+    fn grouped_split_edits_keep_crlf_row_through_undo_and_redo(cx: &mut TestAppContext) {
+        let n = 1024;
+        let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        owner.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = vec![(n + 2..n + 3, "a".into()), (n + 5..n + 6, "b".into())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+        });
+        for (redo, column, visible) in [
+            (None, 2, "xxaxxb"),
+            (Some(false), 6, "xxxxxx"),
+            (Some(true), 3, "xxaxxb"),
+        ] {
+            if let Some(redo) = redo {
+                owner.update(cx, |editor, cx| editor.edit_history(redo, cx));
+            }
+            for (view, caret) in [(&owner, column), (&sibling, 10)] {
+                view.read_with(cx, |editor, _| {
+                    assert_split_window(editor, n, caret, visible, "    Y");
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn queued_split_edits_refresh_the_phase_and_retry_scroll(cx: &mut TestAppContext) {
+        let n = 1024;
+        let text = format!("{}\r\n{}\tY", "x".repeat(n + 39), "x".repeat(n));
+        let (owner, sibling) = indexed_splits(cx, &text, n);
+        owner.update(cx, |editor, cx| {
+            editor.insert_text("a", cx);
+            let row = editor.buffer().rope().line_to_char(1);
+            editor.edit_buffer(row..row + 1, "界", cx);
+            editor.after_change(cx);
+        });
+        sibling.read_with(cx, |editor, _| assert!(editor.horizontal.is_indexing()));
+        owner.update(cx, |editor, cx| editor.insert_text("b", cx));
+        sibling.read_with(cx, |editor, _| assert!(editor.horizontal.is_indexing()));
+        cx.run_until_parked();
+        sibling.read_with(cx, |editor, _| {
+            assert_split_window(editor, n, 12, "xxab", "   Y");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn split_clamps_horizontal_scroll_after_replacement_and_reload(cx: &mut TestAppContext) {
+        for reload in [false, true] {
+            let text = "x".repeat(4096);
+            let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            let sibling = owner.update(cx, |editor, cx| editor.split(cx));
+            sibling.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.move_caret(Motion::LineEnd, false, cx);
+                assert!(editor.left > 0);
+            });
+            owner.update(cx, |editor, cx| {
+                if reload {
+                    assert!(editor.reload_from_disk(Buffer::new("abc"), cx));
+                } else {
+                    editor.replace(0..text.len(), "abc", cx);
+                }
+            });
+            cx.run_until_parked();
+            sibling.read_with(cx, |editor, _| {
+                assert_eq!(editor.left, 0);
+                assert_eq!(editor.styled_line(0, 40).text, "abc");
+                assert_eq!(editor.caret(), 3);
+                let layout = editor.layout();
+                let x = layout.column_x(3);
+                assert_eq!(layout.hit_test(&editor.buffer(), x, 5.), editor.caret());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tabs_that_fit_do_not_scroll(cx: &mut TestAppContext) {
+        let text = "abc\t".repeat(9);
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.left, 0);
+            assert_eq!(editor.clamped_left(usize::MAX), Some(0));
+            editor.scroll_horizontal(1e8, cx);
+            assert_eq!(editor.left, 0);
+            assert_eq!(editor.styled_line(0, 39).text, "abc ".repeat(9));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn end_and_max_scroll_keep_a_combining_base_with_its_mark(cx: &mut TestAppContext) {
+        let text = format!("e\u{301}{}\r\n", "x".repeat(39));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.caret(), 41);
+            assert_eq!(editor.left, 2);
+            assert_eq!(editor.clamped_left(usize::MAX), Some(2));
+            editor.scroll_horizontal(-1e8, cx);
+            editor.scroll_horizontal(1e8, cx);
+            let layout = editor.layout();
+            assert_eq!(layout.left, 2);
+            assert_eq!(editor.styled_line(0, 40).text, "x".repeat(39));
+            let buffer = editor.buffer();
+            let chars = buffer.rope().line(0).chars_at(layout.left);
+            let x = layout.caret_x(chars, 39, 40);
+            assert_eq!(x, layout.column_x(39));
+            assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+        });
+    }
+
+    fn assert_bounded_walk(editor: &mut Editor, cx: &mut Context<Editor>) {
+        ROW_VISITS.set(0);
+        editor.sync_horizontal(cx);
+        let painted = editor.styled_line(0, 40);
+        let visited = ROW_VISITS.get();
+        assert!((painted.text.chars().count()..=42).contains(&visited));
+    }
+
+    #[gpui_kit::test]
+    fn edit_and_undo_at_the_far_edge_of_a_5_mib_line(cx: &mut TestAppContext) {
+        let base = 5 * 1024 * 1024 - 4;
+        let text = format!("{}e\u{301}z", "x".repeat(base));
+        let path = Some(PathBuf::from("bundle.js"));
+        let view = cx.new(|cx| Editor::new(Buffer::new(&text), path, cx));
+        view.update(cx, |editor, cx| {
+            narrow_view(editor);
+            assert_bounded_walk(editor, cx);
+            assert_eq!(editor.styled_line(0, 40).text, "x".repeat(40));
+            editor.scroll_horizontal(1e8, cx);
+            let layout = editor.layout();
+            assert_eq!(layout.visible_lines(), 0..1);
+            assert!((base - 40..base).contains(&layout.left));
+            assert_bounded_walk(editor, cx);
+            let suffix = editor.styled_line(0, 40);
+            assert!(suffix.text.ends_with("e\u{301}z"));
+            assert!(suffix.text.chars().count() <= 41);
+            let x = layout.column_x(base - layout.left) + 6.;
+            let hit = layout.hit_test(&editor.buffer(), x, 5.);
+            assert_eq!(hit, base + 2);
+            editor.select_to(hit, false, cx);
+            editor.move_caret(Motion::Right, true, cx);
+            assert_eq!(editor.selection(), base + 2..base + 3);
+            editor.insert_text("!", cx);
+            assert_eq!(editor.buffer().rope().slice(base..), "e\u{301}!");
+            editor.edit_history(false, cx);
+            assert_eq!(editor.buffer().rope().slice(base..), "e\u{301}z");
+            editor.sync_highlights(cx);
+            assert!(editor.highlighter.is_some());
+            assert!(editor.highlight_task.is_none());
+            editor.scroll_horizontal(-1e8, cx);
+            assert_eq!(editor.left, 0);
+            editor.move_caret(Motion::LineEnd, false, cx);
+            assert_eq!(editor.caret(), base + 3);
+            assert!(editor.styled_line(0, 40).text.ends_with('z'));
+            editor.move_caret(Motion::LineStart, false, cx);
+            assert_eq!(editor.left, 0);
         });
     }
 
