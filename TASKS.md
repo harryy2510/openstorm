@@ -530,7 +530,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: pass every T74 check above and retain #50's tests for Find, highlighting, manual scroll and resize, queued edits, single and multi-caret typing and deletion, narrow and wide replacements, grouped history and reload. Add the [two-pane Enter regression](https://github.com/harryy2510/openstorm/pull/50#issuecomment-7731295509) with `abc\n`, `N + 8` x characters (`N = 5 * 1024 * 1024`), `\tY` and 50 more x characters. With the first caret at offset 1 and the second just after Y at scroll column N, press Enter twice in the first pane and undo each edit. Check both panes immediately and after each executor drain for correct text, caret and click offsets, bounded character visits and no launches beyond the initial index. The second pane must stay at N and show `xxxxxxxx    Y` with the shifted caret and hit after Y.
 
 ### T70 Visual soft wrap
-- status: todo
+- status: done
 - needs: T59, T64, T77
 - crates: storm-editor
 - scope: add a wrap toggle, cancellable layout and visual row navigation without changing file contents. Keep gutter actions, folding and search aligned with the text.

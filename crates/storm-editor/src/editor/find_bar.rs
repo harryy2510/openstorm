@@ -26,8 +26,7 @@ struct Matches {
 }
 
 struct Viewport {
-    lines: Vec<Range<usize>>,
-    left: usize,
+    rows: Vec<(usize, Range<usize>)>,
     cells: usize,
     matches: Vec<(usize, Range<usize>)>,
 }
@@ -267,51 +266,77 @@ impl Editor {
         }));
     }
 
+    pub(super) fn invalidate_find_viewport(&mut self) {
+        if let Some(bar) = &mut self.find {
+            bar.viewport = None;
+            bar.view_task = None;
+        }
+    }
+
     pub(super) fn sync_find_viewport(
         &mut self,
         layout: &Layout,
         cells: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(bar) = &mut self.find else { return };
+        let Some(bar) = &self.find else { return };
         let Some(matches) = bar.matches.clone() else {
             return;
         };
-        let lines = self.folds.visible_source_lines(layout.visible_lines());
-        let left = layout.left;
+        let buffer = self.buffer.borrow();
+        let rows: Vec<_> = layout
+            .visible_lines()
+            .map(|display| {
+                let row = self.visual_row(&buffer, display);
+                let range = find_row(buffer.rope(), layout, row.line, row.columns, cells);
+                (display, range)
+            })
+            .collect();
         if bar.view_task.is_some()
             || bar
                 .viewport
                 .as_ref()
-                .is_some_and(|view| view.lines == lines && view.left == left && view.cells == cells)
+                .is_some_and(|view| view.rows == rows && view.cells == cells)
         {
             return;
         }
-        let rope = self.buffer.borrow().rope().clone();
+        let rope = buffer.rope().clone();
+        drop(buffer);
         let cancel = bar.cancel.clone();
         let view_cancel = cancel.clone();
-        let layout = layout.clone();
-        let work = cx.background_executor().spawn(async move {
-            visible_matches(&rope, &matches, lines, &layout, cells, &view_cancel)
-        });
-        bar.view_task = Some(cx.spawn(async move |entity, cx| {
-            let result = work.await;
-            entity
-                .update(cx, |editor, cx| {
-                    if let Some(bar) = editor
-                        .find
-                        .as_mut()
-                        .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
-                    {
-                        bar.view_task = None;
-                        bar.viewport = result;
-                        cx.notify();
-                    }
-                })
-                .ok();
-        }));
+        let work = cx
+            .background_executor()
+            .spawn(async move { visible_matches(&rope, &matches, rows, cells, &view_cancel) });
+        self.find.as_mut().expect("find is open").view_task =
+            Some(cx.spawn(async move |entity, cx| {
+                let result = work.await;
+                entity
+                    .update(cx, |editor, cx| {
+                        if let Some(bar) = editor
+                            .find
+                            .as_mut()
+                            .filter(|bar| Arc::ptr_eq(&bar.cancel, &cancel))
+                        {
+                            bar.view_task = None;
+                            bar.viewport = result;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            }));
     }
 
+    pub(super) fn find_hits(&self, display: usize) -> &[(usize, Range<usize>)] {
+        let Some(viewport) = self.find.as_ref().and_then(|bar| bar.viewport.as_ref()) else {
+            return &[];
+        };
+        let hits = &viewport.matches;
+        let start = hits.partition_point(|(row, _)| *row < display);
+        let end = start + hits[start..].partition_point(|(row, _)| *row == display);
+        &hits[start..end]
+    }
+
+    #[cfg(test)]
     pub(super) fn find_visible(&self) -> impl Iterator<Item = &(usize, Range<usize>)> {
         self.find
             .iter()
@@ -559,40 +584,50 @@ impl Editor {
     }
 }
 
+fn find_row(
+    rope: &Rope,
+    layout: &Layout,
+    line: usize,
+    columns: Range<usize>,
+    cells: usize,
+) -> Range<usize> {
+    let slice = rope.line(line);
+    let first = if layout.left == 0 {
+        columns.start
+    } else {
+        window_start(slice, layout.left).min(columns.end)
+    };
+    let start = rope.line_to_char(line) + first;
+    let chars = slice.chars_at(first).take(columns.end - first);
+    let end = start + char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
+    start..end
+}
+
 fn visible_matches(
     rope: &Rope,
     matches: &Matches,
-    lines: Vec<Range<usize>>,
-    layout: &Layout,
+    rows: Vec<(usize, Range<usize>)>,
     cells: usize,
     cancel: &AtomicBool,
 ) -> Option<Viewport> {
-    let left = layout.left;
     let mut visible = Vec::new();
-    for line in lines.iter().cloned().flatten() {
+    for (display, range) in &rows {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let slice = rope.line(line);
-        let first = window_start(slice, left);
-        let start = rope.line_to_char(line) + first;
-        let chars = slice.chars_at(first);
-        let column = char_column_from(chars, cells as f32 + 0.5, layout.origin(line));
-        let end = start + column;
-        let bytes = rope.char_to_byte(start)..rope.char_to_byte(end);
+        let bytes = rope.char_to_byte(range.start)..rope.char_to_byte(range.end);
         for hit in matches
             .pattern
             .in_range(&matches.text, &matches.index, bytes)
         {
             visible.push((
-                line,
+                *display,
                 rope.byte_to_char(hit.start)..rope.byte_to_char(hit.end),
             ));
         }
     }
     Some(Viewport {
-        lines,
-        left,
+        rows,
         cells,
         matches: visible,
     })
@@ -628,8 +663,8 @@ mod tests {
         let layout = Layout::new(metrics, 1, 0., 20.)
             .with_left(2)
             .with_origins(&origins);
-        let lines = std::iter::once(0..1).collect();
-        let view = visible_matches(&rope, &matches, lines, &layout, 1, &cancel).unwrap();
+        let rows = vec![(0, find_row(&rope, &layout, 0, 0..4, 1))];
+        let view = visible_matches(&rope, &matches, rows, 1, &cancel).unwrap();
         assert_eq!(view.matches, [(0, 3..4)]);
     }
 

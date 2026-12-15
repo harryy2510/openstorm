@@ -115,3 +115,7 @@ Use `add_empty_window` and `VisualTestContext::update` (`gpui-pre` 0.3.16 `src/a
 ## Node child sessions
 
 Wait for both the child initialize response and its initialized event, in either order. Send attach, set the first-line breakpoint and wait for its response before configurationDone. Do not wait for attach to return first. In the pinned js-debug source, `src/binder.ts:475-500` waits on `src/adapter/debugAdapter.ts:274-279` before releasing Node. `src/adapter/threads.ts:805` starts target initialization without awaiting the async entry breakpoint in `src/targets/node/nodeLauncher.ts:265-307`. The transport fixture in `crates/storm-debug/src/lib.rs:394` uses a configured breakpoint and keeps stopOnEntry enabled. The mock adapter sends reverse requests as barriers to detect early writes without sleeps.
+
+## Wrapped row edges
+
+Use a four-cell first line and a wrapped second line whose first row ends with a base and combining marks. Check a click at cell 3.75 and Down from the end of the first line. `Rope::chars_at(end).reversed()` starts immediately before the boundary (`ropey` 1.6.1 `src/rope.rs:1032`, `src/iter.rs:439`). Limit that walk to the current row and one base plus `MAX_ZERO_WIDTH_RUN` marks. For a resize, scroll before draining the executor and assert the resulting source anchor. Repeated bounds updates should leave `Editor::layout_ready()` true (`crates/storm-editor/src/editor.rs`, `resize_reflows_once_and_cancels_stale_jobs`).

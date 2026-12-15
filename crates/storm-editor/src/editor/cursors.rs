@@ -215,7 +215,7 @@ impl Editor {
                 let selection = cursor.range();
                 let goal = cursor
                     .goal
-                    .unwrap_or_else(|| buffer.offset_to_point(cursor.head).column);
+                    .unwrap_or_else(|| self.vertical_goal(&buffer, cursor.head));
                 let head = match motion {
                     Motion::Left if !select && !selection.is_empty() => selection.start,
                     Motion::Right if !select && !selection.is_empty() => selection.end,

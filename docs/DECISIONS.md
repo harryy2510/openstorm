@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D22 Soft wrap belongs to each editor view (2026-12-15)
+
+- Alt+Z toggles visual wrapping for one pane. A split inherits the initial mode and can change it independently. With wrapping off, even minified lines use the horizontal viewport.
+- Wrap at the last character that fits the grid. A shared boundary belongs to the next row. Continuations restart tab stops and omit the gutter number and actions. Use the same bounded combining-mark walk as painting.
+- Reflow on a worker keyed by rope identity, fold generation, mode and width. A manual scroll overrides a pending caret reveal. Uniform lines store a stride. Other lines store break bits and prefix counts so narrow views need no cutoff.
+
 ## D21 Native workspace navigation (2026-12-15)
 
 - The project tree and tabs inherited a larger type size than the code. Their backgrounds blended into the editor and most tool windows were only discoverable through menus or shortcuts.
