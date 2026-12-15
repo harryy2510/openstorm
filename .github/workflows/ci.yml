@@ -167,6 +167,12 @@ jobs:
           baseline=()
           if [ -f perf-main.json ]; then baseline=(--baseline perf-main.json); fi
           target/release/storm-perf compare --report perf-report.json "${baseline[@]}" --budgets show --summary "$GITHUB_STEP_SUMMARY"
+      - name: Node for the Git and Run workload
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.24.0'
+      - name: Editor under Git and Run load
+        run: target/release/storm-perf tools --app target/release/openstorm --out perf-tools.json --work target/perf-tools --budgets show
       # With no main to compare against, prove the gate still catches a slowdown: the same app
       # with 3 ms of injected main-thread work per frame must fail.
       - name: Perf gate self-check
@@ -217,6 +223,7 @@ jobs:
             target/perf-self/**/*.log
             target/perf-search-self/**/*.log
             target/perf-analysis-self/**/*.log
+            target/perf-tools/**/*.log
           if-no-files-found: ignore
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).

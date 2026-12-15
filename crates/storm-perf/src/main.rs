@@ -16,6 +16,7 @@ use storm_perf::{
 
 mod projects;
 mod search_fixture;
+mod tool_workload;
 
 const USAGE: &str = "usage:
   storm-perf run --app <openstorm binary> [--out perf-report.json]
@@ -24,6 +25,8 @@ const USAGE: &str = "usage:
                  [--search-only | --analysis-only] [--search-cache <dir>]
   storm-perf projects --app <openstorm binary> [--typescript <native TypeScript binary>]
                       [--out projects-report.json] [--work <dir>] [--idle-secs 60] [--budgets gate|show]
+  storm-perf tools --app <openstorm binary> [--out tools-report.json]
+                   [--work <dir>] [--budgets gate|show]
   storm-perf compare --report <file> [--baseline <file>] [--budgets gate|show] [--summary <file>]
                      [--search-only | --analysis-only]";
 
@@ -37,6 +40,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
         Some("projects") => projects::measure(&args[1..]),
+        Some("tools") => tool_workload::measure(&args[1..]),
         Some("compare") => compare_files(&args[1..]),
         _ => Err(io::Error::other(USAGE)),
     };
