@@ -112,6 +112,37 @@ fn history_preserves_merge_parents_and_filters_by_path() {
 }
 
 #[test]
+fn sparse_path_history_reports_the_walk_limit() {
+    use std::{io::Write as _, process::Stdio};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    run(root, &["init", "-b", "main"]);
+    // Feed the whole chain to one Git process. No commit touches the requested path.
+    let mut import = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for seconds in 1_700_000_000..=1_700_005_000 {
+        writeln!(input, "commit refs/heads/main").unwrap();
+        writeln!(input, "committer Test <test@example.test> {seconds} +0000").unwrap();
+        writeln!(input, "data 1\nx\n").unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    let cancel = AtomicBool::new(false);
+    let page = history_page(root, Some(Path::new("absent.ts")), None, &cancel).unwrap();
+    assert!(page.truncated);
+    assert!(page.commits.is_empty());
+    assert!(page.next.is_none());
+}
+
+#[test]
 fn history_pages_remain_pinned_after_head_moves() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
