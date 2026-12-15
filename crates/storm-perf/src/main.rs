@@ -190,21 +190,17 @@ impl Target {
 
     fn measure_editor(&mut self, small: &Path, large: &Path) -> io::Result<()> {
         let mut run = self.start("type", Some(small))?;
-        let typed = run.wait_for("keystrokes", SESSION_TIMEOUT)?;
+        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
+        let (typed, missed) = run.frames("keystrokes", SESSION_TIMEOUT)?;
         drop(run);
-        let samples = typed.samples_ms();
-        self.samples.keystrokes.extend(&samples);
-        self.samples.keystroke_sessions.push(samples);
-        self.samples.keystrokes_missed.push(typed.missed());
-
         let mut run = self.start("scroll", Some(large))?;
-        let scrolled = run.wait_for("scroll", SESSION_TIMEOUT)?;
-        drop(run);
-        let samples = scrolled.samples_ms();
+        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
+        let (samples, missing) = run.frames("scroll", SESSION_TIMEOUT)?;
         let over = samples.iter().filter(|&&ms| ms > FRAME_MS_120HZ).count();
-        self.samples
-            .scroll_over
-            .push(over as f64 + scrolled.missed());
+        self.samples.keystrokes.extend(&typed);
+        self.samples.keystroke_sessions.push(typed);
+        self.samples.keystrokes_missed.push(missed);
+        self.samples.scroll_over.push(over as f64 + missing);
         self.samples.scroll.extend(&samples);
         self.samples.scroll_sessions.push(samples);
         Ok(())
@@ -217,7 +213,7 @@ impl Target {
         } else {
             SESSION_TIMEOUT
         };
-        match picker.wait_for("search_supported", handshake) {
+        match picker.expect_event("search_supported", handshake) {
             Ok(_) => {}
             Err(error) if self.name == "main" && error.kind() == io::ErrorKind::TimedOut => {
                 eprintln!("storm-perf: main does not implement M1 search sessions");
@@ -226,17 +222,8 @@ impl Target {
             Err(error) => return Err(error),
         }
         let samples = picker
-            .wait_for("search_results", SESSION_TIMEOUT)?
-            .samples_ms();
-        if samples.len() != 100
-            || samples
-                .iter()
-                .any(|sample| !sample.is_finite() || *sample < 0.)
-        {
-            return Err(io::Error::other(
-                "Search Everywhere must produce 100 valid samples",
-            ));
-        }
+            .expect_event("search_results", SESSION_TIMEOUT)?
+            .probe_ms("search")?;
         self.samples.file_search.extend_from_slice(&samples);
         self.samples.file_search_sessions.push(samples);
         drop(picker);
@@ -245,15 +232,10 @@ impl Target {
             Some(root),
             &format!("find-in-files-{round}"),
         )?;
-        grep.wait_for("search_supported", SESSION_TIMEOUT)?;
+        grep.expect_event("search_supported", SESSION_TIMEOUT)?;
         let samples = grep
-            .wait_for("search_results", SESSION_TIMEOUT)?
-            .samples_ms();
-        if samples.len() != 1 || !samples[0].is_finite() || samples[0] < 0. {
-            return Err(io::Error::other(
-                "Find in Files must produce one valid sample",
-            ));
-        }
+            .expect_event("search_results", SESSION_TIMEOUT)?
+            .probe_ms("find_in_files")?;
         self.samples.text_search.extend(samples);
         Ok(true)
     }
@@ -265,7 +247,7 @@ impl Target {
         } else {
             SESSION_TIMEOUT
         };
-        match run.wait_for("analysis_supported", timeout) {
+        match run.expect_event("analysis_supported", timeout) {
             Ok(_) => {}
             Err(error) if self.name == "main" && error.kind() == io::ErrorKind::TimedOut => {
                 eprintln!("storm-perf: main does not implement M2 analysis sessions");
@@ -273,18 +255,12 @@ impl Target {
             }
             Err(error) => return Err(error),
         }
-        match run
-            .wait_for("analysis_results", SESSION_TIMEOUT)?
-            .samples_ms()
-            .as_slice()
-        {
-            &[cold, saved] if cold.is_finite() && saved.is_finite() && cold > 0. && saved > 0. => {
-                self.samples.analysis_cold.push(cold);
-                self.samples.analysis_saved.push(saved);
-                Ok(true)
-            }
-            _ => Err(io::Error::other("Analysis must produce two valid timings")),
-        }
+        let samples = run
+            .expect_event("analysis_results", SESSION_TIMEOUT)?
+            .probe_ms("analysis")?;
+        self.samples.analysis_cold.push(samples[0]);
+        self.samples.analysis_saved.push(samples[1]);
+        Ok(true)
     }
 
     fn report_with_idle(

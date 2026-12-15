@@ -43,7 +43,7 @@ impl Report {
 pub struct Metric {
     pub name: &'static str,
     pub unit: &'static str,
-    /// The highest value SPEC "Performance budgets" allows, if it sets one.
+    /// Exclusive SPEC limit, except for zero-count budgets which allow zero.
     pub budget: Option<f64>,
     /// A change smaller than this is measurement noise, not a regression (D14).
     pub noise: f64,
@@ -225,9 +225,14 @@ pub fn compare(baseline: Option<&Report>, report: &Report, budgets: Budgets) -> 
         .map(|&metric| {
             let value = report.metrics.get(metric.name).copied();
             let baseline = baseline.and_then(|b| b.metrics.get(metric.name).copied());
-            let over = |value: f64| metric.budget.is_some_and(|budget| value > budget);
+            let over = |value: f64| {
+                metric.budget.is_some_and(|limit| {
+                    value > limit || (budgets == Budgets::Gate && limit > 0. && value == limit)
+                })
+            };
             let verdict = match value {
                 None => Verdict::Missing,
+                Some(value) if !value.is_finite() || value < 0. => Verdict::Missing,
                 Some(value) if budgets == Budgets::Gate && over(value) => Verdict::OverBudget,
                 Some(value)
                     if baseline.is_some_and(|base| {
@@ -329,8 +334,10 @@ fn counted_rise(base: f64, base_sessions: f64, value: f64, sessions: f64) -> boo
 
 /// Whether every row passed. A budget breach that is only shown passes.
 pub fn passed(rows: &[Row]) -> bool {
-    rows.iter()
-        .all(|row| matches!(row.verdict, Verdict::Pass | Verdict::OverBudgetShown))
+    !rows.is_empty()
+        && rows
+            .iter()
+            .all(|row| matches!(row.verdict, Verdict::Pass | Verdict::OverBudgetShown))
 }
 
 /// The comparison as a Markdown table, for the CI job summary.
@@ -454,6 +461,37 @@ mod tests {
         assert_eq!(budget("empty_window_rss_mb"), Some(150.));
         assert_eq!(budget("analysis_index_cold_ms"), Some(2000.));
         assert_eq!(budget("analysis_saved_file_ms"), Some(10.));
+    }
+
+    #[test]
+    fn reference_limits_are_strict_except_for_zero_counts() {
+        assert!(!passed(&[]));
+        for metric in METRICS {
+            let name = metric.name;
+            let mut now = full(1.);
+            now.metrics.remove(name);
+            assert!(!passed(&compare(None, &now, Budgets::Gate)), "{name}");
+            let Some(limit) = metric.budget else {
+                continue;
+            };
+            let allowed = if limit == 0. { 0. } else { limit.next_down() };
+            now.metrics.insert(name.into(), allowed);
+            assert!(passed(&compare(None, &now, Budgets::Gate)), "{name}");
+            now.metrics.insert(name.into(), limit);
+            let rows = compare(None, &now, Budgets::Gate);
+            assert_eq!(passed(&rows), limit == 0., "{name}");
+            let hosted = compare(Some(&now), &now, Budgets::Show);
+            assert_eq!(verdict(&hosted, name), Verdict::Pass, "{name}");
+            let above = if limit == 0. { 1. } else { limit.next_up() };
+            now.metrics.insert(name.into(), above);
+            let rows = compare(None, &now, Budgets::Gate);
+            assert_eq!(verdict(&rows, name), Verdict::OverBudget, "{name}");
+            let hosted = compare(Some(&now), &now, Budgets::Show);
+            assert_eq!(verdict(&hosted, name), Verdict::OverBudgetShown, "{name}");
+            assert!(passed(&hosted));
+        }
+        let rows = compare(Some(&full(1.)), &full(2.), Budgets::Show);
+        assert_eq!(verdict(&rows, "cold_start_ms"), Verdict::Regressed);
     }
 
     #[test]

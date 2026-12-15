@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::de::{Deserializer as _, Error as _, MapAccess, Visitor};
 use serde_json::Value;
 
 /// Must match `storm_app::perf::ENV` and `storm_app::perf::MARK`.
@@ -28,27 +29,92 @@ pub struct Event {
     pub json: Value,
 }
 
+/// Decode fields once, before a duplicate can overwrite an invalid measurement.
+fn event_json(line: &str) -> serde_json::Result<Value> {
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a perf event with unique fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(M::Error::custom("duplicate perf event field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_str(line);
+    let event = decoder.deserialize_map(Fields)?;
+    decoder.end()?;
+    Ok(event)
+}
+
 impl Event {
     pub fn name(&self) -> &str {
         self.json["event"].as_str().unwrap_or("")
     }
 
-    /// The `samples_us` array, in milliseconds.
-    pub fn samples_ms(&self) -> Vec<f64> {
-        self.json["samples_us"]
-            .as_array()
-            .map(|samples| {
-                samples
-                    .iter()
-                    .filter_map(Value::as_f64)
-                    .map(|us| us / 1000.)
-                    .collect()
+    /// Producers emit whole microseconds. Never filter out bad entries before counting.
+    fn samples_ms(&self) -> io::Result<Vec<f64>> {
+        let invalid = || io::Error::other(format!("invalid {} sample", self.name()));
+        let samples = self.json["samples_us"].as_array().ok_or_else(invalid)?;
+        samples
+            .iter()
+            .map(|value| {
+                let us = value.as_u64().ok_or_else(invalid)?;
+                Ok(us as f64 / 1000.)
             })
-            .unwrap_or_default()
+            .collect()
     }
 
-    pub fn missed(&self) -> f64 {
-        self.json["missed"].as_f64().unwrap_or(0.)
+    /// Search and analysis emit their result directly, with no trailing end event.
+    pub fn probe_ms(&self, session: &str) -> io::Result<Vec<f64>> {
+        let count = match (session, self.name()) {
+            ("search", "search_results") => 100,
+            ("find_in_files", "search_results") => 1,
+            ("analysis", "analysis_results") => 2,
+            _ => return Err(io::Error::other("unexpected probe event")),
+        };
+        let samples = self.samples_ms()?;
+        if samples.len() != count
+            || self.json.as_object().map(|object| object.len()) != Some(2)
+            || (session == "analysis" && samples.contains(&0.))
+        {
+            return Err(io::Error::other(format!("invalid {session} timings")));
+        }
+        Ok(samples)
+    }
+
+    fn frames(&self) -> io::Result<(Vec<f64>, f64)> {
+        let missed = self.json["missed"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("expected an unsigned missed count"))?;
+        let samples = self.samples_ms()?;
+        // Each attempt either paints once or is missed. The scroll fixture ends with a
+        // newline, so its last row is 10,000 rows from the start, in ten-row steps.
+        let attempts = match self.name() {
+            "keystrokes" => 1_000,
+            "scroll" => 10_000 / 10,
+            _ => return Err(io::Error::other("unknown frame event")),
+        };
+        if samples.is_empty()
+            || self.json.as_object().map(|object| object.len()) != Some(3)
+            || missed.checked_add(samples.len() as u64) != Some(attempts)
+        {
+            return Err(io::Error::other(format!(
+                "expected {attempts} {} attempts with painted frames",
+                self.name()
+            )));
+        }
+        Ok((samples, missed as f64))
     }
 }
 
@@ -132,7 +198,39 @@ impl Run {
     ) -> io::Result<Event> {
         let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let event = self.read_event(name, deadline, timeout)?;
+            if event.name() == name {
+                return Ok(event);
+            }
+            seen(&event);
+        }
+    }
+
+    /// In a fixed sequence even a duplicate result or a misplaced end is a failure.
+    pub fn expect_event(&mut self, name: &str, timeout: Duration) -> io::Result<Event> {
+        let event = self.read_event(name, Instant::now() + timeout, timeout)?;
+        if event.name() != name {
+            return Err(io::Error::other(format!(
+                "expected {name}, got {}",
+                event.name()
+            )));
+        }
+        Ok(event)
+    }
+
+    /// Both normal editor sessions and the Git and Run workload finish with this pair.
+    pub fn frames(&mut self, name: &str, timeout: Duration) -> io::Result<(Vec<f64>, f64)> {
+        let frames = self.expect_event(name, timeout)?.frames()?;
+        let end = self.expect_event("end", timeout)?;
+        if end.json != serde_json::json!({"event": "end"}) {
+            return Err(io::Error::other("invalid end event"));
+        }
+        Ok(frames)
+    }
+
+    fn read_event(&mut self, name: &str, end: Instant, timeout: Duration) -> io::Result<Event> {
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
             let line = match self.lines.recv_timeout(left) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => {
@@ -152,7 +250,7 @@ impl Run {
             let Some(json) = line.strip_prefix(MARK) else {
                 continue;
             };
-            let json: Value = serde_json::from_str(json).map_err(io::Error::other)?;
+            let json = event_json(json).map_err(io::Error::other)?;
             let event = Event { at, json };
             if event.name() == "error" {
                 return Err(io::Error::other(format!(
@@ -160,10 +258,7 @@ impl Run {
                     event.json
                 )));
             }
-            if event.name() == name {
-                return Ok(event);
-            }
-            seen(&event);
+            return Ok(event);
         }
     }
 }
@@ -224,8 +319,117 @@ mod tests {
             json: serde_json::json!({"event": "keystrokes", "samples_us": [1500, 250], "missed": 2}),
         };
         assert_eq!(event.name(), "keystrokes");
-        assert_eq!(event.samples_ms(), vec![1.5, 0.25]);
-        assert_eq!(event.missed(), 2.);
+        assert_eq!(event.samples_ms().unwrap(), vec![1.5, 0.25]);
+        assert!(event.frames().is_err(), "only four attempts");
+    }
+
+    #[test]
+    fn complete_sessions_count_every_attempt_and_reject_bad_frames() {
+        use serde_json::json;
+
+        for name in ["keystrokes", "scroll"] {
+            let mut event = Event {
+                at: Duration::ZERO,
+                json: json!({"event": name, "samples_us": vec![250; 999], "missed": 1}),
+            };
+            assert_eq!(event.frames().unwrap(), (vec![0.25; 999], 1.));
+            for missed in [json!(0), json!(2), json!(-1), json!(1.5), json!(null)] {
+                event.json["missed"] = missed;
+                assert!(event.frames().is_err());
+            }
+            event.json["samples_us"] = json!(vec![500; 1000]);
+            event.json.as_object_mut().unwrap().remove("missed");
+            assert!(event.frames().is_err());
+            event.json["missed"] = json!(0);
+            assert_eq!(event.frames().unwrap(), (vec![0.5; 1000], 0.));
+            for bad in [json!(-1), json!(null), json!("0"), json!(1.5)] {
+                event.json["samples_us"][12] = bad;
+                assert!(event.frames().is_err());
+            }
+            event.json["samples_us"] = json!([]);
+            event.json["missed"] = json!(1000);
+            assert!(event.frames().is_err());
+        }
+    }
+
+    #[test]
+    fn complete_sessions_require_every_search_and_index_timing() {
+        use serde_json::json;
+
+        for (session, name, count) in [
+            ("search", "search_results", 100),
+            ("find_in_files", "search_results", 1),
+            ("analysis", "analysis_results", 2),
+        ] {
+            let mut event = Event {
+                at: Duration::ZERO,
+                json: json!({"event": name, "samples_us": vec![1500; count]}),
+            };
+            assert_eq!(event.probe_ms(session).unwrap(), vec![1.5; count]);
+            for length in [count - 1, count + 1] {
+                event.json["samples_us"] = json!(vec![250; length]);
+                assert!(event.probe_ms(session).is_err());
+            }
+            // Filtering the extra invalid item would leave exactly the expected count.
+            event.json["samples_us"][0] = json!(null);
+            assert!(event.probe_ms(session).is_err());
+            event.json["samples_us"] = json!(vec![250; count]);
+            event.json["samples_us"][0] = json!(-1);
+            assert!(event.probe_ms(session).is_err());
+            if session == "analysis" {
+                event.json["samples_us"] = json!([250, 0]);
+                assert!(event.probe_ms(session).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_sessions_reject_duplicate_fields_on_the_wire() {
+        let dir = temp_dir("duplicate-fields");
+        let timeout = Duration::from_secs(10);
+        let frames = r#"{"event":"keystrokes","samples_us":[250],"missed":1.5,"missed":999}"#;
+        let search = r#"{"event":"search_results","samples_us":[-1],"samples_us":[200]}"#;
+        let end = r#"{"event":"error","event":"end"}"#;
+        for (name, raw) in [
+            ("keystrokes", frames),
+            ("search_results", search),
+            ("end", end),
+        ] {
+            let app = fake_app(&dir, &format!("echo '{MARK}{raw}'"));
+            let mut run = start(&app, "type", None, &dir.join("log"));
+            let err = run.expect_event(name, timeout).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("duplicate perf event field"), "{message}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_sessions_require_one_result_followed_by_end() {
+        let dir = temp_dir("complete");
+        let timeout = Duration::from_secs(10);
+        for (mode, name) in [
+            ("type", "keystrokes"),
+            ("scroll", "scroll"),
+            ("tool_type", "keystrokes"),
+            ("tool_scroll", "scroll"),
+        ] {
+            let result = serde_json::json!({"event": name, "samples_us": [500], "missed": 999});
+            let emit = format!("echo '{MARK}{result}'");
+            let end = r#"echo 'openstorm-perf {"event":"end"}'"#;
+            for (tail, valid) in [
+                (end.to_owned(), true),
+                ("exit 1".to_owned(), false),
+                (format!("{emit}\n{end}"), false),
+            ] {
+                let app = fake_app(&dir, &format!("{emit}\n{tail}"));
+                let mut run = start(&app, mode, None, &dir.join("log"));
+                assert_eq!(run.frames(name, timeout).is_ok(), valid, "{mode}: {tail}");
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A stand-in app: a shell script that prints perf lines like the real one.
