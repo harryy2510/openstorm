@@ -33,10 +33,12 @@ mod cursors;
 mod find_bar;
 mod fold;
 mod reformat;
+mod rows;
 mod structure;
 
 use find_bar::FindBar;
 use reformat::Formatting;
+use rows::RowEdit;
 
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 /// IntelliJ's default editor font size and line spacing.
@@ -150,6 +152,25 @@ struct DocumentEdit {
     end: usize,
     inserted: usize,
     syntax: TextEdit,
+    rows: RowEdit,
+}
+
+impl DocumentEdit {
+    fn new(
+        range: Range<usize>,
+        inserted: usize,
+        syntax: TextEdit,
+        before: usize,
+        rope: &Rope,
+    ) -> Self {
+        Self {
+            start: range.start,
+            end: range.end,
+            inserted,
+            syntax,
+            rows: RowEdit::new(range.start, inserted, syntax, before, rope),
+        }
+    }
 }
 
 fn move_offset(offset: usize, start: usize, end: usize, inserted: usize) -> usize {
@@ -377,7 +398,7 @@ impl Editor {
         match change {
             DocumentChange::Edit(edit) => {
                 self.shift_cursors(edit.start, edit.end, edit.inserted);
-                self.folds.edit(edit.syntax);
+                self.folds.edit(edit.rows);
                 if let Some(highlighter) = &mut self.highlighter {
                     highlighter.record_edit(edit.syntax);
                 }
@@ -637,23 +658,26 @@ impl Editor {
         let folds = &mut self.folds;
         let shared = self.document_changes.is_some();
         let mut edits = Vec::new();
-        let record = |rope: &storm_buffer::Rope,
-                      range: Range<usize>,
-                      inserted: storm_buffer::RopeSlice<'_>| {
+        // The next history callback sees the rope immediately after the previous
+        // mutation. Keep only its scalar inputs until we can finish the mapping.
+        let mut pending = None;
+        let mut finish = |rope: &Rope, previous| {
+            if let Some((range, inserted, syntax, before)) = previous {
+                let edit = DocumentEdit::new(range, inserted, syntax, before, rope);
+                folds.edit(edit.rows);
+                if shared {
+                    edits.push(edit);
+                }
+            }
+        };
+        let record = |rope: &Rope, range: Range<usize>, inserted: storm_buffer::RopeSlice<'_>| {
             if highlighter.is_some() || shared {
+                finish(rope, pending.take());
                 let syntax = history_text_edit(rope, range.clone(), inserted);
-                folds.edit(syntax);
                 if let Some(highlighter) = highlighter {
                     highlighter.record_edit(syntax);
                 }
-                if shared {
-                    edits.push(DocumentEdit {
-                        start: range.start,
-                        end: range.end,
-                        inserted: inserted.len_chars(),
-                        syntax,
-                    });
-                }
+                pending = Some((range, inserted.len_chars(), syntax, rope.len_lines()));
             }
         };
         let changed = if !redo {
@@ -661,6 +685,7 @@ impl Editor {
         } else {
             self.buffer.borrow_mut().redo_with(record)
         };
+        finish(self.buffer.borrow().rope(), pending);
         for edit in edits {
             self.publish_document(DocumentChange::Edit(edit), cx);
         }
@@ -987,22 +1012,16 @@ impl Editor {
         let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
             && !(range.is_empty() && text.is_empty()))
         .then(|| text_edit(buffer.rope(), range.clone(), text));
+        let before = buffer.line_count();
         let inserted = buffer.edit(range.clone(), text);
-        drop(buffer);
         if let Some(syntax) = syntax {
-            self.folds.edit(syntax);
+            let edit = DocumentEdit::new(range, inserted.len(), syntax, before, buffer.rope());
+            drop(buffer);
+            self.folds.edit(edit.rows);
             if let Some(highlighter) = &mut self.highlighter {
                 highlighter.record_edit(syntax);
             }
-            self.publish_document(
-                DocumentChange::Edit(DocumentEdit {
-                    start: range.start,
-                    end: range.end,
-                    inserted: inserted.len(),
-                    syntax,
-                }),
-                cx,
-            );
+            self.publish_document(DocumentChange::Edit(edit), cx);
         }
         inserted
     }

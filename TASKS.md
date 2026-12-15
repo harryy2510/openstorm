@@ -516,7 +516,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: retain the [T68 regressions](https://github.com/harryy2510/openstorm/pull/45) for scrolling, clicks, movement, selection, edits and undo on 100 MiB and a 5 MiB line, CRLF, wide and combining characters, and bounded walks at both ends. Test two narrow panes before and after indexing, including [End during an edit](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853223) and [typing near the start with a distant tab](https://github.com/harryy2510/openstorm/pull/45#issuecomment-7723853440). Require correct text, caret and hit positions without per-key rescans.
 
 ### T76 Map unchanged rows through shared edits and history
-- status: todo
+- status: done
 - needs: T73
 - crates: storm-editor
 - scope: carry the affected row ranges and actual rope line counts before and after each edit through `DocumentEdit`, including grouped undo and redo. Use the mapping in both panes to keep earlier rows, shift untouched later rows by the signed difference and invalidate changed rows, including CRLF joins and splits.
