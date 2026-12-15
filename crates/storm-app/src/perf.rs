@@ -25,6 +25,7 @@ use crate::MainWindow;
 
 mod projects;
 mod search;
+mod tool_workload;
 
 pub use projects::run_projects;
 
@@ -114,6 +115,10 @@ pub enum Session {
     LargeType,
     /// Scroll the first 10,000 visual rows of a large document.
     LargeScroll,
+    /// Type with a running Node command and a Git worktree watching file changes.
+    ToolType,
+    /// Scroll the same workload with the side-by-side diff visible.
+    ToolScroll,
 }
 
 impl Session {
@@ -127,6 +132,8 @@ impl Session {
             "scroll" => Some(Self::Scroll),
             "search" => Some(Self::Search),
             "find_in_files" => Some(Self::FindInFiles),
+            "tool_type" => Some(Self::ToolType),
+            "tool_scroll" => Some(Self::ToolScroll),
             _ => None,
         }
     }
@@ -223,8 +230,13 @@ pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     match session {
         Session::Startup => return,
         Session::Search | Session::FindInFiles => return search::run(session, handle, cx),
+        Session::ToolType | Session::ToolScroll => return tool_workload::run(session, handle, cx),
         _ => {}
     }
+    start_editor(session, handle, cx);
+}
+
+fn start_editor(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     let editor = handle
         .read(cx)
         .ok()
@@ -308,6 +320,8 @@ impl Driver {
     }
 
     fn next(&mut self) -> Step {
+        use Session::{LargeScroll, LargeType, Scroll, ToolScroll, ToolType, Type};
+
         if !self.ready {
             return Step::Wait;
         }
@@ -316,23 +330,23 @@ impl Driver {
         }
         match self.session {
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
-            Session::Type | Session::LargeType => match self.text.get(self.typed) {
+            Type | LargeType | ToolType => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
                     Step::Type(c)
                 }
                 None => Step::Done,
             },
-            Session::LargeScroll if self.samples_us.len() + self.missed >= 1_000 => Step::Done,
-            Session::Scroll | Session::LargeScroll if self.scrolled_to_end => Step::Done,
-            Session::Scroll | Session::LargeScroll => Step::Scroll,
+            LargeScroll if self.samples_us.len() + self.missed >= 1_000 => Step::Done,
+            Scroll | LargeScroll | ToolScroll if self.scrolled_to_end => Step::Done,
+            Scroll | LargeScroll | ToolScroll => Step::Scroll,
         }
     }
 
     fn report(&self) -> String {
         let event = match self.session {
-            Session::Type | Session::LargeType => "keystrokes",
-            Session::Scroll | Session::LargeScroll => "scroll",
+            Session::Type | Session::LargeType | Session::ToolType => "keystrokes",
+            Session::Scroll | Session::LargeScroll | Session::ToolScroll => "scroll",
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
         };
         let samples: Vec<String> = self.samples_us.iter().map(u64::to_string).collect();
@@ -390,6 +404,10 @@ fn step(
             if driver.session != Session::Open {
                 emit(&driver.report());
             }
+            if matches!(driver.session, Session::ToolType | Session::ToolScroll) {
+                tool_workload::finish(window, cx);
+                return;
+            }
             emit(r#"{"event":"end"}"#);
             return;
         }
@@ -407,6 +425,8 @@ mod tests {
         assert_eq!(Session::parse("open"), Some(Session::Open));
         assert_eq!(Session::parse("type"), Some(Session::Type));
         assert_eq!(Session::parse("scroll"), Some(Session::Scroll));
+        assert_eq!(Session::parse("tool_type"), Some(Session::ToolType));
+        assert_eq!(Session::parse("tool_scroll"), Some(Session::ToolScroll));
         assert_eq!(Session::parse("Type"), None);
         assert_eq!(Session::parse(""), None);
     }

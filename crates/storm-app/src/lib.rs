@@ -421,13 +421,13 @@ fn run_watcher(
 }
 
 fn ensure_watcher(cx: &mut App) -> bool {
+    if cx.has_global::<AppWatcher>() {
+        return true;
+    }
     // Real OS threads cannot wake GPUI's deterministic test scheduler. Headless views
     // inject batches at apply_changes; storm-workspace tests the real watcher separately.
     if cx.is_test() {
         return false;
-    }
-    if cx.has_global::<AppWatcher>() {
-        return true;
     }
     let (events, mut receiver) = mpsc::unbounded::<Vec<FileChange>>();
     let (sender, requests) = std::sync::mpsc::channel();
