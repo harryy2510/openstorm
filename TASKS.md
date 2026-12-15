@@ -548,3 +548,10 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - crates: docs
 - scope: track two weeks of daily use without returning to WebStorm and capture any regressions as follow-up tasks.
 - done when: the owner confirms the candidate revision and the two-week workday results, and HANDOFF records that evidence.
+
+### T75 Native workspace navigation and tool controls
+- status: done
+- needs: T6, T18, T25, T37, T64
+- crates: storm-app, .github/workflows, scripts/agent
+- scope: distinguish the project tree, active editor and tabs in both themes. Show file types, folder state and project-relative breadcrumbs. Give direct access to search, tool windows and file format without scanning the document during paint.
+- done when: pointer tests open search, preserve a dirty background tab on cancel, toggle the project tree and switch tools. Test breadcrumb context and file format. Keep the 50,000-entry tree virtualized and capture the native app in both themes in CI.

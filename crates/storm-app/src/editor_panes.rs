@@ -194,28 +194,32 @@ impl MainWindow {
 
     fn render_breadcrumb(&self, pane: PaneId, cx: &Context<Self>) -> Option<Div> {
         let path = self.panes.tabs(pane)?.active_path()?;
-        if !storm_analysis::is_supported(path) {
-            return None;
-        }
-        let file = path.file_name()?.to_string_lossy();
-        let label = match self.breadcrumb_symbol(pane, cx) {
-            Some(symbol) => format!("{file} › {symbol}"),
-            None => file.into_owned(),
-        };
+        let colors = self.chrome_colors();
+        let root = self.tree().map(|tree| tree.root());
+        let symbol = self.breadcrumb_symbol(pane, cx);
+        let label = super::workspace_chrome::breadcrumb(root, path, symbol.as_deref())?;
         Some(
             div()
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .text_xs()
-                .text_color(self.theme.foreground())
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .flex_none()
+                .h(px(26.))
+                .px(px(14.))
+                .text_size(px(12.))
+                .line_height(px(25.))
+                .text_color(colors.muted)
+                .bg(colors.background)
+                .border_b_1()
+                .border_color(colors.border)
+                .truncate()
                 .child(label),
         )
     }
 
-    pub(super) fn render_pane_layout(&self, layout: &PaneLayout, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_pane_layout(
+        &self,
+        layout: &PaneLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match layout {
             PaneLayout::Leaf(pane) => {
                 let pane = *pane;
@@ -228,7 +232,7 @@ impl MainWindow {
                             cx.notify();
                         }
                     }))
-                    .child(self.render_tabs(pane, cx))
+                    .child(self.render_tabs(pane, window, cx))
                     .children(self.render_breadcrumb(pane, cx))
                     .child(
                         div()
@@ -255,14 +259,14 @@ impl MainWindow {
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .child(self.render_pane_layout(first, cx)),
+                            .child(self.render_pane_layout(first, window, cx)),
                     )
                     .child(
                         div()
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .child(self.render_pane_layout(second, cx)),
+                            .child(self.render_pane_layout(second, window, cx)),
                     )
             }
         }

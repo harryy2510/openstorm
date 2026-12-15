@@ -4,18 +4,16 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Bounds, Context, Div, Entity, FocusHandle, Global,
-    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
-    MouseDownEvent, ParentElement as _, PathPromptOptions, PromptLevel, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
-    actions, div, px, rgb, size, uniform_list,
+    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _,
+    PathPromptOptions, PromptLevel, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance,
+    WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
 use storm_editor::{Editor, TextChanged};
@@ -45,6 +43,8 @@ mod run_panel;
 mod search_picker;
 mod terminal_panel;
 mod type_information;
+mod workspace_bar;
+mod workspace_chrome;
 
 use editor_panes::{NextSplitter, SplitHorizontally, SplitVertically};
 use project_find::{FindInFiles, ProjectFind, ReplaceInFiles};
@@ -663,6 +663,7 @@ pub struct MainWindow {
     /// The visible rows of `tree`, flattened. Rebuilt only when the tree changes
     /// (`refresh_rows`), never in `render`.
     rows: Vec<Row>,
+    tree_hidden: bool,
     tree_scroll: UniformListScrollHandle,
     /// How many row elements `render_rows` has built (tests only).
     #[cfg(test)]
@@ -698,8 +699,8 @@ pub struct MainWindow {
 impl MainWindow {
     const KEY_CONTEXT: &'static str = "MainWindow";
     const TREE_WIDTH: f32 = 240.;
-    const ROW_HEIGHT: f32 = 22.;
-    const TAB_HEIGHT: f32 = 28.;
+    const ROW_HEIGHT: f32 = 24.;
+    const TAB_HEIGHT: f32 = 36.;
 
     fn new(
         file: Option<(PathBuf, Buffer)>,
@@ -751,6 +752,7 @@ impl MainWindow {
             ),
             tree: root.clone().map(ProjectTree::new),
             rows: Vec::new(),
+            tree_hidden: false,
             tree_scroll: UniformListScrollHandle::new(),
             #[cfg(test)]
             rows_built: 0,
@@ -1193,17 +1195,29 @@ impl MainWindow {
             window.remove_window();
             return;
         };
-        if self.moving_file(&path) {
+        self.close_named_tab(self.panes.active(), path, window, cx);
+    }
+
+    fn close_named_tab(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tabs) = self.panes.tabs(pane) else {
+            return;
+        };
+        if !tabs.contains(&path) || self.moving_file(&path) {
             return;
         }
-        let pane = self.panes.active();
         let has_other_view = self
             .panes
             .all_tabs()
             .filter(|tabs| tabs.contains(&path))
             .count()
             > 1;
-        if self.tabs().is_modified(&path) && !has_other_view {
+        if tabs.is_modified(&path) && !has_other_view {
             self.prompt_save(Some((pane, path)), window, cx);
         } else if self.editors.len() == 1 && !has_other_view {
             window.remove_window();
@@ -1376,115 +1390,6 @@ impl MainWindow {
         .detach();
     }
 
-    /// The tree panel. Its rows are a `uniform_list`: GPUI asks `render_rows`
-    /// for the rows in the viewport only (gpui-pre-0.3.16
-    /// elements/uniform_list.rs 474-493), so a frame costs the same for 50,000
-    /// rows as for 50.
-    fn render_tree(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.tree.as_ref()?;
-        let list = uniform_list(
-            "project-tree",
-            self.rows.len(),
-            cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-        )
-        .track_scroll(&self.tree_scroll)
-        .size_full();
-        Some(
-            div()
-                .w(px(Self::TREE_WIDTH))
-                .h_full()
-                .flex_none()
-                .child(list),
-        )
-    }
-
-    /// The row elements for `range` of `rows`, clamped to the rows there are.
-    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
-        let end = range.end.min(self.rows.len());
-        let start = range.start.min(end);
-        #[cfg(test)]
-        {
-            self.rows_built += end - start;
-        }
-        self.rows[start..end]
-            .iter()
-            .map(|row| {
-                let path = row.entry.path.clone();
-                let is_dir = row.entry.is_dir;
-                let marker = match (is_dir, row.expanded) {
-                    (true, true) => "v ",
-                    (true, false) => "> ",
-                    (false, _) => "  ",
-                };
-                let label = format!("{marker}{}", row.entry.name.to_string_lossy());
-                let mut element = div()
-                    .h(px(Self::ROW_HEIGHT))
-                    .pl(px(8. + 12. * row.depth as f32))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            if is_dir {
-                                this.toggle_dir(path.clone(), cx);
-                            } else {
-                                this.open_file(path.clone(), cx);
-                            }
-                        }),
-                    )
-                    .child(label);
-                if let Some((status, color)) = self.git.path_style(&row.entry.path) {
-                    element = element
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_xs().text_color(rgb(color)).child(status));
-                }
-                element
-            })
-            .collect()
-    }
-
-    fn render_tabs(&self, pane: PaneId, cx: &mut Context<Self>) -> Div {
-        let strip = self.panes.tabs(pane).expect("pane exists");
-        let active = strip.active_path();
-        let tabs: Vec<_> = strip
-            .paths()
-            .iter()
-            .map(|path| {
-                let name = path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                let name = match (strip.is_modified(path), strip.has_conflict(path)) {
-                    (true, true) => format!("{name} • (changed on disk)"),
-                    (false, true) => format!("{name} (changed on disk)"),
-                    (true, false) => format!("{name} •"),
-                    (false, false) => name,
-                };
-                let background = if active == Some(path.as_path()) {
-                    self.theme.tab_active()
-                } else {
-                    self.theme.background()
-                };
-                let target = path.clone();
-                div()
-                    .h(px(Self::TAB_HEIGHT))
-                    .pl(px(10.))
-                    .pr(px(10.))
-                    .flex()
-                    .items_center()
-                    .bg(background)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            this.activate_tab(pane, target.clone(), window, cx);
-                        }),
-                    )
-                    .child(name)
-            })
-            .collect();
-        div().flex().flex_row().flex_none().children(tabs)
-    }
-
     fn set_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
         let shared_theme = storm_ui::Theme::effective(appearance, cx);
         let theme = Theme::from_appearance(shared_theme.appearance());
@@ -1517,9 +1422,18 @@ impl MainWindow {
             .flex()
             .items_center()
             .justify_center()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(APP_NAME),
+            )
             .child(
                 div()
                     .id("open-file-or-folder")
+                    .text_size(px(13.))
                     .debug_selector(|| "open-file-or-folder".to_owned())
                     .px_4()
                     .py_2()
@@ -1546,9 +1460,17 @@ impl Render for MainWindow {
         if std::mem::take(&mut self.focus_editor) {
             self.focus_active(window, cx);
         }
-        let tree_panel = self.render_tree(cx);
-        let editor_area = self.render_pane_layout(self.panes.layout(), cx);
         let theme = storm_ui::Theme::effective(window.appearance(), cx);
+        let tree_panel = if self.tree_hidden {
+            None
+        } else {
+            self.render_tree(cx)
+        };
+        let editor_area = if self.tree.is_some() && self.editors.is_empty() {
+            self.project_start(theme.colors(), cx)
+        } else {
+            self.render_pane_layout(self.panes.layout(), window, cx)
+        };
         let body = if self.is_launcher() {
             Self::render_launcher(theme)
         } else if let Some(dock) = self.dock.as_ref() {
@@ -1643,11 +1565,20 @@ impl Render for MainWindow {
             }))
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(self.theme.background())
             .text_color(self.theme.foreground())
-            .children(tree_panel)
-            .child(div().min_w_0().flex_1().h_full().child(body))
+            .child(
+                div()
+                    .flex()
+                    .min_h_0()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .children(tree_panel)
+                    .child(div().min_w_0().flex_1().h_full().child(body)),
+            )
+            .children((!self.is_launcher()).then(|| self.workspace_bar(theme.colors(), cx)))
             .children(self.search.picker().cloned().map(|picker| {
                 div()
                     .absolute()

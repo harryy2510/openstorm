@@ -90,8 +90,14 @@ Verified by T59 with gpui-pre 0.3.16
 
 - To check which action a gutter click dispatches in an isolated editor, register `App::on_action` before opening the window. It receives unhandled actions at the end of bubbling (`src/app.rs:3014-3029`). Send mouse down and up at the editor origin plus the local marker position (`src/app/test_context.rs:981-1009`).
 
+Workspace controls with gpui-pre 0.3.16 (T75)
+
+- Use `svg().data(bytes).size(px(16.)).text_color(ink)` for a small inline mask. The element hashes its bytes for the sprite key and requires a text color to paint (`src/elements/svg.rs:56-65,181-194`).
+- Keep a separate `ScrollHandle` per pane with `Window::use_keyed_state` (`src/window.rs:5076`). On activation call `scroll_to_item` once. The horizontal scroll region adjusts its offset in prepaint (`src/elements/div.rs:1575,1595,4450-4516`). Repeating that request on every redraw overrides manual scrolling.
+- For a headless pointer test, use `debug_selector`, then `VisualTestContext::debug_bounds` and `simulate_click` at the center (`src/app/test_context.rs:1012,1063`). The Linux workflow also captures the native workspace on Xvfb with a synthetic project in both themes.
+
 ## Linux build
 
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:
 
-`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin`
+`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers`

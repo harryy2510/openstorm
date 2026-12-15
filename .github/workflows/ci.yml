@@ -30,10 +30,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: GPUI and debugger system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -46,6 +48,21 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Capture the native workspace in both themes
+        if: github.event_name == 'pull_request'
+        id: workspace
+        run: |
+          paths=$(git diff --name-only HEAD^1 HEAD -- crates/storm-app/src/workspace_*.rs crates/storm-ui/src/theme.rs scripts/agent/workspace-screenshots.sh)
+          if [ -z "$paths" ]; then exit 0; fi
+          cargo build --locked --bin openstorm
+          xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash scripts/agent/workspace-screenshots.sh
+          echo "captured=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.workspace.outputs.captured == 'true'
+        with:
+          name: workspace-images
+          path: workspace-images/*.png
+          if-no-files-found: error
       - name: TypeScript 7 native LSP smoke test
         run: |
           scratch=$(mktemp -d)
