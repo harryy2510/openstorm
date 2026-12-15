@@ -8794,6 +8794,7 @@ dependencies = [
  "dispatch2",
  "futures",
  "gpui-kit",
+ "rustix",
  "storm-analysis",
  "storm-buffer",
  "storm-editor",

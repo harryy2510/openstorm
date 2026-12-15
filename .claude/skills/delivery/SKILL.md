@@ -7,6 +7,12 @@ description: How OpenStorm work moves from task to merged PR - the gate script, 
 
 CLAUDE.md says what the loop does. This skill says how, with commands verified against the live repo on 2026-12-13. Run every command from inside the repo: `gh api` fills `{owner}` and `{repo}` from the git remote.
 
+## Continuous dispatch
+
+Use one orchestrator. Before dispatch, reconcile main, open PRs and active worktrees. Give each independent task a separate Implementer, worktree and ready PR. No batch barrier or fixed worker limit. Push immediately, then review and dispatch more work while CI runs. Read the first failed job as soon as it finishes and send a fresh Implementer the exact head and findings. Keep a single fix owner per head. Use the gate again after every result. Plan ahead before ready work runs out.
+
+All validation runs in GitHub Actions. Read logs and artifacts remotely. The test command below documents the CI job only. Never run local builds, tests, fixtures, lint or benchmarks.
+
 ## Scripts
 
 | Command | Does | Exit codes |
@@ -15,7 +21,7 @@ CLAUDE.md says what the loop does. This skill says how, with commands verified a
 | `scripts/agent/gate.sh <pr> --json` | the same as one JSON object | as above |
 | `scripts/agent/gate.sh <pr> --merge` | squash-merges pinned to the head, only on `MERGE` | 0 merged, 5 refused, 1 call failed |
 | `scripts/agent/gate.sh <pr> --dump` | the filtered API input gate.jq reads, for new test cases | 0, 1 |
-| `bash scripts/agent/test.sh` | offline tests for the gate (CI job `agent-scripts`) | 0 pass |
+| `bash scripts/agent/test.sh` | gate tests in Actions (CI job `agent-scripts`) | 0 pass |
 
 gate.sh needs bash 4.4 or newer (macOS ships 3.2: `brew install bash`), `git`, `jq` and `gh`. gate.sh reads the repo from the origin remote (https, ssh or scp style) or `AGENT_REPO`, and keeps only the fields it needs, so huge diffs and threads are fine.
 
@@ -76,7 +82,7 @@ git fetch origin && git show origin/main:TASKS.md
 
 ## CI facts
 
-- Workflow `CI` (`.github/workflows/ci.yml`) has jobs `linux` (fmt, clippy, test, fixtures), `macos` (test, release build) and `agent-scripts`; all three are required by the gate. A change that rebuilds GPUI takes about 13 to 19 minutes; other changes take 1 to 2 minutes with a warm cache.
+- Workflow `CI` (`.github/workflows/ci.yml`) has jobs `linux` (fmt, clippy, test, fixtures), `macos` (test, release build) and `agent-scripts`; all three are required by the gate. Keep full workspace coverage on every head (SPEC, Testing and perf gates). Cargo reuses fresh dependency artifacts. Both PR jobs restore registry and target caches but only main saves them. PR merge refs cannot seed sibling PRs. Linux omits dev debug symbols to reduce cache size. Release and macOS profiles stay unchanged.
 - `concurrency: cancel-in-progress` cancels the older run when a branch gets a new push. A cancelled run on an old head is not a failure; the gate only reads the head. A job cancelled at the head itself (by hand, or by a runner problem) shows up as `rerun ci`.
 - PR CI tests the head merged with main as it was when CI ran. If main has moved since, a green PR can still break main after merging; the check of main after each merge catches it.
 - Workflow `Nightly` runs on every push to main and replaces the `nightly` prerelease. Check it after each merge.
@@ -86,19 +92,11 @@ git fetch origin && git show origin/main:TASKS.md
 ## Agents working side by side
 
 - `<scratch>` is the agent's scratch root. On the OpenStorm agentes server it is `/home/ag-7aef86f6/openstorm-7aef86f6/scratch`, because `/tmp` there holds only about 19 GB; elsewhere `/tmp` is fine.
-- Directories under it are named by target: `wt-<task or batch>` for worktrees, `rv-<pr>-<sha7>` for checking a head. Comment bodies go in files next to them and are posted with `-F body=@<file>`.
-- `CARGO_TARGET_DIR=<scratch>/storm-target` is shared so dependencies build once. Cargo holds a lock on it, so parallel builds queue; that is expected.
-- Two open PRs never touch the same crate (the `crates` field in TASKS.md, and gate.sh's `crates` for open PRs). Docs files that every task edits (TASKS.md, a skill, DECISIONS.md) may conflict; merge main and keep both sides.
-- Once `Cargo.lock` is committed (T10), every task that adds a crate or a dependency changes it, so two such tasks conflict there; the second merges main and lets cargo update the lock. Stage files by path, never `git add -A`, so nothing stray lands in a commit.
+- Directories under it are named by target: `wt-<task>` for worktrees, `rv-<pr>-<sha7>` for checking a head. Comment bodies go in files next to them and are posted with `-F body=@<file>`.
+- Prefer separate crates. For independent changes in a shared crate, assign separate modules and coordinate common registration points. Serialize edits that depend on each other. Merge main for conflicts, preserve both changes and review the new head. Stage files by path.
 
 ## Harness limits
 
 The orchestrator is the OpenStorm agent on agentes.chat (D5), on the "Harryy.Co Server" Linux machine (28 cores, about 94 GB RAM), with `gh` signed in as the owner.
 
-| Limit | What to do |
-| --- | --- |
-| `/tmp` holds about 19 GB | keep worktrees, `CARGO_TARGET_DIR` and scratch under `<scratch>` |
-| No system C compiler, no root | zig 0.17.1 at `/srv/agentes/shared/tools/zig-x86_64-linux-0.17.1` behind `cc`/`c++`/`ar` wrappers first on `PATH`; with it the whole workspace, GPUI crates included, builds and tests locally |
-| Other agents share the machine's CPUs and memory | check free capacity (`agentes-runner computer`) before a heavy build (D13: the agent writes and builds everything itself) |
-
-On a machine with current stable Rust and the Linux packages from the gpui skill, everything builds locally and only macOS rendering and perf need CI.
+Keep worktrees and downloads under scratch because `/tmp` is small. Check free capacity before heavy work. For CI waits, prefer a completion event. Otherwise schedule a return within three minutes. The watchdog is for recovery only.
