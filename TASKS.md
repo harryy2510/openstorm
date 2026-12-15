@@ -538,7 +538,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: headless tests cover wrapped clicks, vertical movement, combining marks, selection, editing, undo, resize, split views, gutter actions, folds and find. Verify caret reveal respects manual scrolling and unchanged frames schedule no further reflow.
 
 ### T78 Compact visual row geometry
-- status: todo
+- status: done
 - needs: T59, T64, T77
 - crates: storm-editor
 - scope: extract the [row map from #56](https://github.com/harryy2510/openstorm/blob/a302cf7f9f2efaf7eaa40aff81ab246d19dda825/crates/storm-editor/src/editor/wrap.rs) into a layout module. Share cell measurement with unwrapped layout. Keep wrap-only helpers in the test build until T80 consumes them. Support cancellation, bounded edit patches and compact storage for dense breaks.
