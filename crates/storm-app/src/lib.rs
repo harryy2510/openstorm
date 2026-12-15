@@ -1254,6 +1254,7 @@ impl MainWindow {
             return;
         }
         self.reloading.insert(path.to_path_buf(), false);
+        self.refresh_test_gutter(path, cx);
         let editor = editor.clone();
         let path = path.to_path_buf();
         let read_path = path.clone();
@@ -1289,6 +1290,9 @@ impl MainWindow {
                     Err(_) => true,
                 };
                 this.panes.set_conflict(&path, conflict);
+                if !conflict {
+                    this.refresh_test_gutter(&path, cx);
+                }
                 cx.notify();
             })
             .ok();

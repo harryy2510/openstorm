@@ -259,9 +259,11 @@ impl Render for RunPanel {
 
 impl MainWindow {
     pub(super) fn refresh_test_gutter(&self, path: &Path, cx: &mut Context<Self>) {
-        let Some(facts) = self.file_facts(path) else {
-            return;
-        };
+        // The index and reload finish independently. Clear existing markers while
+        // either is pending and let the last completion publish the new rows.
+        let facts = self
+            .file_facts(path)
+            .filter(|_| !self.reloading.contains_key(path));
         let Some(owner) = self.editors.get(path) else {
             return;
         };
@@ -272,7 +274,7 @@ impl MainWindow {
         let source = buffer.rope().clone();
         drop(buffer);
         let mut lines = BTreeMap::new();
-        for test in &facts.tests {
+        for test in facts.iter().flat_map(|facts| &facts.tests) {
             let byte = test.range.start as usize;
             if byte >= source.len_bytes() || source.get_byte_slice(byte..byte).is_none() {
                 continue;

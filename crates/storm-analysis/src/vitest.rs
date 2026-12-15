@@ -18,6 +18,7 @@ pub struct TestDeclaration {
 
 pub(crate) fn declarations(
     path: &Path,
+    source: &str,
     semantic: &Semantic<'_>,
     imports: &[Import],
 ) -> Vec<TestDeclaration> {
@@ -33,7 +34,8 @@ pub(crate) fn declarations(
         return Vec::new();
     }
     let scoping = semantic.scoping();
-    semantic
+    const LIMIT: usize = 512;
+    let mut tests: Vec<_> = semantic
         .nodes()
         .iter()
         .filter_map(|node| {
@@ -59,8 +61,22 @@ pub(crate) fn declarations(
                 suite,
             })
         })
-        .take(512)
-        .collect()
+        .take(LIMIT + 1)
+        .collect();
+    // File:line cannot distinguish two declarations on the same row. If the
+    // cutoff splits a row, remove the entire row rather than offer a partial run.
+    if tests.len() > LIMIT {
+        let extra = tests.pop().unwrap();
+        let before = &source[..extra.range.start as usize];
+        let start = before.rfind(['\r', '\n']).map_or(0, |index| index + 1);
+        while tests
+            .last()
+            .is_some_and(|test| test.range.start as usize >= start)
+        {
+            tests.pop();
+        }
+    }
+    tests
 }
 
 fn origin<'a>(
@@ -118,6 +134,20 @@ fn binding<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_limit_does_not_split_an_ambiguous_line() {
+        let path = Path::new("many.test.ts");
+        let mut source = "it('first', () => {});\n".repeat(511);
+        source.push_str("it('a', () => {}); it('b', () => {});");
+        let facts = crate::analyze(path, &source).unwrap();
+        assert_eq!(facts.tests.len(), 511);
+        assert!(facts.tests.iter().all(|test| test.name == "first"));
+        let separate = source.replace("; it('b'", ";\nit('b'");
+        let facts = crate::analyze(path, &separate).unwrap();
+        assert_eq!(facts.tests.len(), 512);
+        assert_eq!(facts.tests.last().unwrap().name, "a");
+    }
 
     #[test]
     fn finds_imports_and_globals_without_mistaking_shadowed_calls() {

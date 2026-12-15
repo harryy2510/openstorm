@@ -256,7 +256,7 @@ pub fn analyze(path: &Path, text: &str) -> Option<FileFacts> {
         })
         .collect();
     facts.exports.sort_by_key(|export| export.statement.start);
-    facts.tests = vitest::declarations(path, &semantic, &facts.imports);
+    facts.tests = vitest::declarations(path, text, &semantic, &facts.imports);
     Some(facts)
 }
 
