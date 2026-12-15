@@ -2645,6 +2645,67 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn split_deletes_before_a_visible_tab_keep_the_index(cx: &mut TestAppContext) {
+        let n = 5 * 1024 * 1024;
+        let text = format!("{}\tY{}", "x".repeat(n + 8), "x".repeat(50));
+        let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+        let sibling = owner.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.set_caret(12, cx);
+            editor.split(cx)
+        });
+        sibling.update(cx, |editor, cx| {
+            narrow_view(editor);
+            editor.scroll_horizontal(n as f32 * 8., cx);
+            assert!(editor.horizontal.is_indexing());
+        });
+        cx.run_until_parked();
+        sibling.update(cx, |editor, cx| editor.set_caret(n + 10, cx));
+        let check = |cx: &TestAppContext, caret, prefix: &str, column, visible: &str| {
+            owner.read_with(cx, |editor, _| {
+                assert_ascii_window(editor, 0, caret, prefix);
+                assert_eq!(editor.horizontal_launches, 0);
+            });
+            sibling.read_with(cx, |editor, _| {
+                assert_eq!(editor.left, n);
+                assert_eq!(editor.caret(), n + column);
+                assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+                assert_eq!(editor.horizontal_launches, 1);
+                assert!(!editor.horizontal.is_indexing());
+                let layout = editor.layout().for_line(0);
+                let buffer = editor.buffer();
+                let chars = buffer.rope().line(0).chars_at(n);
+                let x = layout.column_x(visible.len());
+                assert_eq!(layout.caret_x(chars, column, 40), x);
+                assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            });
+        };
+        check(cx, 12, "xxxxxxxxxxxxx", 10, "xxxxxxxx    Y");
+        ROW_VISITS.set(0);
+        for (i, (key, caret, prefix, column, visible)) in [
+            ("backspace", 11, "xxxxxxxxxxxx", 9, "xxxxxxx Y"),
+            ("backspace", 10, "xxxxxxxxxxx", 8, "xxxxxx  Y"),
+            ("delete", 10, "xxxxxxxxxxx", 7, "xxxxx   Y"),
+            ("delete", 10, "xxxxxxxxxxx", 6, "xxxx    Y"),
+            ("a", 11, "xxxxxxxxxxax", 7, "xxxxx   Y"),
+            ("backspace", 10, "xxxxxxxxxxx", 6, "xxxx    Y"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            owner.update(cx, |editor, cx| match key {
+                "backspace" => editor.delete_selection_or(motion::prev_char, cx),
+                "delete" => editor.delete_selection_or(motion::next_char, cx),
+                _ => editor.insert_text(key, cx),
+            });
+            check(cx, caret, prefix, column, visible);
+            cx.run_until_parked();
+            check(cx, caret, prefix, column, visible);
+            assert!(ROW_VISITS.get() <= (i + 1) * 512);
+        }
+    }
+
+    #[gpui_kit::test]
     fn shared_typing_keeps_both_windows_before_and_after_indexing(cx: &mut TestAppContext) {
         let n = 5 * 1024 * 1024;
         let text = format!("{}\n{}\tY", "x".repeat(n + 39), "x".repeat(n));

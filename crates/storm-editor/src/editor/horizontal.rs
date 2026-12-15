@@ -16,85 +16,161 @@ type Index = BTreeMap<usize, Blocks>;
 
 #[derive(Default)]
 struct Blocks {
+    limit: usize,
     phases: Vec<u8>,
     // Last tab in each block containing one. A tab absorbs a phase change.
     tabs: Vec<usize>,
     typing: Option<Typing>,
 }
 
-#[derive(Clone, Copy, Default)]
+// The original at..old_end is now at..end. Only the inserted run needs
+// new checkpoints. The unchanged suffix stays in its original coordinates.
+#[derive(Default)]
 struct Typing {
     at: usize,
-    len: usize,
-    measured: usize,
-    before: usize,
+    old_end: usize,
+    end: usize,
+    phases: Vec<u8>,
     after: usize,
+    delta: usize,
+    dirty: bool,
+    // Extra suffix blocks exposed by deletes, in original coordinates.
+    // Track whether a tab has reset the phase since the last indexed block.
+    extra: Vec<(usize, bool)>,
 }
 
 impl Blocks {
     fn edit(&mut self, edit: DocumentEdit) {
-        // Keep the original suffix in place. Translate its checkpoints on
-        // lookup, so a keystroke never rewrites the rest of a long line.
-        let mut typing = self.typing.unwrap_or(Typing {
-            at: edit.column,
-            ..Typing::default()
-        });
-        if edit.column >= (self.phases.len() - 1) * BLOCK + typing.len {
+        let indexed = (self.phases.len() - 1) * BLOCK;
+        let last = match &self.typing {
+            Some(typing) => indexed - typing.old_end + typing.end,
+            None => indexed,
+        };
+        if edit.column >= last {
+            if let Some(typing) = &mut self.typing {
+                typing.extra.truncate((edit.column - last) / BLOCK);
+            }
             return;
         }
-        if edit.start == edit.end
-            && edit.same_rows
+        let mut typing = self.typing.take().unwrap_or(Typing {
+            at: edit.column,
+            old_end: edit.column,
+            end: edit.column,
+            ..Typing::default()
+        });
+        let removed = edit.end - edit.start;
+        let end = edit.column + removed;
+        if edit.same_rows
+            && edit.syntax.start.row == edit.syntax.old_end.row
             && edit.syntax.start.row == edit.syntax.new_end.row
-            && edit.column == typing.at + typing.len
-            && typing.len - typing.measured + edit.inserted <= BLOCK
+            && (removed == 0 || edit.inserted == 0)
+            && edit.column <= typing.end
+            && end >= typing.at
         {
-            typing.len += edit.inserted;
-            self.typing = Some(typing);
-        } else {
-            self.typing = None;
-            self.phases.truncate(edit.column.min(typing.at) / BLOCK + 1);
+            // Compose queued edits without reading intermediate rope versions.
+            typing.old_end += end.saturating_sub(typing.end);
+            typing.end = typing.end.max(end) - removed + edit.inserted;
+            if edit.column < typing.at {
+                typing.at = edit.column;
+                typing.phases.clear();
+            } else {
+                typing.phases.truncate((edit.column - typing.at) / BLOCK + 1);
+            }
+            let known = typing.phases.len().saturating_sub(1) * BLOCK;
+            if typing.old_end <= indexed && typing.end - typing.at <= known + BLOCK {
+                typing.dirty = true;
+                self.typing = Some(typing);
+                return;
+            }
         }
+        self.phases.truncate(edit.column.min(typing.at) / BLOCK + 1);
+        self.limit = (self.phases.len() - 1) * BLOCK;
+        let tabs = self.tabs.partition_point(|&tab| tab < self.limit);
+        self.tabs.truncate(tabs);
     }
 
     fn finish(&mut self, rope: &Rope, row: usize) {
-        let Some(mut typing) = self.typing else {
+        let Some(mut typing) = self.typing.take_if(|typing| typing.dirty) else {
             return;
         };
-        if typing.measured == typing.len {
+        let line = rope.line(row);
+        if typing.phases.is_empty() {
+            let start = phase(line, typing.at, Some(self)).unwrap();
+            typing.phases.push(start as u8);
+        }
+        let start = typing.at + (typing.phases.len() - 1) * BLOCK;
+        let origin = usize::from(*typing.phases.last().unwrap());
+        let after = super::row_chars(line, start)
+            .take(typing.end - start)
+            .fold(origin, advance);
+        typing.after = after % TAB_WIDTH;
+        if typing.end - start == BLOCK {
+            typing.phases.push(typing.after as u8);
+        }
+        // A deletion can remove a tab, so its width cannot be subtracted.
+        // Compare at the next surviving boundary, at most one block away.
+        let (old, new) = if typing.old_end == typing.at {
+            (usize::from(typing.phases[0]), typing.after)
+        } else {
+            let boundary = typing.old_end.next_multiple_of(BLOCK);
+            let old = usize::from(self.phases[boundary / BLOCK]);
+            let new = super::row_chars(line, typing.end)
+                .take(boundary - typing.old_end)
+                .fold(typing.after, advance);
+            (old, new)
+        };
+        typing.delta = (TAB_WIDTH + new - old) % TAB_WIDTH;
+        self.extend_suffix(line, &mut typing);
+        typing.dirty = false;
+        self.typing = Some(typing);
+    }
+
+    // One key can expose the next block at a stationary viewport. Extend
+    // only that far, without reallocating the original prefix on the UI thread.
+    fn extend_suffix(&self, line: RopeSlice<'_>, typing: &mut Typing) {
+        let at = (self.phases.len() - 1 + typing.extra.len()) * BLOCK;
+        let start = at - typing.old_end + typing.end;
+        if start + BLOCK > self.limit.min(line.len_chars()) {
             return;
         }
-        let line = rope.line(row);
-        if typing.measured == 0 {
-            typing.before = phase(line, typing.at, Some(self)).unwrap();
-            typing.after = typing.before;
+        let (mut value, mut reset) = match typing.extra.last() {
+            Some(&entry) => entry,
+            None => (usize::from(*self.phases.last().unwrap()), false),
+        };
+        for ch in super::row_chars(line, start).take(BLOCK) {
+            reset |= ch == '\t';
+            value = advance(value, ch);
         }
-        let start = typing.at + typing.measured;
-        let after = super::row_chars(line, start)
-            .take(typing.len - typing.measured)
-            .fold(typing.after, advance);
-        typing.after = after % TAB_WIDTH;
-        typing.measured = typing.len;
-        self.typing = Some(typing);
+        typing.extra.push((value % TAB_WIDTH, reset));
     }
 
     fn checkpoint(&self, at: usize) -> Option<(usize, usize)> {
         let mut position = at;
         let mut delta = 0;
-        if let Some(typing) = self.typing
+        if let Some(typing) = &self.typing
             && at > typing.at
         {
-            let end = typing.at + typing.len;
-            if at < end {
-                return None;
+            if at < typing.end {
+                let block = (at - typing.at) / BLOCK;
+                let value = usize::from(*typing.phases.get(block)?);
+                return Some((typing.at + block * BLOCK, value));
             }
-            position -= typing.len;
+            position = at - typing.end + typing.old_end;
             let boundary = position / BLOCK * BLOCK;
-            if boundary < typing.at {
-                return Some((end, typing.after));
+            if boundary < typing.old_end {
+                return Some((typing.end, typing.after));
             }
-            let next = self.tabs.partition_point(|&tab| tab < typing.at);
+            let next = self.tabs.partition_point(|&tab| tab < typing.old_end);
             if self.tabs.get(next).is_none_or(|&tab| tab >= boundary) {
-                delta = TAB_WIDTH + typing.after - typing.before;
+                delta = typing.delta;
+            }
+            let block = position / BLOCK;
+            if block >= self.phases.len() {
+                let &(value, reset) = typing.extra.get(block - self.phases.len())?;
+                if reset {
+                    delta = 0;
+                }
+                return Some((at - position % BLOCK, (value + delta) % TAB_WIDTH));
             }
         }
         let value = usize::from(*self.phases.get(position / BLOCK)?);
@@ -202,6 +278,7 @@ fn build_index(
             continue;
         }
         let mut blocks = Blocks {
+            limit: limit.min(line.len_chars()),
             phases: vec![0],
             ..Blocks::default()
         };
@@ -571,7 +648,7 @@ mod tests {
         }
     }
 
-    fn edit(state: &mut Horizontal, buffer: &mut Buffer, range: Range<usize>, text: &str) {
+    fn queue(state: &mut Horizontal, buffer: &mut Buffer, range: Range<usize>, text: &str) {
         let syntax = crate::highlight::text_edit(buffer.rope(), range.clone(), text);
         let column = range.start - buffer.rope().line_to_char(syntax.start.row);
         let rows = buffer.line_count();
@@ -584,6 +661,10 @@ mod tests {
             column,
             same_rows: rows == buffer.line_count(),
         });
+    }
+
+    fn edit(state: &mut Horizontal, buffer: &mut Buffer, range: Range<usize>, text: &str) {
+        queue(state, buffer, range, text);
         state.finish_edit(buffer.rope());
     }
 
@@ -607,6 +688,64 @@ mod tests {
             let blocks = Some(&state.index[&0]);
             assert_eq!(phase(line, BLOCK + shift, blocks), Some(expected));
             assert_eq!(phase(line, 4 * BLOCK + shift, blocks), Some(3));
+        }
+    }
+
+    #[test]
+    fn adjacent_deletes_and_queued_typing_repair_tab_phases() {
+        let prefix = "x".repeat(BLOCK - 2);
+        let tail = "x".repeat(3 * BLOCK);
+        let mut buffer = Buffer::new(&format!("{prefix}界\u{301}\t{tail}\t{tail}"));
+        let rows = std::iter::once(0..1).collect();
+        let cancel = AtomicBool::new(false);
+        let index = build_index(buffer.rope(), rows, 6 * BLOCK, &cancel).unwrap();
+        let mut state = Horizontal {
+            source: Some(buffer.rope().clone()),
+            index,
+            ..Horizontal::default()
+        };
+        let check = |state: &Horizontal, buffer: &Buffer| {
+            let line = buffer.rope().line(0);
+            let blocks = &state.index[&0];
+            assert_eq!(blocks.phases.len(), 7);
+            for at in [BLOCK, 2 * BLOCK - 3, 3 * BLOCK, 5 * BLOCK] {
+                let expected = line.chars().take(at).fold(0, advance) % TAB_WIDTH;
+                assert_eq!(phase(line, at, Some(blocks)), Some(expected));
+            }
+        };
+        // Remove the tab, the combining mark and its wide base in turn.
+        for at in (BLOCK - 2..=BLOCK).rev() {
+            edit(&mut state, &mut buffer, at..at + 1, "");
+            check(&state, &buffer);
+        }
+        let at = BLOCK - 2;
+        queue(&mut state, &mut buffer, at..at, "界\t");
+        queue(&mut state, &mut buffer, at + 1..at + 2, "");
+        queue(&mut state, &mut buffer, at + 1..at + 2, "");
+        state.finish_edit(buffer.rope());
+        check(&state, &buffer);
+    }
+
+    #[test]
+    fn forward_deletes_extend_the_last_partial_block_without_a_prefix_scan() {
+        let left = 4 * BLOCK - 1;
+        let text = format!("{}界\t{}", "x".repeat(left + 1), "x".repeat(3 * BLOCK));
+        let mut buffer = Buffer::new(&text);
+        let rows = std::iter::once(0..1).collect();
+        let cancel = AtomicBool::new(false);
+        let index = build_index(buffer.rope(), rows, left, &cancel).unwrap();
+        let mut state = Horizontal {
+            source: Some(buffer.rope().clone()),
+            index,
+            ..Horizontal::default()
+        };
+        for _ in 0..=2 * BLOCK {
+            super::super::ROW_VISITS.set(0);
+            edit(&mut state, &mut buffer, 12..13, "");
+            let line = buffer.rope().line(0);
+            let expected = line.chars().take(left).fold(0, advance) % TAB_WIDTH;
+            assert_eq!(phase(line, left, state.index.get(&0)), Some(expected));
+            assert!(super::super::ROW_VISITS.get() <= 3 * BLOCK);
         }
     }
 
