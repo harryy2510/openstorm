@@ -467,7 +467,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: editor tests cover hit testing and navigation across wraps, selection and undo, and the 100 MB file and 5 MB line fixtures keep input and paint within SPEC limits.
 
 ### T64 Editor preferences and themes
-- status: todo
+- status: done
 - needs: T18, T16
 - crates: storm-workspace, storm-ui, storm-app, storm-editor
 - scope: expose keymap editing, light and dark themes and font preferences with consistent defaults and durable settings.
