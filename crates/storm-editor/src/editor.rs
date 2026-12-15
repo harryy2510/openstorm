@@ -397,7 +397,7 @@ impl Editor {
             }
         }
         self.scroll_top = self.layout().clamp_scroll(self.scroll_top);
-        self.sync_horizontal(cx);
+        self.clamp_horizontal(cx);
         self.selection_history.clear();
         self.goal_column = None;
         self.restart_find(cx);
@@ -983,7 +983,7 @@ impl Editor {
         let syntax = ((self.highlighter.is_some() || self.document_changes.is_some())
             && !(range.is_empty() && text.is_empty()))
         .then(|| text_edit(buffer.rope(), range.clone(), text));
-        let inserted = buffer.edit(range.clone(), text);
+        let inserted = self.horizontal.edit(&mut buffer, range.clone(), text);
         drop(buffer);
         if let Some(syntax) = syntax {
             self.folds.edit(syntax);
@@ -2283,7 +2283,52 @@ mod tests {
                 assert_eq!(editor.styled_line(0, 4).text, "   Y");
                 assert!(ROW_VISITS.get() <= 3);
             }
+
+            // Both keystrokes must paint before any background work can run.
+            editor.set_caret(tab + 2, cx);
+            for (key, visible) in [("a", "   Ya"), ("b", "   Yab")] {
+                editor.insert_text(key, cx);
+                assert_eq!(editor.left, tab);
+                assert_eq!(editor.styled_line(0, visible.len()).text, visible);
+                let layout = editor.layout().for_line(0);
+                let buffer = editor.buffer();
+                let line = buffer.rope().line(0);
+                let column = editor.caret() - tab;
+                let x = layout.column_x(visible.len());
+                assert_eq!(layout.caret_x(line.chars_at(tab), column, 40), x);
+                assert_eq!(layout.hit_test(&buffer, x, 5.), editor.caret());
+            }
         });
+    }
+
+    #[gpui_kit::test]
+    fn split_clamps_horizontal_scroll_after_replacement_and_reload(cx: &mut TestAppContext) {
+        for reload in [false, true] {
+            let text = "x".repeat(4096);
+            let owner = cx.new(|cx| Editor::new(Buffer::new(&text), None, cx));
+            let sibling = owner.update(cx, |editor, cx| editor.split(cx));
+            sibling.update(cx, |editor, cx| {
+                narrow_view(editor);
+                editor.move_caret(Motion::LineEnd, false, cx);
+                assert!(editor.left > 0);
+            });
+            owner.update(cx, |editor, cx| {
+                if reload {
+                    assert!(editor.reload_from_disk(Buffer::new("abc"), cx));
+                } else {
+                    editor.replace(0..text.len(), "abc", cx);
+                }
+            });
+            cx.run_until_parked();
+            sibling.read_with(cx, |editor, _| {
+                assert_eq!(editor.left, 0);
+                assert_eq!(editor.styled_line(0, 40).text, "abc");
+                assert_eq!(editor.caret(), 3);
+                let layout = editor.layout();
+                let x = layout.column_x(3);
+                assert_eq!(layout.hit_test(&editor.buffer(), x, 5.), editor.caret());
+            });
+        }
     }
 
     #[gpui_kit::test]

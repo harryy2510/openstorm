@@ -907,7 +907,10 @@ mod tests {
 
     #[test]
     fn oversized_viewport_preserves_the_tree_window_and_pending_edits() {
-        let text = format!("let a = 1;\r\n//{}\r\nlet b = 2;", "x".repeat(5 * 1024 * 1024));
+        let text = format!(
+            "let a = 1;\r\n//{}\r\nlet b = 2;",
+            "x".repeat(5 * 1024 * 1024)
+        );
         let mut rope = Rope::from_str(&text);
         let mut highlighter = Highlighter::new(Language::JavaScript);
         assert!(settle(&mut highlighter, &rope, 0..1));

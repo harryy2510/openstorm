@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{Context, Task};
-use storm_buffer::{Point, Rope, RopeSlice};
+use storm_buffer::{Buffer, Point, Rope, RopeSlice};
 
 use super::Editor;
 use crate::layout::{MAX_ZERO_WIDTH_RUN, TAB_WIDTH, advance, display_column_from, window_start};
@@ -44,10 +44,43 @@ pub(super) struct Horizontal {
     pub(super) origins: Arc<BTreeMap<usize, usize>>,
 }
 
+impl Horizontal {
+    pub(super) fn edit(
+        &mut self,
+        buffer: &mut Buffer,
+        range: Range<usize>,
+        text: &str,
+    ) -> Range<usize> {
+        let current = matches!(&self.source, Some(old) if old.is_instance(buffer.rope()));
+        if self.index.is_empty() || !current {
+            return buffer.edit(range, text);
+        }
+
+        // A checkpoint describes the characters strictly before its boundary.
+        // Keep only proven prefixes, and recompute origins even at the same left.
+        let start = buffer.offset_to_point(range.start);
+        let mut index = std::mem::take(&mut self.index);
+        index.retain(|&row, blocks| {
+            if row == start.line {
+                blocks.truncate(start.column / BLOCK + 1);
+            }
+            row <= start.line
+        });
+        let inserted = buffer.edit(range, text);
+        *self = Self {
+            source: Some(buffer.rope().clone()),
+            index,
+            ..Self::default()
+        };
+        inserted
+    }
+}
+
 // A tab resets the phase. Otherwise only the widths since the nearest
 // checkpoint matter. No checkpoint and no reset means defer the jump.
 fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&[u8]>) -> Option<usize> {
-    let count = if blocks.is_some() {
+    let checkpoint = blocks.and_then(|values| values.get(at / BLOCK));
+    let count = if checkpoint.is_some() {
         at % BLOCK
     } else {
         at.min(BLOCK)
@@ -61,7 +94,7 @@ fn phase(line: RopeSlice<'_>, at: usize, blocks: Option<&[u8]>) -> Option<usize>
         width += advance(0, ch);
     }
     if at > count {
-        width += usize::from(blocks?[at / BLOCK]);
+        width += usize::from(*checkpoint?);
     }
     Some(width % TAB_WIDTH)
 }
@@ -351,7 +384,9 @@ impl Editor {
     }
 
     pub(super) fn clamp_horizontal(&mut self, cx: &mut Context<Self>) {
-        self.position(Target::Scroll(self.left));
+        if self.left != 0 {
+            self.position(Target::Scroll(self.left));
+        }
         self.sync_horizontal(cx);
     }
 
@@ -374,5 +409,27 @@ impl Editor {
         if left != self.left {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_invalidates_later_checkpoints_and_row_origins() {
+        let mut buffer = Buffer::new(&"x".repeat(3 * BLOCK));
+        let mut state = Horizontal {
+            source: Some(buffer.rope().clone()),
+            index: BTreeMap::from([(0, vec![0; 4])]),
+            origins: Arc::new(BTreeMap::from([(0, 0)])),
+            ..Horizontal::default()
+        };
+        state.edit(&mut buffer, BLOCK..BLOCK + 1, "界");
+        assert!(state.origins.is_empty());
+        let blocks = &state.index[&0];
+        let line = buffer.rope().line(0);
+        assert_eq!(phase(line, BLOCK + 1, Some(blocks)), Some(2));
+        assert_eq!(phase(line, 2 * BLOCK, Some(blocks)), None);
     }
 }
