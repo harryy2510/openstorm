@@ -120,9 +120,90 @@ impl MainWindow {
                         view.run_analysis(cx);
                     }
                     view.refresh_symbol_search(cx);
+                    for path in view.editors.keys() {
+                        view.refresh_test_gutter(path, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use gpui_kit::TestAppContext;
+    use storm_workspace::{ChangeKind, FileChange};
+
+    #[gpui_kit::test]
+    async fn vitest_gutter_tracks_both_reload_and_index_completion_orders(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for index_first in [true, false] {
+            let project = crate::tests::temp_project(&format!("vitest-reload-{index_first}"));
+            let root = project.canonicalize().unwrap();
+            let path = root.join("suite.test.ts");
+            let original = "// file\ndescribe('old', () => {});\n";
+            let moved = "// file\n// moved\n// to\n// here\ndescribe('new', () => {});\n";
+            fs::write(&path, original).unwrap();
+            let opening = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let window = opening.await.unwrap();
+            window
+                .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+                .unwrap();
+            cx.run_until_parked();
+            let marker = |cx: &mut TestAppContext, offset| {
+                window
+                    .update(cx, |view, _, cx| {
+                        view.editor().unwrap().update(cx, |editor, cx| {
+                            editor.select_to(offset, false, cx);
+                            editor.test_at_caret().map(|(row, name)| (row + 1, name))
+                        })
+                    })
+                    .unwrap()
+            };
+            let old = original.find("describe").unwrap();
+            let new = moved.find("describe").unwrap();
+            assert_eq!(marker(cx, old), Some((2, "old".into())));
+            fs::write(&path, moved).unwrap();
+            let change = FileChange {
+                path: path.clone(),
+                kind: ChangeKind::Modified,
+            };
+            // Hold one result back so the executor cannot reorder the two phases.
+            let index = window
+                .update(cx, |view, _, cx| {
+                    if index_first {
+                        view.reloading.insert(path.clone(), false);
+                        view.update_analysis_for_changes(std::slice::from_ref(&change), cx);
+                        None
+                    } else {
+                        let index = view.analysis.index.take().unwrap();
+                        view.reload_path(&path, cx);
+                        Some(index)
+                    }
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(marker(cx, old), None);
+            assert_eq!(marker(cx, new), None);
+            window
+                .update(cx, |view, _, cx| {
+                    if index_first {
+                        view.reloading.remove(&path);
+                        view.reload_path(&path, cx);
+                    } else {
+                        view.analysis.index = index;
+                        view.update_analysis_for_changes(&[change], cx);
+                    }
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(marker(cx, old), None);
+            assert_eq!(marker(cx, new), Some((5, "new".into())));
+            fs::remove_dir_all(project).unwrap();
+        }
     }
 }

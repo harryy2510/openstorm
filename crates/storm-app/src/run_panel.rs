@@ -1,11 +1,17 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription, Task,
-    UniformListScrollHandle, Window, actions, div, px, uniform_list,
+    MouseButton, ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
 use storm_buffer::Point;
+use storm_editor::actions::RunCurrentTest;
 use storm_run::{Configuration, RunOutput, RunSession, RunStatus, SourceLocation};
 use storm_ui::{Slot, Theme};
 
@@ -20,6 +26,7 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-4", ToggleRun, context),
         KeyBinding::new("cmd-f2", StopRun, context),
         KeyBinding::new("ctrl-r", Rerun, context),
+        KeyBinding::new("ctrl-shift-r", RunCurrentTest, context),
     ]
 }
 
@@ -251,6 +258,95 @@ impl Render for RunPanel {
 }
 
 impl MainWindow {
+    pub(super) fn refresh_test_gutter(&self, path: &Path, cx: &mut Context<Self>) {
+        // The index and reload finish independently. Clear existing markers while
+        // either is pending and let the last completion publish the new rows.
+        let facts = self
+            .file_facts(path)
+            .filter(|_| !self.reloading.contains_key(path));
+        let Some(owner) = self.editors.get(path) else {
+            return;
+        };
+        let buffer = owner.read(cx).buffer();
+        if buffer.is_modified() {
+            return;
+        }
+        let source = buffer.rope().clone();
+        drop(buffer);
+        let mut lines = BTreeMap::new();
+        for test in facts.iter().flat_map(|facts| &facts.tests) {
+            let byte = test.range.start as usize;
+            if byte >= source.len_bytes() || source.get_byte_slice(byte..byte).is_none() {
+                continue;
+            }
+            let line = source.byte_to_line(byte);
+            lines
+                .entry(line)
+                .and_modify(|name| *name = None)
+                .or_insert_with(|| {
+                    let name = if test.name.trim().is_empty() {
+                        format!("Test at line {}", line + 1)
+                    } else {
+                        test.name.clone()
+                    };
+                    Some(SharedString::from(name))
+                });
+        }
+        let lines = Arc::new(
+            lines
+                .into_iter()
+                .filter_map(|(line, name)| Some((line, name?)))
+                .collect(),
+        );
+        for editor in std::iter::once(owner).chain(
+            self.pane_editors
+                .values()
+                .filter_map(|editors| editors.get(path))
+                .filter(|editor| *editor != owner),
+        ) {
+            editor.update(cx, |editor, cx| {
+                editor.set_test_lines(source.clone(), Arc::clone(&lines), cx)
+            });
+        }
+    }
+
+    pub(super) fn run_current_test(
+        &mut self,
+        _: &RunCurrentTest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.tree.as_ref().map(|tree| tree.root()) else {
+            return;
+        };
+        let Some(file) = self
+            .tabs()
+            .active_path()
+            .and_then(|path| path.strip_prefix(root).ok())
+        else {
+            return;
+        };
+        let Some((line, name)) = self
+            .editor()
+            .and_then(|editor| editor.read(cx).test_at_caret())
+        else {
+            return;
+        };
+        self.start_run(
+            Configuration {
+                name: name.to_string(),
+                cwd: PathBuf::new(),
+                target: storm_run::Target::Vitest {
+                    file: file.to_path_buf(),
+                    line: line + 1,
+                },
+                arguments: vec![],
+            },
+            window,
+            cx,
+        );
+    }
+
     fn run_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Entity<RunPanel>> {
         if let Some((panel, _)) = &self.run {
             return Some(panel.clone());
@@ -344,6 +440,79 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui_kit::test]
+    async fn vitest_gutter_runs_the_selected_suite_in_the_run_panel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let project = crate::tests::temp_project("vitest-gutter");
+        let root = project.canonicalize().unwrap();
+        let path = root.join("selected.test.ts");
+        let source = "import { describe, test } from 'vitest';\ndescribe('selected suite', () => {\n  test('same', () => {});\n});\n";
+        fs::write(&path, source).unwrap();
+        fs::write(root.join("other.test.ts"), "test('same', () => {});\n").unwrap();
+        let runner = root.join("node_modules/vitest");
+        fs::create_dir_all(&runner).unwrap();
+        fs::write(runner.join("package.json"), r#"{"version":"4.2.0"}"#).unwrap();
+        fs::write(runner.join("vitest.mjs"), "").unwrap();
+        let tools = root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let node = tools.join("node");
+        fs::write(&node, "#!/bin/sh\nprintf '%s\\n' \"$2\" \"$3\"\n").unwrap();
+        fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
+
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |view, _, cx| view.open_file(path.clone(), cx))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let panel = loop {
+            cx.run_until_parked();
+            if let Some(panel) = window
+                .update(&mut cx, |view, window, cx| {
+                    let editor = view.editor()?;
+                    let offset = source.find("describe('selected").unwrap();
+                    editor.update(cx, |editor, cx| editor.select_to(offset, false, cx));
+                    let (line, name) = editor.read(cx).test_at_caret()?;
+                    assert_eq!((line, name.as_ref()), (1, "selected suite"));
+                    let panel = view.run_panel(window, cx)?;
+                    panel.update(cx, |panel, _| {
+                        panel.search_path = tools.clone().into_os_string()
+                    });
+                    Some(panel)
+                })
+                .unwrap()
+            {
+                break panel;
+            }
+            assert!(Instant::now() < deadline, "Vitest gutter did not load");
+            thread::sleep(Duration::from_millis(10));
+        };
+        cx.dispatch_action(RunCurrentTest);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            if panel.read_with(&cx, |panel, _| {
+                panel
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| matches!(output.status, RunStatus::Exited(Some(0))))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Vitest did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        panel.read_with(&cx, |panel, _| {
+            let output = panel.output.as_ref().unwrap();
+            assert_eq!(output.lines[0].as_ref(), "run");
+            assert_eq!(output.lines[1].as_ref(), format!("{}:2", path.display()));
+        });
+        fs::remove_dir_all(project).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn run_panels_resolve_literal_argv_stop_child_work_and_stay_per_project(

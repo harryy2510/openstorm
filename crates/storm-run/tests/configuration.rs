@@ -68,7 +68,7 @@ fn nested_packages_inherit_the_closest_manager_and_skip_dependencies() {
         .iter()
         .filter_map(|config| match &config.target {
             Target::PackageScript { manager, script } => Some((*manager, script.as_str())),
-            Target::Node { .. } => None,
+            Target::Node { .. } | Target::Vitest { .. } => None,
         })
         .collect();
     assert_eq!(
@@ -93,6 +93,64 @@ fn nested_packages_inherit_the_closest_manager_and_skip_dependencies() {
         discover(root, &AtomicBool::new(true)).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_selects_the_exact_workspace_file_and_line() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    for package in ["web", "api"] {
+        write(&root, &format!("{package}/package.json"), "{}");
+        write(
+            &root,
+            &format!("{package}/same name.test.ts"),
+            "test('same', () => {});",
+        );
+    }
+    write(&root, "tools/node", "");
+    let tools = root.join("tools");
+    fs::set_permissions(tools.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+    let select = |package: &str, line| Configuration {
+        name: "same".into(),
+        cwd: PathBuf::new(),
+        target: Target::Vitest {
+            file: format!("{package}/same name.test.ts").into(),
+            line,
+        },
+        arguments: vec![],
+    };
+    let error = select("web", 2)
+        .invocation(&root, tools.as_os_str())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("Install Vitest"));
+    write(
+        &root,
+        "node_modules/vitest/package.json",
+        r#"{"version":"4.2.0"}"#,
+    );
+    write(&root, "node_modules/vitest/vitest.mjs", "");
+    for (package, line) in [("web", 2), ("api", 9)] {
+        let run = select(package, line)
+            .invocation(&root, tools.as_os_str())
+            .unwrap();
+        assert_eq!(run.cwd, root.join(package));
+        assert_eq!(
+            run.arguments,
+            [
+                root.join("node_modules/vitest/vitest.mjs").into_os_string(),
+                "run".into(),
+                format!(
+                    "{}:{line}",
+                    root.join(package).join("same name.test.ts").display()
+                )
+                .into(),
+            ]
+        );
+    }
 }
 
 #[cfg(unix)]
