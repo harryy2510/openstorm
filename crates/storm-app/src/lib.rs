@@ -16,7 +16,7 @@ use gpui_kit::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
 };
 use storm_buffer::{Buffer, Point as BufferPoint};
-use storm_editor::{Editor, TextChanged};
+use storm_editor::{BreakpointRequested, Editor, TextChanged};
 use storm_ui::{Dock, Slot};
 use storm_workspace::{
     ChangeKind, Entry, FileChange, FileWatcher, PaneId, Panes, ProjectTree, Row, Tabs,
@@ -678,7 +678,7 @@ pub struct MainWindow {
     editors: HashMap<PathBuf, Entity<Editor>>,
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
     /// Watches each editor so the tab follows its modified state.
-    observers: HashMap<PathBuf, (Subscription, Option<Subscription>)>,
+    observers: HashMap<PathBuf, (Subscription, Option<Subscription>, Subscription)>,
     /// Also watch split carets, which are independent of their document owner.
     split_breadcrumb_observers: HashMap<PaneId, HashMap<PathBuf, Subscription>>,
     /// Focus the active editor on the next render.
@@ -941,12 +941,17 @@ impl MainWindow {
         let language = (self.language.handles(&path) || self.problems_enabled(&path)).then(|| {
             editor.update(cx, |editor, _| editor.enable_text_changes());
             let key = path.clone();
-            cx.subscribe(editor, move |this, _, change, cx| {
+            cx.subscribe(editor, move |this, _, change: &TextChanged, cx| {
                 this.sync_language(&key, matches!(change, TextChanged::Reload), cx);
                 this.queue_problems(&key, cx);
             })
         });
-        self.observers.insert(path, (observer, language));
+        let key = path.clone();
+        let breakpoint = cx.subscribe(editor, move |this, _, event: &BreakpointRequested, cx| {
+            this.toggle_line_at(key.clone(), event.0, cx);
+        });
+        let subscriptions = (observer, language, breakpoint);
+        self.observers.insert(path, subscriptions);
     }
 
     /// An editor changed: update its tab's modified state, and finish what
@@ -2241,7 +2246,10 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    fn queue_delayed_replacement(window: WindowHandle<MainWindow>, cx: &mut TestAppContext) {
+    pub(super) fn queue_delayed_replacement(
+        window: WindowHandle<MainWindow>,
+        cx: &mut TestAppContext,
+    ) {
         window
             .update(cx, |view, _, cx| {
                 let editor = view.editor().unwrap();

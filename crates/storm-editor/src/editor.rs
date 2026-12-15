@@ -225,6 +225,11 @@ pub enum LineChange {
 
 impl EventEmitter<TextChanged> for Editor {}
 
+/// The one-based line hit in a document, independent of subsequent focus and motion.
+pub struct BreakpointRequested(pub u32);
+
+impl EventEmitter<BreakpointRequested> for Editor {}
+
 // Store pointer coordinates until preceding edits and scrolls have executed.
 // A hit-tested offset belongs to the old buffer and can select unrelated text.
 enum Input {
@@ -235,6 +240,10 @@ enum Input {
     Click(gpui_kit::Point<Pixels>, bool, bool),
     Drag(gpui_kit::Point<Pixels>),
     Scroll(f64, f32),
+    Breakpoint,
+    FindCommand(Command, gpui_kit::AnyWindowHandle),
+    FindText(String),
+    FindShortcut(String),
     Gutter(gpui_kit::AnyWindowHandle, Box<dyn gpui_kit::Action>),
     Resume,
 }
@@ -272,6 +281,8 @@ pub struct Editor {
     #[cfg(any(test, feature = "test-support"))]
     test_row_step: Option<usize>,
     input: VecDeque<Input>,
+    // Route keys received before the queued Find action can focus its field.
+    queued_find: bool,
     queued_edit: bool,
     // The document owner outlives closed splits. Retain each waiting view
     // until it has applied its input. Its link back to the owner is weak.
@@ -367,6 +378,7 @@ impl Editor {
             #[cfg(any(test, feature = "test-support"))]
             test_row_step: None,
             input: VecDeque::new(),
+            queued_find: false,
             queued_edit: false,
             pending_splits: Vec::new(),
             save_after_input: false,
@@ -878,11 +890,24 @@ impl Editor {
 
     /// Runs one editor action.
     pub(crate) fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input.is_empty() {
+            let opening = matches!(command, Command::OpenFind(_));
+            let bar_action = matches!(command, Command::FindNext(_) | Command::DismissGoToLine);
+            if self.queued_find || opening || (self.find.is_some() && bar_action) {
+                let closing = command == Command::DismissGoToLine;
+                self.queued_find = opening || (self.queued_find && !closing);
+                let handle = window.window_handle();
+                self.input.push_back(Input::FindCommand(command, handle));
+            } else {
+                self.queue_input(Input::Command(command), cx);
+            }
+            return;
+        }
         if self.go_to_input.is_some() {
             self.run_go_to_command(command, cx);
             return;
         }
-        if self.find_action(command, window, cx) {
+        if self.find_action(command, Some(window), cx) {
             return;
         }
         self.editor_command(command, cx);
@@ -947,6 +972,24 @@ impl Editor {
                 }
                 Input::Command(command) => self.editor_command(command, cx),
                 Input::Text(text) => self.type_text(&text, cx),
+                Input::FindCommand(command, handle) => self.replay_find(command, handle, cx),
+                Input::FindText(text) => {
+                    self.type_find(&text, None, cx);
+                }
+                Input::FindShortcut(key) => {
+                    self.find_input_shortcut(&key, None, cx);
+                }
+                Input::Breakpoint => {
+                    let line = self.buffer.borrow().offset_to_point(self.head).line + 1;
+                    if let Ok(line) = u32::try_from(line) {
+                        let request = BreakpointRequested(line);
+                        if let Some(owner) = &self.save_owner {
+                            let _ = owner.update(cx, |_, cx| cx.emit(request));
+                        } else {
+                            cx.emit(request);
+                        }
+                    }
+                }
                 Input::Select(offset, extend) => self.select_to(offset, extend, cx),
                 Input::Click(at, extend, toggle) => self.pointer_click(at, extend, toggle, cx),
                 Input::Drag(at) => self.extend_to_pointer(at, cx),
@@ -977,6 +1020,7 @@ impl Editor {
                 return;
             }
         }
+        self.queued_find = false;
         self.queued_edit = false;
         if let Some(owner) = &self.save_owner {
             let id = cx.entity_id();
@@ -1390,7 +1434,13 @@ impl Editor {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        if modifiers.platform && self.find_input_shortcut(&keystroke.key, window, cx) {
+        let key = &keystroke.key;
+        if modifiers.platform && self.queued_find && matches!(key.as_str(), "a" | "v") {
+            self.input.push_back(Input::FindShortcut(key.clone()));
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.platform && self.find_input_shortcut(key, Some(window), cx) {
             cx.stop_propagation();
             return;
         }
@@ -1403,11 +1453,11 @@ impl Editor {
         if text.is_empty() || text.chars().any(char::is_control) {
             return;
         }
-        if self.type_find(text, window, cx) {
-            cx.stop_propagation();
-            return;
+        if self.queued_find {
+            self.input.push_back(Input::FindText(text.to_owned()));
+        } else if !self.type_find(text, Some(window), cx) {
+            self.type_text(text, cx);
         }
-        self.type_text(text, cx);
         cx.stop_propagation();
     }
 
@@ -1567,6 +1617,7 @@ impl Editor {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.queued_find = false;
         self.selecting = false;
         self.autoscroll = None;
         let (x, y) = self.local(event.position);
@@ -1579,7 +1630,11 @@ impl Editor {
             && (layout.line_y(display)..layout.line_y(display + 1)).contains(&y)
         {
             self.pointer_click(event.position, false, false, cx);
-            self.dispatch_gutter(Box::new(actions::ToggleBreakpoint), window, cx);
+            if self.input.is_empty() {
+                window.dispatch_action(Box::new(actions::ToggleBreakpoint), cx);
+            } else {
+                self.input.push_back(Input::Breakpoint);
+            }
             return;
         }
         if self.test_gutter_hit(&layout, x, y) {
@@ -4695,7 +4750,7 @@ mod tests {
                     ..Default::default()
                 };
                 editor.mouse_down(&click, window, cx);
-                assert!(matches!(editor.input.back(), Some(Input::Gutter(..))));
+                assert!(matches!(editor.input.back(), Some(Input::Breakpoint)));
                 editor.type_text("c", cx);
             });
             view

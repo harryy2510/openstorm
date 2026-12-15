@@ -115,3 +115,7 @@ Use `add_empty_window` and `VisualTestContext::update` (`gpui-pre` 0.3.16 `src/a
 ## Node child sessions
 
 Wait for both the child initialize response and its initialized event, in either order. Send attach, set the first-line breakpoint and wait for its response before configurationDone. Do not wait for attach to return first. In the pinned js-debug source, `src/binder.ts:475-500` waits on `src/adapter/debugAdapter.ts:274-279` before releasing Node. `src/adapter/threads.ts:805` starts target initialization without awaiting the async entry breakpoint in `src/targets/node/nodeLauncher.ts:265-307`. The transport fixture in `crates/storm-debug/src/lib.rs:394` uses a configured breakpoint and keeps stopOnEntry enabled. The mock adapter sends reverse requests as barriers to detect early writes without sleeps.
+
+## Deferred gutter clicks
+
+For a mounted click between queued keys, move the pointer before delaying input. Then use `VisualTestContext::update` with `window.dispatch_event(PlatformInput::MouseDown(click), cx)` inside it (`gpui-pre` 0.3.16, `src/app/test_context.rs:897`, `src/window.rs:6545`). `simulate_event` drains the executor immediately (`src/app/test_context.rs:1107`). Subscribe to the issuing document with `App::subscribe` (`src/app.rs:1660`), switch panes before draining, then assert the event count, resolved line and actual debug state.

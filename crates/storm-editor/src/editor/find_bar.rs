@@ -64,10 +64,37 @@ impl Drop for FindBar {
 }
 
 impl Editor {
+    // The target of queued input was fixed at key-down. Only the focus change
+    // needs a window, and it must not take focus back from a different pane.
+    pub(super) fn replay_find(
+        &mut self,
+        command: Command,
+        handle: gpui_kit::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_action(command, None, cx);
+        if !matches!(command, Command::OpenFind(_) | Command::DismissGoToLine) {
+            return;
+        }
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                // Escape may already have removed the field in this batch.
+                let editor = view.read(cx);
+                let owner = &editor.focus_handle;
+                if owner.is_focused(window) || owner.contains_focused(window, cx) {
+                    let bar = editor.find.as_ref();
+                    let focus = bar.map_or(owner, |bar| &bar.focus).clone();
+                    window.focus(&focus, cx);
+                }
+            });
+        });
+    }
+
     pub(super) fn find_action(
         &mut self,
         command: Command,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         match command {
@@ -100,7 +127,9 @@ impl Editor {
                 bar.replace = replace;
                 bar.field = Field::Find;
                 bar.select_input = !bar.query.text.is_empty();
-                window.focus(&bar.focus, cx);
+                if let Some(window) = window {
+                    window.focus(&bar.focus, cx);
+                }
                 self.restart_find(cx);
                 return true;
             }
@@ -110,7 +139,9 @@ impl Editor {
             }
             Command::DismissGoToLine if self.find.is_some() => {
                 self.find = None;
-                window.focus(&self.focus_handle, cx);
+                if let Some(window) = window {
+                    window.focus(&self.focus_handle, cx);
+                }
                 cx.notify();
                 return true;
             }
@@ -119,7 +150,7 @@ impl Editor {
         let Some(bar) = self
             .find
             .as_mut()
-            .filter(|bar| bar.focus.is_focused(window))
+            .filter(|bar| window.as_deref().is_none_or(|w| bar.focus.is_focused(w)))
         else {
             return false;
         };
@@ -151,13 +182,13 @@ impl Editor {
     pub(super) fn type_find(
         &mut self,
         text: &str,
-        window: &Window,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(bar) = self
             .find
             .as_mut()
-            .filter(|bar| bar.focus.is_focused(window))
+            .filter(|bar| window.is_none_or(|w| bar.focus.is_focused(w)))
         else {
             return false;
         };
@@ -174,13 +205,13 @@ impl Editor {
     pub(super) fn find_input_shortcut(
         &mut self,
         key: &str,
-        window: &Window,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(bar) = self
             .find
             .as_mut()
-            .filter(|bar| bar.focus.is_focused(window))
+            .filter(|bar| window.is_none_or(|w| bar.focus.is_focused(w)))
         else {
             return false;
         };
@@ -519,7 +550,7 @@ impl Editor {
                     .py_1()
                     .child("Close")
                     .on_click(cx.listener(|editor, _, window, cx| {
-                        editor.find_action(Command::DismissGoToLine, window, cx);
+                        editor.run(Command::DismissGoToLine, window, cx);
                     })),
             );
         Some(
@@ -631,6 +662,40 @@ mod tests {
         let lines = std::iter::once(0..1).collect();
         let view = visible_matches(&rope, &matches, lines, &layout, 1, &cancel).unwrap();
         assert_eq!(view.matches, [(0, 3..4)]);
+    }
+
+    #[gpui_kit::test]
+    fn delayed_selection_seeds_find_and_routes_typing_and_escape(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text = "0123456789abcdefghij";
+        for (keys, query) in [
+            ("shift-down cmd-f", Some("0123456789")),
+            ("shift-down cmd-f x y", Some("xy")),
+            ("shift-down cmd-f x y escape", None),
+        ] {
+            for delayed in [false, true] {
+                let (view, cx) = open(cx, text, None);
+                view.update(cx, |editor, _| {
+                    if delayed {
+                        editor.delay_next_row(10);
+                    } else {
+                        editor.test_row_step = Some(10);
+                    }
+                });
+                cx.simulate_keystrokes(keys);
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let editor = view.read(cx);
+                    let bar = editor.find.as_ref();
+                    assert_eq!(bar.map(|bar| bar.query.text.as_str()), query);
+                    let focus = bar.map_or(editor.focus_handle(), |bar| &bar.focus);
+                    assert!(focus.is_focused(window));
+                    assert_eq!(editor.selection(), 0..10);
+                    assert_eq!(editor.buffer().rope().to_string(), text);
+                    assert!(!editor.buffer().is_modified());
+                });
+            }
+        }
     }
 
     #[gpui_kit::test]
