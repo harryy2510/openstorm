@@ -486,7 +486,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: headless tests exercise scrolling, hit testing, cursor movement, selection, edits and undo on a 100 MiB document and a 5 MiB line. Cover CRLF and combining marks, and assert bounded layout work at both ends of a long line.
 
 ### T69 Idle CPU measurement details
-- status: todo
+- status: done
 - needs: T9
 - crates: storm-perf, .github/workflows
 - scope: include each binary's revision, baseline run ID, process CPU time and sample duration in the macOS performance artifact. Keep the current sample, comparison, thresholds and failure behavior.
