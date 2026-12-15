@@ -437,7 +437,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: protocol fixtures cover responses, events, adapter requests and multiple session IDs. The pinned real adapter initializes and terminates over stdio.
 
 ### T59 Node and Chrome debugging
-- status: todo
+- status: done
 - needs: T58, T54
 - crates: storm-debug, storm-app, storm-editor, storm-ui
 - scope: wire debug launch for Node and Chrome through js-debug, breakpoint gutters, step controls, variables, watches and console output.
@@ -458,7 +458,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: app tests verify preview and undo, preserve dirty buffers, and refuse a stale restoration after another edit.
 
 ### T62 Multi-caret, folding and brackets
-- status: todo
+- status: done
 - needs: T16, T28
 - crates: storm-editor, storm-syntax
 - scope: complete multi-caret selection and edits, syntax-driven folding and bracket matching with the IntelliJ action bindings.
@@ -472,7 +472,7 @@ Debugger transport, Local History, editor behaviors and settings can progress as
 - done when: editor tests cover hit testing and navigation across wraps, selection and undo, and the 100 MB file and 5 MB line fixtures keep input and paint within SPEC limits.
 
 ### T64 Editor preferences and themes
-- status: todo
+- status: done
 - needs: T18, T16
 - crates: storm-workspace, storm-ui, storm-app, storm-editor
 - scope: expose keymap editing, light and dark themes and font preferences with consistent defaults and durable settings.
