@@ -1107,12 +1107,18 @@ mod tests {
         });
         let marker = format!("--openstorm-fixture={}", project.display());
         let executable = env::var_os("OPENSTORM_CHROME").map(PathBuf::from);
+        // Exercise the same windowed Chrome target as the IDE on CI's virtual display.
+        // Keep the headless path for developers running without a display.
+        let mut arguments = vec![marker.clone()];
+        if env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_none() {
+            arguments.push("--headless".into());
+        }
         let session = launch(
             &project,
             DebugLaunch::Chrome {
                 url,
                 executable,
-                arguments: vec!["--headless".into(), "--no-sandbox".into(), marker.clone()],
+                arguments,
             },
         );
         exercises_pause_and_step(&session, &project.join("fixture.ts"));

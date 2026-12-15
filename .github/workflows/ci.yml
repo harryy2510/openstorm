@@ -29,7 +29,7 @@ jobs:
       - name: GPUI system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -80,7 +80,7 @@ jobs:
           test -x "$OPENSTORM_CHROME"
           export OPENSTORM_CHROME
           OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
-            cargo test --locked -p storm-debug js_debug_ -- --ignored
+            OPENSTORM_TEST_CHROME_WINDOWED=1 xvfb-run -a cargo test --locked -p storm-debug js_debug_ -- --ignored
           OPENSTORM_JS_DEBUG="$scratch/dist/src/flatSessionLauncher.js" \
             cargo test --locked -p storm-app js_debug_ui_ -- --ignored
       - uses: actions/cache@v4
