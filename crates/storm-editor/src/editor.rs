@@ -244,6 +244,7 @@ impl EventEmitter<TestRunRequested> for Editor {}
 enum Input {
     Command(Command),
     ResumeMove(Motion, bool),
+    GoTo(usize, usize),
     Text(String),
     Select(usize, bool),
     Click(gpui_kit::Point<Pixels>, bool, bool),
@@ -978,9 +979,7 @@ impl Editor {
             self.replaying = true;
             match next {
                 Input::ResumeMove(motion, select) => self.apply_motion(motion, select, cx),
-                Input::Command(command) if self.go_to_input.is_some() => {
-                    self.run_go_to_command(command, cx);
-                }
+                Input::GoTo(line, column) => self.jump_to_line(line, column, cx),
                 Input::Command(command) => self.editor_command(command, cx),
                 Input::Text(text) => self.type_text(&text, cx),
                 Input::Breakpoint => {
@@ -1052,7 +1051,8 @@ impl Editor {
     }
 
     fn editor_command(&mut self, command: Command, cx: &mut Context<Self>) {
-        if self.should_queue_input() {
+        // Prompt input stays local. Only a committed jump depends on document order.
+        if command != Command::GoToLine && self.should_queue_input() {
             self.queue_input(Input::Command(command), cx);
             return;
         }
@@ -1199,14 +1199,22 @@ impl Editor {
                     .and_then(edit::parse_line_column)
                 {
                     self.go_to_input = None;
-                    let caret = edit::go_to(&self.buffer.borrow(), line, column);
-                    self.set_caret(caret, cx);
-                    return;
+                    if self.should_queue_input() {
+                        self.queue_input(Input::GoTo(line, column), cx);
+                    } else {
+                        self.jump_to_line(line, column, cx);
+                        return;
+                    }
                 }
             }
             _ => return,
         }
         cx.notify();
+    }
+
+    fn jump_to_line(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
+        let caret = edit::go_to(&self.buffer.borrow(), line, column);
+        self.set_caret(caret, cx);
     }
 
     /// Provide a deterministic visual row step and a foreground layout delay.
@@ -1474,15 +1482,16 @@ impl Editor {
     }
 
     fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.should_queue_input() {
-            self.queue_input(Input::Text(text.to_owned()), cx);
-        } else if let Some(input) = &mut self.go_to_input {
+        // Text already queued for the document must not enter a newer prompt.
+        if !self.replaying && let Some(input) = &mut self.go_to_input {
             input.extend(
                 text.chars()
                     .filter(|ch| ch.is_ascii_digit() || *ch == ':')
                     .take(48usize.saturating_sub(input.len())),
             );
             cx.notify();
+        } else if self.should_queue_input() {
+            self.queue_input(Input::Text(text.to_owned()), cx);
         } else if !self.secondary.is_empty() {
             self.type_at_cursors(text, cx);
         } else if matches!(text, "(" | ")" | "[" | "]" | "{" | "}" | "\"" | "'" | "`") {
@@ -4869,6 +4878,47 @@ mod tests {
             assert_eq!(editor.secondary.len(), 1);
             assert_eq!(editor.secondary[0].head, 5);
         });
+    }
+
+    #[gpui_kit::test]
+    fn go_to_line_keeps_prompt_keys_local_during_split_input(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let source = "abc\ndefghijklmnop";
+        let path = temp_path("prompt-split.txt");
+        for delayed in [false, true] {
+            for (keys, selection, wanted) in [
+                ("2 escape", 0..3, "z\ndefghijklmnop"),
+                ("2 backspace 1 enter", 0..0, "zabc\ndefghijklmnop"),
+                ("2 enter", 4..4, "abc\nzdefghijklmnop"),
+            ] {
+                std::fs::write(&path, source).unwrap();
+                let (view, cx) = open(cx, source, Some(path.clone()));
+                let other = view.update(cx, Editor::split);
+                select(&view, 0, 3, cx);
+                cx.simulate_keystrokes("cmd-l");
+                other.update(cx, |editor, cx| {
+                    if delayed {
+                        editor.delay_next_row(4);
+                    } else {
+                        editor.test_row_step = Some(4);
+                    }
+                    editor.move_caret(Motion::Down, false, cx);
+                });
+                cx.simulate_keystrokes(keys);
+                view.read_with(cx, |editor, _| {
+                    assert!(editor.go_to_input.is_none());
+                    assert_eq!(editor.selection(), selection);
+                    assert_eq!(editor.buffer().rope().to_string(), source);
+                    assert!(!editor.buffer().is_modified());
+                    assert!(!editor.buffer().can_undo());
+                });
+                cx.simulate_keystrokes("z cmd-s");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
+                cx.simulate_keystrokes("cmd-z");
+                assert_eq!(state(&view, cx).0, source);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui_kit::test]

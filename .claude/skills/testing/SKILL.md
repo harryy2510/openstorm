@@ -43,6 +43,8 @@ async fn opens_one_window_and_cmd_w_closes_it(cx: &mut TestAppContext) {
 }
 ```
 
+To reproduce input arriving during a pending layout, pass the whole key sequence to `VisualTestContext::simulate_keystrokes` in one call. GPUI drains the executor after the sequence (`gpui-pre` 0.3.16, `src/app/test_context.rs:651–662,956–957`).
+
 Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key_bindings().borrow().bindings_for_action(&Action)`, `cx.is_action_available(&Action)`, `cx.get_menus()`. The test platform's `quit()` does nothing and OS appearance changes cannot be simulated; see the gpui skill.
 
 Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
