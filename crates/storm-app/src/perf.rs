@@ -23,6 +23,7 @@ use storm_editor::{Editor, Painted};
 
 use crate::MainWindow;
 
+mod idle;
 mod large;
 mod projects;
 mod search;
@@ -175,10 +176,14 @@ pub fn keystroke(c: char) -> Keystroke {
 }
 
 fn emit(json: &str) {
-    let mut out = std::io::stdout().lock();
     // A closed pipe means the harness has gone; there is nobody left to tell.
-    writeln!(out, "{MARK}{json}").ok();
-    out.flush().ok();
+    try_emit(json).ok();
+}
+
+fn try_emit(json: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{MARK}{json}")?;
+    out.flush()
 }
 
 /// In the startup session, reports that startup reached `phase`, so the harness can show where
@@ -214,13 +219,21 @@ pub(crate) fn paint_marker() -> Option<impl IntoElement> {
 /// end of the first frame: the start of the second one, so it may be late by one refresh but
 /// never early.
 pub(crate) fn on_window_open(window: &mut Window) {
-    if Session::from_env() == Some(Session::Startup) {
-        emit(r#"{"event":"phase","phase":"window"}"#);
-        window.on_next_frame(|window, _| {
-            emit(r#"{"event":"phase","phase":"frame1"}"#);
-            window.on_next_frame(|_, _| emit(r#"{"event":"first_frame"}"#));
-        });
+    let Some(startup) = idle::Startup::new(Session::from_env(), || {
+        std::env::var("OPENSTORM_PERF_IDLE_FOCUS").ok()
+    }) else {
+        return;
+    };
+    // A reopened window must never start a second reader on the same pipe.
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    if startup == idle::Startup::Observe && CLAIMED.swap(true, Ordering::Relaxed) {
+        return;
     }
+    emit(r#"{"event":"phase","phase":"window"}"#);
+    window.on_next_frame(move |window, _| {
+        emit(r#"{"event":"phase","phase":"frame1"}"#);
+        window.on_next_frame(move |window, cx| startup.first_frame(window, cx));
+    });
 }
 
 /// Starts `session` in the window that opened. Called once the first window has opened.

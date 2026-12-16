@@ -139,3 +139,15 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 ## Project teardown
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
+
+## Run interpreter discovery
+
+Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:349,361`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).
+
+For [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) assignments, record both the interpreter path and NODE_ENV with a competing node on PATH. Keep that competitor available when testing a missing override (`crates/storm-run/tests/configuration.rs:402,527`).
+
+For native package managers, symlink each name to `/bin/sh` and write the recorder as `web/run` (`crates/storm-run/tests/configuration.rs:418-427`). [POSIX sh](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) opens the command file in the working directory. Print `"$0"` and `"$@"` one per line to check argument boundaries, including empty arguments. A multicall `/bin/echo` can reject the manager name.
+
+On Linux, use an executable shim whose shebang names a missing interpreter. [execvp continues searching after ENOENT](https://github.com/bminor/glibc/blob/glibc-2.39/posix/execvpe.c#L136-L163). Have a competing node write a marker, then require no marker and a failed launch naming the shim (`crates/storm-run/tests/configuration.rs:432-455`).
+
+A pinned wrapper can bypass PATH. In `run_interpreter` (`crates/storm-run/tests/configuration.rs:379-399`), launch [`/usr/bin/env node`](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) separately with the same resolved child PATH. Check the fallback recorder first, then keep it available and require the override's exact path for both npm and pnpm.
