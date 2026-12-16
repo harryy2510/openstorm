@@ -740,7 +740,7 @@ SPEC measures a focused window. `cx.activate(true)` requests activation and star
 Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report contract under T69's `idle` object. Boolean `active_at_start` records the settled window's state and `active_throughout` requires an active start, no loss and an active finish on that same window. Both absent means unknown. Never infer focus from CPU, process identity or matching endpoints. Run all checks in Actions.
 
 ### T99 Observe the empty window across one idle sample
-- status: todo
+- status: done
 - needs: T65
 - crates: storm-app (perf.rs and perf/idle.rs)
 - scope: Only for startup with `OPENSTORM_PERF_IDLE_FOCUS=1`, advertise `idle_focus: true` on the existing `first_frame` event and accept `begin` and `finish` lines on stdin off the UI thread. On begin, subscribe and read `is_window_active()` together on the GPUI thread before acknowledging `idle_begin` with `active_at_start`, then retain the observer as in perf/projects.rs and reply to finish with `idle_finish` and `active_throughout`.

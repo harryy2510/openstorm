@@ -119,3 +119,7 @@ Memory pressure with gpui-pre 0.3.16 (T65)
 Linux CI packages for GPUI and the debugger smoke test, kept in sync with `.github/workflows/ci.yml`:
 
 `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev xvfb xauth dbus-daemon dbus-bin openbox xdotool imagemagick mesa-vulkan-drivers`
+
+## Idle window activation
+
+In gpui-pre 0.3.16, `src/window.rs:2453-2470,3596` updates the active bit before invoking activation observers. Subscribe and read it in one window update. Retain the subscription across the sample and latch each loss. Dropping it unregisters the callback (`src/app/context.rs:410`, `src/subscription.rs:300`). Check both the window handle and root entity ID because `replace_root` preserves the handle (`src/window.rs:2934,8388`). In headless tests, activate a second window and drain the executor to deliver loss (`src/platform/test/platform.rs:391`). Count scheduled callbacks with `simulate_next_frame` and check for timers through the test dispatcher (`src/window.rs:3337`, `src/platform/test/dispatcher.rs:60`).
