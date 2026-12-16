@@ -34,8 +34,8 @@ pub(crate) struct Highlights {
 /// @string` pattern, which then wins. Repeating the key pattern last makes keys win.
 const JSON_KEYS_LAST: &str = "(pair key: (_) @string.special.key)";
 
-// SCSS aliases variable declarations to property_name. Put the narrower
-// patterns last so they win over property_name and the bundled identifier.
+// SCSS aliases variable declarations to property_name and can lex qualified
+// references as plain_value. Put the narrower captures after the generic ones.
 const SCSS_RULES: &str = r#"
 (comment) @comment
 (string_value) @string
@@ -43,6 +43,7 @@ const SCSS_RULES: &str = r#"
 [(class_name) (id_name) (property_name)] @property
 (pseudo_class_selector (class_name) @attribute)
 ((property_name) @variable (#match? @variable "^([a-zA-Z_]+[.])?[$]"))
+((plain_value) @variable (#match? @variable "^[a-zA-Z_]+[.][$][a-zA-Z_-][a-zA-Z0-9_-]*$"))
 (mixin_statement name: (identifier) @function)
 (function_statement name: (identifier) @function)
 "#;

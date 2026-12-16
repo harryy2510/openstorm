@@ -1,6 +1,8 @@
 //! Highlight spans for a small sample of each language. Each line of a snapshot is the token
 //! kind and the span's text between bars. Read a changed snapshot before accepting it.
 
+use std::ops::Range;
+
 use storm_syntax::{Language, SyntaxTree, TokenKind};
 
 fn snapshot(language: Language, text: &str) -> Vec<String> {
@@ -220,6 +222,7 @@ fn html_scss_queries() {
         "@use 'library'; library.$color: blue; .a { color: library.$color; }",
         [
             (16..30, "library.$color", TokenKind::Variable),
+            (32..36, "blue", TokenKind::String),
             (43..48, "color", TokenKind::Property),
             (50..64, "library.$color", TokenKind::Variable),
         ],
@@ -229,13 +232,16 @@ fn html_scss_queries() {
     assert!(!css.iter().any(|token| token == "function |box|"));
 }
 
-fn assert_scss_spans(text: &str, expected: [(std::ops::Range<usize>, &str, TokenKind); 3]) {
+fn assert_scss_spans<const N: usize>(text: &str, expected: [(Range<usize>, &str, TokenKind); N]) {
     let mut tree = SyntaxTree::new(Language::Scss).unwrap();
     tree.parse(text).unwrap();
     assert!(!tree.has_errors());
     let spans = tree.highlights(text, 0..text.len());
     for (range, token, kind) in expected {
         assert_eq!(&text[range.clone()], token);
-        assert!(spans.iter().any(|s| s.range == range && s.kind == kind));
+        assert!(
+            spans.iter().any(|s| s.range == range && s.kind == kind),
+            "expected {kind:?} at {range:?} for {token:?}, actual spans {spans:?}"
+        );
     }
 }
