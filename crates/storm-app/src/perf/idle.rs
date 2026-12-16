@@ -114,7 +114,7 @@ impl Startup {
                 let read = |expected: &'static str| {
                     cx.background_spawn(async move { command(io::stdin().lock(), expected) })
                 };
-                let log = |line: &str| {
+                let log = |line: String| async move {
                     let _ = writeln!(io::stderr().lock(), "{line}");
                 };
                 if let Err(error) = probe.sample(cx, read, try_emit, log).await {
@@ -158,13 +158,17 @@ struct Probe<V> {
 }
 
 impl<V: Render + 'static> Probe<V> {
-    async fn sample<F: Future<Output = io::Result<()>>>(
+    async fn sample<F, L>(
         &self,
         cx: &AsyncApp,
         mut read: impl FnMut(&'static str) -> F,
         mut write: impl FnMut(&str) -> io::Result<()>,
-        log: impl FnOnce(&str),
-    ) -> io::Result<()> {
+        log: impl FnOnce(String) -> L + Send + 'static,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = io::Result<()>>,
+        L: Future<Output = ()> + Send + 'static,
+    {
         read("begin").await?;
         let (start, observer, armed) = cx
             .update(|cx| {
@@ -204,7 +208,8 @@ impl<V: Render + 'static> Probe<V> {
         let (active, counts) = result.unwrap_or((false, None));
         let throughout = start && !self.lost.get() && active;
         drop(observer);
-        log(&record(counts));
+        let line = record(counts);
+        cx.background_spawn(async move { log(line).await }).await;
         write(&format!(
             r#"{{"event":"idle_finish","active_throughout":{throughout}}}"#
         ))
@@ -213,8 +218,8 @@ impl<V: Render + 'static> Probe<V> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::future::poll_fn;
+    use std::sync::{Arc, Mutex};
 
     use futures::channel::oneshot;
     use gpui_kit::{Empty, Task, TestAppContext};
@@ -227,17 +232,19 @@ mod tests {
         assert_eq!(cx.update(|cx| handle.is_active(cx)), Some(true));
     }
 
-    type Records = Rc<RefCell<Vec<(usize, String)>>>;
+    type Records = Arc<Mutex<Vec<(usize, String)>>>;
 
     fn assert_record(records: Records, expected: &str) {
         // Exactly one stderr record, with only the begin reply sent so far.
-        assert_eq!(records.take(), [(1, expected.to_owned())]);
+        assert_eq!(*records.lock().unwrap(), [(1, expected.to_owned())]);
     }
 
     struct Sample {
         input: oneshot::Sender<&'static [u8]>,
+        writing: oneshot::Receiver<()>,
+        release: oneshot::Sender<()>,
         task: Task<io::Result<()>>,
-        replies: Rc<RefCell<Vec<String>>>,
+        replies: Arc<Mutex<Vec<String>>>,
         records: Records,
         polls: Rc<Cell<usize>>,
         lost: Rc<Cell<bool>>,
@@ -260,9 +267,13 @@ mod tests {
                 lost: Rc::new(Cell::new(false)),
             };
             let lost = probe.lost.clone();
-            let replies = Rc::new(RefCell::new(Vec::new()));
+            let replies = Arc::new(Mutex::new(Vec::new()));
             let output = replies.clone();
-            let records = Rc::new(RefCell::new(Vec::new()));
+            let sent = replies.clone();
+            let executor = cx.background_executor.clone();
+            let (started, writing) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let records = Arc::new(Mutex::new(Vec::new()));
             let stderr = records.clone();
             let polls = Rc::new(Cell::new(0));
             let count = polls.clone();
@@ -282,12 +293,15 @@ mod tests {
                     }
                 };
                 let write = |line: &str| {
-                    output.borrow_mut().push(line.to_owned());
+                    output.lock().unwrap().push(line.to_owned());
                     Ok(())
                 };
-                let log = |line: &str| {
-                    let before = output.borrow().len();
-                    stderr.borrow_mut().push((before, line.to_owned()));
+                let log = move |line: String| async move {
+                    assert!(!executor.is_main_thread());
+                    let _ = started.send(());
+                    wait.await.unwrap();
+                    let before = sent.lock().unwrap().len();
+                    stderr.lock().unwrap().push((before, line));
                 };
                 let mut sample = std::pin::pin!(probe.sample(&cx, read, write, log));
                 poll_fn(|cx| {
@@ -297,12 +311,14 @@ mod tests {
                 .await
             });
             cx.run_until_parked();
-            assert_eq!(replies.borrow().len(), 1);
-            assert!(records.borrow().is_empty());
+            assert_eq!(replies.lock().unwrap().len(), 1);
+            assert!(records.lock().unwrap().is_empty());
             // The test, the probe and the registered activation callback.
             assert_eq!(Rc::strong_count(&lost), 3);
             Self {
                 input,
+                writing,
+                release,
                 task,
                 replies,
                 records,
@@ -313,10 +329,11 @@ mod tests {
 
         async fn end(self, line: &'static [u8], success: bool) -> Vec<String> {
             self.input.send(line).unwrap();
+            self.release.send(()).unwrap();
             assert_eq!(self.task.await.is_ok(), success);
             assert_eq!(Rc::strong_count(&self.lost), 1, "observer leaked");
-            assert_eq!(self.records.borrow().len(), usize::from(success));
-            self.replies.take()
+            assert_eq!(self.records.lock().unwrap().len(), usize::from(success));
+            std::mem::take(&mut *self.replies.lock().unwrap())
         }
     }
 
@@ -385,7 +402,7 @@ mod tests {
                 &cx.to_async(),
                 reversed,
                 |_| panic!("unexpected reply"),
-                |_| panic!("unexpected record"),
+                |_| async { panic!("unexpected record") },
             )
             .await;
         assert!(result.is_err());
@@ -426,8 +443,8 @@ mod tests {
             assert_eq!(frames, 0);
             assert!(!dispatcher.advance_clock_to_next_timer());
             assert_eq!(sample.polls.get() - polls, 0);
-            assert_eq!(sample.replies.borrow().len() - 1, 0);
-            assert!(sample.records.borrow().is_empty());
+            assert_eq!(sample.replies.lock().unwrap().len() - 1, 0);
+            assert!(sample.records.lock().unwrap().is_empty());
         }
         assert!(sample.lost.get());
         assert_eq!(sample.end(b"finish\r\n", true).await.len(), 2);
@@ -506,7 +523,7 @@ mod tests {
                 &cx.to_async(),
                 |_| std::future::ready(Ok(())),
                 |_| Err(io::ErrorKind::BrokenPipe.into()),
-                |_| panic!("record after failed begin"),
+                |_| async { panic!("record after failed begin") },
             )
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -548,15 +565,31 @@ mod tests {
     #[gpui_kit::test]
     async fn idle_activity_log(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let (target, _) = launcher(cx);
-        let sample = Sample::start(cx, target, launcher_activity);
+        let (target, activity) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        let mut sample = Sample::start(cx, target, launcher_activity);
         redraw(cx, target);
-        assert!(sample.records.borrow().is_empty());
-        let records = sample.records.clone();
-        let replies = sample.end(b"finish\n", true).await;
+        assert!(sample.records.lock().unwrap().is_empty());
+        sample.input.send(b"finish\n").unwrap();
+        cx.run_until_parked();
+        assert_eq!(sample.writing.try_recv().unwrap(), Some(()));
+        assert!(activity.0.get().is_none());
+        assert_eq!(Rc::strong_count(&sample.lost), 2, "observer still active");
+
+        // A stalled log must allow input and drawing without extending the sample.
+        activate(cx, other);
+        redraw(cx, target);
+        assert!(!sample.lost.get());
+        assert!(activity.0.get().is_none());
+        assert!(sample.records.lock().unwrap().is_empty());
+        assert_eq!(sample.replies.lock().unwrap().len(), 1);
+        sample.release.send(()).unwrap();
+        sample.task.await.unwrap();
+        let replies = sample.replies.lock().unwrap();
         assert_eq!(replies.len(), 2);
         assert!(replies[0].starts_with(r#"{"event":"idle_begin","#));
-        assert_record(records, "idle_activity renders=1 paints=1");
+        assert_record(sample.records, "idle_activity renders=1 paints=1");
         assert!(replies[1].starts_with(r#"{"event":"idle_finish","#));
 
         let max = Counts {
