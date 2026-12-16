@@ -658,7 +658,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: Pass every T88 check above, including the three shared checks. Retain the edited tree while comparing unaffected descendant IDs and deliver a completed stale result after editing in the mounted test. In `html_scss_queries` retain the [literal snapshot cases](https://github.com/harryy2510/openstorm/blob/7741636cccae2de6b77c3170e566ae76112a58c1/crates/storm-syntax/tests/snapshots.rs#L197-L245) and mismatch diagnostics. Require `library.$color` as Variable at 16..30 and 50..64, `blue` as String at 32..36 and `color` as Property at 43..48, plus nested selectors and unqualified `$ink`.
 
 ### T116 Discard invalidated syntax trees across the buffer limit
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-editor (highlight.rs request_regions, finish and invalidation tests)
 - scope: Recover #74's 8 MiB eviction before the running-job guard for existing languages. Clear spans, coverage, pending edits and the tree immediately and reject returning trees after invalidation, even if the buffer shrinks first.

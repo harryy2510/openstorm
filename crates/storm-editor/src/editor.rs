@@ -398,6 +398,22 @@ fn count_row_char(_: &char) {
     ROW_VISITS.set(ROW_VISITS.get() + 1);
 }
 
+// Releasing the last tree owner walks its descendants. Detach the disposal task
+// so a follow-up parse or closing the editor cannot cancel it.
+pub(super) fn editor_highlighter(
+    path: &Path,
+    executor: &gpui_kit::BackgroundExecutor,
+    dispose: impl FnOnce(storm_syntax::SyntaxTree) + Clone + Send + Sync + 'static,
+) -> Option<Highlighter> {
+    let mut highlighter = Highlighter::for_path(path)?;
+    let executor = executor.clone();
+    highlighter.set_disposer(move |tree| {
+        let dispose = dispose.clone();
+        executor.spawn(async move { dispose(tree) }).detach();
+    });
+    Some(highlighter)
+}
+
 impl Editor {
     pub fn new(buffer: Buffer, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self::with_document(Rc::new(RefCell::new(buffer)), path, cx)
@@ -408,7 +424,9 @@ impl Editor {
         path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let highlighter = path.as_deref().and_then(Highlighter::for_path);
+        let highlighter = path
+            .as_deref()
+            .and_then(|path| editor_highlighter(path, cx.background_executor(), drop));
         Self {
             buffer,
             emit_text_changes: false,
