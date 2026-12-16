@@ -28,6 +28,8 @@ mod idle;
 pub(crate) mod isolation;
 mod large;
 mod projects;
+#[cfg(feature = "scroll-work")]
+mod scroll_work;
 mod search;
 mod tool_workload;
 
@@ -294,6 +296,10 @@ fn start_editor(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App
     let driver = Rc::new(RefCell::new(Driver::new(session)));
     let probe = driver.clone();
     editor.update(cx, |editor, cx| {
+        #[cfg(feature = "scroll-work")]
+        if let Some(trace) = &driver.borrow().trace {
+            trace.attach(editor);
+        }
         editor.set_paint_probe(Some(Rc::new(move |painted| {
             probe.borrow_mut().painted(painted);
         })));
@@ -319,6 +325,10 @@ enum Step {
 
 /// The state of a session between frames.
 struct Driver {
+    #[cfg(feature = "scroll-work")]
+    trace: Option<scroll_work::Trace>,
+    #[cfg(all(feature = "scroll-work", test))]
+    paint_time: Option<Instant>,
     session: Session,
     highlighted: bool,
     text: Vec<char>,
@@ -334,6 +344,10 @@ struct Driver {
 impl Driver {
     fn new(session: Session) -> Self {
         Self {
+            #[cfg(feature = "scroll-work")]
+            trace: scroll_work::Trace::from_env(session),
+            #[cfg(all(feature = "scroll-work", test))]
+            paint_time: None,
             session,
             highlighted: false,
             text: typed_text().collect(),
@@ -352,7 +366,15 @@ impl Driver {
             emit(r#"{"event":"first_highlight"}"#);
         }
         if let Some(start) = self.pending.take() {
-            let us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            #[cfg(all(feature = "scroll-work", test))]
+            let elapsed = self.paint_time.unwrap_or_else(Instant::now) - start;
+            #[cfg(not(all(feature = "scroll-work", test)))]
+            let elapsed = start.elapsed();
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = &mut self.trace {
+                trace.finish(Some(elapsed));
+            }
+            let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
             self.samples_us.push(us);
         }
     }
@@ -362,6 +384,10 @@ impl Driver {
             return Step::Wait;
         }
         if self.pending.take().is_some() {
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = &mut self.trace {
+                trace.finish(None);
+            }
             self.missed += 1;
         }
         match self.session {
@@ -411,8 +437,16 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             std::thread::sleep(injected_delay());
             let moved = editor.update(cx, |editor, cx| {
                 let before = editor.scroll_top();
+                #[cfg(feature = "scroll-work")]
+                if let Some(trace) = &mut driver.borrow_mut().trace {
+                    trace.begin(editor.layout().visible_lines());
+                }
                 let delta = f64::from(editor.layout().metrics.line_height) * SCROLL_LINES;
                 editor.scroll_by(delta, cx);
+                #[cfg(feature = "scroll-work")]
+                if let Some(trace) = &mut driver.borrow_mut().trace {
+                    trace.moved(editor.layout().visible_lines(), editor.scroll_top() != before);
+                }
                 editor.scroll_top() != before
             });
             let mut driver = driver.borrow_mut();
@@ -423,6 +457,15 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             }
         }
         Step::Done => {
+            #[cfg(feature = "scroll-work")]
+            let trace = driver.borrow_mut().trace.take();
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = trace {
+                let report = driver.borrow().report();
+                trace.write(cx, report);
+                // The writer sends the terminal events after persisting the evidence.
+                return;
+            }
             let driver = driver.borrow();
             if driver.session != Session::Open {
                 emit(&driver.report());

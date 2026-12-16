@@ -53,6 +53,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
       - name: Capture the native workspace in both themes
         if: github.event_name == 'pull_request'
         id: workspace
@@ -293,3 +294,18 @@ jobs:
             target/release/storm-perf
           retention-days: ${{ github.event_name == 'push' && 30 || 3 }}
           if-no-files-found: ignore
+      - name: Scroll work controls after ordinary sessions
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir -p target/scroll-work
+          printf 'revision=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > target/scroll-work/source.txt
+          cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
+          cargo build --locked --release -p storm-app --features scroll-work --bin openstorm-scroll-work
+          shasum -a 256 target/release/openstorm-scroll-work >> target/scroll-work/source.txt
+          cargo test --locked -p storm-perf --test scroll_work scroll_work_trace -- --ignored
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: scroll-work
+          path: target/scroll-work/
+          if-no-files-found: warn
