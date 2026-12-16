@@ -8,7 +8,7 @@ use gpui_kit::{AppContext as _, AsyncApp, QuitMode, WindowHandle};
 use storm_editor::PaintedView;
 use storm_ui::Slot;
 
-use super::{FileProblems, MainWindow, ProblemsPanel, Source, ToggleProblems};
+use super::{FileProblems, MainWindow, ProblemsPanel, Source, ToggleProblems, status};
 
 const SAVED: &str = "export async function build() { await Promise.resolve(); }\n";
 const CALL: &str = "build();\n";
@@ -78,6 +78,7 @@ async fn snapshot(
     cx: &AsyncApp,
 ) {
     let painted = Rc::new(Cell::new(None));
+    let status = missing.then(status::Probe::default);
     let version = loop {
         let ready = cx.update(|cx| {
             handle
@@ -94,10 +95,16 @@ async fn snapshot(
                         assert!(buffer.is_modified());
                     }
                     drop(buffer);
-                    let panel = view.problems.panel.as_ref().unwrap().0.read(cx);
+                    let panel = &view.problems.panel.as_ref().unwrap().0;
                     let dock = view.dock.as_ref().unwrap().read(cx);
                     assert_eq!(dock.state().panel(Slot::Bottom), Some("problems"));
-                    check_panel(file, panel, path, missing, inserted);
+                    check_panel(file, panel.read(cx), path, missing, inserted);
+                    if let Some(probe) = &status {
+                        panel.update(cx, |panel, cx| {
+                            panel.status_probe = Some(probe.clone());
+                            cx.notify();
+                        });
+                    }
                     // Demand a fresh paint after publication, including for clearing.
                     let frame = painted.clone();
                     editor.update(cx, |editor, cx| {
@@ -114,7 +121,9 @@ async fn snapshot(
         cx.background_executor().timer(POLL).await;
     };
     loop {
-        if let Some(frame) = painted.get() {
+        if let Some(frame) = painted.get()
+            && status.as_ref().is_none_or(status::Probe::painted)
+        {
             check_marker(frame, version, inserted && !missing);
             return;
         }
@@ -136,10 +145,7 @@ fn check_panel(
     inserted: bool,
 ) {
     if missing {
-        let prefix = "Oxlint: Cannot locate tsgolint:";
-        let advice = "Check .oxlintrc.json and the tsgolint installation.";
-        assert!(panel.status.starts_with(prefix), "{}", panel.status);
-        assert!(panel.status.ends_with(advice));
+        assert_eq!(panel.status, status::missing_error());
         assert_eq!(file.lint_error.as_ref(), Some(&panel.status));
     } else {
         assert!(file.lint_error.is_none(), "{}", panel.status);
