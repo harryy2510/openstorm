@@ -142,8 +142,10 @@ Test both sides of watch ownership. Inject `AppWatcher` to count one add and rem
 
 ## Run interpreter discovery
 
-Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:344,357`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:69`, rustix 1.1.6 `src/fs/abs.rs:244`).
+Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:344,357`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).
 
-For [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) assignments, record both the interpreter path and NODE_ENV with a competing node on PATH. Keep that competitor available when testing a missing override (`crates/storm-run/tests/configuration.rs:387,455`).
+For [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) assignments, record both the interpreter path and NODE_ENV with a competing node on PATH. Keep that competitor available when testing a missing override (`crates/storm-run/tests/configuration.rs:387,511`).
 
 For native package managers, symlink each name to `/bin/sh` and write the recorder as `web/run` (`crates/storm-run/tests/configuration.rs:402-411`). [POSIX sh](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) opens the command file in the working directory. Print `"$0"` and `"$@"` one per line to check argument boundaries, including empty arguments. A multicall `/bin/echo` can reject the manager name.
+
+On Linux, use an executable shim whose shebang names a missing interpreter. [execvp continues searching after ENOENT](https://github.com/bminor/glibc/blob/glibc-2.39/posix/execvpe.c#L136-L163). Have a competing node write a marker, then require no marker and a failed launch naming the shim (`crates/storm-run/tests/configuration.rs:417-440`).

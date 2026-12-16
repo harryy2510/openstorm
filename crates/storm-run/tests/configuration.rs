@@ -412,6 +412,60 @@ mod tools {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broken_node_override_never_falls_back() {
+        let project = project();
+        let root = project.path();
+        let bin = root.join("bin");
+        let mut tools = search(&[&bin]);
+        tool(&bin, "node", "#!/bin/sh\n: > competing-node\n");
+        let stale = root.join("stale");
+        let shim = tool(&stale, "node", "#!/missing/old-prefix/bin/bash\n");
+        tools.node = Some(shim.clone());
+        for launcher in [WRAPPER, PRODUCTION] {
+            tool(&bin, "npm", launcher);
+            let (run, path) = script(PackageManager::Npm).resolve(root, &tools).unwrap();
+            let output = Command::new(run.executable)
+                .current_dir(run.cwd)
+                .args(run.arguments)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(!root.join("web/competing-node").exists());
+            assert!(!output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(shim.to_str().unwrap()), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn pinned_node_flags() {
+        let project = project();
+        let root = project.path();
+        let bin = root.join("bin");
+        let mut tools = search(&[&bin]);
+        let npm = tool(
+            &bin,
+            "npm",
+            "#!/usr/bin/env -S NODE_ENV=production node --stack-size=512 --trace-warnings\n",
+        );
+        let selected = tool(&root.join("node prefix"), "node", RECORDER);
+        tools.node = Some(selected.clone());
+        let config = script(PackageManager::Npm);
+        let output = launch(&config, root, &tools);
+        assert_eq!(
+            output,
+            format!(
+                "{}\n--stack-size=512\n--trace-warnings\n{}\nrun\ndev\n--\ntwo words\n$literal\n\n",
+                selected.display(),
+                npm.display()
+            )
+        );
+        tools.node = Some(tool(&root.join("a=b"), "node", RECORDER));
+        error(&config, root, &tools, &["OPENSTORM_NODE", "="]);
+    }
+
     fn error(config: &Configuration, root: &Path, tools: &RunTools, words: &[&str]) {
         let message = config.resolve(root, tools).unwrap_err().to_string();
         for word in words {
