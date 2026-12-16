@@ -10,6 +10,7 @@ use std::{
 };
 
 use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
+use rustix::process::{Pid, test_kill_process};
 
 use super::*;
 
@@ -239,6 +240,12 @@ exec "$PWD/real" "$@"
 "#;
         tool(&fallback.join("node"), forward);
         tool(&terminal.join("node"), forward);
+        // js-debug runs sh by name on Stop. Its script uses pgrep and shell kill.
+        // Expose only those tools, never the system Node.
+        let system = root.join("usr/bin");
+        fs::create_dir_all(&system).unwrap();
+        symlink("/bin/sh", system.join("sh")).unwrap();
+        symlink("/usr/bin/pgrep", system.join("pgrep")).unwrap();
         let mut dirs = Vec::new();
         if source == Source::Finder {
             // Mirror Finder so Ubuntu's /usr/bin/node cannot satisfy the lookup.
@@ -249,6 +256,7 @@ exec "$PWD/real" "$@"
             }
         } else {
             dirs.push(terminal.clone());
+            dirs.push(system);
         }
         let path = Some(env::join_paths(&dirs).unwrap());
         let node = matches!(source, Source::Named | Source::Renamed).then(|| shim.clone());
@@ -291,9 +299,13 @@ exec "$PWD/real" "$@"
         let mut descendants = 0;
         for entry in fs::read_dir(root).unwrap() {
             let entry = entry.unwrap();
-            if !entry.file_name().as_bytes().starts_with(b"call-") {
+            let name = entry.file_name();
+            let Some(raw) = name.as_bytes().strip_prefix(b"call-") else {
                 continue;
-            }
+            };
+            // The shim execs Node in place, so each record identifies a process.
+            let pid = Pid::from_raw(str::from_utf8(raw).unwrap().parse().unwrap()).unwrap();
+            assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
             let record = fs::read_to_string(entry.path()).unwrap();
             let mut lines = record.lines();
             let executable = lines.next().unwrap();
