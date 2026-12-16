@@ -155,6 +155,8 @@ jobs:
             cargo test --locked -p storm-debug js_debug_steps_through_mapped_node -- --ignored
           OPENSTORM_JS_DEBUG_BUNDLE="$RUNNER_TEMP/js-debug" \
             bash scripts/release/package-macos.sh target/release/openstorm dist/OpenStorm-macos-arm64.zip
+      - name: tsgolint_archive and reject_tsgolint_package
+        run: python3 scripts/release/test-tsgolint.py dist/OpenStorm-macos-arm64.zip
       # T9: the perf gate (D15). This VM is not the reference MacBook, so SPEC budgets are only
       # shown here; the gate fails when the PR is slower than main measured side by side on this
       # same VM, from main's last macos-binaries artifact. See .claude/skills/perf/SKILL.md.

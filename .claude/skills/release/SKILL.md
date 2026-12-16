@@ -31,3 +31,9 @@ In the approved private Actions retrieval step, use `python3 scripts/reference/i
 ## Private measurement handoff
 
 Keep `scripts/reference/private.yml.template` inert and follow [the private runbook](../../../docs/REFERENCE.md). GitHub [permits dispatch on other refs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). Restrict the runner group to the exact workflow and ref before provisioning. The app comes from Nightly only (`scripts/release/package-macos.sh:30-35`). Preserve the verified CI harness separately. Session stderr files can be empty (`crates/storm-perf/src/session.rs:146`). The ordinary run adds `pr/` to the work path (`main.rs:120,432`), and tools adds a timestamp and PID (`tool_workload.rs:95-103`). Collect only the expected files, never the full fixture trees.
+
+## Apple silicon type-aware lint
+
+Keep the [Darwin npm pin](https://registry.npmjs.org/@oxlint-tsgolint%2fdarwin-arm64/7.0.2008) paired with the Linux smoke URL in CI. Update the SHA-512 and the complete [MIT license](https://cdn.jsdelivr.net/npm/@oxlint-tsgolint/darwin-arm64@7.0.2008/LICENSE) together. The installer hashes the compressed bytes before opening them, rejects linked or unexpected members and checks the package manifest and thin arm64 executable header (`scripts/release/bundle-tsgolint.py:13-48`).
+
+Sign `Contents/Resources/tsgolint/tsgolint` before the outer bundle. Check both signatures after extraction, before moving the ZIP into place (`scripts/release/package-macos.sh:33-39`). Mac CI reads the Linux pin independently and inspects the ZIP with `lipo` and `otool` (`scripts/release/test-tsgolint.py:27-64`). For malformed member tests, change the integrity pin only in a disposable copy and pass the fixture as the fourth packaging argument. The third remains the TypeScript archive.
