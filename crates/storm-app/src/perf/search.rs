@@ -13,6 +13,8 @@ use super::{Session, emit};
 use crate::MainWindow;
 use crate::search_picker::perf_first_file;
 
+pub(crate) mod worker;
+
 const EXPECTED_FILES: usize = 50_000;
 const QUERIES: [&str; 10] = [
     "comp",
@@ -58,6 +60,9 @@ pub(super) fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut A
             ))),
             Err(error) => Err(error),
         };
+        if session == Session::FindInFiles {
+            worker::emit_record();
+        }
         match result {
             Ok(samples) => {
                 if session == Session::FindInFiles
@@ -85,7 +90,8 @@ fn measure(
     delay: Duration,
 ) -> io::Result<Vec<u64>> {
     if session == Session::FindInFiles {
-        return first_text_hit(&root, &files, delay).map(|time| vec![time]);
+        let time = worker::measure(|| first_text_hit(&root, &files, delay))?;
+        return Ok(vec![time]);
     }
     QUERIES
         .iter()
