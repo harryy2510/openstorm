@@ -659,7 +659,7 @@ Both PRs run these checks in GitHub Actions for each new language, with literal 
 T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/lint.rs` silently skips requested rules. The Mac ZIP ships TypeScript and js-debug alone. Start T90 and T91 together. T92 follows T91. T93 joins both lanes and T94 proves the packaged path. Use immutable inputs throughout, with no process environment changes or additional helper processes. Run all checks in GitHub Actions.
 
 ### T90 Bundle the pinned Apple silicon tsgolint
-- status: todo
+- status: done
 - needs: T11, T42
 - crates: scripts/release, .github/workflows/ci.yml, .claude/skills/release
 - scope: In the shared CI and Nightly `package-macos.sh` path, verify [@oxlint-tsgolint/darwin-arm64 7.0.2008](https://registry.npmjs.org/@oxlint-tsgolint%2fdarwin-arm64/7.0.2008) against `sha512-RXcQ439KXqspwHtw39825cyFmvrkOa1AA2CnqFNNG0pVJB0FdhpfQZsDLjRc/3Mt/uEG0MWOG50Hl09J2Ra9UA==` before extraction. Install only the executable and [MIT LICENSE](https://cdn.jsdelivr.net/npm/@oxlint-tsgolint/darwin-arm64@7.0.2008/LICENSE) under `Contents/Resources/tsgolint/` before sealing the app.
