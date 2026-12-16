@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,7 +11,7 @@ use gpui_kit::{
 };
 use storm_buffer::Point;
 use storm_editor::actions::RunCurrentTest;
-use storm_run::{Configuration, RunOutput, RunSession, RunStatus, SourceLocation};
+use storm_run::{Configuration, RunOutput, RunSession, RunStatus, RunTools, SourceLocation};
 use storm_ui::{Slot, Theme};
 
 use crate::{MainWindow, SearchMode};
@@ -34,7 +33,10 @@ pub(super) struct RunPanel {
     root: PathBuf,
     #[cfg(test)]
     launches: usize,
-    search_path: OsString,
+    tools: RunTools,
+    pending: Option<Arc<()>>,
+    #[cfg(test)]
+    hold_discovery: Option<futures::channel::oneshot::Receiver<()>>,
     cwd: Option<PathBuf>,
     configuration: Option<Configuration>,
     queued: Option<Configuration>,
@@ -49,11 +51,16 @@ impl gpui_kit::EventEmitter<SourceLocation> for RunPanel {}
 
 impl RunPanel {
     fn new(root: PathBuf) -> Self {
+        let path = std::env::var_os("PATH");
+        let node = std::env::var_os("OPENSTORM_NODE");
         Self {
             root,
             #[cfg(test)]
             launches: 0,
-            search_path: std::env::var_os("PATH").unwrap_or_default(),
+            tools: RunTools::new(path, node),
+            pending: None,
+            #[cfg(test)]
+            hold_discovery: None,
             cwd: None,
             configuration: None,
             queued: None,
@@ -81,18 +88,36 @@ impl RunPanel {
         self.output = None;
         self.cwd = None;
         self.status = "Starting…".into();
-        let search_path = self.search_path.clone();
+        let tools = self.tools.clone();
+        let pending = Arc::downgrade(self.pending.insert(Arc::new(())));
+        #[cfg(test)]
+        let hold = self.hold_discovery.take();
         let prepare = cx.background_executor().spawn(async move {
-            let invocation = selected.invocation(&root, &search_path)?;
-            let cwd = invocation.cwd.clone();
-            RunSession::start(invocation).map(|session| (cwd, session))
+            let resolved = selected.resolve(&root, &tools);
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.await.expect("release discovery");
+            }
+            // Dropping a task cannot interrupt a synchronous filesystem probe.
+            // Only the owning panel can keep this particular request live.
+            pending.upgrade()?;
+            Some(resolved.and_then(|(invocation, path)| {
+                let cwd = invocation.cwd.clone();
+                RunSession::start_with_path(invocation, path)
+                    .map(|session| (cwd, session))
+                    .map_err(|error| {
+                        std::io::Error::other(format!("Check Run worker resources: {error}"))
+                    })
+            }))
         });
         self.task = Some(cx.spawn(async move |entity, cx| {
-            let (cwd, session) = match prepare.await {
+            let Some(result) = prepare.await else { return };
+            let (cwd, session) = match result {
                 Ok(started) => started,
                 Err(error) => {
                     entity
                         .update(cx, |panel, cx| {
+                            panel.pending = None;
                             panel.status = error.to_string();
                             cx.notify();
                         })
@@ -103,6 +128,7 @@ impl RunPanel {
             let events = session.notifications();
             if entity
                 .update(cx, |panel, cx| {
+                    panel.pending = None;
                     panel.cwd = Some(cwd);
                     panel.session = Some(session);
                     panel.refresh(cx);
@@ -131,7 +157,9 @@ impl RunPanel {
             RunStatus::Exited(Some(code)) => format!("Exit code {code}"),
             RunStatus::Exited(None) => "Terminated by signal".into(),
             RunStatus::Stopped => "Stopped".into(),
-            RunStatus::Failed(error) => error.clone(),
+            RunStatus::Failed(error) => {
+                format!("Check the executable, interpreter and working directory: {error}")
+            }
         };
         let finished = output.status != RunStatus::Running;
         if !output.lines.is_empty() {
@@ -153,7 +181,7 @@ impl RunPanel {
         if let Some(session) = &self.session {
             session.stop();
             self.status = "Stopping…".into();
-        } else if self.status == "Starting…" {
+        } else if self.pending.take().is_some() {
             self.task = None;
             self.status = "Stopped".into();
         }
@@ -478,6 +506,16 @@ mod tests {
 
     use super::*;
 
+    mod discovery;
+
+    fn isolated(directory: &Path) -> RunTools {
+        RunTools {
+            path: Some(directory.as_os_str().to_owned()),
+            node: None,
+            fallback: Vec::new(),
+        }
+    }
+
     #[gpui_kit::test]
     async fn busy_git_and_run_leave_editor_responsive_and_release_project_resources(
         cx: &mut TestAppContext,
@@ -535,7 +573,7 @@ while [ "$i" -lt 2300 ]; do
 done
 printf '%5000s\n' x
 printf 'waiting\n'
-while [ ! -e release ]; do sleep 0.02; done
+while [ ! -e release ]; do /bin/sleep 0.02; done
 printf 'survived\n' >escaped
 "#,
         )
@@ -556,7 +594,7 @@ printf 'survived\n' >escaped
                 view.open_file(path.clone(), cx);
                 view.toggle_git(&ToggleGit, window, cx);
                 let panel = view.run_panel(window, cx).unwrap();
-                panel.update(cx, |panel, _| panel.search_path = tools.into_os_string());
+                panel.update(cx, |panel, _| panel.tools = isolated(&tools));
                 view.start_run(
                     Configuration {
                         name: "Verbose fixture".into(),
@@ -743,7 +781,7 @@ printf 'survived\n' >escaped
                     assert_eq!(marker, (1, "first".into()));
                     let panel = view.run_panel(window, cx)?;
                     panel.update(cx, |panel, _| {
-                        panel.search_path = root.join("tools").into_os_string();
+                        panel.tools = isolated(&root.join("tools"));
                     });
                     Some((left, panel))
                 })
@@ -855,9 +893,7 @@ printf 'survived\n' >escaped
                     let (line, name) = editor.read(cx).test_at_caret()?;
                     assert_eq!((line, name.as_ref()), (1, "selected suite"));
                     let panel = view.run_panel(window, cx)?;
-                    panel.update(cx, |panel, _| {
-                        panel.search_path = tools.clone().into_os_string()
-                    });
+                    panel.update(cx, |panel, _| panel.tools = isolated(&tools));
                     Some(panel)
                 })
                 .unwrap()
@@ -905,7 +941,7 @@ printf 'survived\n' >escaped
 printf '%s\n' "$PWD" "$2"
 printf 'problem\n' >&2
 if [ "$2" = long ]; then
-  (while [ ! -e release ]; do sleep 0.02; done; printf 'survived\n' >escaped) &
+  (while [ ! -e release ]; do /bin/sleep 0.02; done; printf 'survived\n' >escaped) &
 fi
 printf 'main.js:2:1\n'
 if [ "$2" = long ]; then
@@ -940,9 +976,7 @@ exit 7
         let panel = first_window
             .update(&mut cx, |view, window, cx| {
                 let panel = view.run_panel(window, cx).unwrap();
-                panel.update(cx, |panel, _| {
-                    panel.search_path = fixture_path.clone().into_os_string()
-                });
+                panel.update(cx, |panel, _| panel.tools = isolated(&fixture_path));
                 view.start_run(launch("long"), window, cx);
                 panel
             })
@@ -950,9 +984,7 @@ exit 7
         let other = second_window
             .update(&mut cx, |view, window, cx| {
                 let panel = view.run_panel(window, cx).unwrap();
-                panel.update(cx, |panel, _| {
-                    panel.search_path = fixture_path.clone().into_os_string()
-                });
+                panel.update(cx, |panel, _| panel.tools = isolated(&fixture_path));
                 view.start_run(launch("a b; $HOME"), window, cx);
                 panel
             })
