@@ -537,9 +537,12 @@ assert open(path, "rb").read() == b"saved();"
 assert source.endswith(b"build();\r\n")
 first, last = source.index(b"build()"), source.rindex(b"build()")
 assert first < last
+def frame(item):
+    payload = json.dumps(item).encode()
+    sys.stdout.buffer.write(struct.pack("<IB",len(payload),1)+payload)
 def send(rule, pos, label=False):
     span = {"pos":pos, "end":pos+7}
-    payload = json.dumps({
+    frame({
         "kind":0, "rule":rule, "file_path":path,
         "message":{"id":"pending", "description":"pending promise"},
         "range":{"pos":0,"end":0} if label else span,
@@ -548,8 +551,25 @@ def send(rule, pos, label=False):
         "suggestions":[{"message":{"id":"wrap","description":"wrap the call"},
                         "fixes":[{"range":{"pos":pos+7,"end":pos+7},"text":")"},
                                  {"range":{"pos":pos,"end":pos},"text":"use("}]}]
-    }).encode()
-    sys.stdout.buffer.write(struct.pack("<IB",len(payload),1)+payload)
+    })
+rocket = source.index("🚀".encode())
+if b"bad-span" in source or b"bad-edit" in source:
+    span = {"pos":last, "end":last+7}
+    edit = {"pos":rocket, "end":rocket+4}
+    if b"bad-span" in source:
+        span["pos"] = rocket+1
+    else:
+        edit["end"] = rocket+1
+    frame({"kind":0, "rule":"no-floating-promises", "file_path":path,
+           "message":{"id":"pending", "description":"pending promise"},
+           "range":span, "fixes":[{"range":edit, "text":""}]})
+    sys.exit(0)
+deletion = {"range":{"pos":0,"end":1}, "text":""}
+frame({"kind":1, "file_path":path+".other.ts", "range":{"pos":0,"end":1},
+       "message":{"id":"internal","description":"foreign diagnostic"},
+       "fixes":[deletion],
+       "suggestions":[{"message":{"id":"delete","description":"delete"},
+                       "fixes":[deletion]}]})
 send("no-floating-promises", first, True)
 send("no-floating-promises", last)
 send("await-thenable", last)
@@ -581,7 +601,26 @@ send("await-thenable", last)
             "build();\r\n",
             "build();\r\n",
         );
+        for case in ["bad-span", "bad-edit"] {
+            let malformed = source.replace('🚀', &format!("🚀 {case}"));
+            let error = lint(&root, &path, &malformed).unwrap_err();
+            assert_eq!(error, "Invalid tsgolint frame", "{case}");
+            assert_eq!(fs::read(&path).unwrap(), b"saved();");
+            let recovered = lint(&root, &path, source).unwrap();
+            assert!(
+                recovered
+                    .iter()
+                    .any(|f| f.code.contains("no-floating-promises"))
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"saved();");
+        }
         let findings = lint(&root, &path, source).unwrap();
+        let internal = findings
+            .iter()
+            .find(|f| f.code == "typescript(internal)")
+            .unwrap();
+        assert_eq!(internal.range, 0..0);
+        assert!(internal.fixes.is_empty());
         let debugger = findings.iter().find(|f| f.code.contains("no-debugger"));
         assert!(debugger.unwrap().error);
         assert!(!findings.iter().any(|f| f.code.contains("await-thenable")));

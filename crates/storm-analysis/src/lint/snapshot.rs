@@ -100,6 +100,7 @@ impl<'a> Request<'a> {
 
     fn finding(&self, item: Diagnostic) -> Result<Option<Finding>, String> {
         let mut span = item.range.unwrap_or_default();
+        let mut fixes = Vec::new();
         let (error, code) = match item.kind {
             0 => {
                 let rule = item.rule.ok_or(INVALID)?;
@@ -125,6 +126,19 @@ impl<'a> Request<'a> {
                 }) {
                     return Ok(None);
                 }
+                let primary = std::iter::once((item.fixes, None));
+                let suggestions = item
+                    .suggestions
+                    .into_iter()
+                    .map(|s| (s.fixes, Some(bounded(s.message.description))));
+                for (edits, title) in primary.chain(suggestions) {
+                    if let Some(fix) = merge(self.source, edits, title)? {
+                        fixes.push(fix);
+                        if fixes.len() == 8 {
+                            break;
+                        }
+                    }
+                }
                 (severity == AllowWarnDeny::Deny, rule)
             }
             1 => {
@@ -135,20 +149,6 @@ impl<'a> Request<'a> {
             }
             _ => return Err(INVALID.into()),
         };
-        let mut fixes = Vec::new();
-        let primary = std::iter::once((item.fixes, None));
-        let suggestions = item
-            .suggestions
-            .into_iter()
-            .map(|s| (s.fixes, Some(bounded(s.message.description))));
-        for (edits, title) in primary.chain(suggestions) {
-            if let Some(fix) = merge(self.source, edits, title)? {
-                fixes.push(fix);
-                if fixes.len() == 8 {
-                    break;
-                }
-            }
-        }
         Ok(Some(Finding {
             range: span.checked(self.source)?,
             code: format!("typescript({code})"),
