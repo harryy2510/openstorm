@@ -31,6 +31,8 @@ Decisions: `MERGE` (all keys present, mergeable), `FIX` (red checks by name, rev
 
 ## GitHub REST recipes
 
+For [Actions artifact ZIPs](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact), use the default `gh api` headers and follow the redirect. Asking for `application/octet-stream` here produced HTTP 415. Only the [release asset download](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) needs `-H 'Accept: application/octet-stream'` to request bytes instead of metadata. See `scripts/reference/inputs/resolve.py:125-135` and `test_download_media_types`.
+
 Use `gh api` REST calls. They work in every harness, while `gh pr create`, `gh pr view` and `gh repo view` need GraphQL, which some proxies refuse. Body files live in the poster's own scratch dir.
 
 ```sh
