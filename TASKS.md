@@ -838,6 +838,13 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - scope: In both modes of `Probe::search`, a short read can equal stale metadata while more bytes remain. Confirm EOF within the existing 8 KiB plus one byte buffer before using the slice path, otherwise replay every buffered byte once into the stream from the same reader.
 - done when: In Linux and macOS Actions, `find_stale_length` drives both modes with length 3 and chained chunks `b"nee"` and `b"dle\n"`. Require one `needle` hit at line 1, column 1, with preview `needle` and highlight `0..6`. `find_eof_boundary` covers empty input, true EOF at 8 KiB and growth past it with a match spanning the boundary and further tail hits in order. `find_eof_error` injects a read failure after a matching prefix and requires an error with no published hits. `find_eof_costs` checks seven bytes for the chained input, successful bytes even on error, no replay double count, no ordinary clock reads and disjoint controlled costs for open/read including lookahead, then either slice matching or one mixed stream. Retain T107 checks and link all three ordinary paired macOS Find in Files samples and logs against main with the unchanged D15 gate passing.
 
+### T112 Count focus task polls and activation callbacks during idle
+- status: done
+- needs: T110
+- crates: storm-app (perf/idle.rs and tests), .claude/skills/perf
+- scope: For [#98's idle investigation](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), count each activation observer callback and each repeat poll of the existing finish future that returns pending, excluding its initial poll and completion. Append both counts to T110's bounded background log write only after finish arrives following CPU collection, without adding timers, wakes, polls or changes to the protocol, workload or gates.
+- done when: In Actions, mounted `idle_focus_activity` forces extra pending polls and focus loss then recovery independently and checks exact counts and latched focus loss. `idle_launcher_activity` and `idle_quiet_interval` verify zero extra polls and callbacks at rest and no added probe traffic. `idle_activity_lifetime` and `idle_activity_log` check cleanup, unavailable counts for invalid roots and one ordered record with all four counters before the finish reply. Retain T99, T101 and T110 checks. Link both Mac idle logs with each report's revision, run, focus flags and raw CPU under unchanged D15. Missing fields are unknown. The focus interval brackets the CPU sample and the counters cannot attribute CPU time.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
 - needs: T47, T57, T65, T89, T94, T98, T100, T101, T106, T109
