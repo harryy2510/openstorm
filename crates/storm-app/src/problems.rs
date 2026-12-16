@@ -24,6 +24,8 @@ use storm_ui::Slot;
 
 use crate::{EditorLocation, MainWindow, navigation::protocol_offset};
 
+pub(crate) mod packaged;
+
 actions!(openstorm, [ToggleProblems]);
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
