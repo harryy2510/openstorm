@@ -800,7 +800,7 @@ Start T107 and T108 together. In storm-app/src/perf/search.rs, T107 owns first_t
 For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleToken, serial snapshot order and the original timer from before Cancel creation through the first file callback including the injected delay. Cancel there as today. Keep sample counts, alternating order, legacy main comparison, uploads on failure, all self-checks, D15 rules and SPEC budgets. A missing legacy record means unknown. Never subtract diagnostic costs from the gated sample.
 
 ### T107 Separate file access from matching in Find in Files
-- status: todo
+- status: done
 - needs: T21, T29
 - crates: storm-search (find.rs and exports), storm-app (perf/search.rs and tests)
 - scope: Add opt-in aggregate timings to the same traversal as find_in_files. Record first-hit microseconds, files visited, searched and skipped, bytes read, and disjoint elapsed times for metadata, open/read and slice matching including collection, identifying mixed streaming paths separately.
