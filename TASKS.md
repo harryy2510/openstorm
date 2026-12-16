@@ -630,12 +630,36 @@ T47 waits for a successful private run and review of inactive CPU against SPEC's
 - scope: Supply an inert template under `scripts/reference` and an owner runbook in `docs` following GitHub's [runner isolation](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) and [dispatch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). Allow only owner `workflow_dispatch` on the protected private default branch, restrict runner access to that workflow and ref, pin actions and reviewed helpers, and pass only the candidate SHA to T84 with a scoped read token confined to retrieval.
 - done when: Hosted `agent-scripts` tests parse the template and simulate the job offline. `private_only` rejects public, PR, alternate ref and unauthorized dispatch before Mac scheduling, arbitrary checkout or artifact selection and credentials in measurement steps. `verified_bundle` rejects unsafe archive paths, links, non-arm64 executables, invalid plist or bundle ID, failed deep strict signature verification or missing TypeScript or js-debug resources before T86. Only CI's `storm-perf` and Nightly's `OpenStorm.app/Contents/MacOS/openstorm` supply the measured pair. `evidence_upload` ties their hashes, T84 manifest, reference run ID, hardware, reports, summary and logs to one attempt, preserves diagnostics on failure and fails on missing evidence or upload errors. No real Mac result is required to ship the template.
 
+### M4 v1 syntax coverage
+
+T5 covered TS, TSX, JavaScript (including JSX), JSON and CSS. SPEC's remaining v1 highlighting work can proceed alongside reference preparation. T88 owns `crates/storm-syntax/Cargo.toml`, root `Cargo.lock`, the `Language` enum and tables in `language.rs`, query registration and caches in `storm-syntax/src/highlight.rs`, and shared editor test helpers. T89 takes those files after T88 lands. Each ships working languages and tests together. Keep D8 and D11, with no embedded-language injections.
+
+Both PRs run these checks in GitHub Actions for each new language, with literal expected paths, tokens and byte ranges independent of production tables.
+
+- `syntax_edit_equivalence` in storm-syntax applies ordered insert, replace and delete edits across chunked UTF-8 and CRLF, including an incomplete delimiter and its repair. Prove the edited old tree is reused, changed ranges include an in-token replacement and spans match a fresh parse after each step. Check sorted, disjoint spans clipped to a narrow window beside emoji and combining marks.
+- `syntax_editor_paint` mounts storm-editor by path. Check visible token runs in both themes, edit before a delayed job returns, reject stale colors and verify the new runs after undo, redo and scrolling beyond the cached window.
+- `syntax_window_limits` checks the shared 256 KiB cap across folded regions, no job for a visible 5 MiB row, incremental recovery on return to a short row with pending edits, and plain text with no retained tree above 8 MiB. Keep parsing and query compilation on the background executor.
+
+### T88 Highlight HTML and SCSS
+- status: todo
+- needs: T62, T72, T80
+- crates: storm-syntax, storm-editor, Cargo.lock
+- scope: Register case-insensitive HTML (.html, .htm) and SCSS (.scss), including ALL, names, comment styles and lazy queries. Use [tree-sitter-html](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE` and [tree-sitter-scss](https://docs.rs/tree-sitter-scss/1.0.0/tree_sitter_scss/) `language()` with their respective `HIGHLIGHTS_QUERY` constants.
+- done when: Locked CI resolves one tree-sitter 0.27.2 runtime. `html_scss_queries` loads both grammars and compiles both queries, snapshots HTML tags, attributes, values and comments and distinguishes SCSS variables, `@mixin`, `@include` and nested rules from plain CSS. `syntax_paths` checks mixed case, JSX and CSS routing, unknown and non-UTF-8 extensions. All three shared checks pass for HTML and SCSS.
+
+### T89 Highlight Markdown blocks and inline content
+- status: todo
+- needs: T88
+- crates: storm-syntax, storm-editor, Cargo.lock
+- scope: Register .md and .markdown through the same path and integrate [tree-sitter-md](https://docs.rs/tree-sitter-md/0.5.4/tree_sitter_md/) block and inline trees (parser feature) in `tree.rs` with ordered edits and cancellation for both. Compile `HIGHLIGHT_QUERY_BLOCK` and `HIGHLIGHT_QUERY_INLINE` separately, map `text.*` captures to themed tokens and merge visible captures in document bytes using D8 precedence.
+- done when: `markdown_layers` snapshots a heading containing emphasis, a link and inline code, plus a fenced block whose contents stay free of inline emphasis. `markdown_edits` inserts and removes a paragraph before a link, splits and rejoins a block and changes only inline markup. Verify both layers reuse edited trees where applicable, match fresh spans and recover after cancellation of either pass. `markdown_window` counts inline queries on scroll and visits only intersecting inline trees without reparsing. Extend `syntax_paths` to README.MD and .markdown and pass all three shared checks for Markdown.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65
+- needs: T47, T57, T65, T89
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: the exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Confirm the measured main revision contains both tasks and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
