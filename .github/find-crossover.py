@@ -3,15 +3,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
 import time
 import zipfile
 
-# For each independent restore: first binary, binary at target/release.
-# The harness alternates first, second, second, first, first, second.
-ORDER = {"A": ("P", "P"), "B": ("M", "P"), "C": ("M", "M"), "D": ("P", "M")}
+# (pr source, main source, pr path). Roles are positions, not identities.
+# Mirror pair types across time and reverse the paths on the second pass.
+ORDER = {
+    "A": ("M", "M", "release"), "B": ("P", "M", "other"),
+    "C": ("P", "P", "release"), "D": ("M", "P", "other"),
+    "E": ("M", "P", "release"), "F": ("P", "P", "other"),
+    "G": ("P", "M", "release"), "H": ("M", "M", "other"),
+}
+# Prior verified crossover 49814836747, computed only after all timing.
+EXPECTED_TREE = "ff173abbd818aa84cc731ab866d6f15b3de6408ca6c4c98039aa2cc28b01a122"
 MERGE = "87575704e6837d1e2712cf317110e4eff8465eef"
 HEAD = "a8d0411e026838788cc1f4ee923913ab65ade3de"
 MAIN = "a7a9de2f8ca1020b69215bc382cf303cd2770a3d"
@@ -113,15 +121,24 @@ def pin():
                 path = Path(z.extract(name, src))
                 path.chmod(0o755)
                 hashes[label + "/" + name] = digest(path)
+    if hashes["P/storm-perf"] != hashes["M/storm-perf"]:
+        raise ValueError("different harnesses")
     save(OUT / "hashes.json", hashes)
     RELEASE.parent.mkdir()
     OTHER.parent.mkdir()
     Path("target/P/storm-perf").rename(HARNESS)
 
 
+def positions(block):
+    first, second, path = ORDER[block]
+    left, right = (RELEASE, OTHER) if path == "release" else (OTHER, RELEASE)
+    return {"pr": (first, left), "main": (second, right)}
+
+
 def measure(block):
-    first, release = ORDER[block]
-    second = "M" if first == "P" else "P"
+    sides = positions(block)
+    first, app = sides["pr"]
+    second, base = sides["main"]
     directory = OUT / block
     directory.mkdir()
     hit, key = os.environ.pop("HIT"), os.environ.pop("MATCHED")
@@ -132,16 +149,20 @@ def measure(block):
         raise ValueError("previous block not parked")
     before = identity()
     save(directory / "before.json", before)
-    paths = {label: RELEASE if label == release else OTHER for label in SOURCES}
     hashes = json.loads((OUT / "hashes.json").read_text())
-    for label, path in paths.items():
-        (Path("target") / label / "openstorm").rename(path)
-        if digest(path) != hashes[label + "/openstorm"]:
+    manifest = {}
+    for side, (label, path) in sides.items():
+        shutil.copy2(Path("target") / label / "openstorm", path)
+        sha = digest(path)
+        if sha != hashes[label + "/openstorm"]:
             raise ValueError("app mismatch")
+        manifest[side] = dict(binary=label, path=str(path), sha256=sha,
+                              revision=SOURCES[label][0], run_id=SOURCES[label][1])
+    save(directory / "positions.json", manifest)
     if digest(HARNESS) != hashes["P/storm-perf"]:
         raise ValueError("harness mismatch")
     command = [
-        str(HARNESS), "run", "--app", str(paths[first]), "--base", str(paths[second]),
+        str(HARNESS), "run", "--app", str(app), "--base", str(base),
         "--base-out", str(BASE), "--base-revision", SOURCES[second][0],
         "--base-run-id", str(SOURCES[second][1]), "--revision", SOURCES[first][0],
         "--run-id", str(SOURCES[first][1]), "--runs", "3", "--launches", "5",
@@ -157,8 +178,10 @@ def measure(block):
     save(directory / "after.json", after)
     if before != after:
         raise ValueError("restored tree, ready marker or sentinel changed")
-    for label, path in paths.items():
-        path.rename(Path("target") / label / "openstorm")
+    for label, path in sides.values():
+        if digest(path) != hashes[label + "/openstorm"]:
+            raise ValueError("changed executable")
+        path.unlink()
     for path in (REPORT, BASE, WORK):
         path.rename(directory / path.name)
     CACHE.rename(directory / "fixture")
@@ -174,12 +197,11 @@ def record(lines, tag):
 
 
 def collect(block):
-    first, release = ORDER[block]
     directory = OUT / block
     rows = []
-    for label, (revision, run, *_) in SOURCES.items():
-        side, report, role = (("pr", REPORT, "candidate") if label == first else
-                              ("main", BASE, "baseline"))
+    for side, (label, path) in positions(block).items():
+        revision, run = SOURCES[label][:2]
+        report, role = (REPORT, "candidate") if side == "pr" else (BASE, "baseline")
         data = json.loads((directory / report.name).read_text())
         idle = data["idle"]
         if (data["host"] != "macos-aarch64" or data["paired_launches"] is not True
@@ -202,16 +224,17 @@ def collect(block):
                     or stage["searched"] != 2501 or stage["bytes_read"] != 114494
                     or stage["skipped"] or stage["streams"] or stage["mixed_stream_us"]):
                 raise ValueError(f"{log} callback or work mismatch")
-            slot = 2 * r + 1 + ((label == first) == (r % 2 == 1))
+            # measure_project visits pr/main, main/pr, pr/main.
+            slot = {"pr": (1, 4, 5), "main": (2, 3, 6)}[side][r]
             rows.append(dict(block=block, slot=slot, round=r, side=side, binary=label,
                              idle_active_at_start=idle["active_at_start"],
                              idle_active_throughout=idle["active_throughout"],
-                             path=str(RELEASE if release == label else OTHER), **stage, **worker))
+                             path=str(path), **stage, **worker))
     return sorted(rows, key=lambda row: row["slot"])
 
 
 def fingerprint(block):
-    # All four workloads have ended. Include relative paths and complete bodies.
+    # All eight workloads have ended. Include relative paths and complete bodies.
     parent = OUT / block / "fixture"
     if (parent / MARKER).read_bytes() != b"50000":
         raise ValueError(f"{block} invalid marker")
@@ -236,14 +259,26 @@ def fingerprint(block):
 def compare():
     blocks = {name: collect(name) for name in ORDER}
     save(OUT / "observations.json", blocks)
+    pairs = []
+    for block, rows in blocks.items():
+        if [x["side"] for x in rows] != ["pr", "main", "main", "pr", "pr", "main"]:
+            raise ValueError("invalid session order")
+        for a, b in zip(rows[::2], rows[1::2]):
+            # Keep opening pairs separate. Always subtract earlier from later.
+            pairs.append(dict(block=block, round=a["round"], slots=[a["slot"], b["slot"]],
+                              sources=a["binary"] + b["binary"], first_path=a["path"],
+                              second_minus_first_us={k: b[k] - a[k] for k in (
+                                  "first_hit_us", "open_read_us", "metadata_us", "thread_cpu_us",
+                                  "process_cpu_us", "git_overlap_us", "index_overlap_us")}))
+    save(OUT / "pairs.json", pairs)
     identities = [json.loads((OUT / name / "after.json").read_text()) for name in ORDER]
     for key in (TREE, MARKER, LAST):
         if len({tuple(item[key][:2]) for item in identities}) != len(ORDER):
             raise ValueError(f"reused identity for {key}")
     hashes = {name: fingerprint(name) for name in ORDER}
     save(OUT / "trees.json", hashes)
-    if len(set(hashes.values())) != 1:
-        raise ValueError("restored projects differ")
+    if set(hashes.values()) != {EXPECTED_TREE}:
+        raise ValueError("restored projects differ from crossover")
     for rows in blocks.values():
         for row in rows:
             print(json.dumps(row), flush=True)

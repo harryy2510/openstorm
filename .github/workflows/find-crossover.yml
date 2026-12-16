@@ -1,8 +1,8 @@
-name: Find in Files binary crossover (407)
+name: Find in Files same-build and mixed controls (407)
 
 on:
   push:
-    branches: [agent/407-crossover]
+    branches: [agent/407-controls]
 
 permissions:
   contents: read
@@ -55,12 +55,40 @@ jobs:
         env:
           HIT: ${{ steps.d.outputs.cache-hit }}
           MATCHED: ${{ steps.d.outputs.cache-matched-key }}
-      - name: Match all 24 callbacks and fingerprint the four projects after timing
+      - uses: actions/cache/restore@v4
+        id: e
+        with: *fixture
+      - run: python3 .github/find-crossover.py E
+        env:
+          HIT: ${{ steps.e.outputs.cache-hit }}
+          MATCHED: ${{ steps.e.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: f
+        with: *fixture
+      - run: python3 .github/find-crossover.py F
+        env:
+          HIT: ${{ steps.f.outputs.cache-hit }}
+          MATCHED: ${{ steps.f.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: g
+        with: *fixture
+      - run: python3 .github/find-crossover.py G
+        env:
+          HIT: ${{ steps.g.outputs.cache-hit }}
+          MATCHED: ${{ steps.g.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: h
+        with: *fixture
+      - run: python3 .github/find-crossover.py H
+        env:
+          HIT: ${{ steps.h.outputs.cache-hit }}
+          MATCHED: ${{ steps.h.outputs.cache-matched-key }}
+      - name: Match all 48 callbacks and fingerprint the eight projects after timing
         run: python3 .github/find-crossover.py compare
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: find-crossover-407-${{ github.run_id }}
+          name: find-controls-407-${{ github.run_id }}
           path: |
             target/evidence/**/*.txt
             target/evidence/**/*.json
