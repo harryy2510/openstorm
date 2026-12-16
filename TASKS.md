@@ -832,7 +832,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: In Actions, mounted `idle_launcher_activity` checks zero at rest, exact counts for controlled redraws and a render without paint, excluding work before begin, after finish and in another window. Exercise the real hooks beyond the first startup phases. `idle_activity_lifetime` checks cleanup on finish, EOF and error, no valid counts for a closed or replaced root and no instrumentation in ordinary sessions. Extend `idle_quiet_interval` to rule out extra frames, timers, polls or writes while armed. `idle_activity_log` checks record order and values. Retain all T99 and T101 tests. Match Mac `pr/idle.log` and `main/idle.log` to each report's revision, run, focus and raw CPU. A missing legacy record is unknown. The focus check spans more than the CPU interval. Counts cannot establish CPU attribution or GPU presentation.
 
 ### T111 Confirm EOF before searching a small file as a slice
-- status: todo
+- status: done
 - needs: T21, T107
 - crates: storm-search (find.rs and tests)
 - scope: In both modes of `Probe::search`, a short read can equal stale metadata while more bytes remain. Confirm EOF within the existing 8 KiB plus one byte buffer before using the slice path, otherwise replay every buffered byte once into the stream from the same reader.
