@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Write as _};
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, AsyncApp, EntityId, Render, Window, WindowHandle};
+use serde_json::Value;
 
 use super::{MainWindow, Session, emit, try_emit};
 
@@ -29,6 +30,52 @@ fn record(counts: Option<Counts>) -> String {
         ),
         None => "idle_activity unavailable".into(),
     }
+}
+
+// Keep only known labels and literal booleans. The full snapshot can contain
+// titles and other private state. Never forward it to the logging task.
+fn frame_source(snapshot: &Value, id: u64) -> String {
+    let unknown = " frame_source=unknown";
+    let Some([window]) = snapshot["windows"].as_array().map(Vec::as_slice) else {
+        return unknown.into();
+    };
+    if window["id"].as_u64() != Some(id) || window.get("updating").is_some() {
+        return unknown.into();
+    }
+    let source = &window["platform"]["frame_source"];
+    let flag = |name: &str| match source[name].as_bool() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let attached = flag("attached");
+    match source["kind"].as_str() {
+        Some("CADisplayLink") => format!(
+            " frame_source=CADisplayLink attached={attached} active={} paused={} woken={}",
+            flag("active"),
+            flag("paused"),
+            flag("woken")
+        ),
+        Some("CVDisplayLink") => format!(" frame_source=CVDisplayLink attached={attached}"),
+        _ => unknown.into(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn read_frame_source(cx: &App, id: u64) -> String {
+    let snapshot = cx.debug_state();
+    #[cfg(test)]
+    {
+        FRAME_READS.set(FRAME_READS.get() + 1);
+        let window = &snapshot["windows"][0];
+        assert_eq!(window["id"].as_u64(), Some(id));
+        assert!(window.get("updating").is_none());
+    }
+    frame_source(&snapshot, id)
 }
 
 // One slot on the observed launcher. Each hook checks it at call time,
@@ -233,7 +280,7 @@ impl<V: Render + 'static> Probe<V> {
         let begin = format!(r#"{{"event":"idle_begin","active_at_start":{start}}}"#);
         write(&begin)?;
         armed.wait_finish(finish).await?;
-        let result = cx.update(|cx| {
+        let (active, line) = cx.update(|cx| {
             let result = self.handle.update(cx, |view, window, cx| {
                 if cx.entity_id() != self.root || (self.launcher)(view).is_none() {
                     return None;
@@ -241,12 +288,20 @@ impl<V: Render + 'static> Probe<V> {
                 Some((window.is_window_active(), armed.activity.0.get()))
             });
             drop(armed);
-            result.ok().flatten()
+            drop(observer);
+            let (active, counts) = result.ok().flatten().unwrap_or((false, None));
+            let mut line = record(counts);
+            // During handle.update GPUI only reports the window as updating.
+            // Keep the root check and the snapshot in the same foreground turn.
+            if counts.is_some()
+                && let [only] = cx.windows().as_slice()
+                && only.window_id() == self.handle.window_id()
+            {
+                line.push_str(&read_frame_source(cx, only.window_id().as_u64()));
+            }
+            (active, line)
         });
-        let (active, counts) = result.unwrap_or((false, None));
         let throughout = start && !self.lost.get() && active;
-        drop(observer);
-        let line = record(counts);
         cx.background_spawn(async move { log(line).await }).await;
         write(&format!(
             r#"{{"event":"idle_finish","active_throughout":{throughout}}}"#
@@ -696,6 +751,131 @@ mod tests {
                         pending_polls=18446744073709551615 activations=18446744073709551615";
         assert_eq!(line, expected);
         assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn idle_frame_source() {
+        use serde_json::json;
+
+        let snapshot = |source: Value| {
+            json!({"windows": [{
+                "id": 4231, "title": "private", "active": true,
+                "platform": {"frame_source": source, "renderer": "private"}
+            }]})
+        };
+        let ca = snapshot(json!({
+            "kind": "CADisplayLink", "attached": true, "active": false,
+            "paused": true, "woken": false, "extra": "private"
+        }));
+        assert_eq!(
+            frame_source(&ca, 4231),
+            " frame_source=CADisplayLink attached=true active=false paused=true woken=false"
+        );
+        let partial = snapshot(json!({
+            "kind": "CADisplayLink", "attached": 0, "paused": "false", "woken": null
+        }));
+        assert_eq!(
+            frame_source(&partial, 4231),
+            " frame_source=CADisplayLink attached=unknown active=unknown paused=unknown woken=unknown"
+        );
+        for attached in [true, false] {
+            let cv = snapshot(json!({
+                "kind": "CVDisplayLink", "attached": attached, "display_id": 99,
+                "active": true, "paused": false, "woken": true
+            }));
+            assert_eq!(
+                frame_source(&cv, 4231),
+                format!(" frame_source=CVDisplayLink attached={attached}")
+            );
+        }
+        let missing = snapshot(json!({"kind": "CVDisplayLink"}));
+        assert_eq!(
+            frame_source(&missing, 4231),
+            " frame_source=CVDisplayLink attached=unknown"
+        );
+        let mut updating = ca.clone();
+        updating["windows"][0]["updating"] = json!(true);
+        let mut wrong_type = ca.clone();
+        wrong_type["windows"][0]["id"] = json!("4231");
+        let unknown = " frame_source=unknown";
+        assert_eq!(frame_source(&ca, 42), unknown);
+        for invalid in [
+            updating,
+            wrong_type,
+            json!({}),
+            json!({"windows": [ca["windows"][0], ca["windows"][0]]}),
+            snapshot(json!({"kind": 7})),
+            snapshot(json!({"kind": "private\n".repeat(8192)})),
+            snapshot(Value::Null),
+        ] {
+            assert_eq!(frame_source(&invalid, 4231), unknown);
+        }
+        let max = Counts {
+            renders: u64::MAX,
+            paints: u64::MAX,
+            pending_polls: u64::MAX,
+            activations: u64::MAX,
+        };
+        let line = record(Some(max)) + &frame_source(&partial, 4231);
+        assert!(line.len() < 256);
+        assert!(!line.contains('\n'));
+    }
+
+    #[gpui_kit::test]
+    async fn idle_frame_lifetime(cx: &mut TestAppContext) {
+        FRAME_READS.set(0);
+        cx.update(crate::init);
+        let startup = Some(Startup::Ordinary);
+        let ordinary = cx.add_window(|w, cx| MainWindow::new(None, None, startup, w, cx));
+        ordinary
+            .update(cx, |_, w, cx| Startup::Ordinary.first_frame(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(FRAME_READS.get(), 0);
+        let (target, activity) = launcher(cx);
+        ordinary.update(cx, |_, w, _| w.remove_window()).unwrap();
+        activate(cx, target);
+        for line in [&b""[..], b"bad\n", b"finish"] {
+            let sample = Sample::start(cx, target, launcher_activity);
+            sample.end(line, false).await;
+            assert_eq!(FRAME_READS.get(), 0);
+        }
+        let sample = Sample::start(cx, target, launcher_activity);
+        assert!(activity.0.get().is_some());
+        assert_eq!(FRAME_READS.get(), 0);
+        let records = sample.records.clone();
+        sample.end(b"finish\n", true).await;
+        assert!(activity.0.get().is_none());
+        assert_eq!(FRAME_READS.get(), 1);
+        // The test platform supplies no native frame source.
+        assert_record(
+            records,
+            "idle_activity renders=0 paints=0 pending_polls=0 activations=0 frame_source=unknown",
+        );
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        let extra = cx.add_window(|_, _| Empty);
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
+        extra.update(cx, |_, w, _| w.remove_window()).unwrap();
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        target
+            .update(cx, |_, w, cx| {
+                w.replace_root(cx, |w, cx| {
+                    let startup = Some(Startup::Observe(Activity::default()));
+                    MainWindow::new(None, None, startup, w, cx)
+                });
+            })
+            .unwrap();
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        let _replacement = launcher(cx);
+        target.update(cx, |_, w, _| w.remove_window()).unwrap();
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
     }
 
     #[test]
