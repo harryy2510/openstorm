@@ -35,10 +35,10 @@ def reports():
         'analysis_saved_file_ms': [1.] * 3,
     }
     metrics = {key: values[0] for key, values in samples.items()}
-    metrics.update(empty_window_rss_mb=94., idle_cpu_percent=.1)
+    metrics.update(empty_window_rss_mb=94., idle_cpu_percent=.4)
     samples.update(keystroke_ms=[1.] * 3000, scroll_ms=[2.] * 3000)
-    idle = dict(role='candidate', run_id=123, revision=SHA, process_cpu_seconds=.06,
-                sample_seconds=60., elapsed_seconds=60.1)
+    idle = dict(role='candidate', run_id=123, revision=SHA, process_cpu_seconds=.24,
+                sample_seconds=60, elapsed_seconds=61, active_at_start=True, active_throughout=True)
     ordinary = dict(host='macos-aarch64', paired_launches=False, metrics=metrics, samples=samples, idle=idle)
     tools = dict(keystroke_p99_ms=2, keystroke_frames=1000, keystrokes_missed=0.,
                  scroll_p99_ms=3, scroll_frames=1000, scroll_late_frames=0,
@@ -166,12 +166,68 @@ class Reference(unittest.TestCase):
             with self.assertRaises(ValueError):
                 collect.decode(text)
 
+    def test_reference_idle_focus(self):
+        def fixture(*, host='macos-aarch64', paired=False, percent=.4, **idle):
+            report = reports()['run']
+            report.update(host=host, paired_launches=paired)
+            report['metrics']['idle_cpu_percent'] = percent
+            report['idle'].update(idle)
+            return json.dumps(report, separators=(',', ':')).encode()
+
+        def validate(data):
+            collect.validate('run', collect.decode(data), SHA, 123)
+
+        raw = fixture()
+        validate(raw)
+        for field in ('active_at_start', 'active_throughout'):
+            flag = f',"{field}":true'.encode()
+            with self.subTest(missing=field), self.assertRaisesRegex(ValueError, 'idle focus'):
+                validate(raw.replace(flag, b''))
+            for value in (False, None, 0, 1, 1.0, 'true'):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'idle focus'):
+                    validate(fixture(**{field: value}))
+            # Insert the duplicate before a valid value. A last-wins decoder would pass it.
+            for first in ('true', 'false'):
+                duplicate = f',"{field}":{first}'.encode() + flag
+                with self.subTest(field=field, first=first), self.assertRaisesRegex(ValueError, 'duplicate JSON'):
+                    validate(raw.replace(flag, duplicate))
+
+        cases = {
+            'unknown': raw.replace(b',"active_at_start":true', b'').replace(b',"active_throughout":true', b''),
+            'inactive': fixture(active_at_start=False, active_throughout=False),
+            'host': fixture(host='macos-x86_64'),
+            'baseline': fixture(role='baseline'),
+            'paired': fixture(paired=True),
+            'revision': fixture(revision='b' * 40),
+            'nightly': fixture(run_id=124),
+            'duration': fixture(sample_seconds=30),
+            'short': fixture(elapsed_seconds=59.99),
+            'denominator': fixture(percent=.24 / 61 * 100),
+            'limit': fixture(process_cpu_seconds=.30, percent=.5),
+            'rounded': fixture(process_cpu_seconds=.30, percent=.4999999999),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, 'invalid '):
+                validate(data)
+
     def test_complete_reports(self):
         # Three constant 100-query rounds at 2, 3 and 4 ms pool to p50 3 and p99 4.
         valid = reports()['run']
         valid['samples'].update(search_everywhere_p50_ms=[2., 3., 4.],
                                 search_everywhere_p99_ms=[2., 3., 4.])
         collect.validate('run', valid, SHA, 123)
+
+        self.inputs['run']['idle']['active_throughout'] = False
+        with self.assertRaisesRegex(ValueError, 'run: invalid idle focus'):
+            self.attempt('lost-focus')
+        for name, report in self.inputs.items():
+            path = 'perf-report.json' if name == 'run' else f'perf-{name}.json'
+            self.assertEqual((self.out / path).read_text(), json.dumps(report))
+            self.assertEqual((self.out / f'{name}.log').read_text(), 'workload diagnostics')
+        self.assertEqual((self.out / 'summary.md').read_text(), 'table')
+        assessment = (self.out / 'assessment.txt').read_text()
+        self.assertIn('run: invalid idle focus', assessment)
+        self.assertIn('Manual review required for inactive CPU', assessment)
 
         cases = [
             ('run', lambda r: r['samples'].update(search_everywhere_p50_ms=[2.] * 3)),
