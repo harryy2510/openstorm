@@ -230,6 +230,7 @@ impl MainWindow {
         self.search.index_cancel = Cancel::new();
         let cancel = self.search.index_cancel.clone();
         let work = cx.background_executor().spawn(async move {
+            let _scan = crate::perf::Scan::Index.start();
             if rebuild {
                 return storm_search::scan(&root, &cancel);
             }

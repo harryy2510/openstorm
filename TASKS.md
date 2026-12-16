@@ -807,7 +807,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: Actions `find_stage_costs` uses controlled clocks and inputs to distinguish each cost, skipped files, short reads and large streaming files without double counting. `find_probe_parity` compares hits, order, cancellation and errors with ordinary search, including binary, oversized and no-match cases, and checks no diagnostic clock reads on ordinary calls. Mac logs show 2,500 misses then the first hit, and each candidate time matches its report sample.
 
 ### T108 Measure search worker and overlapping project work
-- status: todo
+- status: done
 - needs: T29, T65
 - crates: storm-app (Cargo.toml, perf/search.rs, search_picker.rs, git_panel.rs and tests), .claude/skills/perf
 - scope: Bracket the synchronous first_text_hit call on its worker with elapsed, [thread and process CPU](https://github.com/bytecodealliance/rustix/blob/v1.1.6/src/clockid.rs) deltas. Track actual file-index and Git scan worker intervals overlapping that bracket, including jobs already running, and distinguish this wider interval from the callback timer.

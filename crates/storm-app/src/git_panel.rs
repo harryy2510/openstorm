@@ -553,6 +553,7 @@ impl MainWindow {
             executor.timer(SCAN_DELAY).await;
             let result = executor
                 .spawn(async move {
+                    let _scan = crate::perf::Scan::Git.start();
                     let status = read_status(&dir, Arc::clone(&active))?;
                     let changes = needs_rows.then(|| ChangeList::build(&status, &active));
                     Ok((status, changes))
