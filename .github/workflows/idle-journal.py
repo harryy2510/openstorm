@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
 OUT = Path("idle-journal")
@@ -79,19 +81,18 @@ def valid_activity(fields, mode):
             and all(fields.get(k, "").isdigit() for k in keys.split()))
 
 
+def slot_verified(source, builds, slot, mode, row):
+    digest = builds[mode]["sha256"]
+    expected = dict(source, mode=mode, sha256=digest)
+    return (full(digest, 64) and builds["A"]["sha256"] != builds["B"]["sha256"]
+            and builds[mode] == expected == row["binary"] and row["slot"] == slot
+            and row["log"] == slot + "/idle.log" and full(row["log_sha256"], 64))
+
+
 def provenance(source, builds, rows):
-    if len(rows) != len(SLOTS) or builds["A"]["sha256"] == builds["B"]["sha256"]:
-        return False
-    seen = set()
-    for (slot, mode), row in zip(SLOTS, rows):
-        digest = builds[mode]["sha256"]
-        expected = dict(source, mode=mode, sha256=digest)
-        if (not full(digest, 64) or builds[mode] != expected or row["binary"] != expected
-                or row["slot"] != slot or row["log"] != slot + "/idle.log"
-                or not full(row["log_sha256"], 64) or row["log_sha256"] in seen):
-            return False
-        seen.add(row["log_sha256"])
-    return True
+    return (len(rows) == len(SLOTS) == len({row["log_sha256"] for row in rows})
+            and all(slot_verified(source, builds, slot, mode, row)
+                    for (slot, mode), row in zip(SLOTS, rows)))
 
 
 def tag_for(slot, binary):
@@ -126,7 +127,7 @@ def launch(slot, mode, expected):
         row["log_sha256"] = log_digest(slot, actual, data)
     flags = [row.get(k) for k in ("active_at_start", "active_throughout")]
     row["focus"] = "lost" if False in flags else "held" if flags == [True, True] else "unknown"
-    row["complete"] = (result.returncode == 0 and row["focus"] == "held"
+    row["complete"] = (row["log_sha256"] is not None and result.returncode == 0 and row["focus"] == "held"
                        and row.get("sample_seconds") == 30 and (row.get("elapsed_seconds") or 0) >= 30
                        and row.get("process_cpu_seconds") is not None
                        and valid_activity(row.get("activity", activity("")), mode))
@@ -154,8 +155,22 @@ def pair():
             rows.append(dict(slot=slot, binary=None, log=slot+"/idle.log", log_sha256=None,
                              complete=False, focus="unknown", error=str(error)))
         save("slots.json", rows)
-    linked = provenance(source, builds, rows) and all(
-        sha((OUT / row["log"]).read_bytes()) == row["log_sha256"] for row in rows)
+    finish_pairs(source, builds, rows)
+
+
+def finish_pairs(source, builds, rows):
+    for (slot, mode), row in zip(SLOTS, rows):
+        try:
+            verified = (slot_verified(source, builds, slot, mode, row)
+                        and log_digest(slot, builds[mode], (OUT / row["log"]).read_bytes())
+                        == row["log_sha256"])
+        except OSError as error:
+            row["log_error"] = str(error)
+            verified = False
+        row["verified"] = verified
+        row["complete"] &= verified
+    save("slots.json", rows)
+    linked = provenance(source, builds, rows) and all(row["verified"] for row in rows)
     deltas = differences(rows)
     save("pairs.json", dict(source, provenance=linked, pairs=deltas))
     with open(ENV["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -172,27 +187,29 @@ def pair():
         raise SystemExit("incomplete diagnostic, see slots.json")
 
 
-def linked_report(source, sample, run, artifact, role):
+def linked_artifact(head, run, artifact, role):
     ref = artifact.get("workflow_run") or {}
-    rev = sample.get("revision")
-    candidate = role == "candidate"
-    head = source["head"] if candidate else rev
     digest = artifact.get("digest") or ""
-    if (not full(rev) or sample.get("role") != role or type(sample.get("run_id")) is not int
-            or sample["run_id"] <= 0
-            or sample["run_id"] != run.get("id") or ref.get("id") != run["id"]
+    if (not full(head) or not run.get("id") or ref.get("id") != run["id"]
             or run.get("head_sha") != head or ref.get("head_sha") != head
             or not artifact.get("id") or not digest.startswith("sha256:")
             or not full(digest[7:], 64) or run.get("path") != ".github/workflows/ci.yml"):
+        return False
+    if role == "candidate":
+        return run.get("event") == "pull_request" and artifact.get("name") == "perf-report"
+    return (run.get("event") == "push" and run.get("head_branch") == "main"
+            and run.get("conclusion") == "success" and artifact.get("name") == "macos-binaries")
+
+
+def linked_report(source, sample, run, artifact, role):
+    rev = sample.get("revision")
+    head = source["head"] if role == "candidate" else rev
+    if (not full(rev) or sample.get("role") != role or type(sample.get("run_id")) is not int
+            or sample["run_id"] <= 0 or sample["run_id"] != run.get("id")
+            or not linked_artifact(head, run, artifact, role)):
         return "unknown"
-    if candidate:
-        if (run.get("event") == "pull_request" and artifact.get("name") == "perf-report"
-                and rev == source["revision"]):
-            return "matched"
-        return "unknown"
-    if (run.get("event") != "push" or run.get("head_branch") != "main"
-            or run.get("conclusion") != "success" or artifact.get("name") != "macos-binaries"):
-        return "unknown"
+    if role == "candidate":
+        return "matched" if rev == source["revision"] else "unknown"
     return "matched" if rev == source["tested_base"] else "unmatched"
 
 
@@ -201,15 +218,71 @@ def api(path, raw=False):
     return data if raw else json.loads(data)
 
 
+def collection(path, key):
+    items = []
+    page = 1
+    while True:
+        response = api(f"{path}?per_page=100&page={page}")
+        items.extend(response[key])
+        if len(items) >= response["total_count"]:
+            return items
+        if not response[key]:
+            return []
+        page += 1
+
+
 def find_artifact(run, name):
-    items = api(f"runs/{run['id']}/artifacts")["artifacts"]
+    items = collection(f"runs/{run['id']}/artifacts", "artifacts")
     matches = [a for a in items if a["name"] == name and not a["expired"]]
     return matches[0] if len(matches) == 1 else {}
 
 
+def supplier(run, artifact):
+    # Artifacts lack attempt numbers. A partial rerun may retain a previous upload.
+    created = artifact.get("created_at")
+    if not created:
+        return None, None
+    for number in range(run["run_attempt"], 0, -1):
+        path = f"runs/{run['id']}/attempts/{number}"
+        attempt = run if number == run["run_attempt"] else api(path)
+        if (attempt.get("id") != run["id"] or attempt.get("head_sha") != run["head_sha"]
+                or attempt.get("run_attempt") != number or not attempt.get("run_started_at")):
+            break
+        if created < attempt["run_started_at"]:
+            continue
+        jobs = [job for job in collection(path + "/jobs", "jobs") if job["name"] == "macos"]
+        if len(jobs) != 1:
+            break
+        job = jobs[0]
+        if (job.get("run_id") == run["id"] and job.get("run_attempt") == number
+                and job.get("head_sha") == run["head_sha"] and job.get("id")
+                and job.get("started_at") and job["started_at"] <= created
+                and (created <= job["completed_at"] if job.get("completed_at")
+                     else job.get("status") == "in_progress")):
+            return attempt, job
+        break
+    return None, None
+
+
+def record_supplier(report, role, head, run, artifact):
+    if not linked_artifact(head, run, artifact, role):
+        return False
+    attempt, job = supplier(run, artifact)
+    report[role + "_source"] = dict(
+        run=run["id"], attempt=attempt and attempt["run_attempt"],
+        conclusion=attempt and attempt["conclusion"], job=job and job["id"],
+        head=run["head_sha"], artifact=artifact["id"], digest=artifact["digest"])
+    if job and role == "candidate":
+        gates = [s for s in job.get("steps") or [] if s["name"] == "Perf gate"]
+        if len(gates) == 1 and gates[0].get("status") == "completed":
+            report["perf_gate"] = gates[0].get("conclusion") or "unknown"
+    save("d15.json", report)
+    return attempt is not None
+
+
 def d15():
     source = current()
-    report = dict(source, candidate="unknown", baseline="unknown")
+    report = dict(source, candidate="unknown", baseline="unknown", perf_gate="unknown")
     save("d15.json", report)
     # The independent CI job can finish later and can fail its comparison.
     for _ in range(41):
@@ -229,6 +302,7 @@ def d15():
     archive = api(f"artifacts/{artifact['id']}/zip", raw=True)
     if artifact.get("digest") != "sha256:" + sha(archive):
         return
+    verified = record_supplier(report, "candidate", source["head"], run, artifact)
     with zipfile.ZipFile(io.BytesIO(archive)) as files:
         for role, name, folder in (("candidate", "report", "pr"), ("baseline", "main", "main")):
             path = f"perf-{name}.json"
@@ -244,11 +318,10 @@ def d15():
                     continue
                 run = api(f"runs/{sample['run_id']}")
                 artifact = find_artifact(run, "macos-binaries")
-            report[role] = linked_report(source, sample, run, artifact, role)
-            report[role + "_source"] = dict(
-                run=run["id"], attempt=run["run_attempt"], conclusion=run["conclusion"],
-                head=run["head_sha"], artifact=artifact.get("id"), digest=artifact.get("digest"))
-            save("d15.json", report)
+                verified = record_supplier(report, role, sample.get("revision"), run, artifact)
+            if verified:
+                report[role] = linked_report(source, sample, run, artifact, role)
+                save("d15.json", report)
 
 
 class Evidence(unittest.TestCase):
@@ -278,6 +351,47 @@ class Evidence(unittest.TestCase):
         self.assertEqual(delta["AB"], dict(complete=False, second_minus_first=-0.02))
         self.assertEqual(delta["AA"]["second_minus_first"], 0.01)
         self.assertEqual(delta["BB"]["second_minus_first"], 0.01)
+
+    def test_idle_journal_invalid_logs(self):
+        source = dict(revision="a"*40, tested_base="b"*40, head="c"*40, run=9, attempt=1)
+        builds = {m: dict(source, mode=m, sha256=sha(m.encode())) for m in "AB"}
+        quiet = ("idle_activity renders=0 paints=0 pending_polls=0 activations=0 "
+                 "frame_source=CVDisplayLink attached=true")
+        journal = (" journal_complete=true skip_coverage=retained_only native=0 local=0 "
+                   "no_render=0 inactive=0 thermal=0 low_power=0 animation=0 "
+                   "reentry=0 draws=0 presents=0 lost=0")
+
+        def child(args, env):
+            folder = Path(env["JOURNAL_SLOT"])
+            folder.mkdir()
+            slot = folder.name
+            mode = json.loads(env["JOURNAL_TAG"])["mode"]
+            save(slot + "/sample.json", dict(active_at_start=True, active_throughout=True,
+                 sample_seconds=30, elapsed_seconds=31, process_cpu_seconds=int(slot[-1])/100))
+            data = quiet + (journal if mode == "B" else "") + "\nlaunch " + env["JOURNAL_TAG"] + "\n"
+            if slot == "AA1":
+                data = (OUT / "AA0/idle.log").read_text()
+            if slot == "BB1" and tamper:
+                file = OUT / "AB0/idle.log"
+                file.write_text("changed\n" + file.read_text())
+            (folder / "idle.log").write_text(data)
+            return subprocess.CompletedProcess(args, 0)
+
+        for tamper in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(globals(), OUT=Path(tmp),
+                    current=lambda: source, build=builds.get), patch.object(subprocess, "run", child), \
+                    patch.dict(ENV, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=tmp + "/summary"):
+                for mode in "AB":
+                    save(mode + ".json", builds[mode])
+                with self.assertRaises(SystemExit):
+                    pair()
+                slots = json.loads((OUT / "slots.json").read_text())
+                result = json.loads((OUT / "pairs.json").read_text())
+                self.assertFalse(result["provenance"])
+                self.assertEqual([r["complete"] for r in slots], [True, False, not tamper] + [True]*5)
+                self.assertEqual([r["process_cpu_seconds"] for r in slots], [0, .01]*4)
+                self.assertEqual([result["pairs"][k]["complete"] for k in ORDER],
+                                 [False, not tamper, True, True])
 
     def test_idle_journal_baseline_mismatch(self):
         source = dict(revision="6b7bf4d1918012e94f12292a79853ab34e2c51d4",
@@ -315,6 +429,78 @@ class Evidence(unittest.TestCase):
         self.assertEqual(old["frame_source"], "unknown")
         self.assertEqual(set(old.values()), {"unknown"})
         self.assertAlmostEqual(candidate["process_cpu_seconds"] - main["process_cpu_seconds"], .05)
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as files:
+            for name, folder, sample in [("report", "pr", candidate), ("main", "main", main)]:
+                files.writestr(f"perf-{name}.json", json.dumps(dict(idle=sample)))
+                files.writestr(f"target/perf/{folder}/idle.log", "idle_activity renders=0 paints=0")
+        ci.update(run_attempt=1, run_started_at="2026-12-16T19:54:18Z")
+        push.update(run_attempt=1, run_started_at="2026-12-16T19:04:30Z")
+        perf.update(expired=False, created_at="2026-12-16T20:10:35Z",
+                    digest="sha256:" + sha(archive.getvalue()))
+        artifact.update(expired=False, created_at="2026-12-16T19:19:41Z")
+        job = dict(id=153748698687, name="macos", run_id=ci["id"], run_attempt=1,
+                   head_sha=source["head"], started_at="2026-12-16T19:54:23Z",
+                   status="in_progress")
+        baseline = dict(job, id=153711801299, run_id=push["id"], head_sha=rev,
+                        started_at="2026-12-16T19:04:31Z", completed_at="2026-12-16T19:19:46Z")
+        routes = {
+            "workflows/ci.yml/runs?event=pull_request&head_sha=" + source["head"]:
+                dict(workflow_runs=[ci]),
+            "runs/49890162500/artifacts?per_page=100&page=1": dict(total_count=1, artifacts=[perf]),
+            "artifacts/17041909145/zip": archive.getvalue(),
+            "runs/49890162500/attempts/1/jobs?per_page=100&page=1":
+                dict(total_count=2, jobs=[dict(name="linux")]),
+            "runs/49890162500/attempts/1/jobs?per_page=100&page=2": dict(total_count=2, jobs=[job]),
+            "runs/49879643138": push,
+            "runs/49879643138/artifacts?per_page=100&page=1": dict(total_count=1, artifacts=[artifact]),
+            "runs/49879643138/attempts/1/jobs?per_page=100&page=1": dict(total_count=1, jobs=[baseline]),
+        }
+
+        def assemble():
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(globals(), OUT=Path(tmp),
+                    current=lambda: source, api=lambda path, raw=False: routes[path]):
+                d15()
+                return json.loads((OUT / "d15.json").read_text())
+
+        for conclusion, gate in [(None, "failure"), ("failure", "success"), ("failure", None)]:
+            ci.update(conclusion=conclusion, status="completed" if conclusion else "in_progress")
+            job["steps"] = [dict(name="Perf gate", conclusion=gate, status="completed")] if gate else []
+            saved = assemble()
+            self.assertEqual(saved["perf_gate"], gate or "unknown")
+            self.assertEqual(saved["candidate_source"]["conclusion"], conclusion)
+            self.assertEqual(saved["candidate_source"]["job"], job["id"])
+            self.assertEqual((saved["candidate"], saved["baseline"]), ("matched", "unmatched"))
+            for role, expected in [("candidate", candidate), ("baseline", main)]:
+                actual = saved[role + "_sample"]
+                fields = actual.pop("activity")
+                self.assertEqual(actual, expected)
+                self.assertEqual((fields["renders"], fields["paints"]), ("0", "0"))
+                self.assertEqual((fields["pending_polls"], fields["frame_source"]), ("unknown",)*2)
+        job["steps"] = [dict(name="Perf gate", conclusion="failure", status="completed")]
+        routes["runs/49890162500/attempts/1"] = dict(ci)
+        ci.update(run_attempt=2, run_started_at="2026-12-16T20:11:00Z", conclusion="success")
+        saved = assemble()
+        self.assertEqual(saved["candidate_source"]["attempt"], 1)
+        self.assertEqual(saved["perf_gate"], "failure")
+        for change in [dict(run_id=1), dict(run_attempt=2), dict(head_sha=rev),
+                       dict(completed_at="2026-12-16T20:10:00Z")]:
+            with patch.dict(job, change):
+                saved = assemble()
+                self.assertEqual((saved["candidate"], saved["perf_gate"]), ("unknown", "unknown"))
+                self.assertEqual(saved["candidate_sample"]["process_cpu_seconds"], .06)
+
+        empty = io.BytesIO()
+        with zipfile.ZipFile(empty, "w"):
+            pass
+        routes["artifacts/17041909145/zip"] = empty.getvalue()
+        perf["digest"] = "sha256:" + sha(empty.getvalue())
+        saved = assemble()
+        self.assertEqual((saved["candidate"], saved["perf_gate"]), ("unknown", "failure"))
+        self.assertNotIn("candidate_sample", saved)
+        perf["workflow_run"] = push
+        self.assertEqual(assemble()["perf_gate"], "unknown")
 
 
 if __name__ == "__main__":
