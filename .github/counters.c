@@ -31,7 +31,7 @@ static Point point(void) {
         p.status = -2;
     }
     p.cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    p.ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    p.ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     return p;
 }
 

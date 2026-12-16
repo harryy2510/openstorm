@@ -26,7 +26,9 @@ jobs:
           mkdir evidence perf-main
           git diff --exit-code "$P" HEAD -- . ':!.github'
           test "$(git rev-parse "$P^{tree}")" = 0896c996792035245489280ca8d14ecb471fe956
-          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export SDKROOT
+          xcrun --sdk "$SDKROOT" --show-sdk-build-version > evidence/sdk-build.txt
           {
             echo "$GITHUB_SHA $GITHUB_RUN_ID $ImageOS $ImageVersion $SDKROOT"
             uname -a
@@ -77,11 +79,13 @@ jobs:
             stat -f '%d %i %T' target/search-fixture/search-fixture-v1
             mount | grep -E ' on / | on /System/Volumes/Data '
             uptime
+            vm_stat
             ps -A -r -o pcpu,comm | sed -n '1,16p'
           } | tee evidence/before.txt
           set -x
           target/release/storm-perf run --app target/release/openstorm --base perf-main/openstorm --base-out perf-main.json --base-revision "$M" --base-run-id "$GITHUB_RUN_ID" --revision "$P" --run-id "$GITHUB_RUN_ID" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf --search-cache target/search-fixture
           uptime > evidence/after.txt
+          vm_stat >> evidence/after.txt
           python3 .github/read-counters.py | tee evidence/summary.jsonl
       - uses: actions/upload-artifact@v4
         if: always()

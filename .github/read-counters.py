@@ -64,3 +64,20 @@ for role, report in (("pr", "perf-report.json"), ("main", "perf-main.json")):
                               worker=worker, units=["ns", "thread_ns", "process_disk_bytes",
                                                     "process_pageins"],
                               bracket=delta(start, end), sampled=totals)))
+
+# Only touch contents after the last timed session.
+import hashlib
+root = Path("target/search-fixture/search-fixture-v1")
+digest = hashlib.sha256()
+files = 0
+for path in sorted(root.rglob("*")):
+    if path.is_symlink():
+        raise ValueError("unexpected link")
+    if path.is_dir():
+        continue
+    digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+    digest.update(hashlib.sha256(path.read_bytes()).digest())
+    files += 1
+if files != 50000 or digest.hexdigest() != "ff173abbd818aa84cc731ab866d6f15b3de6408ca6c4c98039aa2cc28b01a122":
+    raise ValueError("fixture differs from the archived controls")
+print(json.dumps(dict(files=files, sha256=digest.hexdigest())))
