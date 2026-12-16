@@ -145,14 +145,12 @@ impl DebugPanel {
             let (node, path) = tools.direct_node()?;
             let adapter = debug_adapter(adapter)?;
             let root = root.canonicalize()?;
+            require_stop_tools(&path)?;
             let launch = match launch {
-                DebugLaunch::Node { program, arguments } => {
-                    require_stop_tools(&path)?;
-                    DebugLaunch::Node {
-                        program: program.canonicalize()?,
-                        arguments,
-                    }
-                }
+                DebugLaunch::Node { program, arguments } => DebugLaunch::Node {
+                    program: program.canonicalize()?,
+                    arguments,
+                },
                 chrome => chrome,
             };
             DebugSession::start_with_path(node, adapter, root, launch, breakpoints, Some(path))
@@ -462,7 +460,7 @@ impl Render for DebugPanel {
     }
 }
 
-// js-debug runs sh by name on Stop and uses pgrep to find descendants.
+// js-debug needs sh and pgrep on Stop and when it fails to attach to Chrome.
 // Check the adapter's actual PATH without adding competing Node installations.
 fn require_stop_tools(path: &std::ffi::OsStr) -> io::Result<()> {
     for tool in ["sh", "pgrep"] {
@@ -472,7 +470,7 @@ fn require_stop_tools(path: &std::ffi::OsStr) -> io::Result<()> {
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Add {tool} to PATH to stop Node and its children."),
+                format!("Add {tool} to PATH to stop Node or Chrome and their children."),
             ));
         }
     }

@@ -102,6 +102,10 @@ impl Mounted {
     fn reject(&mut self, node: Option<PathBuf>, reason: &str) {
         self.panel.update(&mut self.cx, |p, _| p.tools.node = node);
         self.cx.dispatch_action(DebugCurrentFile);
+        self.assert_rejected(reason);
+    }
+
+    fn assert_rejected(&mut self, reason: &str) {
         self.wait(|s| matches!(s.status, DebugStatus::Failed(_)));
         self.panel.read_with(&self.cx, |panel, _| {
             assert!(panel.session.is_none() && panel.task.is_none());
@@ -111,7 +115,7 @@ impl Mounted {
             };
             assert!(message.contains(reason), "{message}");
         });
-        for marker in ["decoy-ran", "invoked", "launch"] {
+        for marker in ["decoy-ran", "invoked", "adapter", "path", "launch"] {
             assert!(!self.root.join(marker).exists(), "{marker}");
         }
     }
@@ -227,11 +231,20 @@ async fn debug_chrome_selection(cx: &mut TestAppContext) {
         panel.browser = Some(browser.clone());
     });
     let url = "https://example.test/a?b=c";
-    run.window
-        .update(&mut run.cx, |view, window, cx| {
-            view.confirm_debug_text(DebugText::ChromeUrl, url.into(), window, cx);
-        })
-        .unwrap();
+    let start = |run: &mut Mounted| {
+        run.window
+            .update(&mut run.cx, |view, window, cx| {
+                view.confirm_debug_text(DebugText::ChromeUrl, url.into(), window, cx);
+            })
+            .unwrap();
+    };
+    start(&mut run);
+    run.assert_rejected("Add sh to PATH to stop Node or Chrome");
+    symlink("/bin/sh", bin.join("sh")).unwrap();
+    start(&mut run);
+    run.assert_rejected("Add pgrep to PATH to stop Node or Chrome");
+    symlink("/usr/bin/pgrep", bin.join("pgrep")).unwrap();
+    start(&mut run);
     let launch = format!("pwa-chrome\n{}\n{url}\n[]", text(&browser));
     run.recorded(&shim, &launch);
     let expected = env::join_paths([shim.parent().unwrap(), &bin, &unused]).unwrap();
