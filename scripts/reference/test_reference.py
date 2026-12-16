@@ -1,5 +1,6 @@
 """Hosted CI only. No Mac, network, archives or credentials from outside this test."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,6 +98,25 @@ def archive(path, entries):
             z.writestr(member, data)
 
 
+# This contract belongs to the test. A production omission must leave it intact.
+COLLECTOR = {name: f'diagnostic for {name}'.encode() for name in (
+    'hardware.json', 'summary.md', 'assessment.txt',
+    'perf-report.json', 'perf-tools.json', 'perf-large.json', 'perf-projects.json',
+    'run.log', 'compare.log', 'tools.log', 'large.log', 'projects.log',
+    'work/projects/projects.log', 'work/tools/111-22/tool_type.log', 'work/tools/111-22/tool_scroll.log',
+    'work/run/pr/startup.log', 'work/run/pr/open.log', 'work/run/pr/type.log', 'work/run/pr/scroll.log',
+    *(f'work/run/pr/{name}-{n}.log' for n in range(3) for name in ('search', 'analysis', 'find-in-files')),
+    'work/large/5242880-false-type.log', 'work/large/5242880-false-horizontal.log',
+    'work/large/5242880-true-type.log', 'work/large/5242880-true-vertical.log',
+    'work/large/104857600-false-type.log', 'work/large/104857600-false-vertical.log',
+    'work/large/104857600-true-type.log', 'work/large/104857600-true-vertical.log',
+)}
+
+
+def checksum(data):
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
 class Attempt(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -134,20 +154,12 @@ class Attempt(unittest.TestCase):
         self.assertEqual(perf.read_bytes(), b'harness')
         self.assertEqual((app / ref.MAIN).read_bytes(), b'nightly')
         self.assertFalse((perf.parent / 'openstorm').exists())
-        files = list(ref.REQUIRED) + ['work/projects/projects.log', 'work/run/pr/startup.log',
-                 'work/run/pr/open.log', 'work/run/pr/type.log', 'work/run/pr/scroll.log',
-                 'work/tools/111-22/tool_type.log', 'work/tools/111-22/tool_scroll.log']
-        files.extend(f'work/run/pr/{name}-{n}.log' for n in range(3)
-                     for name in ('search', 'analysis', 'find-in-files'))
-        for size in (5242880, 104857600):
-            for wrap in ('false', 'true'):
-                direction = 'horizontal' if size == 5242880 and wrap == 'false' else 'vertical'
-                files.extend(f'work/large/{size}-{wrap}-{mode}.log' for mode in ('type', direction))
-        for name in files:
+        kwargs['stdout'].write('collector log')
+        for name, data in COLLECTOR.items():
             if name != self.omit:
                 path = out / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b'diagnostic')
+                path.write_bytes(data)
         if self.fail_gate:
             raise subprocess.CalledProcessError(1, args)
 
@@ -167,7 +179,8 @@ class Attempt(unittest.TestCase):
         manifest = dict(sha=SHA, repository='harryy2510/openstorm', nightly_run_id=101,
                         repository_id=91, ci_run_id=99, ci_attempt=1, artifact_id=100, nightly_attempt=1,
                         release_id=102, asset_id=103, notes_sha256='e' * 64,
-                        artifact_digest=ref.digest(inputs / ref.CI), asset_digest=ref.digest(inputs / ref.NIGHTLY))
+                        artifact_digest=checksum((inputs / ref.CI).read_bytes()),
+                        asset_digest=checksum((inputs / ref.NIGHTLY).read_bytes()))
         (inputs / 'manifest.json').write_text(json.dumps({**manifest, **changes}))
         with patch.dict(os.environ, {**ENV, **(env or {})}, clear=True), \
              patch.object(subprocess, 'run', self.mock_run), patch.object(subprocess, 'check_output', self.arch):
@@ -206,19 +219,22 @@ class Attempt(unittest.TestCase):
         index = json.loads((self.evidence / 'attempt.json').read_text())
         self.assertTrue(index['passed'])
         self.assertEqual((index['candidate'], index['reference_run_id'], index['attempt']), (SHA, '123', '2'))
-        self.assertEqual(index['executables'], {name: ref.digest(self.root / 'verified' / name)
-                         for name in ('storm-perf', 'OpenStorm.app/Contents/MacOS/openstorm')})
-        for name in (*ref.REQUIRED, 'manifest.json', 'reference.log', 'work/tools/111-22/tool_type.log'):
-            self.assertEqual(index['files'][name], ref.digest(self.evidence / name))
-        for self.omit in (*ref.REQUIRED, 'work/run/pr/type.log', 'work/tools/111-22/tool_scroll.log'):
-            with self.assertRaisesRegex(ValueError, 'missing evidence'):
+        self.assertEqual(index['executables'], {'storm-perf': checksum(b'harness'),
+                         'OpenStorm.app/Contents/MacOS/openstorm': checksum(b'nightly')})
+        expected = {**COLLECTOR, 'manifest.json': (self.root / 'inputs/manifest.json').read_bytes(),
+                    'reference.log': b'collector log'}
+        self.assertEqual(index['files'], {name: checksum(data) for name, data in expected.items()})
+        for name, data in expected.items():
+            self.assertEqual((self.evidence / name).read_bytes(), data, name)
+        for self.omit in COLLECTOR:
+            with self.subTest(missing=self.omit), self.assertRaisesRegex(ValueError, 'missing evidence'):
                 self.attempt()
         self.omit = None
         self.fail_gate = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.attempt()
         self.assertFalse(json.loads((self.evidence / 'attempt.json').read_text())['passed'])
-        self.assertEqual((self.evidence / 'projects.log').read_bytes(), b'diagnostic')
+        self.assertEqual((self.evidence / 'projects.log').read_bytes(), COLLECTOR['projects.log'])
         self.assertIn('CalledProcessError', (self.evidence / 'reference.log').read_text())
 
 
