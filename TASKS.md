@@ -779,7 +779,7 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - done when: `debug_path_isolation` overlaps two sessions with recording adapters. Assert each actual PATH, cwd, distinct temporary storage, unrelated inherited variables and the exact recorder chosen by a descendant invoking `/usr/bin/env node` against a competitor. Check the parent and an ordinary launch retain their environment. `debug_launch_arguments` captures DAP requests with PATH supplied. Require the exact absolute shim for Node and the configured browser or default for Chrome, preserving URL and runtime arguments. `debug_path_cleanup` checks stop and drop reap launched work and permit restart. Retain both mapped real adapter tests.
 
 ### T105 Use Run's Node selection in the Debug panel
-- status: todo
+- status: done
 - needs: T98, T103, T104
 - crates: storm-app (debug_panel.rs and tests)
 - scope: Replace debugger_executables' Node lookup with T103 on the background executor for Node and Chrome. Pass its path pair through T104, retaining the configured or bundled adapter, UTF-8 DAP checks and browser selection.

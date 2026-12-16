@@ -162,3 +162,7 @@ Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` in
 
 - Inspect the last frame with `Window::painted_quads` (gpui-pre 0.3.16 `src/window.rs:3504,3751`). Match the scaled 3 px error fill at distinct horizontal positions in a vertical split (`crates/storm-editor/src/editor.rs:2511-2518`).
 - GPUI's deterministic scheduler polls background work while advancing time (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:452-470`). For a stalled child, poll the same future on a real thread with `block_on` (futures-executor 0.3.34 `src/local_pool.rs:313`). Require `test_kill_process` to return `SRCH` for the recorded PID after cancellation (rustix 1.1.6 `src/process/kill.rs:65`). For stale replies, hold the finished result before publication with oneshots (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`).
+
+## Debug panel Node selection
+
+Record the executable, cwd, PATH and arguments separately for each PID before forwarding to real Node (`crates/storm-app/src/debug_panel/selection.rs`, `Selection::install`). The pinned js-debug adapter can probe a different Node with `--version` for renamed runtimes (`src/targets/node/nodeBinaryProvider.ts:302-326,386-392`). Match the adapter file and the actual program independently. In the project directory js-debug rewrites the absolute script to `./debug.cjs` (`src/targets/node/processLauncher.ts:32-42`). For a bare-name child, inherit PATH alone so the adapter does not attach to that second process.
