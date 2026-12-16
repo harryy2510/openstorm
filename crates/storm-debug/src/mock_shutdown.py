@@ -1,6 +1,7 @@
 """A DAP peer which leaves evaluations outstanding until both disconnects arrive."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,7 +41,18 @@ while True:
         respond(request)
         write("event", event="initialized", sessionId=session)
     elif command == "launch":
-        mode, limit = request["arguments"]["args"]
+        if Path("record").exists():
+            mode, limit = "ack", 0
+            Path("launch.json").write_text(json.dumps(request["arguments"]))
+            Path("adapter-pid").write_text(str(os.getpid()))
+            Path("cwd").write_bytes(os.getcwdb())
+            for key in ("PATH", "TMPDIR", "HOME", "CARGO_PKG_NAME"):
+                Path(key).write_bytes(os.environb[key.encode()])
+            if Path("probe").exists():
+                result = subprocess.check_output(["/usr/bin/env", "node"])
+                Path("descendant").write_bytes(result)
+        else:
+            mode, limit = request["arguments"]["args"]
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
@@ -77,7 +89,8 @@ while True:
         child.terminate()
         child.wait(timeout=2)
         Path("terminated").write_text("worker then root")
-        respond(evaluations[0], success=False)
+        if evaluations:
+            respond(evaluations[0], success=False)
         respond(disconnects[0], success=mode != "reject")
         if mode != "timeout":
             respond(request)

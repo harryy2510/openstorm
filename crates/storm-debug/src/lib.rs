@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     io::{self, BufReader, BufWriter},
     path::Path,
     process::{Child, Command, Stdio},
@@ -119,6 +120,16 @@ pub struct Session {
 impl Session {
     /// Start a configured, pinned `flatSessionLauncher.js` with no port argument.
     pub fn start(node: &Path, adapter: &Path, project: &Path) -> Result<Self, Error> {
+        Self::start_with_path(node, adapter, project, None)
+    }
+
+    /// Override PATH only for this adapter and its descendants.
+    pub fn start_with_path(
+        node: &Path,
+        adapter: &Path,
+        project: &Path,
+        path: Option<OsString>,
+    ) -> Result<Self, Error> {
         let storage = tempfile::Builder::new()
             .prefix("openstorm-dap-")
             .tempdir()?;
@@ -127,6 +138,9 @@ impl Session {
             .arg(adapter.canonicalize()?)
             .current_dir(project)
             .env("TMPDIR", storage.path());
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
         let mut session = Self::spawn(&mut command)?;
         session._storage = Some(storage);
         Ok(session)

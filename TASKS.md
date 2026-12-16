@@ -694,7 +694,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: `packaged_lint` opens a TS project with tsconfig, type-aware lint enabled and `typescript/no-floating-promises` set to error. With only an async function saved, insert an unsaved call, assert the exact Oxlint rule, severity, range and marker, then remove the call and require clearing with disk bytes unchanged. Record the actual bundled child path and check T91 decoys stay untouched. `packaged_lint_failure` uses a separately re-sealed test copy missing the helper and requires visible failure without fallback. Fail CI on timeout, missing assertions or leaked children.
 
 ### T95 Keep typing and scroll evidence for every round
-- status: todo
+- status: done
 - needs: T69, T85
 - crates: storm-perf, .claude/skills/perf
 - scope: In `storm-perf run`, give each ordinary typing and scroll session its own stderr log under the existing work directory and index it in an uploaded `*.log` alongside the reports. Record the session, round, actual execution order, candidate or baseline, source run ID and full revision when supplied, and the corresponding per-role sample index and pooled frame range, keeping diagnostic work outside measured intervals.
@@ -772,7 +772,7 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - done when: `direct_node_order` asserts literal executable and PATH values for both APIs with competing absolute entries, empty and relative entries, non-executables, absent PATH and Finder's `/usr/bin:/bin:/usr/sbin:/sbin`. Check injected fallbacks and D25 defaults (/opt/homebrew/bin then /usr/local/bin on macOS only). `direct_node_override` checks a symlink named node in a directory with spaces ahead of a competitor, a renamed executable with no search directories (/dev/null PATH), and non-UTF-8 path bytes. Reject empty, relative, missing, dangling, directory and non-executable overrides despite a working fallback. Retain T102's wrapper and descendant tests.
 
 ### T104 Isolate the debug adapter's child PATH
-- status: todo
+- status: done
 - needs: T59, T65
 - crates: storm-debug (lib.rs, client.rs and tests)
 - scope: Thread an explicit OsString PATH through DebugSession and Session to [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) for the adapter alone. Keep existing start calls inheriting PATH, project cwd, private TMPDIR, D18 cleanup and separate Node and Chrome launch arguments.
@@ -785,12 +785,19 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - scope: Replace debugger_executables' Node lookup with T103 on the background executor for Node and Chrome. Pass its path pair through T104, retaining the configured or bundled adapter, UTF-8 DAP checks and browser selection.
 - done when: Mounted `debug_node_errors` checks T103's invalid overrides, missing Node and a non-UTF-8 Node runtime with a valid adapter. Require actionable panel errors before spawn, untouched project and PATH decoys and recovery after repair. A stale executable shim with a missing interpreter must fail without fallback. Extend Linux Actions' `js_debug_ui_` smoke with Finder PATH and injected fallback, terminal PATH precedence and an explicit name-sensitive symlink over a working competitor. Have forwarding shims record their invoked path, arguments, cwd and PATH before executing real Node. Prove separate launches of the pinned adapter and target script through the selected shim, distinguish version probes, and check a bare-name Node descendant independently for the named override. Repeat with a renamed absolute shim outside PATH so a bare runtime cannot pass. Retain the gutter breakpoint, watch, step and stop checks. `debug_chrome_selection` checks the same adapter selection with a distinct browser and unchanged browser arguments. Keep Linux's real Chrome and macOS's mapped Node smoke green.
 
+### T106 Prove mapped Node debugging from the Mac ZIP
+- status: todo
+- needs: T59, T65
+- crates: storm-app (debug_panel/packaged.rs and opt-in wiring), scripts/release, .github/workflows/ci.yml
+- scope: Add a required macOS Actions smoke on PRs and main after timed sessions whenever packaging succeeds, even after a perf failure. From an unrelated cwd with a fresh profile and `OPENSTORM_JS_DEBUG` unset, run the release app extracted from this job's ZIP under a path with spaces and drive the mounted Debug panel through normal actions, leaving T105's Node selection and existing smoke tests intact.
+- done when: `packaged_debug` records the actual adapter process argv and requires the extracted app's `Contents/Resources/js-debug/src/flatSessionLauncher.js` over stdio (D18). Set a breakpoint on the TypeScript increment, add the watch `answer + 1` and invoke Debug Current File on the saved JavaScript with a source map that shifts line numbers. Require the exact TypeScript path and line in both the top frame and active editor at the breakpoint and after Step Over, local `answer` values 40 then 42 and watch values 41 then 43. Resume to console output `fixture answer 42` with the target kept alive. `packaged_debug_stop` verifies distinct live PIDs from the adapter launch and the target’s own `process.pid` before Stop and requires Stopped and both PIDs gone before app exit or harness cleanup. Fail on timeout, premature exit, missing evidence or leaks and clean up on failure.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65, T89, T94, T98, T100, T101, T105
+- needs: T47, T57, T65, T89, T94, T98, T100, T101, T105, T106
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103 through T105 selection and isolation tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94, T97, T98 and T102 through T105 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103 through T105 selection and isolation tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T106's extracted ZIP launch and teardown from the same main CI run. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94, T97, T98 and T102 through T106 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo

@@ -286,6 +286,17 @@ impl Run {
         file: Option<&Path>,
         log: &Path,
     ) -> io::Result<Self> {
+        Self::start_with_stderr(app, env, session, file, File::create(log)?.into())
+    }
+
+    /// The caller owns the drain when stderr is a pipe.
+    pub fn start_with_stderr(
+        app: &Path,
+        env: &[(String, String)],
+        session: &str,
+        file: Option<&Path>,
+        stderr: Stdio,
+    ) -> io::Result<Self> {
         let mut command = Command::new(app);
         command
             .envs(env.iter().map(|(key, value)| (key, value)))
@@ -297,7 +308,7 @@ impl Run {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(File::create(log)?);
+            .stderr(stderr);
         if let Some(file) = file {
             command.arg(file);
         }
@@ -394,9 +405,12 @@ impl Run {
                     ));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let status = self.child.wait()?;
+                    let reason = match self.child.try_wait()? {
+                        Some(status) => format!("exited ({status})"),
+                        None => "closed stdout or exited".to_owned(),
+                    };
                     return Err(io::Error::other(format!(
-                        "the app exited ({status}) before the {name} event"
+                        "the app {reason} before the {name} event"
                     )));
                 }
             };
@@ -643,6 +657,18 @@ mod tests {
         assert_eq!(end.json["file"], "a.ts");
         drop(run);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnected_stdout_keeps_available_status() {
+        let dir = temp_dir("exit-status");
+        let app = fake_app(&dir, "exit 3");
+        let mut run = start(&app, "type", None, &dir.join("log"));
+        let status = run.child.wait().unwrap();
+        let error = run.wait_for("end", Duration::from_secs(10)).unwrap_err();
+        assert!(error.to_string().contains(&status.to_string()), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
