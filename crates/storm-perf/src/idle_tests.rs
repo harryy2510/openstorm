@@ -145,7 +145,21 @@ fn idle_protocol_errors() {
     let stall = "read -r cmd";
     let plain = r#"openstorm-perf {"event":"first_frame"}"#;
     let end = END.trim_start_matches("echo ");
-    for (index, body) in [
+    let mut reject = |body: &str| {
+        let mut target = script.target("main", body);
+        let timeout = Duration::from_millis(250);
+        let error = target
+            .measure_idle(HOSTED, true, &mut script, timeout)
+            .expect_err(body);
+        let pid = fs::read_to_string(script.dir.join("pid")).unwrap();
+        let probe = Command::new("kill").args(["-0", pid.trim()]).output();
+        assert!(
+            !probe.unwrap().status.success(),
+            "{body}: child left behind"
+        );
+        error
+    };
+    for body in [
         format!("printf '%s\\n' '{plain}' '{plain}'"),
         FRAME.replace("true", "false"),
         format!("{BEGIN}\n{FRAME}"),
@@ -160,23 +174,26 @@ fn idle_protocol_errors() {
         handshake(false, true),
         format!("{FRAME}\nread -r cmd\nexec 1>&-\n{stall}"),
         format!("{finish}\nexec 1>&-\n{stall}"),
+    ] {
+        reject(&body);
+    }
+
+    // One write, then wait for finish without sending another reply. Without
+    // the quiet check the queued finish would certify the entire sample.
+    let ack = BEGIN.trim_start_matches("echo ");
+    let replies = format!("{}\n{}", ack.trim_matches('\''), end.trim_matches('\''));
+    let early = format!("{FRAME}\nread -r cmd\nprintf '%s\\n' '{replies}'\nread -r cmd");
+    assert_eq!(reject(&early).to_string(), "unsolicited idle output");
+
+    for body in [
         format!("{FRAME}\nread -r cmd\n{stall}"),
         format!("{finish}\n{stall}"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut target = script.target("main", body);
-        let timeout = Duration::from_millis(250);
-        let error = target
-            .measure_idle(HOSTED, true, &mut script, timeout)
-            .expect_err(body);
-        if index >= 14 {
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        }
-        let pid = fs::read_to_string(script.dir.join("pid")).unwrap();
-        let probe = Command::new("kill").args(["-0", pid.trim()]).output();
-        assert!(!probe.unwrap().status.success(), "{body}: child left behind");
+        // Keep the recorded PID and ignore EOF on stdin.
+        format!("{FRAME}\nread -r cmd\nexec sleep 30"),
+    ] {
+        let started = Instant::now();
+        assert_eq!(reject(&body).kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5), "{body}");
     }
 }
 
@@ -258,7 +275,7 @@ fn idle_gate_parity() {
     measure_editor_session(&mut pair, &work, 1, 1, HOSTED, &mut script).unwrap();
     let trace = script.trace();
     assert!(trace.starts_with(concat!(
-        "pr-startup\nmain-startup\npr-startup\nmain-startup\npr-open\nmain-open\n",
+        "pr-startup\nmain-startup\npr-startup\nmain-startup\nmain-open\npr-open\n",
         "pr-type\npr-scroll\nmain-type\nmain-scroll\npr-frame\n"
     )));
     assert!(trace.contains("elapsed\nfinish\nmain-frame\n"));

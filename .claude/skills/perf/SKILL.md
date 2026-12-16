@@ -51,6 +51,8 @@ Add a table under "Budget impact": metric, budget, before, after, where measured
 
 ## Traps reviews have caught
 
+- **Idle protocol tests.** Send both valid replies together and keep stdin open to expose a missing quiet check. Use `exec sleep` to keep the child PID alive after stdin EOF, then check timeout, elapsed time and reaping (`crates/storm-perf/src/idle_tests.rs:181-198`). [Child::wait](https://doc.rust-lang.org/std/process/struct.Child.html#method.wait) closes stdin before waiting, so a child blocked on a read alone cannot prove bounded cleanup.
+
 - **Duplicate event fields.** `serde_json` 1.0.157 `src/value/de.rs:136-144` replaces repeated keys. Read top-level fields with `MapAccess::next_entry` before accepting a perf event. Call `Deserializer::end` to reject trailing input (`src/de.rs:146`). Use raw JSON lines for duplicate-field tests because `json!` collapses them.
 
 - **Cost per frame that grows with line length.** GPUI's `shape_line` and layout cache hash, shape and walk the whole string every frame, even the parts off screen. A 5 MB minified line then costs a 5 MB copy, hash and glyph walk per frame and about 120 MB of cached glyphs. Clip every line to the visible columns plus one before shaping (PR #4).
