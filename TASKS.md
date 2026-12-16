@@ -687,7 +687,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: Mounted `lint_problems` checks the row, marker in both splits, navigation after emoji and clearing on an unsaved fix. `lint_stale` holds a success and an error across edits and close/reopen at the same path and version. Neither may restore rows, markers, fixes or status for the old rope. `lint_lifecycle` checks cancellation on replacement and project close, one active job per project, no launch above 512 KiB and no surviving child. `lint_failure` shows missing helper, spawn, exit and timeout errors and clears status after recovery.
 
 ### T94 Prove type-aware Problems from the Mac ZIP
-- status: todo
+- status: done
 - needs: T93
 - crates: storm-app, scripts/release, .github/workflows/ci.yml
 - scope: Add a required hosted macOS CI smoke after packaging on PRs and main. Launch the extracted release app from an unrelated directory with a fresh profile, `OXLINT_TSGOLINT_PATH` unset and no installed linter, and drive the normal editor and Problems path.

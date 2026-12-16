@@ -29,6 +29,7 @@ mod projects;
 mod search;
 mod tool_workload;
 
+pub use crate::problems::packaged::run_packaged_lint;
 pub use projects::run_projects;
 
 /// A separate process measures both index operations without opening a window.
