@@ -1,8 +1,8 @@
-name: Find in Files open and read (407)
+name: Find in Files ordered reads (407)
 
 on:
   push:
-    branches: [agent/407-find-open-read]
+    branches: [agent/407-find-ordered]
 
 permissions:
   contents: read
@@ -21,26 +21,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build both arms from the same locked sources
+        with:
+          components: clippy
+      - name: Build one instrumented binary for both arms
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p target/{control,probe,evidence}
+          mkdir -p target/evidence
           printf '%s %s %s %s %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ImageOS" "$ImageVersion" "$REVISION" > target/evidence/runner.txt
           uname -a >> target/evidence/runner.txt
           rustc -Vv >> target/evidence/runner.txt
           test "$(uname -m)" = arm64
           git diff --exit-code "$REVISION" HEAD -- . ':!.github'
+          python3 .github/install-ordered.py
+          cargo clippy --locked -p storm-search --lib -- -D warnings
+          cargo test --locked -p storm-search
           cargo build --locked --release --bin openstorm --bin storm-perf
-          cp target/release/openstorm target/control/
-          git apply .github/find-open-read.patch
-          cargo build --locked --release --bin openstorm --bin storm-perf
-          cp target/release/openstorm target/probe/
-          cargo test --locked -p storm-search find_stage_costs
-          cargo test --locked -p storm-search find_probe_parity
-          git apply -R .github/find-open-read.patch
-          git diff --exit-code
-          shasum -a 256 target/{control,probe}/openstorm target/release/storm-perf > target/evidence/binaries.sha256
+          shasum -a 256 target/release/{openstorm,storm-perf} > target/evidence/binaries.sha256
+          cargo test --locked --release -p storm-app find_stage_costs_first_hit
 
       - uses: actions/cache/restore@v4
         id: a
@@ -87,13 +85,13 @@ jobs:
       - run: .github/find-trees.sh park G '${{ steps.g.outputs.cache-hit }}' '${{ steps.g.outputs.cache-matched-key }}'
       - run: .github/find-trees.sh measure GHGH control
 
-      - name: Reconcile all 16 callbacks, workload counts and split records
+      - name: Reconcile all 16 callbacks, ordered matches and speculative work
         shell: bash
         run: python3 .github/find-compare.py | tee target/evidence/slots.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: find-open-read-407
+          name: find-ordered-407
           path: |
             target/evidence/**/*.txt
             target/evidence/**/*.json

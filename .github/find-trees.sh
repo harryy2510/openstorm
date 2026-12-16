@@ -2,7 +2,7 @@
 set -euo pipefail
 fixture=search-fixture-v1
 evidence=target/evidence
-app=target/${VARIANT:-control}/openstorm
+app=target/release/openstorm
 perf=target/release/storm-perf
 
 # Match search_fixture::prepare without opening any project file. A regenerated
@@ -26,7 +26,7 @@ case ${1:-} in
     measure)
         export ORDER="$2" BLOCK="$evidence/$2" VARIANT="$3"
         case "$VARIANT" in
-            control) revision=$REVISION ;;
+            control) revision=$GITHUB_SHA ;;
             probe) revision=$GITHUB_SHA ;;
             *) exit 1 ;;
         esac
