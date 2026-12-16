@@ -268,22 +268,28 @@ impl Probe<'_> {
         searcher: &mut Searcher,
         sink: &mut Collector<'_>,
     ) -> io::Result<()> {
-        let (file, n) = self.time(
+        let mut n = 0;
+        let opened = self.time(
             || {
                 let mut file = open()?;
-                let n = if len <= SMALL_FILE_BYTES as u64 {
-                    file.read(small)?
-                } else {
-                    0
-                };
-                Ok::<_, io::Error>((file, n))
+                if len <= SMALL_FILE_BYTES as u64 {
+                    // Request only the expected bytes plus one for growth.
+                    n = file.read(&mut small[..=len as usize])?;
+                    // A short read can equal stale metadata. Check EOF in the
+                    // spare byte and keep any lookahead for stream replay.
+                    if n != 0 && n as u64 == len {
+                        n += file.read(&mut small[n..=n])?;
+                    }
+                }
+                Ok::<_, io::Error>(file)
             },
             |s, cost| s.open_read += cost,
-        )?;
-        let bytes = &small[..n];
+        );
         if let Some(s) = &mut self.stages {
             s.bytes_read += n as u64;
         }
+        let file = opened?;
+        let bytes = &small[..n];
         let matcher = sink.matcher;
         if n as u64 == len {
             return self.time(
@@ -863,8 +869,11 @@ mod tests {
         assert_eq!(CLOCK_READS.get(), 20);
     }
 
-    #[test]
-    fn find_stage_costs_short_read() {
+    fn search_reader(
+        reader: impl Read,
+        len: u64,
+        stages: Option<&mut FindStages>,
+    ) -> (io::Result<()>, Vec<Hit>) {
         let options = FindOptions::new("needle");
         let matcher = build_matcher(&options).unwrap();
         let cancel = Cancel::new();
@@ -883,26 +892,205 @@ mod tests {
             binary: false,
             cancelled: false,
         };
-        let mut stages = FindStages::default();
-        let mut probe = Probe {
-            stages: Some(&mut stages),
-        };
         CLOCK_READS.set(0);
-        probe
-            .search(
-                || Ok(b"nee".as_slice().chain(b"dle\n".as_slice())),
-                7,
-                &mut [0; SMALL_FILE_BYTES + 1],
-                &mut build_searcher(&options),
-                &mut sink,
-            )
-            .unwrap();
-        assert_eq!(sink.hits.len(), 1);
-        assert_eq!(sink.hits[0].preview, "needle");
+        let result = Probe { stages }.search(
+            || Ok(reader),
+            len,
+            &mut [0; SMALL_FILE_BYTES + 1],
+            &mut build_searcher(&options),
+            &mut sink,
+        );
+        (result, sink.hits)
+    }
+
+    #[test]
+    fn find_stage_costs_short_read() {
+        let mut stages = FindStages::default();
+        let reader = b"nee".as_slice().chain(b"dle\n".as_slice());
+        let (result, hits) = search_reader(reader, 7, Some(&mut stages));
+        result.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].preview, "needle");
         assert_eq!((stages.bytes_read, stages.streams), (7, 1));
         assert_eq!(stages.open_read, Duration::from_micros(1));
         assert_eq!(stages.slice_match, Duration::ZERO);
         assert_eq!(stages.mixed_stream, Duration::from_micros(3));
+    }
+
+    fn needle(line: u64) -> Hit {
+        Hit {
+            line,
+            column: 1,
+            preview: "needle".into(),
+            highlight: 0..6,
+        }
+    }
+
+    #[test]
+    fn find_stale_length() {
+        for measured in [false, true] {
+            let mut stages = FindStages::default();
+            let reader = b"nee".as_slice().chain(b"dle\n".as_slice());
+            let (result, hits) = search_reader(reader, 3, measured.then_some(&mut stages));
+            result.unwrap();
+            assert_eq!(hits, [needle(1)]);
+        }
+    }
+
+    #[test]
+    fn find_eof_read_sizes() {
+        struct Requests<'a>(&'a [u8], Vec<usize>);
+
+        impl Read for Requests<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.1.push(buffer.len());
+                self.0.read(buffer)
+            }
+        }
+
+        for measured in [false, true] {
+            for len in [0, 3, 7] {
+                let mut reader = Requests(b"needle\n", vec![]);
+                let mut stages = FindStages::default();
+                let probe = measured.then_some(&mut stages);
+                let (result, hits) = search_reader(&mut reader, len, probe);
+                result.unwrap();
+                assert_eq!(hits, [needle(1)]);
+                assert_eq!(reader.1[0], len as usize + 1);
+                if len == 7 {
+                    assert_eq!(reader.1, [8, 1]);
+                }
+                if measured {
+                    assert_eq!(stages.bytes_read, 7);
+                    assert_eq!(stages.streams, usize::from(len != 7));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_eof_boundary() {
+        let len = SMALL_FILE_BYTES as u64;
+        let mut prefix = vec![b'x'; SMALL_FILE_BYTES - 7];
+        prefix.extend_from_slice(b"\nneedle");
+        for measured in [false, true] {
+            let mut stages = FindStages::default();
+            let (result, hits) = search_reader(io::empty(), 0, measured.then_some(&mut stages));
+            result.unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(stages.streams, 0);
+
+            let (result, hits) = search_reader(&prefix[..], len, measured.then_some(&mut stages));
+            result.unwrap();
+            assert_eq!(hits, [needle(2)]);
+            assert_eq!(stages.streams, 0);
+
+            let mut growing = vec![b'x'; SMALL_FILE_BYTES - 4];
+            growing.extend_from_slice(b"\nnee");
+            let tail = b"dle\nneedle\nmiss\nneedle";
+            let reader = growing.as_slice().chain(tail.as_slice());
+            let mut stages = FindStages::default();
+            let (result, hits) = search_reader(reader, len, measured.then_some(&mut stages));
+            result.unwrap();
+            assert_eq!(hits, [needle(2), needle(3), needle(5)]);
+            if measured {
+                assert_eq!(stages.streams, 1);
+                assert_eq!(stages.bytes_read, len + tail.len() as u64);
+            }
+        }
+    }
+
+    struct ReadFailure;
+
+    impl Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("lookahead failed"))
+        }
+    }
+
+    #[test]
+    fn find_eof_error() {
+        for measured in [false, true] {
+            let mut stages = FindStages::default();
+            let reader = b"needle\n".as_slice().chain(ReadFailure);
+            let (result, hits) = search_reader(reader, 7, measured.then_some(&mut stages));
+            assert_eq!(result.unwrap_err().to_string(), "lookahead failed");
+            assert!(hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn find_eof_costs() {
+        struct Timed<R>(R, Vec<u64>);
+
+        impl<R: Read> Read for Timed<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.1.push(CLOCK_READS.get());
+                self.0.read(buffer)
+            }
+        }
+
+        for measured in [false, true] {
+            let mut reader = Timed(b"nee".as_slice().chain(b"dle\n".as_slice()), vec![]);
+            let mut stages = FindStages::default();
+            let (result, _) = search_reader(&mut reader, 3, measured.then_some(&mut stages));
+            result.unwrap();
+            if measured {
+                assert_eq!(&reader.1[..2], &[1, 1]);
+                assert!(reader.1[2..].iter().all(|&clock| clock == 3));
+                assert_eq!(CLOCK_READS.get(), 4);
+                assert_eq!(
+                    stages,
+                    FindStages {
+                        bytes_read: 7,
+                        streams: 1,
+                        open_read: Duration::from_micros(1),
+                        mixed_stream: Duration::from_micros(3),
+                        ..FindStages::default()
+                    }
+                );
+            } else {
+                assert_eq!(CLOCK_READS.get(), 0);
+            }
+
+            let mut stages = FindStages::default();
+            let mut reader = Timed(b"needle\n".as_slice(), vec![]);
+            let (result, _) = search_reader(&mut reader, 7, measured.then_some(&mut stages));
+            result.unwrap();
+            if measured {
+                assert_eq!(reader.1, [1, 1]);
+                assert_eq!(CLOCK_READS.get(), 4);
+                assert_eq!(
+                    stages,
+                    FindStages {
+                        bytes_read: 7,
+                        open_read: Duration::from_micros(1),
+                        slice_match: Duration::from_micros(3),
+                        ..FindStages::default()
+                    }
+                );
+            } else {
+                assert_eq!(CLOCK_READS.get(), 0);
+            }
+
+            let mut stages = FindStages::default();
+            let reader = b"needle\n".as_slice().chain(ReadFailure);
+            let (result, _) = search_reader(reader, 7, measured.then_some(&mut stages));
+            assert!(result.is_err());
+            if measured {
+                assert_eq!(CLOCK_READS.get(), 2);
+                assert_eq!(
+                    stages,
+                    FindStages {
+                        bytes_read: 7,
+                        open_read: Duration::from_micros(1),
+                        ..FindStages::default()
+                    }
+                );
+            } else {
+                assert_eq!(CLOCK_READS.get(), 0);
+            }
+        }
     }
 
     #[test]
