@@ -747,7 +747,7 @@ Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report 
 - done when: Headless `idle_activation_history` drives the observer through steady active, inactive then active, loss, and loss then recovery before finish. Assert the exact flag pairs (true/true, false/false, true/false, true/false). `idle_window_lifetime` checks another window cannot certify a closed or replaced window, subscription cleanup on finish, EOF and error, and rejection of reversed commands. `idle_quiet_interval` counts zero probe writes, scheduled frames, timers or polls between replies even across transitions. `ordinary_startup` keeps warm-ups, timed launches, normal use and projects free of the new handshake.
 
 ### T100 Require focused empty-window evidence on the reference Mac
-- status: todo
+- status: done
 - needs: T86
 - crates: scripts/reference/measure
 - scope: In reports.py require both focus fields to be literal true in the ordinary candidate report. Keep T86's other checks, failure diagnostics and separate assessment of inactive project CPU.
