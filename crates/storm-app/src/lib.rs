@@ -559,8 +559,8 @@ fn open_window(
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        perf::on_window_open(window);
-        cx.new(|cx| MainWindow::new(file, root, window, cx))
+        let startup = perf::on_window_open(window);
+        cx.new(|cx| MainWindow::new(file, root, startup, window, cx))
     })
 }
 
@@ -606,6 +606,7 @@ impl Theme {
 
 /// The root view of a main window.
 pub struct MainWindow {
+    startup: Option<perf::Startup>,
     analysis: analysis_index::AnalysisIndex,
     navigation: navigation::Navigation,
     completion_request: u64,
@@ -675,6 +676,7 @@ impl MainWindow {
     fn new(
         file: Option<(PathBuf, Buffer)>,
         root: Option<PathBuf>,
+        startup: Option<perf::Startup>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -694,6 +696,7 @@ impl MainWindow {
             }
         });
         let mut this = Self {
+            startup,
             analysis: analysis_index::AnalysisIndex::default(),
             navigation: navigation::Navigation::default(),
             completion_request: 0,
@@ -1454,7 +1457,9 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        perf::on_render();
+        if let Some(startup) = &self.startup {
+            perf::on_render(startup);
+        }
         if std::mem::take(&mut self.close_requested) {
             window.remove_window();
         }
@@ -1604,7 +1609,7 @@ impl Render for MainWindow {
                     .justify_center()
                     .child(find.clone())
             }))
-            .children(perf::paint_marker())
+            .children(self.startup.clone().map(perf::paint_marker))
     }
 }
 

@@ -1,17 +1,64 @@
 //! One opt-in startup measurement. Only the harness decides when to sample.
 
 use std::cell::Cell;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write as _};
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, AsyncApp, EntityId, Render, Window, WindowHandle};
 
 use super::{MainWindow, Session, emit, try_emit};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Startup {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    renders: u64,
+    paints: u64,
+}
+
+fn record(counts: Option<Counts>) -> String {
+    match counts {
+        Some(Counts { renders, paints }) => {
+            format!("idle_activity renders={renders} paints={paints}")
+        }
+        None => "idle_activity unavailable".into(),
+    }
+}
+
+// One slot on the observed launcher. Each hook checks it at call time,
+// including a marker built before begin or discarded without painting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Activity(Rc<Cell<Option<Counts>>>);
+
+impl Activity {
+    fn arm(&self) -> Armed {
+        self.0.set(Some(Counts::default()));
+        Armed {
+            slot: self.0.clone(),
+        }
+    }
+
+    fn increment(&self, counter: impl FnOnce(&mut Counts) -> &mut u64) {
+        if let Some(mut counts) = self.0.get() {
+            let value = counter(&mut counts);
+            *value = value.saturating_add(1);
+            self.0.set(Some(counts));
+        }
+    }
+}
+
+struct Armed {
+    slot: Rc<Cell<Option<Counts>>>,
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        self.slot.set(None);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Startup {
     Ordinary,
-    Observe,
+    Observe(Activity),
 }
 
 impl Startup {
@@ -23,19 +70,31 @@ impl Startup {
             return None;
         }
         Some(if flag().as_deref() == Some("1") {
-            Self::Observe
+            Self::Observe(Activity::default())
         } else {
             Self::Ordinary
         })
     }
 
-    fn announce(self, write: impl FnOnce(&str), observe: impl FnOnce()) {
+    fn announce(&self, write: impl FnOnce(&str), observe: impl FnOnce()) {
         match self {
             Self::Ordinary => write(r#"{"event":"first_frame"}"#),
-            Self::Observe => {
+            Self::Observe(_) => {
                 write(r#"{"event":"first_frame","idle_focus":true}"#);
                 observe();
             }
+        }
+    }
+
+    pub(super) fn rendered(&self) {
+        if let Self::Observe(activity) = self {
+            activity.increment(|counts| &mut counts.renders);
+        }
+    }
+
+    pub(super) fn painted(&self) {
+        if let Self::Observe(activity) = self {
+            activity.increment(|counts| &mut counts.paints);
         }
     }
 
@@ -48,14 +107,17 @@ impl Startup {
             let probe = Probe {
                 handle: WindowHandle::new(window.window_handle().window_id()),
                 root: root.entity_id(),
-                empty: MainWindow::is_launcher,
+                launcher: launcher_activity,
                 lost: Rc::new(Cell::new(false)),
             };
             cx.spawn(async move |cx| {
                 let read = |expected: &'static str| {
                     cx.background_spawn(async move { command(io::stdin().lock(), expected) })
                 };
-                if let Err(error) = probe.sample(cx, read, try_emit).await {
+                let log = |line: &str| {
+                    let _ = writeln!(io::stderr().lock(), "{line}");
+                };
+                if let Err(error) = probe.sample(cx, read, try_emit, log).await {
                     eprintln!("openstorm: idle focus: {error}");
                     emit(r#"{"event":"error","message":"idle focus handshake failed"}"#);
                 }
@@ -80,11 +142,18 @@ fn command(input: impl BufRead, expected: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn launcher_activity(view: &MainWindow) -> Option<Activity> {
+    match &view.startup {
+        Some(Startup::Observe(activity)) if view.is_launcher() => Some(activity.clone()),
+        _ => None,
+    }
+}
+
 // Neither the typed handle nor the root ID keeps a closed window alive.
 struct Probe<V> {
     handle: WindowHandle<V>,
     root: EntityId,
-    empty: fn(&V) -> bool,
+    launcher: fn(&V) -> Option<Activity>,
     lost: Rc<Cell<bool>>,
 }
 
@@ -94,21 +163,24 @@ impl<V: Render + 'static> Probe<V> {
         cx: &AsyncApp,
         mut read: impl FnMut(&'static str) -> F,
         mut write: impl FnMut(&str) -> io::Result<()>,
+        log: impl FnOnce(&str),
     ) -> io::Result<()> {
         read("begin").await?;
-        let (start, observer) = cx
+        let (start, observer, armed) = cx
             .update(|cx| {
                 self.handle.update(cx, |view, window, cx| {
-                    if cx.entity_id() != self.root || !(self.empty)(view) {
+                    if cx.entity_id() != self.root {
                         return Err(io::Error::other("startup window replaced"));
                     }
+                    let activity = (self.launcher)(view)
+                        .ok_or_else(|| io::Error::other("startup launcher missing"))?;
                     let lost = self.lost.clone();
                     let observer = cx.observe_window_activation(window, move |_, window, _| {
                         if !window.is_window_active() {
                             lost.set(true);
                         }
                     });
-                    Ok((window.is_window_active(), observer))
+                    Ok((window.is_window_active(), observer, activity.arm()))
                 })
             })
             .map_err(io::Error::other)??;
@@ -119,15 +191,20 @@ impl<V: Render + 'static> Probe<V> {
         let begin = format!(r#"{{"event":"idle_begin","active_at_start":{start}}}"#);
         write(&begin)?;
         finish.await?;
-        let active = cx.update(|cx| {
-            self.handle
-                .update(cx, |view, window, cx| {
-                    cx.entity_id() == self.root && (self.empty)(view) && window.is_window_active()
-                })
-                .unwrap_or(false)
+        let result = cx.update(|cx| {
+            let result = self.handle.update(cx, |view, window, cx| {
+                if cx.entity_id() != self.root || (self.launcher)(view).is_none() {
+                    return None;
+                }
+                Some((window.is_window_active(), armed.slot.get()))
+            });
+            drop(armed);
+            result.ok().flatten()
         });
+        let (active, counts) = result.unwrap_or((false, None));
         let throughout = start && !self.lost.get() && active;
         drop(observer);
+        log(&record(counts));
         write(&format!(
             r#"{{"event":"idle_finish","active_throughout":{throughout}}}"#
         ))
@@ -144,31 +221,49 @@ mod tests {
 
     use super::*;
 
-    fn activate(cx: &mut TestAppContext, handle: WindowHandle<Empty>) {
+    fn activate<V: Render + 'static>(cx: &mut TestAppContext, handle: WindowHandle<V>) {
         handle.update(cx, |_, w, _| w.activate_window()).unwrap();
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| handle.is_active(cx)), Some(true));
+    }
+
+    type Records = Rc<RefCell<Vec<(usize, String)>>>;
+
+    fn assert_record(records: Records, expected: &str) {
+        // Exactly one stderr record, with only the begin reply sent so far.
+        assert_eq!(records.take(), [(1, expected.to_owned())]);
     }
 
     struct Sample {
         input: oneshot::Sender<&'static [u8]>,
         task: Task<io::Result<()>>,
         replies: Rc<RefCell<Vec<String>>>,
+        records: Records,
         polls: Rc<Cell<usize>>,
         lost: Rc<Cell<bool>>,
     }
 
     impl Sample {
         fn begin(cx: &mut TestAppContext, handle: WindowHandle<Empty>) -> Self {
+            Self::start(cx, handle, |_| Some(Activity::default()))
+        }
+
+        fn start<V: Render + 'static>(
+            cx: &mut TestAppContext,
+            handle: WindowHandle<V>,
+            launcher: fn(&V) -> Option<Activity>,
+        ) -> Self {
             let probe = Probe {
                 handle,
                 root: handle.entity(cx).unwrap().entity_id(),
-                empty: |_| true,
+                launcher,
                 lost: Rc::new(Cell::new(false)),
             };
             let lost = probe.lost.clone();
             let replies = Rc::new(RefCell::new(Vec::new()));
             let output = replies.clone();
+            let records = Rc::new(RefCell::new(Vec::new()));
+            let stderr = records.clone();
             let polls = Rc::new(Cell::new(0));
             let count = polls.clone();
             let (input, finish) = oneshot::channel::<&'static [u8]>();
@@ -190,7 +285,11 @@ mod tests {
                     output.borrow_mut().push(line.to_owned());
                     Ok(())
                 };
-                let mut sample = std::pin::pin!(probe.sample(&cx, read, write));
+                let log = |line: &str| {
+                    let before = output.borrow().len();
+                    stderr.borrow_mut().push((before, line.to_owned()));
+                };
+                let mut sample = std::pin::pin!(probe.sample(&cx, read, write, log));
                 poll_fn(|cx| {
                     count.set(count.get() + 1);
                     sample.as_mut().poll(cx)
@@ -199,12 +298,14 @@ mod tests {
             });
             cx.run_until_parked();
             assert_eq!(replies.borrow().len(), 1);
+            assert!(records.borrow().is_empty());
             // The test, the probe and the registered activation callback.
             assert_eq!(Rc::strong_count(&lost), 3);
             Self {
                 input,
                 task,
                 replies,
+                records,
                 polls,
                 lost,
             }
@@ -214,6 +315,7 @@ mod tests {
             self.input.send(line).unwrap();
             assert_eq!(self.task.await.is_ok(), success);
             assert_eq!(Rc::strong_count(&self.lost), 1, "observer leaked");
+            assert_eq!(self.records.borrow().len(), usize::from(success));
             self.replies.take()
         }
     }
@@ -273,13 +375,18 @@ mod tests {
         let probe = Probe {
             handle: other,
             root: other.entity(cx).unwrap().entity_id(),
-            empty: |_| true,
+            launcher: |_| Some(Activity::default()),
             lost: Rc::new(Cell::new(false)),
         };
         let line = &b"finish\n"[..];
         let reversed = |expected: &'static str| std::future::ready(command(line, expected));
         let result = probe
-            .sample(&cx.to_async(), reversed, |_| panic!("unexpected reply"))
+            .sample(
+                &cx.to_async(),
+                reversed,
+                |_| panic!("unexpected reply"),
+                |_| panic!("unexpected record"),
+            )
             .await;
         assert!(result.is_err());
         assert_eq!(Rc::strong_count(&probe.lost), 1);
@@ -291,6 +398,24 @@ mod tests {
         let other = cx.add_window(|_, _| Empty);
         activate(cx, target);
         let sample = Sample::begin(cx, target);
+        check_quiet(cx, target, other, sample).await;
+
+        cx.update(crate::init);
+        let (target, activity) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        let sample = Sample::start(cx, target, launcher_activity);
+        assert!(activity.0.get().is_some());
+        check_quiet(cx, target, other, sample).await;
+        assert!(activity.0.get().is_none());
+    }
+
+    async fn check_quiet<V: Render + 'static>(
+        cx: &mut TestAppContext,
+        target: WindowHandle<V>,
+        other: WindowHandle<V>,
+        sample: Sample,
+    ) {
         let polls = sample.polls.get();
         for window in [target, other, target] {
             activate(cx, window);
@@ -302,9 +427,145 @@ mod tests {
             assert!(!dispatcher.advance_clock_to_next_timer());
             assert_eq!(sample.polls.get() - polls, 0);
             assert_eq!(sample.replies.borrow().len() - 1, 0);
+            assert!(sample.records.borrow().is_empty());
         }
         assert!(sample.lost.get());
         assert_eq!(sample.end(b"finish\r\n", true).await.len(), 2);
+    }
+
+    fn launcher(cx: &mut TestAppContext) -> (WindowHandle<MainWindow>, Activity) {
+        let startup = Startup::new(Some(Session::Startup), || Some("1".into()));
+        let target = cx.add_window(|w, cx| MainWindow::new(None, None, startup, w, cx));
+        cx.run_until_parked();
+        let activity = target.read_with(cx, |v, _| launcher_activity(v)).unwrap();
+        (target, activity.unwrap())
+    }
+
+    fn redraw(cx: &mut TestAppContext, handle: WindowHandle<MainWindow>) {
+        handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn idle_launcher_activity(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, activity) = launcher(cx);
+        let (other, _) = launcher(cx);
+        redraw(cx, target);
+        assert!(activity.0.get().is_none());
+
+        let rest = Sample::start(cx, target, launcher_activity);
+        cx.run_until_parked();
+        let records = rest.records.clone();
+        rest.end(b"finish\n", true).await;
+        assert_record(records, "idle_activity renders=0 paints=0");
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        redraw(cx, other);
+        assert_eq!(activity.0.get(), Some(Counts::default()));
+        for n in 1..=3 {
+            redraw(cx, target);
+            let expected = Counts {
+                renders: n,
+                paints: n,
+            };
+            assert_eq!(activity.0.get(), Some(expected));
+        }
+        target
+            .update(cx, |view, window, cx| {
+                let _unpainted = view.render(window, cx);
+            })
+            .unwrap();
+        let records = sample.records.clone();
+        sample.end(b"finish\n", true).await;
+        redraw(cx, target);
+        assert!(activity.0.get().is_none());
+        assert_record(records, "idle_activity renders=4 paints=3");
+    }
+
+    #[gpui_kit::test]
+    async fn idle_activity_lifetime(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, activity) = launcher(cx);
+        for line in [&b""[..], b"bad\n", b"finish\n"] {
+            let sample = Sample::start(cx, target, launcher_activity);
+            redraw(cx, target);
+            assert!(activity.0.get().is_some());
+            sample.end(line, line == b"finish\n").await;
+            assert!(activity.0.get().is_none());
+        }
+
+        let probe = Probe {
+            handle: target,
+            root: target.entity(cx).unwrap().entity_id(),
+            launcher: launcher_activity,
+            lost: Rc::new(Cell::new(false)),
+        };
+        let result = probe
+            .sample(
+                &cx.to_async(),
+                |_| std::future::ready(Ok(())),
+                |_| Err(io::ErrorKind::BrokenPipe.into()),
+                |_| panic!("record after failed begin"),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(activity.0.get().is_none());
+
+        for close in [false, true] {
+            let (handle, slot) = launcher(cx);
+            let sample = Sample::start(cx, handle, launcher_activity);
+            redraw(cx, handle);
+            handle
+                .update(cx, |_, window, cx| {
+                    if close {
+                        window.remove_window();
+                    } else {
+                        window.replace_root(cx, |w, cx| {
+                            let startup = Some(Startup::Observe(Activity::default()));
+                            MainWindow::new(None, None, startup, w, cx)
+                        });
+                    }
+                })
+                .unwrap();
+            let records = sample.records.clone();
+            let replies = sample.end(b"finish\n", true).await;
+            assert_record(records, "idle_activity unavailable");
+            let rejected = r#"{"event":"idle_finish","active_throughout":false}"#;
+            assert_eq!(replies[1], rejected);
+            assert!(slot.0.get().is_none());
+        }
+
+        for session in [None, Some(Session::Startup), Some(Session::Open)] {
+            let startup = Startup::new(session, || None);
+            let ordinary = cx.add_window(|w, cx| MainWindow::new(None, None, startup, w, cx));
+            redraw(cx, ordinary);
+            let slot = ordinary.read_with(cx, |v, _| launcher_activity(v)).unwrap();
+            assert!(slot.is_none());
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn idle_activity_log(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, _) = launcher(cx);
+        let sample = Sample::start(cx, target, launcher_activity);
+        redraw(cx, target);
+        assert!(sample.records.borrow().is_empty());
+        let records = sample.records.clone();
+        let replies = sample.end(b"finish\n", true).await;
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].starts_with(r#"{"event":"idle_begin","#));
+        assert_record(records, "idle_activity renders=1 paints=1");
+        assert!(replies[1].starts_with(r#"{"event":"idle_finish","#));
+
+        let max = Counts {
+            renders: u64::MAX,
+            paints: u64::MAX,
+        };
+        let line = record(Some(max));
+        assert!(line.len() < 80);
+        assert!(!line.contains('\n'));
     }
 
     #[test]
