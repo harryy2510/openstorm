@@ -445,7 +445,10 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
                 editor.scroll_by(delta, cx);
                 #[cfg(feature = "scroll-work")]
                 if let Some(trace) = &mut driver.borrow_mut().trace {
-                    trace.moved(editor.layout().visible_lines(), editor.scroll_top() != before);
+                    trace.moved(
+                        editor.layout().visible_lines(),
+                        editor.scroll_top() != before,
+                    );
                 }
                 editor.scroll_top() != before
             });

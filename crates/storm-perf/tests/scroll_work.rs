@@ -113,20 +113,19 @@ fn scroll_work_steps() {
     assert!(!valid(&trace));
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
+mod comparison {
     use std::fs;
     use std::path::Path;
-    use std::time::Duration;
 
     use serde_json::{Value, json};
-    use storm_perf::session::{Run, write_source};
     use storm_perf::{FRAME_MS_120HZ, Report};
 
-    use super::Trace;
+    use super::{Step, Trace};
 
-    fn ordinary() -> Vec<Value> {
-        let index = fs::read_to_string("target/perf/editor-rounds.log").unwrap();
+    const ORDER: [&str; 4] = ["on", "off", "off", "on"];
+
+    fn ordinary(root: &Path) -> Vec<Value> {
+        let index = fs::read_to_string(root.join("target/perf/editor-rounds.log")).unwrap();
         let mut rows = Vec::new();
         for line in index.lines() {
             let entry: Value = serde_json::from_str(line).unwrap();
@@ -138,7 +137,8 @@ mod mac {
                 "baseline" => "perf-main.json",
                 _ => panic!("unknown role"),
             };
-            let report: Report = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let bytes = fs::read(root.join(path)).unwrap();
+            let report: Report = serde_json::from_slice(&bytes).unwrap();
             let start = entry["frame_start"].as_u64().unwrap() as usize;
             let end = entry["frame_end"].as_u64().unwrap() as usize;
             let samples = &report.samples["scroll_ms"][start..end];
@@ -176,18 +176,36 @@ mod mac {
         Value::from(totals)
     }
 
+    fn save(root: &Path, dir: &Path, controls: &[(Trace, Vec<f64>, f64)]) {
+        let sessions = ordinary(root);
+        let mut diagnostics = Vec::new();
+        for (index, (trace, samples, missed)) in controls.iter().enumerate() {
+            diagnostics.push(json!({
+                "index": index, "mode": ORDER[index], "missed": missed,
+                "on_time_and_late": compare(trace, samples),
+            }));
+        }
+        let comparison = json!({"ordinary": sessions, "diagnostics": diagnostics});
+        fs::write(dir.join("comparison.json"), comparison.to_string()).unwrap();
+        assert_eq!(sessions.len(), 6);
+        assert_eq!(controls.len(), ORDER.len());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires the separate Mac release binary and completed ordinary sessions"]
     fn scroll_work_trace() {
+        use std::time::Duration;
+        use storm_perf::session::{Run, write_source};
+
         std::env::set_current_dir(std::env::var_os("GITHUB_WORKSPACE").unwrap()).unwrap();
         let dir = Path::new("target/scroll-work").canonicalize().unwrap();
         let source = write_source(&dir, 10_000).unwrap();
         let app = Path::new("target/release/openstorm-scroll-work");
-        let order = ["on", "off", "off", "on"];
-        fs::write(dir.join("order.json"), json!(order).to_string()).unwrap();
+        fs::write(dir.join("order.json"), json!(ORDER).to_string()).unwrap();
         let mut previous = None;
-        let mut diagnostics = Vec::new();
-        for (index, mode) in order.into_iter().enumerate() {
+        let mut controls = Vec::new();
+        for (index, mode) in ORDER.into_iter().enumerate() {
             let path = dir.join(format!("{index}-{mode}.json"));
             let env = [
                 ("OPENSTORM_SCROLL_WORK".into(), mode.into()),
@@ -214,14 +232,95 @@ mod mac {
             } else {
                 previous = Some(movement);
             }
-            diagnostics.push(json!({
-                "index": index, "mode": mode, "missed": missed,
-                "on_time_and_late": compare(&trace, &samples),
+            controls.push((trace, samples, missed));
+        }
+        save(Path::new("."), &dir, &controls);
+    }
+
+    #[test]
+    fn scroll_work_comparison() {
+        let root = std::env::temp_dir().join(format!("scroll-work-{}", std::process::id()));
+        let perf = root.join("target/perf");
+        fs::create_dir_all(&perf).unwrap();
+        for (file, samples) in [
+            ("perf-report.json", vec![1., 9., 2., 3., 4., 10.]),
+            ("perf-main.json", vec![11., 12., 5., 6., 13., 7., 8.]),
+        ] {
+            let mut report = Report::new();
+            report.samples.insert("scroll_ms".into(), samples);
+            fs::write(root.join(file), json!(report).to_string()).unwrap();
+        }
+        let mut index = String::from("{\"session\":\"type\"}\n");
+        let mut expected = Vec::new();
+        for case in [
+            ("candidate", 1, 1, 0, 2, vec![1., 9.], 1, 1, 998),
+            ("baseline", 1, 2, 0, 3, vec![11., 12., 5.], 2, 1, 997),
+            ("baseline", 2, 1, 3, 5, vec![6., 13.], 1, 1, 998),
+            ("candidate", 2, 2, 2, 5, vec![2., 3., 4.], 0, 3, 997),
+            ("candidate", 3, 1, 5, 6, vec![10.], 1, 0, 999),
+            ("baseline", 3, 2, 5, 7, vec![7., 8.], 0, 2, 998),
+        ] {
+            let (role, round, position, start, end, samples, late, on_time, missed) = case;
+            let source = json!({
+                "session": "scroll", "role": role, "round": round, "position": position,
+                "frame_start": start, "frame_end": end,
+            });
+            index.push_str(&source.to_string());
+            index.push('\n');
+            expected.push(json!({
+                "source": source, "samples_ms": samples, "late": late,
+                "on_time": on_time, "missed": missed,
             }));
         }
-        let sessions = ordinary();
-        let comparison = json!({"ordinary": sessions, "diagnostics": diagnostics});
-        fs::write(dir.join("comparison.json"), comparison.to_string()).unwrap();
-        assert_eq!(sessions.len(), 6);
+        fs::write(perf.join("editor-rounds.log"), index).unwrap();
+
+        let mut controls = Vec::new();
+        let mut rows = Vec::new();
+        for (index, mode) in ["on", "off", "off", "on"].into_iter().enumerate() {
+            let enabled = mode == "on";
+            let first = index as u64 + 1;
+            let k = if enabled { first } else { 0 };
+            let paint = |ms: u64, n: u64| Step {
+                elapsed_ns: Some(ms * 1_000_000),
+                phases_ns: [n, 2 * n, 3 * n],
+                residual_ns: Some(ms * 1_000_000 - 6 * n),
+                text: [n, 2 * n],
+                gutter: [3 * n, 4 * n],
+                jobs: [5 * n, 6 * n],
+                gap_jobs: [7 * n, 8 * n],
+                ..Step::default()
+            };
+            let miss = Step {
+                elapsed_ns: None,
+                residual_ns: None,
+                ..paint(1, 99 * k)
+            };
+            let trace = Trace {
+                enabled,
+                steps: vec![paint(first, k), miss, paint(9, 5 * k), paint(3, 2 * k)],
+                ..Trace::default()
+            };
+            controls.push((trace, vec![first as f64, 9., 3.], 1.));
+            let residual = (first + 3) * 1_000_000 - 18 * k;
+            rows.push(json!({
+                "index": index, "mode": mode, "missed": 1.0,
+                "on_time_and_late": [
+                    {
+                        "frames": 2, "phase_totals_ns": [3*k, 6*k, 9*k, residual],
+                        "counts": [[3*k, 6*k], [9*k, 12*k], [15*k, 18*k], [21*k, 24*k]],
+                    },
+                    {
+                        "frames": 1, "phase_totals_ns": [5*k, 10*k, 15*k, 9_000_000 - 30*k],
+                        "counts": [[5*k, 10*k], [15*k, 20*k], [25*k, 30*k], [35*k, 40*k]],
+                    },
+                ],
+            }));
+        }
+        save(&root, &root, &controls);
+        let bytes = fs::read(root.join("comparison.json")).unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["ordinary"], json!(expected));
+        assert_eq!(saved["diagnostics"], json!(rows));
+        fs::remove_dir_all(root).unwrap();
     }
 }

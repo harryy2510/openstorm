@@ -21,7 +21,7 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
         })));
     });
 
-    for step in 1..=2 {
+    for step in 1..=3 {
         let before = editor.read_with(cx, |e, _| e.layout().visible_lines());
         assert!(before.len() > 10);
         frames.borrow_mut().clear();
@@ -32,6 +32,14 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
         });
         editor.update(cx, |e, cx| {
             e.scroll_by(f64::from(e.layout().metrics.line_height) * 10., cx);
+            if step == 3 {
+                let stale = e.held.take().unwrap().unwrap();
+                e.edit_buffer(0..0, " ", cx);
+                e.finish_highlight(stale, cx);
+                assert_eq!(e.highlighter.as_ref().unwrap().dropped(), 1);
+                // Hold the replacement before the executor delivers it.
+                e.held = Some(None);
+            }
         });
         cx.run_until_parked();
         let after = editor.read_with(cx, |e, _| e.layout().visible_lines());
@@ -44,10 +52,18 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
         let work = &frames[0];
         assert_eq!(work.text, expected);
         assert_eq!(work.gutter, expected);
-        assert_eq!(work.jobs, [usize::from(step == 1), 0]);
+        assert_eq!(work.jobs, [usize::from(step != 2), 0]);
+        assert_eq!(work.gap, [0, 0]);
+        for extra in &frames[1..] {
+            assert_eq!(extra.jobs, [0, 0]);
+            assert_eq!(extra.gap, [0, 0]);
+        }
         assert!(work.reads >= 6);
         assert!(editor.read_with(cx, |e, _| e.held.as_ref().unwrap().is_some()));
     }
+    let gap = probe.take();
+    assert_eq!(gap.jobs, [0, 0]);
+    assert_eq!(gap.gap, [0, 0]);
     editor.update(cx, |editor, cx| {
         let output = editor.held.take().unwrap().unwrap();
         editor.finish_highlight(output, cx);

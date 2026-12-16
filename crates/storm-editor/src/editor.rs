@@ -1512,7 +1512,10 @@ impl Editor {
         }
         #[cfg(feature = "scroll-work")]
         if let Some(probe) = &self.work
-            && self.highlighter.as_ref().is_some_and(|h| h.accepts(&output))
+            && self
+                .highlighter
+                .as_ref()
+                .is_some_and(|h| h.accepts(&output))
         {
             probe.job(true);
         }
@@ -2528,7 +2531,7 @@ fn paint(
     });
     let Frame {
         #[cfg(feature = "scroll-work")]
-        work: _,
+            work: _,
         layout,
         blank,
         colors,
