@@ -83,19 +83,44 @@ fn executable(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[derive(Debug)]
+struct Selection<'a> {
+    path: PathBuf,
+    origin: Origin<'a>,
+}
+
+#[derive(Debug)]
+enum Origin<'a> {
+    File,
+    Directory(&'a Path),
+    Bundle,
+}
+
 fn select_executable(
     configured: Option<&OsStr>,
     current_exe: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<Selection<'_>, String> {
+    #[cfg(all(test, unix))]
+    tests::DISCOVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     if let Some(value) = configured {
         let path = Path::new(value);
         if !path.is_absolute() || value.to_str().is_none() {
             return Err(format!("{OVERRIDE} requires an absolute Unicode path"));
         }
-        return if path.is_dir() {
-            executable(&path.join("tsgolint"))
+        let metadata = path
+            .metadata()
+            .map_err(|error| format!("Cannot inspect {OVERRIDE}: {error}"))?;
+        return if metadata.is_dir() {
+            Ok(Selection {
+                path: executable(&path.join("tsgolint"))?,
+                origin: Origin::Directory(path),
+            })
         } else {
-            executable(path)
+            Ok(Selection {
+                path: executable(path)?,
+                origin: Origin::File,
+            })
         };
     }
 
@@ -113,7 +138,10 @@ fn select_executable(
     if selected != expected {
         return Err("Expected tsgolint at its exact bundled location".into());
     }
-    Ok(selected)
+    Ok(Selection {
+        path: selected,
+        origin: Origin::Bundle,
+    })
 }
 
 // The pinned runner reads the environment itself. Until T92 can pass the
@@ -123,14 +151,14 @@ fn require_explicit_runner(
     current_exe: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<(), String> {
     let selected = select_executable(configured, current_exe)?;
-    let Some(value) = configured else {
-        return Err("Bundled type-aware lint requires child supervision".into());
-    };
-    let path = Path::new(value);
-    if path.is_dir() && path.join("tsrs-lint").is_file() {
-        return Err(format!("Set {OVERRIDE} to the file {}", selected.display()));
+    match selected.origin {
+        Origin::Bundle => Err("Bundled type-aware lint requires child supervision".into()),
+        Origin::Directory(dir) if dir.join("tsrs-lint").is_file() => {
+            let path = selected.path.display();
+            Err(format!("Set {OVERRIDE} to the file {path}"))
+        }
+        Origin::Directory(_) | Origin::File => Ok(()),
     }
-    Ok(())
 }
 
 /// Native rules run in process. Only opted-in projects need a lint helper.
@@ -220,6 +248,10 @@ mod tests {
 
     use super::*;
 
+    // Assertions run in a fresh --exact child, isolated from other lint tests.
+    #[cfg(unix)]
+    pub(super) static DISCOVERIES: AtomicU64 = AtomicU64::new(0);
+
     fn fixture(name: &str) -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -253,7 +285,7 @@ mod tests {
         let launch = || Ok(app.clone());
         assert!(select_executable(None, launch).is_err());
         helper(&binary);
-        assert_eq!(select_executable(None, launch).unwrap(), binary);
+        assert_eq!(select_executable(None, launch).unwrap().path, binary);
         assert!(require_explicit_runner(None, launch).is_err());
 
         let dir = root.join("custom bin");
@@ -261,11 +293,14 @@ mod tests {
         let custom = root.join("renamed");
         helper(&file);
         helper(&custom);
-        let explicit = |path: &Path| select_executable(Some(path.as_os_str()), launch);
+        let explicit = |path: &Path| {
+            select_executable(Some(path.as_os_str()), launch).map(|selection| selection.path)
+        };
         assert_eq!(explicit(&custom).unwrap(), custom);
         assert_eq!(explicit(&dir).unwrap(), file);
         assert!(require_explicit_runner(Some(dir.as_os_str()), launch).is_ok());
         helper(&dir.join("tsrs-lint"));
+        assert!(require_explicit_runner(Some(file.as_os_str()), launch).is_ok());
         assert_eq!(explicit(&dir).unwrap(), file);
         assert!(require_explicit_runner(Some(dir.as_os_str()), launch).is_err());
         fs::remove_file(&file).unwrap();
@@ -289,7 +324,7 @@ mod tests {
         }
         let link = root.join("openstorm-link");
         symlink(&app, &link).unwrap();
-        assert_eq!(select_executable(None, || Ok(link)).unwrap(), binary);
+        assert_eq!(select_executable(None, || Ok(link)).unwrap().path, binary);
 
         fs::remove_file(&binary).unwrap();
         fs::create_dir(&binary).unwrap();
@@ -383,6 +418,7 @@ mod tests {
         fs::write(&path, "debugger;").unwrap();
         let error = lint(&project, &path, "debugger;").unwrap_err();
         assert!(error.contains(OVERRIDE), "{error}");
+        assert_eq!(DISCOVERIES.load(Ordering::Relaxed), 1);
         fs::write("../finished", "").unwrap();
     }
 
@@ -403,6 +439,7 @@ mod tests {
                 fs::write(project.join(".oxlintrc.json"), config).unwrap();
             }
             let findings = lint(&project, &path, "debugger;").unwrap();
+            assert_eq!(DISCOVERIES.load(Ordering::Relaxed), 0, "{config:?}");
             assert!(findings.iter().any(|f| f.code.contains("no-debugger")));
         }
         fs::write("../finished", "").unwrap();
