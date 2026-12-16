@@ -13,6 +13,8 @@ end
 package = unique_step(commands, 'bash scripts/release/package-macos.sh')
 projects = unique_step(commands, 'storm-perf projects ')
 suite = unique_step(commands, 'scripts/release/test-tsgolint.py')
+smoke = unique_step(commands, 'scripts/release/test-packaged-lint.py')
+abort 'Run packaged Problems after archive checks' unless suite < smoke
 abort 'Package the ZIP before the five-project workload' unless package < projects
 abort 'Expected an unconditional package step' if steps[package].key?('if')
 abort 'Missing package step ID' unless steps[package]['id'] == 'package'
@@ -28,6 +30,12 @@ abort 'Check every successful package even after perf failure' unless steps[suit
 abort 'Archive failures must fail CI' if steps[suite]['continue-on-error']
 unless commands[suite] == 'python3 scripts/release/test-tsgolint.py dist/OpenStorm-macos-arm64.zip'
   abort 'Run the full archive and rejection suite on the packaged ZIP'
+end
+
+abort 'Exercise Problems even after a gate or archive failure' unless steps[smoke]['if'] == guard
+abort 'Problems failures must fail CI' if steps[smoke]['continue-on-error']
+unless commands[smoke] == 'python3 scripts/release/test-packaged-lint.py dist/OpenStorm-macos-arm64.zip'
+  abort 'Run both Problems cases on the packaged ZIP'
 end
 
 %w[perf-report macos-binaries].each do |name|

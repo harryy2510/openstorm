@@ -24,6 +24,9 @@ use storm_ui::Slot;
 
 use crate::{EditorLocation, MainWindow, navigation::protocol_offset};
 
+pub(crate) mod packaged;
+mod status;
+
 actions!(openstorm, [ToggleProblems]);
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -120,6 +123,7 @@ struct ProblemRow {
 struct ProblemsPanel {
     rows: Vec<ProblemRow>,
     status: String,
+    status_probe: Option<status::Probe>,
     scroll: UniformListScrollHandle,
 }
 
@@ -185,7 +189,10 @@ impl Render for ProblemsPanel {
                     .px_2()
                     .h(px(28.))
                     .child("Problems")
-                    .child(div().text_xs().child(self.status.clone())),
+                    .child(div().text_xs().child(status::StatusText {
+                        text: self.status.clone().into(),
+                        probe: self.status_probe.clone(),
+                    })),
             )
             .child(rows)
     }
@@ -471,6 +478,7 @@ impl MainWindow {
                 let panel = cx.new(|_| ProblemsPanel {
                     rows: Vec::new(),
                     status: String::new(),
+                    status_probe: None,
                     scroll: UniformListScrollHandle::new(),
                 });
                 let events = cx.subscribe(&panel, |view, _, target: &ProblemTarget, cx| {
