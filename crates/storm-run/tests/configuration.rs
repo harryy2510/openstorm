@@ -399,14 +399,16 @@ mod tools {
 
         tools.fallback.clear();
         tools.node = Some(root.join("missing"));
+        // The native shell opens its first argument in the configured working directory.
+        write(root, "web/run", RECORDER);
         for (manager, name) in [(PackageManager::Bun, "bun"), (PackageManager::Pnpm, "pnpm")] {
             let path = managers.join(name);
             if path.exists() {
                 fs::remove_file(&path).unwrap();
             }
-            symlink("/bin/echo", path).unwrap();
+            symlink("/bin/sh", path).unwrap();
             let output = launch(&script(manager), root, &tools);
-            assert_eq!(output, "run dev two words $literal \n");
+            assert_eq!(output, "run\ndev\ntwo words\n$literal\n\n");
         }
     }
 
