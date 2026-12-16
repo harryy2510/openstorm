@@ -363,6 +363,11 @@ impl Highlighter {
         self.running
     }
 
+    #[cfg(test)]
+    pub(crate) fn retains_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
     /// Every span held, in byte order.
     pub fn spans(&self) -> &[HighlightSpan] {
         &self.spans
@@ -422,14 +427,15 @@ impl Highlighter {
 
     /// Like `request`, with visible ranges on either side of folded lines.
     pub fn request_regions(&mut self, rope: &Rope, visible: &[Range<usize>]) -> Option<Job> {
-        if self.running || self.disabled {
-            return None;
-        }
+        // Paint may cache shifted spans while the previous job is still out.
         if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
             self.invalidate();
             // The tree is several times the text: do not keep it for a buffer that is not
             // highlighted.
             self.tree = None;
+            return None;
+        }
+        if self.running || self.disabled {
             return None;
         }
         let current = !self.full && self.pending.is_empty();
@@ -487,14 +493,17 @@ impl Highlighter {
         })
     }
 
-    /// Takes the result of a job. The tree always comes back, so edits stay incremental. The
-    /// spans are kept only if the text has not changed since the job started, and dropped
-    /// otherwise. Returns whether the spans held changed.
+    /// Keep a stale tree for incremental edits unless the edit history was invalidated.
+    /// Returns whether the spans held changed.
     pub fn finish(&mut self, output: JobOutput) -> bool {
         self.running = false;
-        self.tree = output.tree;
+        // Crossing the buffer limit discards edits, even if the buffer shrinks again
+        // before delivery. Only the next full parse can supply a usable tree.
+        if !self.full {
+            self.tree = output.tree;
+        }
         match output.result {
-            Ok(spans) if output.version == self.version => {
+            Ok(spans) if !self.full && output.version == self.version => {
                 self.spans = spans;
                 self.covered = output.window;
                 true
@@ -504,8 +513,6 @@ impl Highlighter {
                 false
             }
             Err(SyntaxError::Cancelled) => {
-                // The text changed: the tree kept its edits, and the queued ones go in the
-                // next job.
                 self.dropped += 1;
                 self.cancelled += 1;
                 false
@@ -1076,6 +1083,30 @@ mod tests {
 
         assert!(highlighter.tree.is_none());
         assert!(highlighter.spans().is_empty());
+    }
+
+    #[test]
+    fn shrinking_before_delivery_requires_a_fresh_tree() {
+        let mut rope = Rope::from_str(".box {}");
+        let mut highlighter = Highlighter::for_path(Path::new("main.scss")).unwrap();
+        assert!(settle(&mut highlighter, &rope, 0..1));
+        highlighter.record_edit(text_edit(&rope, 0..0, " "));
+        rope.insert(0, " ");
+        let job = highlighter.request(&rope, 0..1).unwrap();
+        let padding = " ".repeat(MAX_HIGHLIGHT_BYTES);
+        highlighter.record_edit(text_edit(&rope, 0..0, &padding));
+        rope.insert(0, &padding);
+        assert!(highlighter.request(&rope, 0..1).is_none());
+        highlighter.record_edit(text_edit(&rope, 0..padding.len(), ""));
+        rope.remove(0..padding.len());
+        assert!(highlighter.request(&rope, 0..1).is_none());
+        assert!(!highlighter.finish(job.run()));
+        assert!(highlighter.tree.is_none());
+        let next = highlighter.request(&rope, 0..1).unwrap();
+        assert!(next.full && next.tree.is_none() && next.edits.is_empty());
+        assert!(highlighter.finish(next.run()));
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(line.kind_at(2), Some(TokenKind::Property));
     }
 
     /// 5,000 lines: a parse that is long enough to see the cancel flag.

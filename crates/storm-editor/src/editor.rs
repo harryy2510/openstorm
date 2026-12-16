@@ -6003,6 +6003,60 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn oversized_rows_stay_plain_across_stale_delivery(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut text = ".box {}\n".repeat(500);
+        text.push_str(&" ".repeat(8 * 1024 * 1024 - 1 - text.len()));
+        let (editor, cx) = open(cx, &text, Some("main.scss".into()));
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "box"), Some(TokenKind::Property));
+
+        // Hold the successful reparse at exactly 8 MiB until the next edit paints.
+        let work = editor.update(cx, |editor, cx| {
+            editor.replace(15..15, " ", cx);
+            let rope = editor.buffer().rope().clone();
+            let highlighter = editor.highlighter.as_mut().unwrap();
+            let job = highlighter.request(&rope, 0..2).unwrap();
+            cx.background_executor().spawn(async move { job.run() })
+        });
+        let output = work.await;
+        editor.update(cx, |editor, cx| editor.replace(16..16, " ", cx));
+        let assert_plain = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+                let editor = editor.read(cx);
+                let colors = EditorColors::for_appearance(appearance);
+                let viewport = editor.viewport.borrow();
+                let row = &viewport.as_ref().unwrap().lines[0].1;
+                assert_eq!(row.text, ".box {}");
+                assert_eq!(row.colors, [(7, colors.text)]);
+                drop(viewport);
+                compare_fresh_frame(editor, window, appearance);
+            });
+        };
+        assert_plain(cx);
+        editor.update(cx, |editor, cx| {
+            let highlighter = editor.highlighter.as_ref().unwrap();
+            assert!(highlighter.is_running());
+            let before = highlighter.dropped();
+            editor.finish_highlight(output, cx);
+            let highlighter = editor.highlighter.as_ref().unwrap();
+            assert_eq!(highlighter.dropped(), before + 1);
+            assert!(!highlighter.is_running());
+            assert!(!highlighter.retains_tree());
+            assert!(highlighter.spans().is_empty());
+        });
+        assert_plain(cx);
+        editor.update(cx, |_, cx| cx.notify());
+        assert_plain(cx);
+
+        editor.update(cx, |editor, cx| editor.replace(15..17, "", cx));
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "box"), Some(TokenKind::Property));
+    }
+
+    #[gpui_kit::test]
     fn prepared_rows_follow_edits_highlight_delivery_and_style(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let (editor, cx) = open_ts(cx, "const value = 'abcdef';\n");
