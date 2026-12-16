@@ -859,7 +859,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: In Actions, `find_io_costs` uses controlled clocks to reconcile the three disjoint totals with `open_read` before rounding, including failed opens and reads, empty files, ties, short reads, growth at 8 KiB and a large file with all tail work in `mixed_stream`. Retain T107 and T111 coverage, including exact byte counts, cancellation, hit order and zero ordinary clock reads. `find_io_log` checks one bounded record per successful Find session on a background worker after T108 timing and before the result, with the exact callback time and no output for Search Everywhere. Link all six ordinary paired Mac logs to their report samples, revisions and runs under unchanged D15. Compare maxima and totals alongside worker CPU, treating missing legacy fields as unknown. Elapsed time alone cannot establish the cause.
 
 ### T120 Measure the cost of Find stage diagnostics
-- status: todo
+- status: done
 - needs: T113
 - crates: storm-search (integration test only), .github/workflows/ci.yml (separate macOS step and upload), .claude/skills/perf (Find notes)
 - scope: [#115's paired report](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7783761750) compares different levels of instrumentation. After the ordinary Mac sessions, use one release integration test binary and one snapshot of the existing 50,000-file fixture to alternate public `find_in_files` and `find_in_files_with_stages` on the same thread, with real library clocks outside unit-test configuration.

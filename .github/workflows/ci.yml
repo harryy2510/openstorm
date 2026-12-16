@@ -270,6 +270,7 @@ jobs:
         timeout-minutes: 5
         run: python3 scripts/release/test-packaged-lint.py dist/OpenStorm-macos-arm64.zip
       - uses: actions/upload-artifact@v4
+        id: ordinary
         if: always()
         with:
           name: perf-report
@@ -293,3 +294,31 @@ jobs:
             target/release/storm-perf
           retention-days: ${{ github.event_name == 'push' && 30 || 3 }}
           if-no-files-found: ignore
+      # Keep the release test build and all extra reads outside the ordinary sessions.
+      - name: Compare Find with and without stage clocks
+        id: find_probe
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          cargo test --locked --release -p storm-search --test find_probe -- --ignored --exact find_probe_pair
+          grep -Fx complete find-probe.txt
+      - uses: actions/upload-artifact@v4
+        id: probe_upload
+        if: always() && steps.find_probe.outcome != 'skipped'
+        with:
+          name: find-probe
+          path: find-probe.txt
+          if-no-files-found: error
+      - name: Link Find evidence
+        if: always() && steps.probe_upload.outcome == 'success'
+        env:
+          PROBE: ${{ steps.probe_upload.outputs.artifact-url }}
+          ORDINARY: ${{ steps.ordinary.outputs.artifact-url }}
+        run: |
+          {
+            echo "### Find in Files"
+            echo "[Both orders and same-mode controls]($PROBE) on the reused fixture."
+            if [ -n "$ORDINARY" ]; then
+              echo "[Ordinary samples and logs]($ORDINARY) in perf-report.json and perf-main.json on PRs."
+              echo "Match samples.find_in_files_first_ms to target/perf/{pr,main}/find-in-files-{0,1,2}.log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
