@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use storm_perf::idle::{Role, Sample};
-use storm_perf::session::{self, Run};
+use storm_perf::session::{self, IdleRun, Run};
 use storm_perf::{
     Budgets, FRAME_MS_120HZ, Kind, MAX_REGRESSION, Report, Row, Verdict, compare, markdown, median,
     passed, percentile, process,
@@ -103,11 +103,39 @@ struct Samples {
     scroll_over: Vec<f64>,
     rss_mb: Option<f64>,
     idle_cpu: Option<(Duration, Duration, Duration)>,
+    focus: Option<(bool, bool)>,
     file_search: Vec<f64>,
     file_search_sessions: Vec<Vec<f64>>,
     text_search: Vec<f64>,
     analysis_cold: Vec<f64>,
     analysis_saved: Vec<f64>,
+}
+
+trait Meter {
+    fn sleep(&mut self, duration: Duration);
+    fn rss(&mut self, pid: u32) -> io::Result<u64>;
+    fn cpu(&mut self, pid: u32) -> io::Result<Duration>;
+    fn elapsed(&mut self, start: Instant) -> Duration;
+}
+
+struct System;
+
+impl Meter for System {
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn rss(&mut self, pid: u32) -> io::Result<u64> {
+        process::rss_bytes(pid)
+    }
+
+    fn cpu(&mut self, pid: u32) -> io::Result<Duration> {
+        process::cpu_time(pid)
+    }
+
+    fn elapsed(&mut self, start: Instant) -> Duration {
+        start.elapsed()
+    }
 }
 
 impl Target {
@@ -174,17 +202,34 @@ impl Target {
         Ok(())
     }
 
-    fn measure_idle(&mut self, idle: Duration) -> io::Result<()> {
-        let mut run = self.start("startup", None)?;
-        run.wait_for("first_frame", SESSION_TIMEOUT)?;
-        thread::sleep(SETTLE);
+    fn measure_idle(
+        &mut self,
+        idle: Duration,
+        legacy: bool,
+        meter: &mut impl Meter,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let log = self.work.join("idle.log");
+        let mut run = IdleRun::start(&self.app, &self.env, &log)?;
+        let capable = run.first_frame(legacy, SESSION_TIMEOUT)?;
+        meter.sleep(SETTLE);
+        let start = capable.then(|| run.begin(timeout)).transpose()?;
         let pid = run.pid();
-        self.samples.rss_mb = Some(process::rss_bytes(pid)? as f64 / (1024. * 1024.));
-        let before = process::cpu_time(pid)?;
-        let start = Instant::now();
-        thread::sleep(idle);
-        let used = process::cpu_time(pid)?.saturating_sub(before);
-        self.samples.idle_cpu = Some((used, idle, start.elapsed()));
+        let rss = meter.rss(pid)?;
+        let before = meter.cpu(pid)?;
+        let clock = Instant::now();
+        meter.sleep(idle);
+        let used = meter.cpu(pid)?.saturating_sub(before);
+        let elapsed = meter.elapsed(clock);
+        self.samples.focus = match start {
+            Some(active) => Some((active, run.finish(active, timeout)?)),
+            None => {
+                run.close()?;
+                None
+            }
+        };
+        self.samples.rss_mb = Some(rss as f64 / (1024. * 1024.));
+        self.samples.idle_cpu = Some((used, idle, elapsed));
         Ok(())
     }
 
@@ -284,6 +329,8 @@ impl Target {
                     process_cpu_seconds: used.as_secs_f64(),
                     sample_seconds: interval.as_secs_f64(),
                     elapsed_seconds: elapsed.as_secs_f64(),
+                    active_at_start: self.samples.focus.map(|flags| flags.0),
+                    active_throughout: self.samples.focus.map(|flags| flags.1),
                 });
                 report.check_idle(role)?;
             }
@@ -411,6 +458,14 @@ impl Target {
     }
 }
 
+fn editor_interval(args: &[String]) -> io::Result<Option<Duration>> {
+    let idle = Duration::from_secs(number(args, "--idle-secs", 60)?);
+    let probe = args
+        .iter()
+        .any(|arg| arg == "--search-only" || arg == "--analysis-only");
+    Ok((!probe).then_some(idle))
+}
+
 fn run(args: &[String]) -> io::Result<bool> {
     let app = flag(args, "--app").ok_or_else(|| io::Error::other(USAGE))?;
     let out = PathBuf::from(flag(args, "--out").unwrap_or("perf-report.json"));
@@ -418,7 +473,7 @@ fn run(args: &[String]) -> io::Result<bool> {
     let work = PathBuf::from(flag(args, "--work").unwrap_or("target/perf"));
     let runs = number(args, "--runs", 3)?.max(1);
     let launches = number(args, "--launches", 3)?.max(1);
-    let idle = Duration::from_secs(number(args, "--idle-secs", 60)?);
+    let idle = editor_interval(args)?;
     let app_env = flag(args, "--app-env")
         .map(|pair| {
             pair.split_once('=')
@@ -447,8 +502,8 @@ fn run(args: &[String]) -> io::Result<bool> {
         let cache = flag(args, "--search-cache").map_or(work.as_path(), Path::new);
         Some(search_fixture::prepare(cache)?)
     };
-    if !search_only && !analysis_only {
-        measure_editor_session(&mut targets, &work, runs, launches, idle)?;
+    if let Some(idle) = idle {
+        measure_editor_session(&mut targets, &work, runs, launches, idle, &mut System)?;
     }
     if let Some(fixture) = search {
         measure_project(&mut targets, &fixture, runs, Target::measure_search)?;
@@ -509,6 +564,7 @@ fn measure_editor_session(
     runs: u64,
     launches: u64,
     idle: Duration,
+    meter: &mut impl Meter,
 ) -> io::Result<()> {
     let small = session::write_source(work, 5_000)?;
     let large = session::write_source(work, 10_000)?;
@@ -557,8 +613,18 @@ fn measure_editor_session(
             target.measure_editor(&small, &large)?;
         }
     }
+    measure_idle_pair(targets, idle, meter)
+}
+
+fn measure_idle_pair(
+    targets: &mut [Target],
+    idle: Duration,
+    meter: &mut impl Meter,
+) -> io::Result<()> {
+    let candidate = targets[0].app.clone();
     for target in targets {
-        target.measure_idle(idle)?;
+        let legacy = target.name == "main" && target.app != candidate;
+        target.measure_idle(idle, legacy, meter, Duration::from_secs(5))?;
     }
     Ok(())
 }
@@ -685,6 +751,9 @@ fn append_session_failures(out: &mut String, rows: &[Row], base: &Report, report
 }
 
 #[cfg(test)]
+mod idle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -712,6 +781,7 @@ mod tests {
                         Duration::from_secs(30),
                         Duration::from_secs(31),
                     )),
+                    focus: Some((true, true)),
                     ..Samples::default()
                 },
             };

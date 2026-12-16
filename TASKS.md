@@ -754,7 +754,7 @@ Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report 
 - done when: Hosted agent-scripts `test_reference_idle_focus` uses independent raw fixtures in test_collect.py. Accept a single macos-aarch64 candidate with the exact main SHA and Nightly run ID, 60 s configured, 61 s elapsed, 0.24 s process CPU, 0.4% and both flags true. Reject either missing, false, null, numeric, string or duplicated flag, contradictory flags, baseline role, paired report, wrong SHA or run, 30 s, elapsed below 60 s, division by elapsed time and 0.30 s CPU at exactly 0.5%. `test_complete_reports` still checks all four reports and retains failed evidence. No live dispatch is needed for this PR.
 
 ### T101 Bracket the existing idle sample and report focus per binary
-- status: todo
+- status: done
 - needs: T69, T85, T99
 - crates: storm-perf (main.rs, session.rs, idle.rs and tests), .claude/skills/perf
 - scope: Opt only the empty-window startup child into T99 with piped stdin, begin after the two-second settle before RSS and finish after capturing final CPU and elapsed time. Record each role's own flags with its revision and run ID, keeping focus diagnostic on hosted CI and requiring positive proof for reference acceptance in T100.

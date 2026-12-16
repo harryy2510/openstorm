@@ -1,7 +1,9 @@
 //! Runs the app's perf sessions as child processes and reads what they print.
 
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -13,7 +15,158 @@ use serde_json::Value;
 
 /// Must match `storm_app::perf::ENV` and `storm_app::perf::MARK`.
 pub const ENV: &str = "OPENSTORM_PERF";
+const FOCUS: &str = "OPENSTORM_PERF_IDLE_FOCUS";
 pub const MARK: &str = "openstorm-perf ";
+
+/// Keep the idle stream synchronous. A background reader could still have a
+/// premature reply in flight when the harness writes the next command.
+pub struct IdleRun {
+    child: Child,
+    output: BufReader<UnixStream>,
+}
+
+impl IdleRun {
+    pub fn start(app: &Path, env: &[(String, String)], log: &Path) -> io::Result<Self> {
+        // Harness only. The app still writes ordinary stdout. The unnamed
+        // pair lets the harness inspect pending bytes without a reader thread.
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let child = Command::new(app)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .env(ENV, "startup")
+            .env(FOCUS, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(File::create(log)?)
+            .spawn()?;
+        Ok(Self {
+            child,
+            output: BufReader::new(reader),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn next(&mut self, deadline: Instant) -> io::Result<Value> {
+        let mut line = Vec::new();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            match (&mut self.output).take(4096).read_until(b'\n', &mut line) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+            if line.len() > 4096 {
+                return Err(io::Error::other("oversized idle event"));
+            }
+            if line.ends_with(b"\n") {
+                let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
+                if let Some(json) = text.strip_prefix(MARK) {
+                    return event_json(json).map_err(io::Error::other);
+                }
+                line.clear();
+            }
+        }
+    }
+
+    pub fn first_frame(&mut self, legacy: bool, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let frame = self.next(deadline)?;
+            if frame["event"] == "phase" && frame["phase"].is_string() {
+                continue;
+            }
+            if frame == serde_json::json!({"event": "first_frame", "idle_focus": true}) {
+                return Ok(true);
+            }
+            if legacy && frame == serde_json::json!({"event": "first_frame"}) {
+                return Ok(false);
+            }
+            return Err(io::Error::other(format!("invalid idle frame: {frame}")));
+        }
+    }
+
+    fn quiet(&mut self) -> io::Result<()> {
+        match self.output.fill_buf() {
+            Ok([]) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => Err(io::Error::other("unsolicited idle output")),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn request(&mut self, command: &str, field: &str, timeout: Duration) -> io::Result<bool> {
+        self.quiet()?;
+        let input = self.child.stdin.as_mut().expect("piped idle stdin");
+        writeln!(input, "{command}")?;
+        let reply = self.next(Instant::now() + timeout)?;
+        if reply["event"] == format!("idle_{command}")
+            && reply.as_object().is_some_and(|map| map.len() == 2)
+            && let Some(flag) = reply[field].as_bool()
+        {
+            return Ok(flag);
+        }
+        Err(io::Error::other(format!("invalid {command}: {reply}")))
+    }
+
+    pub fn begin(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.request("begin", "active_at_start", timeout)
+    }
+
+    pub fn finish(mut self, start: bool, timeout: Duration) -> io::Result<bool> {
+        let active = self.request("finish", "active_throughout", timeout)?;
+        if active && !start {
+            return Err(io::Error::other("contradictory idle focus flags"));
+        }
+        // Stop the producer before checking for a second finish, including
+        // bytes already in the socket but not yet in the reader.
+        self.close()?;
+        Ok(active)
+    }
+
+    pub fn close(mut self) -> io::Result<()> {
+        self.stop()?;
+        match self.output.fill_buf() {
+            Ok([]) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            _ => Err(io::Error::other("trailing idle output")),
+        }
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let killed = self.child.kill();
+            match self.child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                killed?;
+                return Err(io::Error::other("idle child did not exit"));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for IdleRun {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("storm-perf: idle cleanup failed: {error}");
+        }
+    }
+}
 
 /// A running app in perf mode. The process is killed when this is dropped.
 pub struct Run {
@@ -137,6 +290,7 @@ impl Run {
         command
             .envs(env.iter().map(|(key, value)| (key, value)))
             .env(ENV, session)
+            .env_remove(FOCUS)
             .stdin(if session == "projects" {
                 Stdio::piped()
             } else {

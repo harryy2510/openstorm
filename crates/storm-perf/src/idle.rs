@@ -24,6 +24,10 @@ pub struct Sample {
     pub sample_seconds: f64,
     /// Wall time including the final process query. For diagnosis only.
     pub elapsed_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_at_start: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_throughout: Option<bool>,
 }
 
 impl Report {
@@ -32,7 +36,14 @@ impl Report {
         let sample = self.idle.as_ref().ok_or_else(invalid)?;
         let percent = self.metrics.get("idle_cpu_percent").ok_or_else(invalid)?;
         let computed = sample.process_cpu_seconds / sample.sample_seconds * 100.;
-        if sample.role != expected
+        let focus = (sample.active_at_start, sample.active_throughout);
+        let valid_focus = match focus {
+            (None, None) => expected == Role::Baseline,
+            (Some(start), Some(throughout)) => start || !throughout,
+            _ => false,
+        };
+        if !valid_focus
+            || sample.role != expected
             || sample.revision.len() != 40
             || !sample.revision.bytes().all(|b| b.is_ascii_hexdigit())
             || sample.run_id == 0
@@ -72,6 +83,8 @@ mod tests {
             process_cpu_seconds: cpu,
             sample_seconds: 30.,
             elapsed_seconds: 30.01,
+            active_at_start: Some(true),
+            active_throughout: Some(true),
         });
         let json = serde_json::to_string(&report).unwrap();
         serde_json::from_str(&json).unwrap()
