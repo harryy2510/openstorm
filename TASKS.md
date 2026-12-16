@@ -712,7 +712,7 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 - done when: `run_tool_order` checks production Mac defaults, injected equivalents with minimal, absent and terminal PATH, spaces, non-UTF-8 paths, symlinks, non-executables and no Mac fallback elsewhere. `run_interpreter` checks the resulting PATH selects the intended Node for env-node wrappers even across separate prefixes. Honor the override for those wrappers or report an incompatible override explicitly if it cannot be selected by name. Native bun and standalone pnpm must work without Node. `run_tool_errors` names the missing tool or interpreter and remedy, rejects empty, relative, missing or non-executable Node overrides when needed without fallback, and preserves missing or unsupported project Vitest errors. `run_decoys` excludes empty and relative entries from both searches and child PATH, with no implicit cwd, project or node_modules/.bin lookup. Keep T55's validated project Vitest entry point.
 
 ### T97 Apply PATH only to the Run child
-- status: todo
+- status: done
 - needs: T54
 - crates: storm-run (session.rs and session tests)
 - scope: Add a RunSession entry point taking the existing Invocation and an explicit OsString PATH, using [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone. Preserve the existing start API and inherited environment for callers without an explicit path, with no global mutation.
