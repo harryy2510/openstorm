@@ -632,24 +632,48 @@ T47 waits for a successful private run and review of inactive CPU against SPEC's
 
 ### M4 v1 syntax coverage
 
-T5 covered TS, TSX, JavaScript (including JSX), JSON and CSS. SPEC's remaining v1 highlighting work can proceed alongside reference preparation. T88 owns `crates/storm-syntax/Cargo.toml`, root `Cargo.lock`, the `Language` enum and tables in `language.rs`, query registration and caches in `storm-syntax/src/highlight.rs`, and shared editor test helpers. T89 takes those files after T88 lands. Each ships working languages and tests together. Keep D8 and D11, with no embedded-language injections.
+Recover [#74 at 7741636](https://github.com/harryy2510/openstorm/tree/7741636cccae2de6b77c3170e566ae76112a58c1) in separate PRs from main. Start T115 and T116 together. T115 owns language registration and new language tests. T116 owns highlighter invalidation and its TypeScript tests. T117 joins them before T89. Preserve all #74 fixes, tests and skill notes across these tasks. Keep D8 and D11 with no embedded-language injections.
 
-Both PRs run these checks in GitHub Actions for each new language, with literal expected paths, tokens and byte ranges independent of production tables.
+For each successor, link fresh paired macOS Actions evidence for the exact head, tested merge and main build. Match both idle logs to focus, CPU seconds, duration and launcher activity. Compare all three scroll rounds and late frames. Require the unchanged D15 gate and fresh Perf guard approval. A later pass cannot explain #74. If a regression persists, isolate it and test any behavior fix in Actions. Keep workloads, comparisons and SPEC budgets unchanged.
+
+T115 and T89 run these checks in Actions for each new language with literal expected paths, tokens and byte ranges independent of production tables.
 
 - `syntax_edit_equivalence` in storm-syntax applies ordered insert, replace and delete edits across chunked UTF-8 and CRLF, including an incomplete delimiter and its repair. Prove the edited old tree is reused, changed ranges include an in-token replacement and spans match a fresh parse after each step. Check sorted, disjoint spans clipped to a narrow window beside emoji and combining marks.
 - `syntax_editor_paint` mounts storm-editor by path. Check visible token runs in both themes, edit before a delayed job returns, reject stale colors and verify the new runs after undo, redo and scrolling beyond the cached window.
 - `syntax_window_limits` checks the shared 256 KiB cap across folded regions, no job for a visible 5 MiB row, incremental recovery on return to a short row with pending edits, and plain text with no retained tree above 8 MiB. Keep parsing and query compilation on the background executor.
 
 ### T88 Highlight HTML and SCSS
-- status: todo
+- status: blocked
+- reason: [PR #74](https://github.com/harryy2510/openstorm/pull/74#issuecomment-7782360699) reached four fix rounds. [Focused idle CPU](https://github.com/harryy2510/openstorm/pull/74#issuecomment-7782116752) rose from 0.0333% to 0.2333% with zero launcher renders and paints on both sides. The cause is unknown. Keep #74 open and preserve its branch for T115 through T117.
 - needs: T62, T72, T80
 - crates: storm-syntax, storm-editor, Cargo.lock
 - scope: Register case-insensitive HTML (.html, .htm) and SCSS (.scss), including ALL, names, comment styles and lazy queries. Use [tree-sitter-html](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE` and [tree-sitter-scss](https://docs.rs/tree-sitter-scss/1.0.0/tree_sitter_scss/) `language()` with their respective `HIGHLIGHTS_QUERY` constants.
 - done when: Locked CI resolves one tree-sitter 0.27.2 runtime. `html_scss_queries` loads both grammars and compiles both queries, snapshots HTML tags, attributes, values and comments and distinguishes SCSS variables, `@mixin`, `@include` and nested rules from plain CSS. `syntax_paths` checks mixed case, JSX and CSS routing, unknown and non-UTF-8 extensions. All three shared checks pass for HTML and SCSS.
 
+### T115 Register HTML and SCSS and paint their tokens
+- status: todo
+- needs: T62, T72, T80
+- crates: storm-syntax, Cargo.lock, storm-editor (syntax_editor_paint, its helpers and syntax_window_limits tests only), .claude/skills/syntax
+- scope: Recover T88's complete language support, tests and grammar notes from #74, using [HTML 0.23.2](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE.into()` and [SCSS 1.0.0](https://docs.rs/crate/tree-sitter-scss/1.0.0/source/bindings/rust/lib.rs) `language()`. Keep both SCSS overrides after the bundled query for namespace assignments and complete qualified values.
+- done when: Pass every T88 check above, including the three shared checks. Retain the edited tree while comparing unaffected descendant IDs and deliver a completed stale result after editing in the mounted test. In `html_scss_queries` retain the [literal snapshot cases](https://github.com/harryy2510/openstorm/blob/7741636cccae2de6b77c3170e566ae76112a58c1/crates/storm-syntax/tests/snapshots.rs#L197-L245) and mismatch diagnostics. Require `library.$color` as Variable at 16..30 and 50..64, `blue` as String at 32..36 and `color` as Property at 43..48, plus nested selectors and unqualified `$ink`.
+
+### T116 Discard invalidated syntax trees across the buffer limit
+- status: todo
+- needs: T62, T72, T80
+- crates: storm-editor (highlight.rs request_regions, finish and invalidation tests)
+- scope: Recover #74's 8 MiB eviction before the running-job guard for existing languages. Clear spans, coverage, pending edits and the tree immediately and reject returning trees after invalidation, even if the buffer shrinks first.
+- done when: Use TypeScript in `typescript_shrinking_before_delivery_requires_a_fresh_tree` and `oversized_pending_job`. Hold a reparse at exactly 8 MiB, add one byte and require no new job, colors or retained state. Deliver stale success and cancellation before and after shrinking. Require a full parse with no tree or queued edits on recovery and spans equal to a fresh parse. Retain ordinary stale incremental reuse and T72's giant-row checks.
+
+### T117 Reuse overlapping editor rows after syntax invalidation
+- status: todo
+- needs: T115, T116
+- crates: storm-editor (editor.rs and highlight.rs), .claude/skills/perf, .claude/skills/syntax
+- scope: Recover #74's single clipped viewport without retaining a rope snapshot, sync highlights before row preparation and recompute gutter markers each frame. Retain the viewport and eviction skill notes and restore the original SCSS invalidation tests alongside T116.
+- done when: `ten_line_scroll_prepares_only_exposed_typescript_rows` styles exactly ten rows down, down and up, sharing overlapping text and gutter objects. Extend `prepared_rows_follow_edits_highlight_delivery_and_style` to compare fresh frames across edits, reload, accepted colors, theme, font, width and disjoint jumps. Reject reuse across windows, folds, wrap, horizontal shifts and tab origins. In `oversized_rows_stay_plain_across_stale_delivery` hold a successful SCSS reparse at 8 MiB and edit another visible row past the cap. Inspect the cached `.box {}` row before clearing it for fresh comparison, before delivery, after delivery and on repaint. Require plain runs, no tree and correct colors after shrinking. Retain SCSS `shrinking_before_delivery_requires_a_fresh_tree` and all T115 and T116 checks.
+
 ### T89 Highlight Markdown blocks and inline content
 - status: todo
-- needs: T88
+- needs: T117
 - crates: storm-syntax, storm-editor, Cargo.lock
 - scope: Register .md and .markdown through the same path and integrate [tree-sitter-md](https://docs.rs/tree-sitter-md/0.5.4/tree_sitter_md/) block and inline trees (parser feature) in `tree.rs` with ordered edits and cancellation for both. Compile `HIGHLIGHT_QUERY_BLOCK` and `HIGHLIGHT_QUERY_INLINE` separately, map `text.*` captures to themed tokens and merge visible captures in document bytes using D8 precedence.
 - done when: `markdown_layers` snapshots a heading containing emphasis, a link and inline code, plus a fenced block whose contents stay free of inline emphasis. `markdown_edits` inserts and removes a paragraph before a link, splits and rejoins a block and changes only inline markup. Verify both layers reuse edited trees where applicable, match fresh spans and recover after cancellation of either pass. `markdown_window` counts inline queries on scroll and visits only intersecting inline trees without reparsing. Extend `syntax_paths` to README.MD and .markdown and pass all three shared checks for Markdown.
@@ -864,7 +888,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - needs: T47, T57, T65, T89, T94, T98, T100, T101, T106, T109
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103, T104 and T109 selection, isolation and shutdown tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T106's extracted ZIP launch and teardown from the same main CI run. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94, T97, T98 and T102 through T104 and T106 through T109, including T105's full behavior via T109, and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T115, T116, T117 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103, T104 and T109 selection, isolation and shutdown tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T106's extracted ZIP launch and teardown from the same main CI run. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes all T88 behavior via T115 through T117, T89 through T94, T97, T98 and T102 through T104 and T106 through T109, including T105's full behavior via T109, and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
