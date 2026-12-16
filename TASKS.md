@@ -800,25 +800,50 @@ Start T107 and T108 together. In storm-app/src/perf/search.rs, T107 owns first_t
 For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleToken, serial snapshot order and the original timer from before Cancel creation through the first file callback including the injected delay. Cancel there as today. Keep sample counts, alternating order, legacy main comparison, uploads on failure, all self-checks, D15 rules and SPEC budgets. A missing legacy record means unknown. Never subtract diagnostic costs from the gated sample.
 
 ### T107 Separate file access from matching in Find in Files
-- status: todo
+- status: done
 - needs: T21, T29
 - crates: storm-search (find.rs and exports), storm-app (perf/search.rs and tests)
 - scope: Add opt-in aggregate timings to the same traversal as find_in_files. Record first-hit microseconds, files visited, searched and skipped, bytes read, and disjoint elapsed times for metadata, open/read and slice matching including collection, identifying mixed streaming paths separately.
 - done when: Actions `find_stage_costs` uses controlled clocks and inputs to distinguish each cost, skipped files, short reads and large streaming files without double counting. `find_probe_parity` compares hits, order, cancellation and errors with ordinary search, including binary, oversized and no-match cases, and checks no diagnostic clock reads on ordinary calls. Mac logs show 2,500 misses then the first hit, and each candidate time matches its report sample.
 
 ### T108 Measure search worker and overlapping project work
-- status: todo
+- status: done
 - needs: T29, T65
 - crates: storm-app (Cargo.toml, perf/search.rs, search_picker.rs, git_panel.rs and tests), .claude/skills/perf
 - scope: Bracket the synchronous first_text_hit call on its worker with elapsed, [thread and process CPU](https://github.com/bytecodealliance/rustix/blob/v1.1.6/src/clockid.rs) deltas. Track actual file-index and Git scan worker intervals overlapping that bracket, including jobs already running, and distinguish this wider interval from the callback timer.
 - done when: Actions `find_worker_clocks` injects distinct elapsed, thread and process readings and verifies deltas on the same worker. `find_overlap` checks queued, finished, spanning, wholly nested and cancelled work, with neither polling nor extra scheduling. Check real clock reads on Linux and macOS. Document how to match each role and zero-based round to its report, revision and source run. Mac logs retain all candidate records. Neither a CPU gap nor overlap proves contention.
 
 ### T109 Integrate Debug selection with fresh search evidence
-- status: todo
+- status: done
 - needs: T98, T103, T104, T107, T108
 - crates: storm-app (debug_panel.rs and tests), docs, .claude/skills/testing
 - scope: Integrate [#97 at f69730a](https://github.com/harryy2510/openstorm/tree/f69730ac7351130e327b81fabd27449289d8f878) on current main, including its D25 and testing notes. Preserve every T105 requirement, test and shutdown fix, including worker checks for executable sh and pgrep before Node or Chrome spawn without widening PATH.
 - done when: Pass every T105 check, `debug_node_stop_tools` and `debug_chrome_selection` rejection and repair cases, and all isolated real launches with every recorded PID gone after Stop. Inspect both diagnostics on both sides of all three fresh Mac pairs against instrumented main. Link the exact head, tested merge, baseline, runs, logs and samples, compare stages and worker activity, and require a passing unchanged gate and fresh Perf guard approval. If regression persists, isolate the cause and cover any production fix with an Actions regression test before acceptance. Split out work beyond this scope. Never replay a failed job or infer a cause from a later pass.
+
+### M4 Empty-window activity during idle
+
+[#98's paired gate](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7764112964) measured 0.07 versus 0.02 CPU seconds in 30 s. [Same-build controls](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207) changed sign and no late profiler rows matched. It remains unknown whether the launcher rendered or painted during sampling. T106 stays in its existing fix round.
+
+### T110 Count launcher renders and paints during the idle focus check
+- status: todo
+- needs: T99, T101
+- crates: storm-app (lib.rs, perf.rs, perf/idle.rs and tests), .claude/skills/perf
+- scope: Within T99's begin and finish observations, count the sampled launcher's `MainWindow::render` calls and existing `paint_marker` canvas paint callbacks separately in constant space. After receiving finish, before replying, write one bounded stderr record to the existing `idle.log`, preserving the stdout protocol, workload, timing, focus checks, D15 comparisons and SPEC budgets.
+- done when: In Actions, mounted `idle_launcher_activity` checks zero at rest, exact counts for controlled redraws and a render without paint, excluding work before begin, after finish and in another window. Exercise the real hooks beyond the first startup phases. `idle_activity_lifetime` checks cleanup on finish, EOF and error, no valid counts for a closed or replaced root and no instrumentation in ordinary sessions. Extend `idle_quiet_interval` to rule out extra frames, timers, polls or writes while armed. `idle_activity_log` checks record order and values. Retain all T99 and T101 tests. Match Mac `pr/idle.log` and `main/idle.log` to each report's revision, run, focus and raw CPU. A missing legacy record is unknown. The focus check spans more than the CPU interval. Counts cannot establish CPU attribution or GPU presentation.
+
+### T111 Confirm EOF before searching a small file as a slice
+- status: done
+- needs: T21, T107
+- crates: storm-search (find.rs and tests)
+- scope: In both modes of `Probe::search`, a short read can equal stale metadata while more bytes remain. Confirm EOF within the existing 8 KiB plus one byte buffer before using the slice path, otherwise replay every buffered byte once into the stream from the same reader.
+- done when: In Linux and macOS Actions, `find_stale_length` drives both modes with length 3 and chained chunks `b"nee"` and `b"dle\n"`. Require one `needle` hit at line 1, column 1, with preview `needle` and highlight `0..6`. `find_eof_boundary` covers empty input, true EOF at 8 KiB and growth past it with a match spanning the boundary and further tail hits in order. `find_eof_error` injects a read failure after a matching prefix and requires an error with no published hits. `find_eof_costs` checks seven bytes for the chained input, successful bytes even on error, no replay double count, no ordinary clock reads and disjoint controlled costs for open/read including lookahead, then either slice matching or one mixed stream. Retain T107 checks and link all three ordinary paired macOS Find in Files samples and logs against main with the unchanged D15 gate passing.
+
+### T112 Count focus task polls and activation callbacks during idle
+- status: todo
+- needs: T110
+- crates: storm-app (perf/idle.rs and tests), .claude/skills/perf
+- scope: For [#98's idle investigation](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), count each activation observer callback and each repeat poll of the existing finish future that returns pending, excluding its initial poll and completion. Append both counts to T110's bounded background log write only after finish arrives following CPU collection, without adding timers, wakes, polls or changes to the protocol, workload or gates.
+- done when: In Actions, mounted `idle_focus_activity` forces extra pending polls and focus loss then recovery independently and checks exact counts and latched focus loss. `idle_launcher_activity` and `idle_quiet_interval` verify zero extra polls and callbacks at rest and no added probe traffic. `idle_activity_lifetime` and `idle_activity_log` check cleanup, unavailable counts for invalid roots and one ordered record with all four counters before the finish reply. Retain T99, T101 and T110 checks. Link both Mac idle logs with each report's revision, run, focus flags and raw CPU under unchanged D15. Missing fields are unknown. The focus interval brackets the CPU sample and the counters cannot attribute CPU time.
 
 ### T66 M4 engineering and candidate gate
 - status: todo
