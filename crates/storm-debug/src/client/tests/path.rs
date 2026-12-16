@@ -1,10 +1,4 @@
-use std::{
-    ffi::OsStr,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
-    },
-};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
 
 use super::*;
 
@@ -15,24 +9,15 @@ struct Project {
     selected: PathBuf,
 }
 
-fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 impl Project {
     fn new(parent: &Path, name: &str) -> Self {
         let root = parent.join(name);
         let bin = root.join("adapter bin");
         fs::create_dir_all(&bin).unwrap();
         let shim = bin.join("node");
-        let target = root.join("forward");
-        let script = r#"#!/bin/sh
-printf '%s' "$0" > invoked
-exec /usr/bin/python3 "$@"
-"#;
-        executable(&target, script);
-        symlink(target, &shim).unwrap();
+        // A concurrent fork can inherit a writer and make exec fail with ETXTBSY.
+        let scripts = Path::new("src/client/tests").canonicalize().unwrap();
+        symlink(scripts.join("forward.sh"), &shim).unwrap();
         let adapter = include_str!("../../mock_shutdown.py");
         fs::write(root.join("adapter.py"), adapter).unwrap();
         fs::write(root.join("record"), []).unwrap();
@@ -43,7 +28,7 @@ exec /usr/bin/python3 "$@"
         let competitor = root.join("competitor");
         for dir in [&selected, &competitor] {
             fs::create_dir(dir).unwrap();
-            executable(&dir.join("node"), "#!/bin/sh\nprintf '%s' \"$0\"\n");
+            symlink(scripts.join("record.sh"), dir.join("node")).unwrap();
         }
         let path = env::join_paths([&selected, &competitor, &unused]).unwrap();
         Self {
@@ -128,6 +113,19 @@ exec /usr/bin/python3 "$@"
         assert!(!alive("adapter-pid"));
         assert!(!alive("pid"));
         assert!(!storage.exists());
+    }
+}
+
+#[test]
+fn debug_path_uses_checked_in_executables() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = Project::new(directory.path(), "project");
+    let scripts = Path::new("src/client/tests").canonicalize().unwrap();
+    let adapter = project.shim.canonicalize().unwrap();
+    assert_eq!(adapter, scripts.join("forward.sh"));
+    for dir in [project.selected, project.root.join("competitor")] {
+        let recorder = dir.join("node").canonicalize().unwrap();
+        assert_eq!(recorder, scripts.join("record.sh"));
     }
 }
 
