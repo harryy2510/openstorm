@@ -38,6 +38,7 @@ impl Script {
 
     fn target(&self, name: &'static str, body: &str) -> Target {
         let path = self.dir.join(format!("{name}.sh"));
+        let search = ["1"; 100].join(",");
         let script = format!(
             r#"#!/bin/sh
 set -eu
@@ -48,6 +49,14 @@ if [ "${{OPENSTORM_PERF_IDLE_FOCUS-unset}}" = unset ]; then
     case "$OPENSTORM_PERF" in
         startup) echo 'openstorm-perf {{"event":"first_frame"}}';;
         open) echo 'openstorm-perf {{"event":"first_highlight"}}';;
+        search|find_in_files)
+            echo 'openstorm-perf {{"event":"search_supported"}}'
+            samples=1
+            if [ "$OPENSTORM_PERF" = search ]; then samples={search}; fi
+            echo 'openstorm-perf {{"event":"search_results","samples_us":['"$samples"']}}';;
+        analysis)
+            echo 'openstorm-perf {{"event":"analysis_supported"}}'
+            echo 'openstorm-perf {{"event":"analysis_results","samples_us":[1,2]}}';;
         type|scroll)
             event=scroll
             if [ "$OPENSTORM_PERF" = type ]; then event=keystrokes; fi
@@ -218,6 +227,11 @@ fn idle_pairing() {
         measure_idle_pair(&mut pair, HOSTED, &mut script).unwrap();
         let now = pair[0].report_with_idle(&args, true, false).unwrap();
         let base = pair[1].report_with_idle(&args, true, false).unwrap();
+        let mut same_source = args.clone();
+        same_source[5].clone_from(&args[1]);
+        same_source[7].clone_from(&args[3]);
+        let self_pair = pair[1].report_with_idle(&same_source, true, false);
+        assert_eq!(self_pair.is_err(), legacy);
         let rows = compare(Some(&base), &now, Budgets::Show);
         let idle = rows.iter().find(|r| r.metric.name == "idle_cpu_percent");
         assert_eq!(idle.unwrap().verdict, Verdict::Regressed);
@@ -262,6 +276,10 @@ fn idle_pairing() {
     main.app.clone_from(&app.app);
     let mut pair = [app, main];
     assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
+    let alias = script.dir.join("alias.sh");
+    fs::hard_link(&pair[0].app, &alias).unwrap();
+    pair[1].app = alias;
+    assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
 }
 
 #[test]
@@ -272,11 +290,15 @@ fn idle_gate_parity() {
         script.target("main", &handshake(false, false)),
     ];
     let work = script.dir.clone();
-    measure_editor_session(&mut pair, &work, 1, 1, HOSTED, &mut script).unwrap();
+    let args = ["--runs", "1", "--launches", "1", "--idle-secs", "30"].map(String::from);
+    let fixture = |path: &Path| Ok(path.to_owned());
+    measure_sessions(&mut pair, &work, &args, &mut script, fixture, fixture).unwrap();
     let trace = script.trace();
     assert!(trace.starts_with(concat!(
         "pr-startup\nmain-startup\npr-startup\nmain-startup\nmain-open\npr-open\n",
-        "pr-type\npr-scroll\nmain-type\nmain-scroll\npr-frame\n"
+        "pr-type\npr-scroll\nmain-type\nmain-scroll\n",
+        "pr-search\npr-find_in_files\nmain-search\nmain-find_in_files\n",
+        "pr-analysis\nmain-analysis\npr-frame\n"
     )));
     assert!(trace.contains("elapsed\nfinish\nmain-frame\n"));
     assert_eq!(trace.matches("sleep-30").count(), 2);
@@ -284,8 +306,15 @@ fn idle_gate_parity() {
     assert_eq!(report.metrics["idle_cpu_percent"], 0.1 / 30. * 100.);
     let reference = editor_interval(&[]).unwrap().unwrap();
     assert_eq!(reference.as_secs(), 60);
-    for mode in ["--search-only", "--analysis-only"] {
-        assert_eq!(editor_interval(&[mode.into()]).unwrap(), None);
+    for (mode, expected) in [
+        ("--search-only", "pr-search\npr-find_in_files\n"),
+        ("--analysis-only", "pr-analysis\n"),
+    ] {
+        let mut probe = Script::new(mode);
+        let mut target = [probe.target("pr", LEGACY)];
+        let args = [mode, "--runs", "1"].map(String::from);
+        measure_sessions(&mut target, &work, &args, &mut probe, fixture, fixture).unwrap();
+        assert_eq!(probe.trace(), expected);
     }
     let mut single = [script.target("pr", &handshake(true, true))];
     measure_idle_pair(&mut single, reference, &mut script).unwrap();

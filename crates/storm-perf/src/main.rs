@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -333,6 +334,11 @@ impl Target {
                     active_throughout: self.samples.focus.map(|flags| flags.1),
                 });
                 report.check_idle(role)?;
+                if role == Role::Baseline
+                    && let Some(candidate) = flag(args, "--revision")
+                {
+                    check_self_pair(&report, candidate, number(args, "--run-id", 0)?)?;
+                }
             }
         }
         Ok(report)
@@ -471,9 +477,6 @@ fn run(args: &[String]) -> io::Result<bool> {
     let out = PathBuf::from(flag(args, "--out").unwrap_or("perf-report.json"));
     let base_out = PathBuf::from(flag(args, "--base-out").unwrap_or("perf-main.json"));
     let work = PathBuf::from(flag(args, "--work").unwrap_or("target/perf"));
-    let runs = number(args, "--runs", 3)?.max(1);
-    let launches = number(args, "--launches", 3)?.max(1);
-    let idle = editor_interval(args)?;
     let app_env = flag(args, "--app-env")
         .map(|pair| {
             pair.split_once('=')
@@ -496,22 +499,14 @@ fn run(args: &[String]) -> io::Result<bool> {
         ));
     }
     let paired = targets.len() == 2;
-    let search = if analysis_only {
-        None
-    } else {
-        let cache = flag(args, "--search-cache").map_or(work.as_path(), Path::new);
-        Some(search_fixture::prepare(cache)?)
-    };
-    if let Some(idle) = idle {
-        measure_editor_session(&mut targets, &work, runs, launches, idle, &mut System)?;
-    }
-    if let Some(fixture) = search {
-        measure_project(&mut targets, &fixture, runs, Target::measure_search)?;
-    }
-    if !search_only {
-        let fixture = analysis_fixture(&work)?;
-        measure_project(&mut targets, &fixture, runs, Target::measure_analysis)?;
-    }
+    measure_sessions(
+        &mut targets,
+        &work,
+        args,
+        &mut System,
+        search_fixture::prepare,
+        analysis_fixture,
+    )?;
     for target in &targets {
         let path = if target.name == "pr" { &out } else { &base_out };
         let report = target.report_with_idle(args, paired, search_only || analysis_only)?;
@@ -520,6 +515,40 @@ fn run(args: &[String]) -> io::Result<bool> {
         eprintln!("storm-perf: wrote {}", path.display());
     }
     Ok(true)
+}
+
+fn measure_sessions(
+    targets: &mut [Target],
+    work: &Path,
+    args: &[String],
+    meter: &mut impl Meter,
+    prepare_search: fn(&Path) -> io::Result<PathBuf>,
+    prepare_analysis: fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<()> {
+    let runs = number(args, "--runs", 3)?.max(1);
+    let launches = number(args, "--launches", 3)?.max(1);
+    let idle = editor_interval(args)?;
+    let search = if args.iter().any(|arg| arg == "--analysis-only") {
+        None
+    } else {
+        let cache = flag(args, "--search-cache").map_or(work, Path::new);
+        Some(prepare_search(cache)?)
+    };
+    if idle.is_some() {
+        measure_editor_session(targets, work, runs, launches)?;
+    }
+    if let Some(fixture) = search {
+        measure_project(targets, &fixture, runs, Target::measure_search)?;
+    }
+    if !args.iter().any(|arg| arg == "--search-only") {
+        let fixture = prepare_analysis(work)?;
+        measure_project(targets, &fixture, runs, Target::measure_analysis)?;
+    }
+    // D15 keeps both idle windows outside all timed rounds, including project probes.
+    if let Some(idle) = idle {
+        measure_idle_pair(targets, idle, meter)?;
+    }
+    Ok(())
 }
 
 fn measure_project(
@@ -563,8 +592,6 @@ fn measure_editor_session(
     work: &Path,
     runs: u64,
     launches: u64,
-    idle: Duration,
-    meter: &mut impl Meter,
 ) -> io::Result<()> {
     let small = session::write_source(work, 5_000)?;
     let large = session::write_source(work, 10_000)?;
@@ -613,7 +640,7 @@ fn measure_editor_session(
             target.measure_editor(&small, &large)?;
         }
     }
-    measure_idle_pair(targets, idle, meter)
+    Ok(())
 }
 
 fn measure_idle_pair(
@@ -621,9 +648,11 @@ fn measure_idle_pair(
     idle: Duration,
     meter: &mut impl Meter,
 ) -> io::Result<()> {
-    let candidate = targets[0].app.clone();
+    let candidate = targets[0].app.metadata()?;
     for target in targets {
-        let legacy = target.name == "main" && target.app != candidate;
+        let app = target.app.metadata()?;
+        let same_file = (app.dev(), app.ino()) == (candidate.dev(), candidate.ino());
+        let legacy = target.name == "main" && !same_file;
         target.measure_idle(idle, legacy, meter, Duration::from_secs(5))?;
     }
     Ok(())
@@ -660,6 +689,18 @@ fn budget_mode(args: &[String]) -> io::Result<Budgets> {
     }
 }
 
+// CI also identifies a self-pair by source, even when the binary was copied.
+fn check_self_pair(base: &Report, revision: &str, run_id: u64) -> io::Result<()> {
+    if let Some(sample) = &base.idle
+        && sample.revision.eq_ignore_ascii_case(revision)
+        && sample.run_id == run_id
+        && sample.active_at_start.is_none()
+    {
+        return Err(io::Error::other("missing self-pair idle focus"));
+    }
+    Ok(())
+}
+
 fn compare_files(args: &[String]) -> io::Result<bool> {
     let report = read_report(Path::new(
         flag(args, "--report").ok_or_else(|| io::Error::other(USAGE))?,
@@ -671,6 +712,9 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
         report.check_idle(Role::Candidate)?;
         if let Some(base) = &baseline {
             base.check_idle(Role::Baseline)?;
+            if let Some(sample) = &report.idle {
+                check_self_pair(base, &sample.revision, sample.run_id)?;
+            }
         }
     }
     // A baseline from another kind of machine says nothing about this one.

@@ -147,6 +147,13 @@ fn idle_gate_parity() {
     write(Role::Candidate, 0.5);
     check("gate", 1);
     check("show", 0);
+    let mut base: Report = serde_json::from_slice(&fs::read(dir.join("main")).unwrap()).unwrap();
+    let sample = base.idle.as_mut().unwrap();
+    sample.revision = "a".repeat(40);
+    sample.run_id = 101;
+    fs::write(dir.join("main"), serde_json::to_vec(&base).unwrap()).unwrap();
+    check("show", 2);
+    write(Role::Baseline, 0.49);
     let invalid = raw.replace("active_at_start\":false", "active_at_start\":null");
     fs::write(dir.join("now"), invalid).unwrap();
     check("show", 2);
