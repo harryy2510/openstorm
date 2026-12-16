@@ -702,14 +702,22 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 
 ### M4 Run from a Mac app launch
 
-Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` and macOS install directories. An absolute [npm launcher](https://raw.githubusercontent.com/npm/cli/latest/bin/npm-cli.js) still needs `/usr/bin/env` to find Node. T96 and T97 can start together in separate storm-run files. T98 connects both in the existing Run panel. Use isolated temporary tools and injected search inputs in Actions, independent of software on the runner.
+Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` and macOS install directories. An absolute [npm launcher](https://raw.githubusercontent.com/npm/cli/latest/bin/npm-cli.js) still needs `/usr/bin/env` to find Node. T102 replaces blocked T96. T97 has shipped. T98 connects both in the existing Run panel before T66. Use isolated temporary tools and injected search inputs in Actions, independent of software on the runner.
 
 ### T96 Resolve Run tools and interpreter paths
-- status: todo
+- status: blocked
+- reason: [PR #82](https://github.com/harryy2510/openstorm/pull/82#issuecomment-7759414658) reached four fix rounds. The [review](https://github.com/harryy2510/openstorm/pull/82#issuecomment-7759382715) confirmed the earlier fixes but found that the [absolute runtime](https://github.com/harryy2510/openstorm/blob/f1e6699b211ddd8f3ab6bb1c2f827e6bff3f6383/crates/storm-run/src/discovery.rs#L62-L66) bypasses PATH lookup. The tests still pass if a descendant would find the wrong Node. Keep #82 open and preserve its branch and tests for T102.
 - needs: T55, T59
 - crates: storm-run (lib.rs, discovery module and configuration tests)
 - scope: Add a configuration resolver returning an absolute `Invocation` and child PATH from immutable inputs, retaining the current explicit search API. Prefer explicit `OPENSTORM_NODE` for Node and Vitest, otherwise resolve node like npm, pnpm and bun from absolute PATH entries in order followed only on macOS by [Homebrew](https://docs.brew.sh/Installation) at `/opt/homebrew/bin` then `/usr/local/bin` without shell or version probes.
 - done when: `run_tool_order` checks production Mac defaults, injected equivalents with minimal, absent and terminal PATH, spaces, non-UTF-8 paths, symlinks, non-executables and no Mac fallback elsewhere. `run_interpreter` checks the resulting PATH selects the intended Node for env-node wrappers even across separate prefixes. Honor the override for those wrappers or report an incompatible override explicitly if it cannot be selected by name. Native bun and standalone pnpm must work without Node. `run_tool_errors` names the missing tool or interpreter and remedy, rejects empty, relative, missing or non-executable Node overrides when needed without fallback, and preserves missing or unsupported project Vitest errors. `run_decoys` excludes empty and relative entries from both searches and child PATH, with no implicit cwd, project or node_modules/.bin lookup. Keep T55's validated project Vitest entry point.
+
+### T102 Verify Node selection for Run and its descendants
+- status: todo
+- needs: T55, T59
+- crates: storm-run (lib.rs, discovery module and configuration tests), docs, .claude/skills/testing
+- scope: Bring the full T96 resolver, tests, decision and testing notes from [#82 at f1e6699](https://github.com/harryy2510/openstorm/tree/f1e6699b211ddd8f3ab6bb1c2f827e6bff3f6383) onto main in a new PR. Preserve the explicit search API and bounded launcher inspection, pin the absolute Node override for env-node wrappers and put its directory first in their child PATH.
+- done when: Meet every T96 criterion and retain every test from that head, including all six discovery tests such as `pinned_node_flags` and Linux `broken_node_override_never_falls_back`. In Linux and macOS Actions extend [`run_interpreter`](https://github.com/harryy2510/openstorm/blob/f1e6699b211ddd8f3ab6bb1c2f827e6bff3f6383/crates/storm-run/tests/configuration.rs#L370-L398) for npm and pnpm with a custom `OPENSTORM_NODE` and a working competing recorder in a separate fallback directory. Keep the pinned wrapper assertions and separately launch [`/usr/bin/env node`](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) by bare Node name with the same unmodified PATH from that resolution via [`Command::env`](https://doc.rust-lang.org/std/process/struct.Command.html#method.env). Require success and the custom recorder's exact path. Omitting the [directory prepend](https://github.com/harryy2510/openstorm/blob/f1e6699b211ddd8f3ab6bb1c2f827e6bff3f6383/crates/storm-run/src/discovery.rs#L111) must select the competitor and fail the test.
 
 ### T97 Apply PATH only to the Run child
 - status: done
@@ -720,9 +728,9 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 
 ### T98 Use discovered tools in the Run panel
 - status: todo
-- needs: T96, T97, T65
+- needs: T102, T97, T65
 - crates: storm-app (run_panel.rs and tests)
-- scope: Pass the app's PATH and Node override through T96 and T97 for Run, rerun and gutter launches. Keep all probes and spawning on the background executor, preserve Debug and Terminal behavior and show actionable lookup and launch failures in Run.
+- scope: Pass the app's PATH and Node override through T102 and T97 for Run, rerun and gutter launches. Keep all probes and spawning on the background executor, preserve Debug and Terminal behavior and show actionable lookup and launch failures in Run.
 - done when: Mounted `finder_run` drives the normal panel through real child exit with `/usr/bin:/bin:/usr/sbin:/sbin` and injected Mac fallback directories. Assert Node file, Vitest gutter file and line, nested npm and pnpm env-node wrappers and native bun by recorded executable, interpreter, cwd, literal arguments including npm's separator, output and status. `terminal_run` repeats with competing PATH tools and an explicit Node override, checking precedence and untouched cwd decoys. `run_recovery` shows missing manager, missing interpreter, invalid override and spawn failure with remedies, then succeeds on rerun after repair. `run_pending` holds discovery across stop, replacement and close and checks no stale status or surviving session.
 
 ### T66 M4 engineering and candidate gate
@@ -730,7 +738,7 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 - needs: T47, T57, T65, T89, T94, T98
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks for that revision. Confirm it includes T88 through T94 and T96 through T98 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks for that revision. Confirm it includes T88 through T94, T97, T98 and T102 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
