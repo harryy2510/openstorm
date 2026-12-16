@@ -1,0 +1,95 @@
+name: Matched T115 Find and scroll (407)
+
+on:
+  push:
+    branches: [agent/407-t115]
+
+permissions:
+  contents: read
+
+jobs:
+  matched:
+    if: github.repository == 'harryy2510/openstorm' && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      BASE: 6ea4b3538e4041d5409cf198e4e5f64a5b773cfe
+      PATCHED: 3b3a8adb0098a99612267d6995b53cdb4c2b0ba1
+      PATCHED_TREE: ad56e6291645007f1a88dfca97425a4ee68d4111
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin both sources before building
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD^)" = "$PATCHED"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git rev-parse "$PATCHED^{tree}")" = "$PATCHED_TREE"
+          git diff --exit-code "$BASE" "$PATCHED" -- crates/storm-{app,perf,search}
+          {
+            echo "workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            git log -3 --format='%H %T %s'
+            git diff --stat "$BASE" "$PATCHED"
+            sw_vers
+            uname -m
+            rustc -vV
+            cargo -V
+          } | tee evidence/source.txt
+          git worktree add --detach "$RUNNER_TEMP/main" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/pair" "$PATCHED"
+      - name: Build ordinary apps and separate T121 binaries in clean targets
+        id: builds
+        run: |
+          for side in main pair; do
+            (
+              cd "$RUNNER_TEMP/$side"
+              cargo build --locked --release --bin openstorm --bin storm-perf
+              cargo build --locked --release -p storm-app --features scroll-work --bin openstorm-scroll-work
+              git diff --exit-code
+            )
+          done
+          shasum -a 256 "$RUNNER_TEMP"/{main,pair}/target/release/{openstorm,storm-perf,openstorm-scroll-work} > evidence/binaries.sha256
+      - name: One ordinary harness for both sides, including alternating Find and scroll
+        id: ordinary
+        working-directory: evidence
+        run: |
+          "$RUNNER_TEMP/main/target/release/storm-perf" run \
+            --app "$RUNNER_TEMP/pair/target/release/openstorm" --revision "$PATCHED" --run-id "$GITHUB_RUN_ID" \
+            --base "$RUNNER_TEMP/main/target/release/openstorm" --base-revision "$BASE" --base-run-id "$GITHUB_RUN_ID" \
+            --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --base-out perf-main.json \
+            --work target/perf --search-cache "$RUNNER_TEMP/search-fixture"
+      - name: Compare ordinary sessions under unchanged D15
+        working-directory: evidence
+        run: |
+          "$RUNNER_TEMP/main/target/release/storm-perf" compare --report perf-report.json \
+            --baseline perf-main.json --require-idle --budgets show --summary comparison.md
+          cat comparison.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Match six Find callbacks and record splits, CPU and overlap
+        if: ${{ !cancelled() && steps.ordinary.outcome == 'success' }}
+        run: python3 .github/t115_find.py
+      - name: Interleave both fixed-canvas controls after ordinary measurements
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' }}
+        run: |
+          cp .github/t115_scroll.rs "$RUNNER_TEMP/main/crates/storm-perf/tests/"
+          cd "$RUNNER_TEMP/main"
+          cargo test --locked -p storm-perf --test t115_scroll -- --ignored --exact paired_scroll
+      - name: Confirm binary identities after all sessions
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' }}
+        run: shasum -a 256 -c evidence/binaries.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t115-matched-407-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/*.txt
+            evidence/*.sha256
+            evidence/*.json
+            evidence/*.md
+            evidence/target/perf/**/*.log
+            evidence/scroll/**/*.json
+            evidence/scroll/**/*.log
+          if-no-files-found: error
