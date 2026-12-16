@@ -273,7 +273,8 @@ impl Probe<'_> {
             || {
                 let mut file = open()?;
                 if len <= SMALL_FILE_BYTES as u64 {
-                    n = file.read(small)?;
+                    // Request only the expected bytes plus one for growth.
+                    n = file.read(&mut small[..=len as usize])?;
                     // A short read can equal stale metadata. Check EOF in the
                     // spare byte and keep any lookahead for stream replay.
                     if n != 0 && n as u64 == len {
@@ -933,6 +934,37 @@ mod tests {
             let (result, hits) = search_reader(reader, 3, measured.then_some(&mut stages));
             result.unwrap();
             assert_eq!(hits, [needle(1)]);
+        }
+    }
+
+    #[test]
+    fn find_eof_read_sizes() {
+        struct Requests<'a>(&'a [u8], Vec<usize>);
+
+        impl Read for Requests<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.1.push(buffer.len());
+                self.0.read(buffer)
+            }
+        }
+
+        for measured in [false, true] {
+            for len in [0, 3, 7] {
+                let mut reader = Requests(b"needle\n", vec![]);
+                let mut stages = FindStages::default();
+                let probe = measured.then_some(&mut stages);
+                let (result, hits) = search_reader(&mut reader, len, probe);
+                result.unwrap();
+                assert_eq!(hits, [needle(1)]);
+                assert_eq!(reader.1[0], len as usize + 1);
+                if len == 7 {
+                    assert_eq!(reader.1, [8, 1]);
+                }
+                if measured {
+                    assert_eq!(stages.bytes_read, 7);
+                    assert_eq!(stages.streams, usize::from(len != 7));
+                }
+            }
         }
     }
 
