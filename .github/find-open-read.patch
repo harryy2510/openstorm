@@ -1,0 +1,127 @@
+--- a/crates/storm-search/src/find.rs
++++ b/crates/storm-search/src/find.rs
+@@ -218,6 +218,33 @@
+     pub open_read: Duration,
+     pub slice_match: Duration,
+     pub mixed_stream: Duration,
++    // Five groups of 500 visited entries, then one overflow bin.
++    pub io: [IoBin; 6],
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct IoBin {
++    pub open: IoCost,
++    pub read: IoCost,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct IoCost {
++    pub count: usize,
++    pub elapsed: Duration,
++    pub worst: Duration,
++    pub ordinal: usize,
++}
++
++impl IoCost {
++    fn add(&mut self, ordinal: usize, elapsed: Duration) {
++        if self.count == 0 || elapsed > self.worst {
++            self.worst = elapsed;
++            self.ordinal = ordinal;
++        }
++        self.count += 1;
++        self.elapsed += elapsed;
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -268,18 +295,40 @@
+         searcher: &mut Searcher,
+         sink: &mut Collector<'_>,
+     ) -> io::Result<()> {
+-        let (file, n) = self.time(
++        let diagnostic = self.stages.is_some();
++        let mut open_cost = None;
++        let mut read_cost = None;
++        let result = self.time(
+             || {
+-                let mut file = open()?;
++                let start = diagnostic.then(Instant::now);
++                let opened = open();
++                open_cost = start.map(|t| t.elapsed());
++                let mut file = opened?;
+                 let n = if len <= SMALL_FILE_BYTES as u64 {
+-                    file.read(small)?
++                    let start = diagnostic.then(Instant::now);
++                    let read = file.read(small);
++                    read_cost = start.map(|t| t.elapsed());
++                    read?
+                 } else {
+                     0
+                 };
+                 Ok::<_, io::Error>((file, n))
+             },
+             |s, cost| s.open_read += cost,
+-        )?;
++        );
++        // Keep the combined span above. Count attempts, including errors.
++        if let Some(s) = &mut self.stages {
++            let ordinal = s.visited;
++            let index = (ordinal.saturating_sub(1) / 500).min(s.io.len() - 1);
++            let bin = &mut s.io[index];
++            if let Some(cost) = open_cost {
++                bin.open.add(ordinal, cost);
++            }
++            if let Some(cost) = read_cost {
++                bin.read.add(ordinal, cost);
++            }
++        }
++        let (file, n) = result?;
+         let bytes = &small[..n];
+         if let Some(s) = &mut self.stages {
+             s.bytes_read += n as u64;
+@@ -843,7 +892,9 @@
+         CLOCK_READS.set(0);
+         let cancel = Cancel::new();
+         let result = find_in_files_with_stages(dir.path(), &files, &options, &cancel, |_| {});
+-        let (summary, stages) = result.unwrap();
++        let (summary, mut stages) = result.unwrap();
++        let io = std::mem::take(&mut stages.io);
++        assert_eq!((io[0].open.count, io[0].read.count), (3, 2));
+         assert_eq!(summary.total_results, 0);
+         assert_eq!((summary.files_searched, summary.files_skipped), (2, 2));
+         // The clock charges 1, 3, 5 for the miss, 7, 9, 11 for binary,
+@@ -858,6 +909,7 @@
+                 open_read: Duration::from_micros(29),
+                 slice_match: Duration::from_micros(16),
+                 mixed_stream: Duration::from_micros(19),
++                io: Default::default(),
+             }
+         );
+         assert_eq!(CLOCK_READS.get(), 20);
+--- a/crates/storm-app/src/perf/search.rs
++++ b/crates/storm-app/src/perf/search.rs
+@@ -143,6 +143,24 @@
+ 
+ fn stage_record(first_hit_us: u64) -> Option<String> {
+     let (summary, stages) = FIND_STAGES.lock().unwrap().take()?;
++    for (index, bin) in stages.io.iter().enumerate() {
++        eprintln!(
++            concat!(
++                "find_io first_hit_us={} bin={} opens={} reads={} open_ns={} read_ns={} ",
++                "worst_open_ns={} worst_open_ordinal={} worst_read_ns={} worst_read_ordinal={}"
++            ),
++            first_hit_us,
++            index + 1,
++            bin.open.count,
++            bin.read.count,
++            bin.open.elapsed.as_nanos(),
++            bin.read.elapsed.as_nanos(),
++            bin.open.worst.as_nanos(),
++            bin.open.ordinal,
++            bin.read.worst.as_nanos(),
++            bin.read.ordinal,
++        );
++    }
+     Some(format!(
+         concat!(
+             "find_stages first_hit_us={} visited={} searched={} skipped={} bytes_read={} ",
