@@ -123,9 +123,11 @@ def snapshot(sha):
 
 
 def download(path, output, expected):
+    args = command(path)
+    if path.startswith('releases/assets/'):
+        args += ['-H', 'Accept: application/octet-stream']
     with output.open('xb') as archive:
-        subprocess.run(command(path) + ['-H', 'Accept: application/octet-stream'],
-                       stdout=archive, check=True)
+        subprocess.run(args, stdout=archive, check=True)
     actual = hashlib.sha256()
     with output.open('rb') as archive:
         for chunk in iter(lambda: archive.read(1024 * 1024), b''):

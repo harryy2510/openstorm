@@ -73,6 +73,7 @@ class FakeGitHub:
             TAG: dict(ref='refs/tags/nightly', object=dict(type='commit', sha=SHA)),
         }
         self.calls = []
+        self.download_flags = {}
         self.move = lambda: None
         self.fail = None
 
@@ -84,7 +85,7 @@ class FakeGitHub:
         if path == self.fail:
             raise subprocess.CalledProcessError(1, args)
         if path in self.downloads:
-            assert args[7:] == ['-H', 'Accept: application/octet-stream']
+            self.download_flags[path] = args[7:]
             stdout.write(self.downloads[path])
             if path == APP:
                 self.move()
@@ -103,6 +104,14 @@ class Inputs(unittest.TestCase):
     def fetch(self, api, sha=SHA):
         with patch('subprocess.run', side_effect=api.request):
             resolve(sha, self.out)
+
+    def test_download_media_types(self):
+        api = FakeGitHub()
+        self.fetch(api)
+        self.assertEqual(api.download_flags, {
+            TOOLS: [],
+            APP: ['-H', 'Accept: application/octet-stream'],
+        })
 
     def test_exact_inputs(self):
         api = FakeGitHub()
