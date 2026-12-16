@@ -8,6 +8,8 @@ pub mod find;
 pub mod highlight;
 pub mod layout;
 pub mod motion;
+#[cfg(feature = "scroll-work")]
+pub mod scroll_work;
 
 use std::borrow::Cow;
 

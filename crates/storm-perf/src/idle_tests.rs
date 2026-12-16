@@ -1,6 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 use super::*;
@@ -40,10 +39,7 @@ impl Script {
         let path = self.dir.join(format!("{name}.sh"));
         let search = ["1"; 100].join(",");
         let script = format!(
-            r#"#!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-log() {{ echo "$1" >> trace; }}
+            r#"log() {{ echo "$1" >> trace; }}
 if [ "${{OPENSTORM_PERF_IDLE_FOCUS-unset}}" = unset ]; then
     log "{name}-$OPENSTORM_PERF"
     case "$OPENSTORM_PERF" in
@@ -74,10 +70,16 @@ echo 'openstorm-perf {{"event":"phase","phase":"window"}}'
 {body}
 "#
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let env = vec![("OPENSTORM_PERF_IDLE_FOCUS".into(), "1".into())];
-        Target::new(name, path.to_str().unwrap(), env, &self.dir).unwrap()
+        fs::write(path, script).unwrap();
+        // A parallel fork can inherit the writer. Only exec checked-in launchers,
+        // with distinct inodes so a legacy main remains distinguishable from a self-pair.
+        let launcher = format!("src/idle_tests/{name}.sh");
+        let dir = self.dir.to_str().unwrap();
+        let env = vec![
+            ("OPENSTORM_PERF_IDLE_FOCUS".into(), "1".into()),
+            ("OPENSTORM_IDLE_DIR".into(), dir.into()),
+        ];
+        Target::new(name, &launcher, env, &self.dir).unwrap()
     }
 }
 
@@ -276,10 +278,33 @@ fn idle_pairing() {
     main.app.clone_from(&app.app);
     let mut pair = [app, main];
     assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
-    let alias = script.dir.join("alias.sh");
+    // Keep the hard link on the launcher's filesystem even if TMPDIR is elsewhere.
+    let alias = format!("idle-alias-{}.sh", std::process::id());
     fs::hard_link(&pair[0].app, &alias).unwrap();
-    pair[1].app = alias;
-    assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
+    pair[1].app = std::env::current_dir().unwrap().join(alias);
+    let result = measure_idle_pair(&mut pair, HOSTED, &mut script);
+    fs::remove_file(&pair[1].app).unwrap();
+    assert!(result.is_err());
+}
+
+#[test]
+fn idle_launches_with_fixture_writers_open() {
+    let mut script = Script::new("writers");
+    let mut pair = [
+        script.target("pr", &handshake(true, true)),
+        script.target("main", LEGACY),
+    ];
+    // Hold the same write access a concurrent fork could retain through spawn.
+    let writer = |name| OpenOptions::new().write(true).open(script.dir.join(name));
+    let writers = [writer("pr.sh").unwrap(), writer("main.sh").unwrap()];
+    for target in &mut pair {
+        target.measure_start().unwrap();
+    }
+    measure_idle_pair(&mut pair, HOSTED, &mut script).unwrap();
+    drop(writers);
+    assert!(script.trace().starts_with("pr-startup\nmain-startup\n"));
+    assert_eq!(pair[0].samples.focus, Some((true, true)));
+    assert_eq!(pair[1].samples.focus, None);
 }
 
 #[test]
@@ -343,4 +368,93 @@ fn idle_gate_parity() {
         "uses: actions/upload-artifact@v4\n        if: always()\n",
         "        with:\n          name: perf-report\n          path: |\n            perf-*.json"
     )));
+}
+
+// One fresh process per slot. Keep observations even if finish or teardown fails.
+#[test]
+#[ignore = "hosted Mac idle-journal workflow supplies the app and unique output directory"]
+fn idle_journal_pair() {
+    let dir = PathBuf::from(std::env::var_os("JOURNAL_SLOT").unwrap());
+    let app = PathBuf::from(std::env::var_os("JOURNAL_APP").unwrap());
+    let tag = std::env::var("JOURNAL_TAG").unwrap();
+    fs::create_dir(&dir).unwrap();
+    journal_sample(&app, &[], &dir, &tag, &mut System).unwrap();
+}
+
+fn journal_sample(
+    app: &Path,
+    env: &[(String, String)],
+    dir: &Path,
+    tag: &str,
+    meter: &mut impl Meter,
+) -> io::Result<()> {
+    use serde_json::json;
+
+    let mut row = json!({
+        "sample_seconds": HOSTED.as_secs(),
+        "elapsed_seconds": null, "process_cpu_seconds": null,
+        "active_at_start": null, "active_throughout": null
+    });
+    let mut measure = || -> io::Result<()> {
+        let timeout = Duration::from_secs(5);
+        let mut run = IdleRun::start(app, env, &dir.join("idle.log"))?;
+        run.first_frame(false, SESSION_TIMEOUT)?;
+        meter.sleep(SETTLE);
+        let active = run.begin(timeout)?;
+        row["active_at_start"] = json!(active);
+        let pid = run.pid();
+        meter.rss(pid)?;
+        let before = meter.cpu(pid)?;
+        let clock = Instant::now();
+        meter.sleep(HOSTED);
+        let after = meter.cpu(pid);
+        let elapsed = meter.elapsed(clock);
+        row["elapsed_seconds"] = json!(elapsed.as_secs_f64());
+        row["process_cpu_seconds"] = json!(after?.saturating_sub(before).as_secs_f64());
+        row["active_throughout"] = json!(run.finish(active, timeout)?);
+        Ok(())
+    };
+    let result = measure();
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("idle.log"))
+        .unwrap();
+    writeln!(log, "\nlaunch {tag}").unwrap();
+    row["error"] = json!(result.as_ref().err().map(ToString::to_string));
+    fs::write(dir.join("sample.json"), row.to_string()).unwrap();
+    result
+}
+
+#[test]
+fn idle_journal_sequence() {
+    for fail in [false, true] {
+        let mut script = Script::new("journal");
+        let mut body = handshake(true, true);
+        if fail {
+            body = body.replace(END, "exit 1");
+        }
+        let app = script.target("pr", &body);
+        let work = app.work;
+        let result = journal_sample(&app.app, &app.env, &work, "tag", &mut script);
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(
+            script.trace(),
+            "pr-frame\nsleep-2\nbegin\nrss\ncpu\nsleep-30\ncpu\nelapsed\nfinish\n"
+        );
+        let data = fs::read(work.join("sample.json")).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(row["sample_seconds"], 30);
+        assert_eq!(row["elapsed_seconds"], 61.0);
+        assert_eq!(row["process_cpu_seconds"], 0.1);
+        assert_eq!(row["active_at_start"].as_bool(), Some(true));
+        assert_eq!(row["error"].is_string(), fail);
+        if fail {
+            assert!(row["active_throughout"].is_null());
+        } else {
+            assert_eq!(row["active_throughout"].as_bool(), Some(true));
+        }
+        let log = fs::read_to_string(work.join("idle.log")).unwrap();
+        assert!(log.ends_with("\nlaunch tag\n"));
+    }
 }
