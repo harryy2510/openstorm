@@ -765,7 +765,7 @@ Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report 
 Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the project directory. [Rust leaves that lookup ambiguous](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir). Debug already checks macOS install directories but inherits the original PATH. Start T103 and T104 together. T105 connects them. Use immutable launch inputs and temporary tools in GitHub Actions only.
 
 ### T103 Share Run's direct Node resolver
-- status: todo
+- status: done
 - needs: T102
 - crates: storm-run (discovery.rs and configuration tests)
 - scope: Expose the direct Node branch of T102 through RunTools, returning the absolute executable with its original shim name and the child PATH as OsString. Share selection and PATH construction with Configuration::resolve without requiring a project file or applying manager wrapper restrictions.
