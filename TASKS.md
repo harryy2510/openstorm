@@ -679,7 +679,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: In `oversized_rows_stay_plain_across_stale_delivery` hold a successful SCSS reparse at 8 MiB and edit another visible row past the cap. Inspect the cached `.box {}` row before clearing it for fresh comparison, before delivery, after delivery and on repaint. Require plain runs, no tree and correct colors after shrinking. Retain SCSS `shrinking_before_delivery_requires_a_fresh_tree` and all T115, T116 and T119 checks.
 
 ### T122 Query incremental Markdown highlights in storm-syntax
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-syntax (Cargo.toml, markdown.rs, lib.rs export, shared helpers in tree.rs and highlight.rs, tests), Cargo.lock
 - scope: Export a documented Markdown document API (Send) for background callers using [tree-sitter-md 0.5.4](https://docs.rs/tree-sitter-md/0.5.4/tree_sitter_md/) with the parser feature for both grammars. Parse chunked TextSource, apply ordered TextEdits to both layers, report changed ranges on cancellable reparse and return HighlightSpans for the requested window of the parsed revision using existing SyntaxError, TokenKind, edit conversion, capture collection and D8 flattening.
