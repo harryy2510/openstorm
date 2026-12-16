@@ -694,7 +694,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: `packaged_lint` opens a TS project with tsconfig, type-aware lint enabled and `typescript/no-floating-promises` set to error. With only an async function saved, insert an unsaved call, assert the exact Oxlint rule, severity, range and marker, then remove the call and require clearing with disk bytes unchanged. Record the actual bundled child path and check T91 decoys stay untouched. `packaged_lint_failure` uses a separately re-sealed test copy missing the helper and requires visible failure without fallback. Fail CI on timeout, missing assertions or leaked children.
 
 ### T95 Keep typing and scroll evidence for every round
-- status: todo
+- status: done
 - needs: T69, T85
 - crates: storm-perf, .claude/skills/perf
 - scope: In `storm-perf run`, give each ordinary typing and scroll session its own stderr log under the existing work directory and index it in an uploaded `*.log` alongside the reports. Record the session, round, actual execution order, candidate or baseline, source run ID and full revision when supplied, and the corresponding per-role sample index and pooled frame range, keeping diagnostic work outside measured intervals.
