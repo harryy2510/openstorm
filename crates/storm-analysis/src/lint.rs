@@ -5,7 +5,8 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 use oxc_allocator::Allocator;
@@ -16,6 +17,9 @@ use oxc_linter::{
 };
 use oxc_parser::Source;
 use oxc_span::SourceType;
+
+mod child;
+mod snapshot;
 
 const MAX_FINDINGS: usize = 512;
 
@@ -78,23 +82,10 @@ fn executable(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-#[derive(Debug)]
-struct Selection<'a> {
-    path: PathBuf,
-    origin: Origin<'a>,
-}
-
-#[derive(Debug)]
-enum Origin<'a> {
-    File,
-    Directory(&'a Path),
-    Bundle,
-}
-
 fn select_executable(
     configured: Option<&OsStr>,
     current_exe: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<Selection<'_>, String> {
+) -> Result<PathBuf, String> {
     #[cfg(all(test, unix))]
     tests::DISCOVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -107,15 +98,9 @@ fn select_executable(
             .metadata()
             .map_err(|error| format!("Cannot inspect {OVERRIDE}: {error}"))?;
         return if metadata.is_dir() {
-            Ok(Selection {
-                path: executable(&path.join("tsgolint"))?,
-                origin: Origin::Directory(path),
-            })
+            executable(&path.join("tsgolint"))
         } else {
-            Ok(Selection {
-                path: executable(path)?,
-                origin: Origin::File,
-            })
+            executable(path)
         };
     }
 
@@ -133,31 +118,21 @@ fn select_executable(
     if selected != expected {
         return Err("Expected tsgolint at its exact bundled location".into());
     }
-    Ok(Selection {
-        path: selected,
-        origin: Origin::Bundle,
-    })
-}
-
-// The pinned runner reads the environment itself. Until T92 can pass the
-// selected file directly, only enable it for an unambiguous explicit path.
-fn require_explicit_runner(
-    configured: Option<&OsStr>,
-    current_exe: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<(), String> {
-    let selected = select_executable(configured, current_exe)?;
-    match selected.origin {
-        Origin::Bundle => Err("Bundled type-aware lint requires child supervision".into()),
-        Origin::Directory(dir) if dir.join("tsrs-lint").is_file() => {
-            let path = selected.path.display();
-            Err(format!("Set {OVERRIDE} to the file {path}"))
-        }
-        Origin::Directory(_) | Origin::File => Ok(()),
-    }
+    Ok(selected)
 }
 
 /// Native rules run in process. Only opted-in projects need a lint helper.
 pub fn lint(root: &Path, path: &Path, source: &str) -> Result<Vec<Finding>, String> {
+    lint_cancellable(root, path, source, &AtomicBool::new(false))
+}
+
+/// Run on the background analysis worker. Set `cancelled` when replacing the snapshot.
+pub fn lint_cancellable(
+    root: &Path,
+    path: &Path,
+    source: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Finding>, String> {
     let path_arg = [Arc::from(path.as_os_str())];
     let filesystem = Document { path, source };
     let mut plugins = ExternalPluginStore::new(false);
@@ -173,23 +148,27 @@ pub fn lint(root: &Path, path: &Path, source: &str) -> Result<Vec<Finding>, Stri
     } else {
         (ConfigStoreBuilder::default(), false)
     };
-    if type_aware {
-        require_explicit_runner(std::env::var_os(OVERRIDE).as_deref(), || {
+    let helper = if type_aware {
+        let configured = std::env::var_os(OVERRIDE);
+        Some(select_executable(configured.as_deref(), || {
             if cfg!(target_os = "macos") {
                 std::env::current_exe()
             } else {
                 Err(io::Error::other(format!("Set {OVERRIDE} outside macOS")))
             }
-        })?;
-    }
+        })?)
+    } else {
+        None
+    };
     let config = builder
         .build(&mut plugins)
         .map_err(|error| error.to_string())?;
     let config = ConfigStore::new(config, Default::default(), plugins);
+    let resolved = helper.as_ref().map(|_| config.resolve(path));
     let linter =
         Linter::new(LintOptions::default(), config, None).with_fix(FixKind::SafeFixOrSuggestion);
     let runner = LintRunner::builder(LintServiceOptions::new(root), linter)
-        .with_type_aware(type_aware)
+        .with_type_aware(false)
         .with_silent(true)
         .with_fix_kind(FixKind::SafeFixOrSuggestion)
         .build()?;
@@ -198,6 +177,12 @@ pub fn lint(root: &Path, path: &Path, source: &str) -> Result<Vec<Finding>, Stri
         .into_iter()
         .filter_map(|message| finding(message, source))
         .collect();
+    if let (Some(helper), Some(config)) = (helper, resolved) {
+        let directives = runner.directives_coordinator().take(path);
+        let request = snapshot::Request::new(path, source, &config, directives)?;
+        let output = child::run(&helper, &request.input, cancelled, Duration::from_secs(10))?;
+        findings.extend(request.decode(&output)?);
+    }
     findings.sort_unstable_by(|a, b| {
         (a.range.start, a.range.end, &a.code).cmp(&(b.range.start, b.range.end, &b.code))
     });
@@ -281,20 +266,18 @@ mod tests {
         let launch = || Ok(app.clone());
         assert!(select_executable(None, launch).is_err());
         helper(&binary);
-        assert_eq!(select_executable(None, launch).unwrap().path, binary);
-        assert!(require_explicit_runner(None, launch).is_err());
+        assert_eq!(select_executable(None, launch).unwrap(), binary);
+        assert!(select_executable(None, launch).unwrap().is_absolute());
 
         let dir = root.join("custom bin");
         let file = dir.join("tsgolint");
         let custom = root.join("renamed");
         helper(&file);
         helper(&custom);
-        let explicit = |path: &Path| {
-            select_executable(Some(path.as_os_str()), launch).map(|selection| selection.path)
-        };
+        let explicit = |path: &Path| select_executable(Some(path.as_os_str()), launch);
         assert_eq!(explicit(&custom).unwrap(), custom);
         assert_eq!(explicit(&dir).unwrap(), file);
-        assert!(require_explicit_runner(Some(dir.as_os_str()), launch).is_ok());
+        assert!(explicit(&dir).unwrap().is_absolute());
 
         // Root may execute a file with only the other-execute bit set.
         if file.metadata().unwrap().uid() != 0 {
@@ -308,13 +291,13 @@ mod tests {
             }
             assert_eq!(explicit(&file).unwrap(), file);
             assert_eq!(explicit(&dir).unwrap(), file);
-            assert_eq!(select_executable(None, launch).unwrap().path, binary);
+            assert_eq!(select_executable(None, launch).unwrap(), binary);
         }
 
         helper(&dir.join("tsrs-lint"));
-        assert!(require_explicit_runner(Some(file.as_os_str()), launch).is_ok());
+        assert_eq!(explicit(&file).unwrap(), file);
         assert_eq!(explicit(&dir).unwrap(), file);
-        assert!(require_explicit_runner(Some(dir.as_os_str()), launch).is_err());
+        assert_ne!(explicit(&dir).unwrap(), dir.join("tsrs-lint"));
         fs::remove_file(&file).unwrap();
         assert!(explicit(&dir).is_err());
         assert!(explicit(&file).is_err());
@@ -336,7 +319,7 @@ mod tests {
         }
         let link = root.join("openstorm-link");
         symlink(&app, &link).unwrap();
-        assert_eq!(select_executable(None, || Ok(link)).unwrap().path, binary);
+        assert_eq!(select_executable(None, || Ok(link)).unwrap(), binary);
 
         fs::remove_file(&binary).unwrap();
         fs::create_dir(&binary).unwrap();
@@ -522,6 +505,201 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lint_snapshot() {
+        let name = "lint_snapshot";
+        if std::env::var_os("OPENSTORM_LINT_CASE").as_deref() != Some(OsStr::new(name)) {
+            let bin = fixture("snapshot bin");
+            helper(&bin.join("tsrs-lint"));
+            script(
+                &bin.join("tsgolint"),
+                r#"#!/usr/bin/python3 -I
+import json, struct, sys
+assert sys.argv[1:] == ["headless", "-fix", "-fix-suggestions"]
+request = json.load(sys.stdin)
+assert request["version"] == 2
+config, = request["configs"]
+path, = config["file_paths"]
+rules = {entry["name"]: entry for entry in config["rules"]}
+assert rules["no-floating-promises"]["options"]["ignoreVoid"] is False
+assert "await-thenable" not in rules and "no-debugger" not in rules
+source = request["source_overrides"][path].encode()
+assert open(path, "rb").read() == b"saved();"
+assert source.endswith(b"build();\r\n")
+first, last = source.index(b"build()"), source.rindex(b"build()")
+assert first < last
+def send(rule, pos, label=False):
+    span = {"pos":pos, "end":pos+7}
+    payload = json.dumps({
+        "kind":0, "rule":rule, "file_path":path,
+        "message":{"id":"pending", "description":"pending promise"},
+        "range":{"pos":0,"end":0} if label else span,
+        "labeled_ranges":[{"range":span,"label":"call"}],
+        "fixes":[{"range":{"pos":pos,"end":pos},"text":"void "}],
+        "suggestions":[{"message":{"id":"wrap","description":"wrap the call"},
+                        "fixes":[{"range":{"pos":pos+7,"end":pos+7},"text":")"},
+                                 {"range":{"pos":pos,"end":pos},"text":"use("}]}]
+    }).encode()
+    sys.stdout.buffer.write(struct.pack("<IB",len(payload),1)+payload)
+send("no-floating-promises", first, True)
+send("no-floating-promises", last)
+send("await-thenable", last)
+"#,
+            );
+            assert!(isolated(name, &[Some(bin.as_os_str())]));
+            fs::remove_dir_all(bin).unwrap();
+            return;
+        }
+
+        let root = Path::new("../project").canonicalize().unwrap();
+        let path = root.join("source.ts");
+        fs::write(&path, "saved();").unwrap();
+        fs::write(
+            root.join(".oxlintrc.json"),
+            r#"{
+                "options":{"typeAware":true},
+                "rules":{"no-debugger":"error","typescript/no-floating-promises":"error"},
+                "overrides":[{"files":["**/*.ts"],"rules":{
+                    "typescript/no-floating-promises":["warn",{"ignoreVoid":false}],
+                    "typescript/await-thenable":"off"
+                }}]
+            }"#,
+        )
+        .unwrap();
+        let source = concat!(
+            "debugger; // 🚀\r\n",
+            "// eslint-disable-next-line @typescript-eslint/no-floating-promises\r\n",
+            "build();\r\n",
+            "build();\r\n",
+        );
+        let findings = lint(&root, &path, source).unwrap();
+        let debugger = findings.iter().find(|f| f.code.contains("no-debugger"));
+        assert!(debugger.unwrap().error);
+        assert!(!findings.iter().any(|f| f.code.contains("await-thenable")));
+        let calls: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code.contains("no-floating-promises"))
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let call = calls[0];
+        let pos = source.rfind("build()").unwrap();
+        assert_eq!(call.range, pos..pos + 7);
+        assert!(!call.error);
+        assert_eq!(call.fixes.len(), 2);
+        assert_eq!(call.fixes[0].range, pos..pos);
+        assert_eq!(call.fixes[0].replacement, "void ");
+        assert_eq!(call.fixes[1].range, call.range);
+        assert_eq!(call.fixes[1].replacement, "use(build())");
+        assert_eq!(call.fixes[1].title.as_deref(), Some("wrap the call"));
+        assert_eq!(fs::read(path).unwrap(), b"saved();");
+        fs::write("../finished", "").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lint_child_limits() {
+        use std::{sync::mpsc, thread, time::Instant};
+
+        use rustix::process::{Pid, test_kill_process};
+
+        let root = fixture("limits");
+        let binary = root.join("tsgolint");
+        let path = root.join("file.ts");
+        let source = "x".repeat(512 * 1024);
+        let mut plugins = ExternalPluginStore::new(false);
+        let config = ConfigStoreBuilder::default().build(&mut plugins).unwrap();
+        let config = ConfigStore::new(config, Default::default(), plugins);
+        let state = config.resolve(&path);
+        let request = snapshot::Request::new(&path, &source, &state, None).unwrap();
+        let input = &request.input;
+        let normal = Duration::from_secs(10);
+        let run = |timeout, cancelled: &AtomicBool| {
+            let before = child::JOINED.get();
+            let result = child::run(&binary, input, cancelled, timeout);
+            assert_eq!(child::JOINED.get(), before + 1);
+            result.and_then(|bytes| request.decode(&bytes))
+        };
+        let recover = || {
+            let payload = r#"{"kind":1,"message":{"id":"ok","description":"recovered"}}"#;
+            let size = payload.len();
+            assert!(size < 256);
+            let body = format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '\\{size:03o}\\000\\000\\000\\001{payload}'\n"
+            );
+            script(&binary, &body);
+            let result = run(normal, &AtomicBool::new(false)).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].message, "recovered");
+        };
+
+        for cancel in [true, false] {
+            let stall = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n";
+            script(&binary, stall);
+            let pid_file = root.join("tsgolint.pid");
+            let cancelled = AtomicBool::new(false);
+            let short = Duration::from_secs(1);
+            let timeout = if cancel { normal } else { short };
+            let (done, completion) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let before = child::JOINED.get();
+                    let error = child::run(&binary, input, &cancelled, timeout).unwrap_err();
+                    assert_eq!(child::JOINED.get(), before + 1);
+                    done.send(error).unwrap();
+                });
+                let start = Instant::now();
+                let pid = loop {
+                    if let Ok(text) = fs::read_to_string(&pid_file)
+                        && let Ok(raw) = text.trim().parse()
+                    {
+                        break Pid::from_raw(raw).unwrap();
+                    }
+                    assert!(start.elapsed() < normal, "helper did not start");
+                    thread::sleep(Duration::from_millis(5));
+                };
+                if cancel {
+                    cancelled.store(true, Ordering::Release);
+                }
+                let error = completion.recv_timeout(Duration::from_secs(3)).unwrap();
+                let expected = if cancel { "cancelled" } else { "timed out" };
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+            });
+            fs::remove_file(pid_file).unwrap();
+            recover();
+        }
+
+        for (command, expected) in [
+            ("exec /usr/bin/yes", "output limit"),
+            ("exec /usr/bin/yes >&2", "output limit"),
+            ("/bin/cat >/dev/null; exit 23", "23"),
+            (r"printf '\377\377\377\377\001'", "frame"),
+            (r"printf '\001\000\000\000\001{'", "frame"),
+            (r"printf '\000\000'", "frame"),
+        ] {
+            let read = if expected == "frame" {
+                "/bin/cat >/dev/null"
+            } else {
+                ":"
+            };
+            let body = format!("#!/bin/sh\n{read}\n{command}\n");
+            script(&binary, &body);
+            let error = run(normal, &AtomicBool::new(false)).unwrap_err();
+            assert!(error.contains(expected) && error.len() < 512, "{error}");
+            recover();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[ignore = "requires OXLINT_TSGOLINT_PATH pointing to the pinned tsgolint binary"]
     fn tsgolint_reports_type_aware_rule_against_the_current_snapshot() {
@@ -549,6 +727,16 @@ mod tests {
                 .iter()
                 .any(|f| f.code.contains("no-floating-promises"))
         );
+        let source = format!(
+            "{saved}// 🚀\n// oxlint-disable-next-line no-floating-promises\nbuild();\nbuild();\n"
+        );
+        let findings = lint(&root, &path, &source).unwrap();
+        let calls: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code.contains("no-floating-promises"))
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].range.start, source.rfind("build()").unwrap());
         assert_eq!(fs::read_to_string(path).unwrap(), saved);
         fs::remove_dir_all(root).unwrap();
     }

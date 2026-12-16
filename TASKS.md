@@ -673,7 +673,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: `lint_selection` covers relocated bundles with spaces, explicit absolute file and directory overrides, relative, non-Unicode or empty overrides with a valid bundle, non-bundle launches, missing or non-executable files and resource symlinks escaping the bundle. Invalid selections return errors without fallback. Keep bundle execution behind T92 until the child can be supervised. `lint_decoys` plants both `tsrs-lint` and `tsgolint` in project and ancestor `node_modules/.bin`, cwd and PATH. Neither runs. `lint_opt_out` checks absent config, absent option and false with a broken override, native findings and zero child launches.
 
 ### T92 Bound type-aware snapshot execution
-- status: todo
+- status: done
 - needs: T91
 - crates: storm-analysis, Cargo.lock, .claude/skills/oxc
 - scope: Use the selected absolute executable for the pinned [headless snapshot protocol](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_linter/src/tsgolint.rs#L489) with cancellation, a deadline and bounded pipe I/O off the UI thread. Keep native Oxlint in process, preserve configured rules, severity, suppressions and fixes, and never mutate the process environment or write the snapshot to disk.

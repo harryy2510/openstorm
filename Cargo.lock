@@ -8804,6 +8804,8 @@ dependencies = [
  "oxc_syntax",
  "rustix",
  "salsa",
+ "serde",
+ "serde_json",
  "storm-workspace",
 ]
 
