@@ -22,6 +22,8 @@ use storm_ui::{Slot, Theme};
 
 use crate::{EditorLocation, MainWindow, SearchMode};
 
+pub(crate) mod packaged;
+
 actions!(
     openstorm,
     [
