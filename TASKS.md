@@ -654,12 +654,51 @@ Both PRs run these checks in GitHub Actions for each new language, with literal 
 - scope: Register .md and .markdown through the same path and integrate [tree-sitter-md](https://docs.rs/tree-sitter-md/0.5.4/tree_sitter_md/) block and inline trees (parser feature) in `tree.rs` with ordered edits and cancellation for both. Compile `HIGHLIGHT_QUERY_BLOCK` and `HIGHLIGHT_QUERY_INLINE` separately, map `text.*` captures to themed tokens and merge visible captures in document bytes using D8 precedence.
 - done when: `markdown_layers` snapshots a heading containing emphasis, a link and inline code, plus a fenced block whose contents stay free of inline emphasis. `markdown_edits` inserts and removes a paragraph before a link, splits and rejoins a block and changes only inline markup. Verify both layers reuse edited trees where applicable, match fresh spans and recover after cancellation of either pass. `markdown_window` counts inline queries on scroll and visits only intersecting inline trees without reparsing. Extend `syntax_paths` to README.MD and .markdown and pass all three shared checks for Markdown.
 
+### M4 packaged type-aware Oxlint
+
+T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/lint.rs` silently skips requested rules. The Mac ZIP ships TypeScript and js-debug alone. Start T90 and T91 together. T92 follows T91. T93 joins both lanes and T94 proves the packaged path. Use immutable inputs throughout, with no process environment changes or additional helper processes. Run all checks in GitHub Actions.
+
+### T90 Bundle the pinned Apple silicon tsgolint
+- status: todo
+- needs: T11, T42
+- crates: scripts/release, .github/workflows/ci.yml, .claude/skills/release
+- scope: In the shared CI and Nightly `package-macos.sh` path, verify [@oxlint-tsgolint/darwin-arm64 7.0.2008](https://registry.npmjs.org/@oxlint-tsgolint%2fdarwin-arm64/7.0.2008) against `sha512-RXcQ439KXqspwHtw39825cyFmvrkOa1AA2CnqFNNG0pVJB0FdhpfQZsDLjRc/3Mt/uEG0MWOG50Hl09J2Ra9UA==` before extraction. Install only the executable and [MIT LICENSE](https://cdn.jsdelivr.net/npm/@oxlint-tsgolint/darwin-arm64@7.0.2008/LICENSE) under `Contents/Resources/tsgolint/` before sealing the app.
+- done when: Mac `tsgolint_archive` checks the extracted ZIP for a regular executable arm64 Mach-O named `tsgolint`, the complete matching license with both notices, TypeScript, js-debug and deep strict signature verification. `reject_tsgolint_package` fails packaging before publication for corrupt bytes, linked or missing members, wrong architecture or missing license. Check the version against the Linux pin independently of the packaging helper.
+
+### T91 Select a trusted lint executable
+- status: todo
+- needs: T42
+- crates: storm-analysis, .claude/skills/oxc
+- scope: Separate project opt-in from executable selection in `lint.rs`. For `options.typeAware: true`, prefer the explicit `OXLINT_TSGOLINT_PATH` or, only when unset, derive T90's exact path from the running Mac app's canonical `.app/Contents/MacOS/openstorm` location, bypassing [Oxc discovery](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_linter/src/tsgolint.rs#L1454).
+- done when: `lint_selection` covers relocated bundles with spaces, explicit absolute file and directory overrides, relative, non-Unicode or empty overrides with a valid bundle, non-bundle launches, missing or non-executable files and resource symlinks escaping the bundle. Invalid selections return errors without fallback. Keep bundle execution behind T92 until the child can be supervised. `lint_decoys` plants both `tsrs-lint` and `tsgolint` in project and ancestor `node_modules/.bin`, cwd and PATH. Neither runs. `lint_opt_out` checks absent config, absent option and false with a broken override, native findings and zero child launches.
+
+### T92 Bound type-aware snapshot execution
+- status: todo
+- needs: T91
+- crates: storm-analysis, Cargo.lock, .claude/skills/oxc
+- scope: Use the selected absolute executable for the pinned [headless snapshot protocol](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_linter/src/tsgolint.rs#L489) with cancellation, a deadline and bounded pipe I/O off the UI thread. Keep native Oxlint in process, preserve configured rules, severity, suppressions and fixes, and never mutate the process environment or write the snapshot to disk.
+- done when: Linux `tsgolint_reports_type_aware_rule_against_the_current_snapshot` still passes with its explicit override. `lint_snapshot` checks Unicode byte spans, configured warnings, disabled rules, fixes and unchanged disk bytes. `lint_child_limits` uses controlled children that stall before reading a 512 KiB snapshot, flood output, send malformed frames or exit nonzero without diagnostics. Check bounded errors, prompt cancellation, kill and reap on timeout or cancellation, joined readers and success on the next request. Dropping stale output alone does not stop a child.
+
+### T93 Connect packaged lint to Problems
+- status: todo
+- needs: T90, T92, T65
+- crates: storm-app, storm-analysis
+- scope: Wire selection and cancellation into `storm-app/src/problems.rs` for the current document and project. Surface bounded, actionable lint failures in Problems while retaining independent TypeScript and native findings.
+- done when: Mounted `lint_problems` checks the row, marker in both splits, navigation after emoji and clearing on an unsaved fix. `lint_stale` holds a success and an error across edits and close/reopen at the same path and version. Neither may restore rows, markers, fixes or status for the old rope. `lint_lifecycle` checks cancellation on replacement and project close, one active job per project, no launch above 512 KiB and no surviving child. `lint_failure` shows missing helper, spawn, exit and timeout errors and clears status after recovery.
+
+### T94 Prove type-aware Problems from the Mac ZIP
+- status: todo
+- needs: T93
+- crates: storm-app, scripts/release, .github/workflows/ci.yml
+- scope: Add a required hosted macOS CI smoke after packaging on PRs and main. Launch the extracted release app from an unrelated directory with a fresh profile, `OXLINT_TSGOLINT_PATH` unset and no installed linter, and drive the normal editor and Problems path.
+- done when: `packaged_lint` opens a TS project with tsconfig, type-aware lint enabled and `typescript/no-floating-promises` set to error. With only an async function saved, insert an unsaved call, assert the exact Oxlint rule, severity, range and marker, then remove the call and require clearing with disk bytes unchanged. Record the actual bundled child path and check T91 decoys stay untouched. `packaged_lint_failure` uses a separately re-sealed test copy missing the helper and requires visible failure without fallback. Fail CI on timeout, missing assertions or leaked children.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65, T89
+- needs: T47, T57, T65, T89, T94
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Confirm the measured main revision contains both tasks and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Confirm it includes T88 through T94 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
