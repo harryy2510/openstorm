@@ -1,6 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 use super::*;
@@ -40,10 +39,7 @@ impl Script {
         let path = self.dir.join(format!("{name}.sh"));
         let search = ["1"; 100].join(",");
         let script = format!(
-            r#"#!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-log() {{ echo "$1" >> trace; }}
+            r#"log() {{ echo "$1" >> trace; }}
 if [ "${{OPENSTORM_PERF_IDLE_FOCUS-unset}}" = unset ]; then
     log "{name}-$OPENSTORM_PERF"
     case "$OPENSTORM_PERF" in
@@ -74,10 +70,16 @@ echo 'openstorm-perf {{"event":"phase","phase":"window"}}'
 {body}
 "#
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let env = vec![("OPENSTORM_PERF_IDLE_FOCUS".into(), "1".into())];
-        Target::new(name, path.to_str().unwrap(), env, &self.dir).unwrap()
+        fs::write(path, script).unwrap();
+        // A parallel fork can inherit the writer. Only exec checked-in launchers,
+        // with distinct inodes so a legacy main remains distinguishable from a self-pair.
+        let launcher = format!("src/idle_tests/{name}.sh");
+        let dir = self.dir.to_str().unwrap();
+        let env = vec![
+            ("OPENSTORM_PERF_IDLE_FOCUS".into(), "1".into()),
+            ("OPENSTORM_IDLE_DIR".into(), dir.into()),
+        ];
+        Target::new(name, &launcher, env, &self.dir).unwrap()
     }
 }
 
@@ -276,10 +278,33 @@ fn idle_pairing() {
     main.app.clone_from(&app.app);
     let mut pair = [app, main];
     assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
-    let alias = script.dir.join("alias.sh");
+    // Keep the hard link on the launcher's filesystem even if TMPDIR is elsewhere.
+    let alias = format!("idle-alias-{}.sh", std::process::id());
     fs::hard_link(&pair[0].app, &alias).unwrap();
-    pair[1].app = alias;
-    assert!(measure_idle_pair(&mut pair, HOSTED, &mut script).is_err());
+    pair[1].app = std::env::current_dir().unwrap().join(alias);
+    let result = measure_idle_pair(&mut pair, HOSTED, &mut script);
+    fs::remove_file(&pair[1].app).unwrap();
+    assert!(result.is_err());
+}
+
+#[test]
+fn idle_launches_with_fixture_writers_open() {
+    let mut script = Script::new("writers");
+    let mut pair = [
+        script.target("pr", &handshake(true, true)),
+        script.target("main", LEGACY),
+    ];
+    // Hold the same write access a concurrent fork could retain through spawn.
+    let writer = |name| OpenOptions::new().write(true).open(script.dir.join(name));
+    let writers = [writer("pr.sh").unwrap(), writer("main.sh").unwrap()];
+    for target in &mut pair {
+        target.measure_start().unwrap();
+    }
+    measure_idle_pair(&mut pair, HOSTED, &mut script).unwrap();
+    drop(writers);
+    assert!(script.trace().starts_with("pr-startup\nmain-startup\n"));
+    assert_eq!(pair[0].samples.focus, Some((true, true)));
+    assert_eq!(pair[1].samples.focus, None);
 }
 
 #[test]
