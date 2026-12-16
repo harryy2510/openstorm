@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D27 Snapshot lint in Problems (2026-12-16)
+
+- A project runs one Problems job at a time. An edit or final tab close signals cancellation immediately. Keep the slot until the worker has reaped its helper. Dropping the project also signals cancellation.
+- A file can reopen with its old version. Match both the version and the rope before publishing findings, fixes or errors.
+- Keep native Oxlint and TypeScript findings when type-aware lint fails. Show the first current failure in the header even when the row limit hides its file. Replace the status on the next snapshot.
+
 ## D26 Ordinary editor stderr retention (2026-12-16)
 
 - A later round used to erase an earlier session's stderr. Keep a 64 KiB prefix per role, round and session, including a truncation marker on overflow. Three paired rounds retain at most 768 KiB of editor stderr.
