@@ -1,7 +1,7 @@
 //! One opt-in startup measurement. Only the harness decides when to sample.
 
 use std::cell::Cell;
-use std::io::{self, BufRead, Read as _};
+use std::io::{self, BufRead};
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, AsyncApp, EntityId, Render, Window, WindowHandle};
