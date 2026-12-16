@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   idle:
-    if: github.repository == 'harryy2510/openstorm' && github.event.before == 'eb619f771211613f8da9a08dd856c376483e9052' && github.run_attempt == 1
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '921ef8f78789f9ce21e8203d5a9b120c1d9cb05b' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 48
+    timeout-minutes: 72
     steps:
       - name: Record diagnostic identity
         run: |
@@ -27,8 +27,8 @@ jobs:
           GODEBUG: netdns=go
           RES_OPTIONS: "timeout:1 attempts:2"
         run: python3 -I scripts/idle-407.py fetch
-      - name: Compare immediate and delayed idle after paired analysis
-        timeout-minutes: 40
+      - name: Measure CPU and wakeups together after full paired workloads
+        timeout-minutes: 64
         run: python3 -I scripts/idle-407.py measure
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()

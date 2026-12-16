@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import platform
-import select
+import ctypes as ct
+import shutil
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -25,7 +27,7 @@ SOURCES = {
           "58d30af9dd93d91e8f6302ec9d1540acc61586544de14ad9484272d80a36c24b"),
 }
 HEAD = "3cce622469cae2264bfb4b9819456c8023a8f4f4"
-PAIRS = ["CA", "BB", "AB", "CC", "BC", "AC", "AA", "BA", "CB"]
+PAIRS = ["CA", "AA", "CB", "BC", "CC", "AC"]
 
 
 def save(name, value):
@@ -76,118 +78,147 @@ def unique(pairs):
     return obj
 
 
-def event(child, timeout):
-    deadline = time.monotonic() + timeout
-    line = bytearray()
-    while True:
-        left = deadline - time.monotonic()
-        if left <= 0 or not select.select([child.stdout], [], [], left)[0]:
-            raise TimeoutError("idle reply")
-        byte = child.stdout.read(1)  # unbuffered, so select sees trailing bytes
-        if not byte:
-            raise EOFError("idle reply")
-        line.extend(byte)
-        if len(line) > 4096:
-            raise ValueError("long idle reply")
-        if byte == b"\n":
-            if line.startswith(b"openstorm-perf "):
-                obj = json.loads(line[len(b"openstorm-perf "):], object_pairs_hook=unique)
-                if obj.get("event") != "phase" or not isinstance(obj.get("phase"), str):
-                    return obj
-            line.clear()
+# Apple XNU bsd/sys/{proc_info,proc_info_private,resource}.h and
+# osfmk/kern/bsd_kern.c. Query the running kernel, without task ports.
+def thread_times(pid):
+    proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = proc.proc_pidinfo
+    info.argtypes = [ct.c_int, ct.c_int, ct.c_uint64, ct.c_void_p, ct.c_int]
+    ids = (ct.c_uint64 * 512)()
+    size = info(pid, 28, 0, ids, ct.sizeof(ids))  # PROC_PIDLISTTHREADIDS
+    if size <= 0 or size % 8 or size >= ct.sizeof(ids):
+        raise OSError(ct.get_errno(), f"thread list bytes {size}")
+    threads = {}
+    layout = struct.Struct("=QQ8i64s")  # proc_threadinfo
+    buf = ct.create_string_buffer(layout.size)
+    for tid in ids[:size // 8]:
+        if info(pid, 15, tid, buf, layout.size) != layout.size:  # PROC_PIDTHREADID64INFO
+            threads[str(tid)] = {"errno": ct.get_errno()}
+            continue
+        user, system, _, _, state, *_, name = layout.unpack(buf.raw)
+        threads[str(tid)] = dict(user_ns=user, system_ns=system, state=state,
+                                 name=name.split(b"\0")[0].decode(errors="replace"))
+    return threads
 
 
-def request(child, command, field):
-    if select.select([child.stdout], [], [], 0)[0]:
-        raise ValueError("premature idle response")
-    child.stdin.write((command + "\n").encode())
-    obj = event(child, 5)
-    if (set(obj) != {"event", field} or obj["event"] != "idle_" + command
-            or type(obj[field]) is not bool):
-        raise ValueError("invalid " + command)
-    return obj[field]
+def image(pid):
+    proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    buf = ct.create_string_buffer(4096)
+    if proc.proc_pidpath(pid, buf, len(buf)) <= 0:
+        raise OSError(ct.get_errno(), "proc_pidpath")
+    return Path(os.fsdecode(buf.value)).resolve()
 
 
-def ps(pid, field):
-    return sp.check_output(["/bin/ps", "-o", field + "=", "-p", str(pid)],
-                           text=True, timeout=5).strip()
+def observe():
+    # Only the disposable workload sees this PATH. Forward genuine /bin/ps
+    # bytes and status. Never substitute counter values for process time.
+    args = sys.argv[2:]
+    if (len(args) != 4 or args[:3] != ["-o", "time=", "-p"]
+            or image(os.getppid()) != (BIN / "storm-perf").resolve()):
+        os.execv("/bin/ps", ["ps", *args])
+    pid = int(args[3])
+    app = image(pid)
+    key, = [k for k in SOURCES if app == (BIN / k / "openstorm").resolve()]
+    row = dict(pid=pid, source=key, parent=os.getppid(), start_ns=time.monotonic_ns())
+    # XNU osfmk/kern/bsd_kern.c fill_taskthreadinfo and fill_task_rusage.
+    # Thread times are ns. Preserve raw process ticks and the host timebase.
+    row["threads"] = thread_times(pid)
+    proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    usage = (ct.c_uint64 * 12)()  # bsd/sys/resource.h rusage_info_v0
+    if proc.proc_pid_rusage(pid, 0, ct.byref(usage)) != 0:
+        raise OSError(ct.get_errno(), "proc_pid_rusage")
+    row.update(user_ticks=usage[2], system_ticks=usage[3], package_idle=usage[4],
+               interrupt=usage[5], process_start=usage[10], ps_start_ns=time.monotonic_ns())
+    result = sp.run(["/bin/ps", *args], stdout=sp.PIPE, timeout=5)
+    row.update(end_ns=time.monotonic_ns(), raw=result.stdout.decode("ascii"), status=result.returncode)
+    with Path(os.environ["IDLE_ENDPOINTS"]).open("a") as stream:
+        print(json.dumps(row), file=stream)
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(result.returncode)
 
 
 def centiseconds(raw):
-    minutes, seconds = raw.split(":")  # fresh process, under an hour
+    minutes, seconds = raw.strip().split(":")
     whole, fraction = seconds.split(".")
     if len(fraction) != 2 or not fraction.isdigit():
         raise ValueError("unexpected ps resolution")
     return (int(minutes) * 60 + int(whole)) * 100 + int(fraction)
 
 
-def timing(pid, row):
-    # Mirror storm-perf/src/main.rs measure_idle and process.rs on macOS.
-    row["rss_kib"] = int(ps(pid, "rss"))
-    row["before"] = ps(pid, "time")
-    start = time.monotonic_ns()
-    time.sleep(30)
-    row["after"] = ps(pid, "time")
-    row["elapsed_ns"] = time.monotonic_ns() - start
-    delta = centiseconds(row["after"]) - centiseconds(row["before"])
-    if delta < 0:
-        raise ValueError("process clock regressed")
-    row.update(sample_seconds=30, process_cpu_seconds=delta / 100, cpu_percent=delta / 30)
+def summarize(folder, order, harness_pid):
+    points = [json.loads(line, object_pairs_hook=unique)
+              for line in (folder / "endpoints.jsonl").read_text().splitlines()]
+    if len(points) != 4 or points[0]["pid"] == points[2]["pid"]:
+        raise ValueError("missing or ambiguous endpoint pair")
+    summary = []
+    for slot, key in enumerate(order):
+        role = ("candidate", "baseline")[slot]
+        report = json.loads((folder / f"{role}.json").read_text(), object_pairs_hook=unique)
+        for metric in ("cold_start_ms", "open_to_highlight_ms", "keystroke_p99_ms",
+                       "scroll_p99_ms", "search_everywhere_p99_ms", "find_in_files_first_ms",
+                       "analysis_index_cold_ms", "analysis_saved_file_ms"):
+            if len(report["samples"][metric]) != (15 if metric in (
+                    "cold_start_ms", "open_to_highlight_ms") else 3):
+                raise ValueError(f"incomplete {metric}")
+        before, after = points[2 * slot:2 * slot + 2]
+        idle = report["idle"]
+        delta = centiseconds(after["raw"]) - centiseconds(before["raw"])
+        if (any(p["parent"] != harness_pid or p["source"] != key or p["status"] != 0
+                for p in (before, after))
+                or before["pid"] != after["pid"] or before["process_start"] != after["process_start"]
+                or after["start_ns"] - before["end_ns"] < 30_000_000_000
+                or delta < 0 or delta / 100 != idle["process_cpu_seconds"]
+                or idle["role"] != role or idle["revision"] != SOURCES[key][2]
+                or idle["run_id"] != SOURCES[key][0] or idle["sample_seconds"] != 30):
+            raise ValueError("inconsistent idle records")
+        start, end = before["threads"], after["threads"]
+        common = start.keys() & end.keys()
+        cpu = {tid: sum(end[tid][k] - start[tid][k] for k in ("user_ns", "system_ns"))
+               for tid in common if "errno" not in start[tid] and "errno" not in end[tid]}
+        diff = {k: after[k] - before[k] for k in
+                ("interrupt", "package_idle", "user_ticks", "system_ticks")}
+        if any(v < 0 for v in [*cpu.values(), *diff.values()]):
+            raise ValueError("counter regression")
+        summary.append(dict(source=key, pid=before["pid"], idle=idle, **diff,
+                            focused=idle["active_at_start"] is True and idle["active_throughout"] is True,
+                            thread_cpu_ns=cpu, exited=sorted(start.keys() - end.keys()),
+                            new=sorted(end.keys() - start.keys()), unreadable=sorted({tid for point in (start, end)
+                                for tid, data in point.items() if "errno" in data})))
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return all(row["focused"] and row["thread_cpu_ns"] and not row["unreadable"] for row in summary)
 
 
-def session(app, row):
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LANG") if k in os.environ}
-    env.update(OPENSTORM_PERF="startup", OPENSTORM_PERF_IDLE_FOCUS="1")
-    row["launch_ns"] = time.monotonic_ns()
-    with tempfile.TemporaryFile() as log, sp.Popen(
-            # Launch timestamp brackets the gap after the paired analysis command.
-            [app], stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, env=env, bufsize=0) as child:
-        try:
-            row["pid"] = child.pid
-            frame = event(child, 25)
-            if (frame.get("event") != "first_frame" or frame.get("idle_focus") is not True
-                    or len(frame) != 2):
-                raise ValueError("no focused idle capability")
-            time.sleep(2)
-            row["active_at_start"] = request(child, "begin", "active_at_start")
-            row["begin_ns"] = time.monotonic_ns()
-            if row["mode"] == "timing":
-                timing(child.pid, row)
-            row["active_throughout"] = request(child, "finish", "active_throughout")
-            if row["active_throughout"] and not row["active_at_start"]:
-                raise ValueError("contradictory focus")
-        finally:
-            child.kill()
-            child.wait(timeout=3)
-            log.seek(0)
-            row["stderr"] = log.read(4096).decode(errors="replace")
-        if select.select([child.stdout], [], [], 0)[0] and child.stdout.read(1):
-            raise ValueError("trailing idle output")
-    row["focused"] = row["active_at_start"] and row["active_throughout"]
-
-
-def condition(block, delay):
-    # e310345 storm-perf/src/main.rs measure_sessions ends with three paired
-    # analysis rounds CA, AC, CA then idle CA. A has identical harness source.
-    prefix = f"{block:02}-analysis"
-    reports = [OUT / f"{prefix}-{k}.json" for k in "CA"]
-    cmd = [BIN / "storm-perf", "run", "--analysis-only", "--runs", "3",
-           "--app", BIN / "C/openstorm", "--base", BIN / "A/openstorm",
-           "--out", reports[0], "--base-out", reports[1], "--work", TEMP / prefix]
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LANG") if k in os.environ}
-    # Move the same pause across the workload to keep block duration comparable.
-    time.sleep(35 - delay)
-    start = time.monotonic_ns()
-    with (OUT / f"{prefix}.log").open("wb") as log:
-        sp.run(cmd, stdout=log, stderr=sp.STDOUT, timeout=60, check=True, env=env)
-    end = time.monotonic_ns()
-    for path in reports:
-        data = json.loads(path.read_text(), object_pairs_hook=unique)
-        for metric in ("analysis_index_cold_ms", "analysis_saved_file_ms"):
-            if len(data["samples"][metric]) != 3:
-                raise ValueError("incomplete paired analysis")
-    time.sleep(delay)
-    return dict(analysis_start_ns=start, analysis_end_ns=end, delay_seconds=delay)
+def block(i, order, observer):
+    folder = OUT / f"{i:02}-{order}"
+    folder.mkdir()
+    work = TEMP / f"work-{i}"
+    # A fresh work directory makes the authenticated harness the only fixture
+    # source. No restored cache or downloaded project. Keep only the logs.
+    first, second = order
+    cmd = [BIN / "storm-perf", "run", "--runs", "3", "--launches", "5", "--idle-secs", "30",
+           "--app", BIN / first / "openstorm", "--base", BIN / second / "openstorm",
+           "--revision", SOURCES[first][2], "--run-id", str(SOURCES[first][0]),
+           "--base-revision", SOURCES[second][2], "--base-run-id", str(SOURCES[second][0]),
+           "--out", folder / "candidate.json", "--base-out", folder / "baseline.json",
+           "--work", work]
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LANG", "RUNNER_TEMP")
+           if k in os.environ}
+    env.update(PATH=f"{observer}:{env['PATH']}", IDLE_ENDPOINTS=str(folder / "endpoints.jsonl"),
+               OBSERVER_PYTHON=sys.executable, OBSERVER_SCRIPT=str(Path(__file__).resolve()))
+    with (folder / "workload.log").open("wb") as log:
+        with sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, env=env, start_new_session=True) as child:
+            try:
+                if child.wait(timeout=600) != 0:
+                    raise RuntimeError(f"workload exited {child.returncode}")
+            except sp.TimeoutExpired:
+                os.killpg(child.pid, 9)
+                raise
+            finally:
+                for path in [*work.glob("*.log"), *work.glob("*/*.log")]:
+                    target = folder / path.relative_to(work)
+                    target.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(path, target)
+    return summarize(folder, order, child.pid)
 
 
 def measure():
@@ -198,46 +229,43 @@ def measure():
             raise ValueError("app changed")
     if hashlib.sha256((BIN / "storm-perf").read_bytes()).hexdigest() != manifest["A"]["harness_sha256"]:
         raise ValueError("harness changed")
-    plan = [(pair, delay) for i, pair in enumerate(PAIRS)
-            for delay in ((0, 35) if i % 2 == 0 else (35, 0))]
+    observer = TEMP / "endpoint-observer"
+    observer.mkdir()
+    ps = observer / "ps"
+    ps.write_text('#!/bin/sh\nexec "$OBSERVER_PYTHON" -I "$OBSERVER_SCRIPT" observe "$@"\n')
+    ps.chmod(0o500)
+    base = (ct.c_uint32 * 2)()
+    if ct.CDLL(None).mach_timebase_info(ct.byref(base)) != 0 or not all(base):
+        raise RuntimeError("no Mach timebase")
     save("design.json", dict(
-        plan=plan, os=platform.mac_ver()[0], arch=platform.machine(),
+        plan=PAIRS, os=platform.mac_ver()[0], arch=platform.machine(),
         image=os.getenv("ImageVersion"), cores=os.cpu_count(),
-        monotonic=vars(time.get_clock_info("monotonic")),
-        workload="A harness --analysis-only --runs 3, C vs A before every pair",
-        contrast="First minus second CPU seconds with pause before analysis minus same gap with pause after.",
+        timebase_numer=base[0], timebase_denom=base[1],
+        workload="A harness generates fresh fixtures per block. Three full rounds, five launches, 30 s idle.",
+        contrast="Orient CA/AC and CB/BC by build and by position. Compare with AA/CC absolute gaps.",
+        question="Do CPU gaps coincide with more process wakes, or more CPU at similar wake counts?",
         limitations=[
-            "Only completed focused pairs and complete matched contrasts qualify. Warmups excluded.",
-            "ps prints centiseconds. Both endpoints quantized. Percent uses 30 s, elapsed includes final ps.",
-            "Delay from harness exit includes report reads. Use launch_ns and begin_ns for actual gaps.",
-            "No build, editor or search load. One VM, one block per order and delay, possible time drift.",
-            "This isolates recent analysis exposure. It cannot establish cause or clear the CI failure."
+            "Only complete focused pairs. Compare thread IDs within a PID, account for churn and errors.",
+            "Raw ps endpoints are quantized. Observer startup adds delay. Read elapsed and endpoint spans.",
+            "Wakes count interrupt and package-idle events separately. Neither counts all scheduled work.",
+            "One hosted VM. Preceding binaries also vary with order. Association cannot prove cause.",
+            "No gate, reference verdict or substitution for original CI. No failed job replay."
         ]))
-    for key in "ABC":
-        warm = dict(mode="warm", source=key)
-        session(BIN / key / "openstorm", warm)
-        save(f"warm-{key}.json", warm)
     incomplete = False
-    for block, (order, delay) in enumerate(plan):
-        print(block, order, delay, flush=True)
-        workload = condition(block, delay)
-        for slot, key in enumerate(order):
-            name = f"{block:02}-{slot}-timing-{key}"
-            row = dict(id=name, mode="timing", block=block, order=order, slot=slot, source=key,
-                       revision=SOURCES[key][2], run=SOURCES[key][0], completed=False, **workload)
-            save(name + ".json", row)
-            try:
-                session(BIN / key / "openstorm", row)
-                row["completed"] = True
-                if not row["focused"]:
-                    incomplete = True
-            except Exception as exc:
-                row["error"] = repr(exc)[:512]
-                incomplete = True
-            save(name + ".json", row)
+    for i, order in enumerate(PAIRS):
+        print(i, order, flush=True)
+        if not block(i, order, observer):
+            incomplete = True
     if incomplete:
-        raise SystemExit("Some sessions failed or lost focus. Inspect individual records.")
+        raise SystemExit("Incomplete evidence. Inspect raw records.")
 
 
 if __name__ == "__main__":
-    {"fetch": fetch, "measure": measure}[sys.argv[1]]()
+    if sys.argv[1] == "observe":
+        try:
+            observe()
+        except Exception as exc:
+            Path(os.environ["IDLE_ENDPOINTS"]).with_suffix(".error").write_text(repr(exc)[:512])
+            raise
+    else:
+        {"fetch": fetch, "measure": measure}[sys.argv[1]]()
