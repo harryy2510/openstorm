@@ -185,7 +185,8 @@ def collect(block):
         if (data["host"] != "macos-aarch64" or data["paired_launches"] is not True
                 or idle["revision"] != revision or idle["run_id"] != run
                 or idle["role"] != role or idle["sample_seconds"] != 30
-                or idle["active_at_start"] is not True or idle["active_throughout"] is not True):
+                or not isinstance(idle["active_at_start"], bool)
+                or not isinstance(idle["active_throughout"], bool)):
             raise ValueError(f"{block} wrong workload, focus or source")
         samples = data["samples"]
         for key, count in (("cold_start_ms", 15), ("open_to_highlight_ms", 15),
@@ -203,6 +204,8 @@ def collect(block):
                 raise ValueError(f"{log} callback or work mismatch")
             slot = 2 * r + 1 + ((label == first) == (r % 2 == 1))
             rows.append(dict(block=block, slot=slot, round=r, side=side, binary=label,
+                             idle_active_at_start=idle["active_at_start"],
+                             idle_active_throughout=idle["active_throughout"],
                              path=str(RELEASE if release == label else OTHER), **stage, **worker))
     return sorted(rows, key=lambda row: row["slot"])
 
