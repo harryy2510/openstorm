@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -69,11 +72,31 @@ struct FileProblems {
     lint_error: Option<String>,
 }
 
+// Keep the slot occupied until the worker has reaped its helper. Dropping
+// a GPUI task alone cannot interrupt a synchronous child exchange.
+struct Job {
+    path: PathBuf,
+    source: Rope,
+    version: u64,
+    cancelled: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProjectProblems {
     pending: VecDeque<PathBuf>,
     delay: Option<Task<()>>,
-    running: Option<Task<()>>,
+    running: Option<Job>,
+    #[cfg(test)]
+    hold: Option<tests::Hold>,
+    #[cfg(test)]
+    threaded: bool,
     files: BTreeMap<PathBuf, FileProblems>,
     panel: Option<(Entity<ProblemsPanel>, Subscription)>,
 }
@@ -226,6 +249,17 @@ impl MainWindow {
         if current {
             return;
         }
+        if let Some(job) = &self.problems.running
+            && job.path == path
+        {
+            if job.version == buffer.version()
+                && job.source.is_instance(buffer.rope())
+                && !job.cancelled.load(Ordering::Acquire)
+            {
+                return;
+            }
+            job.cancelled.store(true, Ordering::Release);
+        }
         let supported_size = buffer.rope().len_bytes() <= MAX_SOURCE_BYTES;
         drop(buffer);
         let removed = self.problems.files.remove(path).is_some();
@@ -243,6 +277,11 @@ impl MainWindow {
     }
 
     pub(super) fn close_problems(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(job) = &self.problems.running
+            && job.path == path
+        {
+            job.cancelled.store(true, Ordering::Release);
+        }
         self.problems.pending.retain(|pending| pending != path);
         if self.problems.files.remove(path).is_some() {
             self.refresh_problems(cx);
@@ -289,6 +328,10 @@ impl MainWindow {
         let source = buffer.rope().clone();
         let version = buffer.version();
         drop(buffer);
+        if source.len_bytes() > MAX_SOURCE_BYTES {
+            self.delay_problems(cx);
+            return;
+        }
         let pending = self.request_language_document(
             path.clone(),
             |session, path| session.diagnostics(path, None),
@@ -296,24 +339,41 @@ impl MainWindow {
         );
         let work_source = source.clone();
         let work_path = path.clone();
-        let work = cx.background_spawn(async move {
-            let text = work_source.to_string();
-            let lint = lint::lint(&root, &work_path, &text);
-            let mut problems = Vec::new();
-            let mut lint_error = None;
-            match lint {
-                Ok(findings) => problems.extend(findings.into_iter().map(|finding| Problem {
-                    source: Source::Oxlint,
-                    error: finding.error,
-                    range: work_source.byte_to_char(finding.range.start)
-                        ..work_source.byte_to_char(finding.range.end),
-                    message: finding.message,
-                    code: finding.code,
-                    fixes: finding.fixes,
-                    diagnostic: None,
-                })),
-                Err(error) => lint_error = Some(error.chars().take(240).collect()),
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let work = async move {
+            if stop.load(Ordering::Acquire) {
+                return None;
             }
+            let text = work_source.to_string();
+            let mut problems = Vec::new();
+            let failure = match lint::lint_report(&root, &work_path, &text, &stop) {
+                Ok(report) => {
+                    for finding in report.findings {
+                        let start = work_source.byte_to_char(finding.range.start);
+                        let end = work_source.byte_to_char(finding.range.end);
+                        problems.push(Problem {
+                            source: Source::Oxlint,
+                            error: finding.error,
+                            range: start..end,
+                            message: finding.message,
+                            code: finding.code,
+                            fixes: finding.fixes,
+                            diagnostic: None,
+                        });
+                    }
+                    report.helper_error
+                }
+                Err(error) => Some(error),
+            };
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let lint_error = failure.map(|error| {
+                let visible = error.chars().filter(|c| !c.is_control());
+                let reason: String = visible.take(160).collect();
+                format!("Oxlint: {reason}. Check .oxlintrc.json and the tsgolint installation.")
+            });
             if let Some(pending) = pending
                 && let Ok(Ok((request, encoding))) = pending.await
                 && let Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(
@@ -327,28 +387,50 @@ impl MainWindow {
                 ));
             }
             problems.sort_by_key(|problem| (problem.range.start, !problem.error));
-            FileProblems {
-                source,
+            Some(FileProblems {
+                source: work_source,
                 version,
                 problems,
                 lint_error,
-            }
-        });
-        self.problems.running = Some(cx.spawn(async move |entity, cx| {
+            })
+        };
+        #[cfg(test)]
+        let work = tests::schedule(work, self.problems.threaded);
+        let work = cx.background_spawn(work);
+        #[cfg(test)]
+        let hold = self.problems.hold.take();
+        let token = cancelled.clone();
+        let key = path.clone();
+        let task = cx.spawn(async move |entity, cx| {
             let file = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.wait(file.as_ref().unwrap()).await;
+            }
             let _ = entity.update(cx, |view, cx| {
+                let active = !token.load(Ordering::Acquire);
                 view.problems.running = None;
-                if view.editors.get(&path).is_some_and(|editor| {
-                    let buffer = editor.read(cx).buffer();
-                    file.version == buffer.version() && buffer.rope().is_instance(&file.source)
-                }) {
-                    view.problems.files.insert(path.clone(), file);
-                    view.update_problem_markers(&path, cx);
+                if active
+                    && let Some(file) = file
+                    && view.editors.get(&key).is_some_and(|editor| {
+                        let buffer = editor.read(cx).buffer();
+                        file.version == buffer.version() && buffer.rope().is_instance(&file.source)
+                    })
+                {
+                    view.problems.files.insert(key.clone(), file);
+                    view.update_problem_markers(&key, cx);
                     view.refresh_problems(cx);
                 }
                 view.delay_problems(cx);
             });
-        }));
+        });
+        self.problems.running = Some(Job {
+            path,
+            source,
+            version,
+            cancelled,
+            _task: task,
+        });
     }
 
     pub(super) fn update_problem_markers(&self, path: &Path, cx: &mut Context<Self>) {
@@ -422,13 +504,14 @@ impl MainWindow {
         };
         let root = self.tree().map(|tree| tree.root());
         let mut rows = Vec::new();
-        let mut status = None;
+        let status = self
+            .problems
+            .files
+            .values()
+            .find_map(|file| file.lint_error.as_deref());
         for (path, file) in &self.problems.files {
             if rows.len() == MAX_RESULTS {
                 break;
-            }
-            if status.is_none() {
-                status = file.lint_error.as_deref();
             }
             let label = root
                 .and_then(|root| path.strip_prefix(root).ok())
@@ -507,6 +590,40 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[cfg(unix)]
+    mod mounted;
+
+    pub(super) struct Hold {
+        ready: futures::channel::oneshot::Sender<(bool, usize, u64, Rope)>,
+        release: futures::channel::oneshot::Receiver<()>,
+    }
+
+    impl Hold {
+        pub(super) async fn wait(self, file: &FileProblems) {
+            let fixes = file.problems.iter().map(|p| p.fixes.len()).sum();
+            let failed = file.lint_error.is_some();
+            let result = (failed, fixes, file.version, file.source.clone());
+            let _ = self.ready.send(result);
+            self.release.await.unwrap();
+        }
+    }
+
+    // GPUI tests poll background tasks on the test thread. Let the lifecycle
+    // test edit and close the window while the real helper is blocked.
+    pub(super) async fn schedule<T: Send + 'static>(
+        work: impl Future<Output = T> + Send + 'static,
+        threaded: bool,
+    ) -> T {
+        if !threaded {
+            return work.await;
+        }
+        let (send, receive) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(futures::executor::block_on(work));
+        });
+        receive.await.unwrap()
+    }
 
     #[gpui_kit::test]
     #[ignore = "requires OPENSTORM_TYPESCRIPT7 pointing to a native TypeScript 7 binary"]

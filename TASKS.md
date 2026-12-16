@@ -680,7 +680,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: Linux `tsgolint_reports_type_aware_rule_against_the_current_snapshot` still passes with its explicit override. `lint_snapshot` checks Unicode byte spans, configured warnings, disabled rules, fixes and unchanged disk bytes. `lint_child_limits` uses controlled children that stall before reading a 512 KiB snapshot, flood output, send malformed frames or exit nonzero without diagnostics. Check bounded errors, prompt cancellation, kill and reap on timeout or cancellation, joined readers and success on the next request. Dropping stale output alone does not stop a child.
 
 ### T93 Connect packaged lint to Problems
-- status: todo
+- status: done
 - needs: T90, T92, T65
 - crates: storm-app, storm-analysis
 - scope: Wire selection and cancellation into `storm-app/src/problems.rs` for the current document and project. Surface bounded, actionable lint failures in Problems while retaining independent TypeScript and native findings.

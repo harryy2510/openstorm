@@ -50,6 +50,8 @@ On Unix, check the canonical regular file with `rustix::fs::access` and `Access:
 
 In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:85-121,151-162,345-474`).
 
+Keep the native messages returned by `run_source` before selecting or running tsgolint (pinned `crates/oxc_linter/src/lint_runner.rs:316-335,352`). In OpenStorm, `lint_report` returns the helper error alongside the sorted native findings (`crates/storm-analysis/src/lint.rs:145-216`). The strict `lint_cancellable` API still returns a helper failure as an error.
+
 ### Does the paired scroll session exercise lint?
 
 The harness opens a 10,000-line file (`crates/storm-perf/src/main.rs:191-203,513-514`). A file window has no project root or tree (`crates/storm-app/src/lib.rs:489,723`), so `queue_problems` returns before spawning the lint worker (`crates/storm-app/src/problems.rs:209-218,299-301`). To exercise helper selection, open a project with `options.typeAware` set to true (`crates/storm-analysis/src/lint.rs:130-185`).

@@ -153,3 +153,8 @@ On Linux, use an executable shim whose shebang names a missing interpreter. [exe
 A pinned wrapper can bypass PATH. In `run_interpreter` (`crates/storm-run/tests/configuration.rs:379-399`), launch [`/usr/bin/env node`](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) separately with the same resolved child PATH. Check the fallback recorder first, then keep it available and require the override's exact path for both npm and pnpm.
 
 For pending Run discovery, retain the panel's task in the test while stopping, replacing or closing it. Otherwise dropping the task can cancel the suspended future before it reaches the post-probe guard. Release the worker with a oneshot, drain the executor and assert `Task::is_ready` before inspecting the panel (`futures-channel` 0.3.34 `src/oneshot.rs:104,341,455`, `gpui-pre-scheduler` 0.3.16 `src/executor.rs:600`, `crates/storm-app/src/run_panel/tests/discovery.rs`, `run_pending`).
+
+## Mounted Problems
+
+- Inspect the last frame with `Window::painted_quads` (gpui-pre 0.3.16 `src/window.rs:3504,3751`). Match the scaled 3 px error fill at distinct horizontal positions in a vertical split (`crates/storm-editor/src/editor.rs:2511-2518`).
+- GPUI's deterministic scheduler polls background work while advancing time (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:452-470`). For a stalled child, poll the same future on a real thread with `block_on` (futures-executor 0.3.34 `src/local_pool.rs:313`). Require `test_kill_process` to return `SRCH` for the recorded PID after cancellation (rustix 1.1.6 `src/process/kill.rs:65`). For stale replies, hold the finished result before publication with oneshots (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`).
