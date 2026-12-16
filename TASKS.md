@@ -820,6 +820,17 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - scope: Integrate [#97 at f69730a](https://github.com/harryy2510/openstorm/tree/f69730ac7351130e327b81fabd27449289d8f878) on current main, including its D25 and testing notes. Preserve every T105 requirement, test and shutdown fix, including worker checks for executable sh and pgrep before Node or Chrome spawn without widening PATH.
 - done when: Pass every T105 check, `debug_node_stop_tools` and `debug_chrome_selection` rejection and repair cases, and all isolated real launches with every recorded PID gone after Stop. Inspect both diagnostics on both sides of all three fresh Mac pairs against instrumented main. Link the exact head, tested merge, baseline, runs, logs and samples, compare stages and worker activity, and require a passing unchanged gate and fresh Perf guard approval. If regression persists, isolate the cause and cover any production fix with an Actions regression test before acceptance. Split out work beyond this scope. Never replay a failed job or infer a cause from a later pass.
 
+### M4 Empty-window activity during idle
+
+[#98's paired gate](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7764112964) measured 0.07 versus 0.02 CPU seconds in 30 s. [Same-build controls](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207) changed sign and no late profiler rows matched. It remains unknown whether the launcher rendered or painted during sampling. T106 stays in its existing fix round.
+
+### T110 Count launcher renders and paints during the idle focus check
+- status: todo
+- needs: T99, T101
+- crates: storm-app (lib.rs, perf.rs, perf/idle.rs and tests), .claude/skills/perf
+- scope: Within T99's begin and finish observations, count the sampled launcher's `MainWindow::render` calls and existing `paint_marker` canvas paint callbacks separately in constant space. After receiving finish, before replying, write one bounded stderr record to the existing `idle.log`, preserving the stdout protocol, workload, timing, focus checks, D15 comparisons and SPEC budgets.
+- done when: In Actions, mounted `idle_launcher_activity` checks zero at rest, exact counts for controlled redraws and a render without paint, excluding work before begin, after finish and in another window. Exercise the real hooks beyond the first startup phases. `idle_activity_lifetime` checks cleanup on finish, EOF and error, no valid counts for a closed or replaced root and no instrumentation in ordinary sessions. Extend `idle_quiet_interval` to rule out extra frames, timers, polls or writes while armed. `idle_activity_log` checks record order and values. Retain all T99 and T101 tests. Match Mac `pr/idle.log` and `main/idle.log` to each report's revision, run, focus and raw CPU. A missing legacy record is unknown. The focus check spans more than the CPU interval. Counts cannot establish CPU attribution or GPU presentation.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
 - needs: T47, T57, T65, T89, T94, T98, T100, T101, T106, T109
