@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+idle-journal = ["gpui-kit/profiler"]
+
 [[bin]]
 name = "openstorm"
 path = "src/main.rs"

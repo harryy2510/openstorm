@@ -1,0 +1,57 @@
+name: Idle journal
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/idle-journal*'
+      - 'crates/storm-app/src/perf/idle.rs'
+      - 'crates/storm-app/src/perf/idle/**'
+      - 'crates/storm-perf/src/idle_tests.rs'
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: idle-journal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  idle_journal_pair:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      TESTED_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: idle-journal
+          save-if: false
+      - run: python3 .github/workflows/idle-journal.py test
+      - run: cargo test --locked -p storm-app --features idle-journal idle_
+      - run: cargo test --locked -p storm-perf --bin storm-perf --no-run
+      - name: Build both modes once from the merge
+        run: |
+          for mode in A B; do
+            flags=()
+            if [[ "$mode" == B ]]; then flags+=(--features idle-journal); fi
+            cargo build --locked --release -p storm-app --bin openstorm "${flags[@]}"
+            cp target/release/openstorm "$RUNNER_TEMP/$mode"
+            python3 .github/workflows/idle-journal.py build "$mode"
+          done
+      - run: python3 .github/workflows/idle-journal.py pair
+      - name: Link ordinary CI evidence independently of the D15 verdict
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/idle-journal.py d15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: idle-journal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: idle-journal/
+          if-no-files-found: error

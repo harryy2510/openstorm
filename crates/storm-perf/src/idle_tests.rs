@@ -369,3 +369,49 @@ fn idle_gate_parity() {
         "        with:\n          name: perf-report\n          path: |\n            perf-*.json"
     )));
 }
+
+// One fresh process per slot. Keep observations even if finish or teardown fails.
+#[test]
+#[ignore = "hosted Mac idle-journal workflow supplies the app and unique output directory"]
+fn idle_journal_pair() {
+    use serde_json::json;
+
+    let dir = PathBuf::from(std::env::var_os("JOURNAL_SLOT").unwrap());
+    let app = PathBuf::from(std::env::var_os("JOURNAL_APP").unwrap());
+    fs::create_dir(&dir).unwrap();
+    let mut row = json!({
+        "sample_seconds": HOSTED.as_secs(),
+        "elapsed_seconds": null, "process_cpu_seconds": null,
+        "active_at_start": null, "active_throughout": null
+    });
+    let mut measure = || -> io::Result<()> {
+        let timeout = Duration::from_secs(5);
+        let mut run = IdleRun::start(&app, &[], &dir.join("idle.log"))?;
+        run.first_frame(false, SESSION_TIMEOUT)?;
+        thread::sleep(SETTLE);
+        let active = run.begin(timeout)?;
+        row["active_at_start"] = json!(active);
+        let pid = run.pid();
+        process::rss_bytes(pid)?;
+        let before = process::cpu_time(pid)?;
+        let clock = Instant::now();
+        thread::sleep(HOSTED);
+        let after = process::cpu_time(pid);
+        let elapsed = clock.elapsed();
+        row["elapsed_seconds"] = json!(elapsed.as_secs_f64());
+        row["process_cpu_seconds"] = json!(after?.saturating_sub(before).as_secs_f64());
+        row["active_throughout"] = json!(run.finish(active, timeout)?);
+        Ok(())
+    };
+    let result = measure();
+    let tag = std::env::var("JOURNAL_TAG").unwrap();
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("idle.log"))
+        .unwrap();
+    writeln!(log, "\nlaunch {tag}").unwrap();
+    row["error"] = json!(result.as_ref().err().map(ToString::to_string));
+    fs::write(dir.join("sample.json"), row.to_string()).unwrap();
+    result.unwrap();
+}
