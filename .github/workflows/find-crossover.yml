@@ -1,0 +1,72 @@
+name: Find in Files binary crossover (407)
+
+on:
+  push:
+    branches: [agent/407-crossover]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  crossover:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CACHE_KEY: search-fixture-v1-5e7982a7d55de64ab38ce0f9c13a0098e21ab722494681c9af7975088c493800
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin both CI archives, merge parents and main cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/find-crossover.py pin
+      - uses: actions/cache/restore@v4
+        id: a
+        with: &fixture
+          path: |
+            target/search-fixture/search-fixture-v1
+            target/search-fixture/search-fixture-v1.ready
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - run: python3 .github/find-crossover.py A
+        env:
+          HIT: ${{ steps.a.outputs.cache-hit }}
+          MATCHED: ${{ steps.a.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: b
+        with: *fixture
+      - run: python3 .github/find-crossover.py B
+        env:
+          HIT: ${{ steps.b.outputs.cache-hit }}
+          MATCHED: ${{ steps.b.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: c
+        with: *fixture
+      - run: python3 .github/find-crossover.py C
+        env:
+          HIT: ${{ steps.c.outputs.cache-hit }}
+          MATCHED: ${{ steps.c.outputs.cache-matched-key }}
+      - uses: actions/cache/restore@v4
+        id: d
+        with: *fixture
+      - run: python3 .github/find-crossover.py D
+        env:
+          HIT: ${{ steps.d.outputs.cache-hit }}
+          MATCHED: ${{ steps.d.outputs.cache-matched-key }}
+      - name: Match all 24 callbacks and fingerprint the four projects after timing
+        run: python3 .github/find-crossover.py compare
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: find-crossover-407-${{ github.run_id }}
+          path: |
+            target/evidence/**/*.txt
+            target/evidence/**/*.json
+            target/evidence/**/*.log
+            target/perf/**/*.log
+            target/perf/**/*.json
+            perf-report.json
+            perf-main.json
+          if-no-files-found: error
