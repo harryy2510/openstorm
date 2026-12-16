@@ -19,16 +19,20 @@ pub enum Language {
     JavaScript,
     Json,
     Css,
+    Html,
+    Scss,
 }
 
 impl Language {
     /// Every supported language.
-    pub const ALL: [Language; 5] = [
+    pub const ALL: [Language; 7] = [
         Language::TypeScript,
         Language::Tsx,
         Language::JavaScript,
         Language::Json,
         Language::Css,
+        Language::Html,
+        Language::Scss,
     ];
 
     /// A short lowercase name, stable enough for logs and settings.
@@ -39,6 +43,8 @@ impl Language {
             Language::JavaScript => "javascript",
             Language::Json => "json",
             Language::Css => "css",
+            Language::Html => "html",
+            Language::Scss => "scss",
         }
     }
 
@@ -51,6 +57,8 @@ impl Language {
             "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "json" => Some(Language::Json),
             "css" => Some(Language::Css),
+            "html" | "htm" => Some(Language::Html),
+            "scss" => Some(Language::Scss),
             _ => None,
         }
     }
@@ -65,7 +73,10 @@ impl Language {
     /// The comment style of a language. JSON has no comments, so Cmd+/ does nothing there.
     pub fn comment_style(self) -> Option<CommentStyle> {
         match self {
-            Self::TypeScript | Self::Tsx | Self::JavaScript => Some(CommentStyle::Line("//")),
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Scss => {
+                Some(CommentStyle::Line("//"))
+            }
+            Self::Html => Some(CommentStyle::Block("<!--", "-->")),
             Self::Css => Some(CommentStyle::Block("/*", "*/")),
             Self::Json => None,
         }
@@ -79,6 +90,8 @@ impl Language {
             Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Language::Json => tree_sitter_json::LANGUAGE.into(),
             Language::Css => tree_sitter_css::LANGUAGE.into(),
+            Language::Html => tree_sitter_html::LANGUAGE.into(),
+            Language::Scss => tree_sitter_scss::language(),
         }
     }
 }

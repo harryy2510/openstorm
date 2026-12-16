@@ -567,3 +567,105 @@ mod tests {
         assert_send::<SyntaxTree>();
     }
 }
+
+#[cfg(test)]
+mod syntax_edits {
+    use super::*;
+    use crate::TokenKind::Comment;
+
+    struct Chunks<'a>(&'a str);
+
+    impl TextSource for Chunks<'_> {
+        fn chunk(&self, byte: usize) -> &[u8] {
+            let rest = self.0.as_bytes().get(byte..).unwrap_or_default();
+            &rest[..rest.len().min(3)]
+        }
+    }
+
+    fn first_name(tree: &Tree) -> usize {
+        tree.root_node()
+            .named_descendant_for_byte_range(1, 2)
+            .unwrap()
+            .id()
+    }
+
+    #[test]
+    fn syntax_edit_equivalence() {
+        for (language, source, delimiter, first, second) in [
+            (
+                Language::Html,
+                "<div></div>\r\n<!--🙂e\u{301}--> <!--ok-->\r\n<p title='blue'>hi</p>",
+                ">",
+                17..27,
+                28..34,
+            ),
+            (
+                Language::Scss,
+                ".abc {x:y;}\r\n/*🙂e\u{301}*/ /*ok*/\r\n.p { color: blue; }",
+                "}",
+                15..24,
+                25..29,
+            ),
+        ] {
+            let mut text = source.to_owned();
+            let mut tree = SyntaxTree::new(language).unwrap();
+            tree.parse(&Chunks(&text)).unwrap();
+            assert!(!tree.has_errors());
+            let token = text.find("blue").unwrap();
+            let end = text.len();
+            for (step, (range, replacement)) in [
+                (token + 1..token + 2, "r"),
+                (end - 1..end, ""),
+                (end - 1..end - 1, delimiter),
+                (token..token, "é\r\n"),
+                (token..token + 4, ""),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let position = |at| Point::new(0, 0).advance(&text[..at]);
+                let edit = TextEdit::new(
+                    range.start,
+                    range.end,
+                    position(range.start),
+                    position(range.end),
+                    replacement,
+                );
+                tree.edit(&edit);
+                let old = tree.tree.clone().unwrap();
+                assert!(old.root_node().has_changes());
+                text.replace_range(range, replacement);
+                let chunks = Chunks(&text);
+                let changed = tree.reparse(&chunks).unwrap();
+                // Keep the old tree alive so a fresh parse cannot recycle its addresses.
+                assert_eq!(first_name(&old), first_name(tree.tree.as_ref().unwrap()));
+                if step == 0 {
+                    assert_eq!(changed.len(), 1);
+                    assert_eq!(changed[0], token + 1..token + 2);
+                }
+
+                let mut fresh = SyntaxTree::new(language).unwrap();
+                fresh.parse(&text).unwrap();
+                assert_eq!(tree.has_errors(), fresh.has_errors());
+                let spans = tree.highlights(&chunks, 0..text.len());
+                assert_eq!(spans, fresh.highlights(&text, 0..text.len()));
+                assert!(spans.windows(2).all(|p| p[0].range.end <= p[1].range.start));
+                let clipped = tree.highlights(&chunks, first.start..second.end);
+                assert_eq!(
+                    clipped,
+                    [
+                        HighlightSpan {
+                            range: first.clone(),
+                            kind: Comment,
+                        },
+                        HighlightSpan {
+                            range: second.clone(),
+                            kind: Comment,
+                        },
+                    ]
+                );
+            }
+            assert!(!tree.has_errors());
+        }
+    }
+}

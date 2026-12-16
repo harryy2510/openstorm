@@ -922,6 +922,57 @@ mod tests {
     }
 
     #[test]
+    fn syntax_window_limits() {
+        const CAP: usize = 256 * 1024;
+        const ROW: usize = 5 * 1024 * 1024;
+        for (path, line, prefix, suffix, kind) in [
+            ("a.html", "<br/>", "<!--", "-->", TokenKind::Tag),
+            ("a.scss", ".br {}", "/*", "*/", TokenKind::Property),
+        ] {
+            let new = || Highlighter::for_path(Path::new(path)).unwrap();
+            let padding = " ".repeat(CAP / 2 - line.len() - 2);
+            let wide = format!("{line}{padding}\r\n");
+            let mut folded = Rope::from_str(&format!("{wide}hidden\r\n{wide}"));
+            let mut highlighter = new();
+            let visible = [0..1, 2..3];
+            let job = highlighter.request_regions(&folded, &visible).unwrap();
+            assert_eq!(job.window.ranges(), &[0..CAP / 2, CAP / 2 + 8..CAP + 8]);
+            folded.insert(0, "x");
+            assert!(new().request_regions(&folded, &visible).is_none());
+
+            let body = "x".repeat(ROW - prefix.len() - suffix.len() - 2);
+            let text = format!("{line}\r\n{prefix}{body}{suffix}\r\n{line}");
+            let mut rope = Rope::from_str(&text);
+            let mut highlighter = new();
+            assert!(highlighter.request(&rope, 1..2).is_none());
+            assert!(settle(&mut highlighter, &rope, 0..1));
+            assert_eq!(line_at(&highlighter, &rope, 0).kind_at(1), Some(kind));
+            let edit = text_edit(&rope, 1..3, "img");
+            highlighter.record_edit(edit);
+            rope.remove(1..3);
+            rope.insert(1, "img");
+            assert!(highlighter.request(&rope, 1..2).is_none());
+            assert!(!highlighter.is_running());
+            let job = highlighter.request(&rope, 0..1).unwrap();
+            assert!(!job.full);
+            assert!(job.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+            assert_eq!(job.edits, [edit]);
+            assert!(highlighter.finish(job.run()));
+            assert!(highlighter.spans().contains(&span(1..4, kind)));
+            assert_eq!(kind_of(&line_at(&highlighter, &rope, 0), "img"), Some(kind));
+
+            let tail = " ".repeat(8 * 1024 * 1024 + 1 - rope.len_bytes());
+            let end = rope.len_chars();
+            highlighter.record_edit(text_edit(&rope, end..end, &tail));
+            rope.insert(end, &tail);
+            assert!(highlighter.request(&rope, 0..1).is_none());
+            assert!(highlighter.tree.is_none());
+            assert!(highlighter.spans().is_empty());
+            assert_eq!(line_at(&highlighter, &rope, 0).kind_at(1), None);
+        }
+    }
+
+    #[test]
     fn oversized_viewport_preserves_the_tree_window_and_pending_edits() {
         let middle = "x".repeat(5 * 1024 * 1024 - 8);
         let text = format!("let a = 1;\r\n//{middle}🦀\r\nlet b = 2;");

@@ -651,7 +651,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: Locked CI resolves one tree-sitter 0.27.2 runtime. `html_scss_queries` loads both grammars and compiles both queries, snapshots HTML tags, attributes, values and comments and distinguishes SCSS variables, `@mixin`, `@include` and nested rules from plain CSS. `syntax_paths` checks mixed case, JSX and CSS routing, unknown and non-UTF-8 extensions. All three shared checks pass for HTML and SCSS.
 
 ### T115 Register HTML and SCSS and paint their tokens
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-syntax, Cargo.lock, storm-editor (syntax_editor_paint, its helpers and syntax_window_limits tests only), .claude/skills/syntax
 - scope: Recover T88's complete language support, tests and grammar notes from #74, using [HTML 0.23.2](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE.into()` and [SCSS 1.0.0](https://docs.rs/crate/tree-sitter-scss/1.0.0/source/bindings/rust/lib.rs) `language()`. Keep both SCSS overrides after the bundled query for namespace assignments and complete qualified values.

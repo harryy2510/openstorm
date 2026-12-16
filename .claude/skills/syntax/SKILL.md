@@ -51,3 +51,11 @@ The state lives in `storm-editor/src/highlight.rs` (no GPUI types, so plain test
 `cargo bench -p storm-syntax` prints one JSON line: `syntax_reparse` with `median_reparse_us` for one keystroke in a 5,000-line file, `full_parse_ms` and `median_highlight_60_lines_us`.
 
 `cargo bench -p storm-editor` prints `editor_highlight`: `median_main_thread_us` (edit record and job request, on the main thread) and `median_edit_to_spans_us` (the whole path through reparse and the spans of 60 lines, on the background executor).
+
+## HTML and SCSS (T115)
+
+- HTML 0.23.2 uses `LANGUAGE.into()` and `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,38`). SCSS 1.0.0 returns the runtime's Language from `language()` and exposes `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,40`).
+- SCSS aliases class names and declaration keys, including variables, to `class_name` and `property_name` (`grammar.js:65-89`). The declaration alias covers the whole variable, including the optional namespace (`grammar.js:80-84,245`). Match `^([a-zA-Z_]+[.])?[$]` after properties so both `$ink` and `library.$color` win. Put mixin and function names after the generic identifier in `queries/highlights.scm:54`.
+- In SCSS 1.0.0, a qualified value such as `library.$color` can stay one `plain_value` through the dollar sign and name (`src/parser.c:5697-5721`). The bundled query marks it as a string (`queries/highlights.scm:50`). Override only complete qualified variables using the name rules in `grammar.js:245`.
+- For incremental reuse, retain a clone of the edited tree and compare the ID of an unaffected descendant before and after the reparse (tree-sitter 0.27.2 `binding_rust/lib.rs:1635-1648,2088`). An unchanged flag alone cannot prove reuse.
+- To test stale delivery, await the worker before editing again and only then hand its output to `finish_highlight`. Inspect the visible frame's byte runs for each appearance through `VisualTestContext::update` (gpui-pre 0.3.16 `src/app/test_context.rs:897`, `crates/storm-editor/src/editor.rs:2171,2274-2287`).
