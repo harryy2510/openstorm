@@ -142,4 +142,6 @@ Test both sides of watch ownership. Inject `AppWatcher` to count one add and rem
 
 ## Run interpreter discovery
 
-Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:340,353`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:68`, rustix 1.1.6 `src/fs/abs.rs:244`).
+Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:344,357`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:69`, rustix 1.1.6 `src/fs/abs.rs:244`).
+
+For [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) assignments, record both the interpreter path and NODE_ENV with a competing node on PATH. Keep that competitor available when testing a missing override (`crates/storm-run/tests/configuration.rs:387,455`).

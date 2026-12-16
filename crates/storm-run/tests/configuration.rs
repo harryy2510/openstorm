@@ -238,6 +238,7 @@ mod tools {
     use super::*;
 
     const WRAPPER: &str = "#!/usr/bin/env node\n";
+    const PRODUCTION: &str = "#!/usr/bin/env -S NODE_ENV=production node\n";
     const RECORDER: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n";
 
     fn tool(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -325,7 +326,10 @@ mod tools {
         );
         let preferred = tool(&terminal, "node", RECORDER);
         tools.path = Some(env::join_paths([&terminal, &second]).unwrap());
-        assert_eq!(node().resolve(root, &tools).unwrap().0.executable, preferred);
+        assert_eq!(
+            node().resolve(root, &tools).unwrap().0.executable,
+            preferred
+        );
         #[cfg(target_os = "linux")]
         {
             let raw = tool(&bytes, "node", RECORDER);
@@ -380,6 +384,19 @@ mod tools {
             }
             tools.node = Some(custom.clone());
         }
+        tool(&managers, "npm-cli.js", PRODUCTION);
+        let selected = tool(
+            &root.join("selected"),
+            "node",
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$NODE_ENV\" \"$1\"\n",
+        );
+        tools.node = Some(selected.clone());
+        let output = launch(&script(PackageManager::Npm), root, &tools);
+        assert_eq!(
+            output,
+            format!("{}\nproduction\n{}\n", selected.display(), npm.display())
+        );
+
         tools.fallback.clear();
         tools.node = Some(root.join("missing"));
         for (manager, name) in [(PackageManager::Bun, "bun"), (PackageManager::Pnpm, "pnpm")] {
@@ -435,6 +452,20 @@ mod tools {
                 error(target, root, &tools, &["OPENSTORM_NODE", "absolute"]);
             }
         }
+        tool(&bin, "npm", PRODUCTION);
+        tools.node = Some(root.join("missing"));
+        error(&npm, root, &tools, &["OPENSTORM_NODE", "absolute"]);
+        tools.node = Some(tool(root, "node", RECORDER));
+        for args in [
+            "-S NODE_ENV=production PATH=/usr/bin node",
+            "-S 'PATH=/usr/bin' node",
+            "-S -i node",
+            "-S \"node\"",
+        ] {
+            tool(&bin, "npm", &format!("#!/usr/bin/env {args}\n"));
+            error(&npm, root, &tools, &["OPENSTORM_NODE", "PATH", "Use"]);
+        }
+        tool(&bin, "npm", WRAPPER);
         let renamed = tool(root, "node22", RECORDER);
         tools.node = Some(renamed.clone());
         error(&npm, root, &tools, &["OPENSTORM_NODE", "named node"]);

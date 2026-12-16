@@ -3,6 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -120,13 +121,42 @@ fn needs_node(manager: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     let line = script.split(|byte| *byte == b'\n').next().unwrap();
-    let mut words = line.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
-    if words.next() != Some(b"/usr/bin/env".as_slice()) {
+    let mut words = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty());
+    let Some(interpreter) = words.next() else {
+        return Ok(false);
+    };
+    if Path::new(OsStr::from_bytes(interpreter)).file_name() != Some(OsStr::new("env")) {
         return Ok(false);
     }
-    let mut command = words.next();
-    if command == Some(b"-S".as_slice()) {
-        command = words.next();
+    const UNSUPPORTED: &str =
+        "Unsupported launcher for OPENSTORM_NODE. Use #!/usr/bin/env node without changing PATH";
+    // Only accept literal assignments before node. Quoting, escapes and
+    // expansion can change word boundaries or hide a PATH assignment.
+    match words.next() {
+        Some(b"node") => return Ok(true),
+        Some(b"sh" | b"bash" | b"zsh") => return Ok(false),
+        Some(b"-S") => {}
+        _ => return Err(invalid(UNSUPPORTED)),
     }
-    Ok(command == Some(b"node".as_slice()))
+    for word in words {
+        if word == b"node" {
+            return Ok(true);
+        }
+        let Some(eq) = word.iter().position(|&byte| byte == b'=') else {
+            return Err(invalid(UNSUPPORTED));
+        };
+        let name = &word[..eq];
+        let value = &word[eq + 1..];
+        let literal = |b: &u8| b.is_ascii_alphanumeric() || b"._/-".contains(b);
+        if name.is_empty()
+            || name == b"PATH"
+            || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || !value.iter().all(literal)
+        {
+            return Err(invalid(UNSUPPORTED));
+        }
+    }
+    Err(invalid(UNSUPPORTED))
 }
