@@ -8818,6 +8818,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "rustix",
+ "serde_json",
  "storm-analysis",
  "storm-buffer",
  "storm-debug",
