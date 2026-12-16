@@ -821,7 +821,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: Pass every T105 check, `debug_node_stop_tools` and `debug_chrome_selection` rejection and repair cases, and all isolated real launches with every recorded PID gone after Stop. Inspect both diagnostics on both sides of all three fresh Mac pairs against instrumented main. Link the exact head, tested merge, baseline, runs, logs and samples, compare stages and worker activity, and require a passing unchanged gate and fresh Perf guard approval. If regression persists, isolate the cause and cover any production fix with an Actions regression test before acceptance. Split out work beyond this scope. Never replay a failed job or infer a cause from a later pass.
 
 ### T113 Separate file opens, initial reads and EOF checks in Find in Files
-- status: todo
+- status: done
 - needs: T108, T111
 - crates: storm-search (find.rs and tests), storm-app (perf/search.rs and tests), .claude/skills/perf
 - scope: [The first search on #105](https://github.com/harryy2510/openstorm/actions/runs/49862197908/artifacts/17031386701) spent 392,548 of 419,496 µs in open/read. In the existing diagnostic traversal, split that interval at operation boundaries and keep count, total elapsed time, maximum and first visited ordinal attaining that maximum for each operation in constant space, without changing reads or retaining paths or contents.
