@@ -7,6 +7,10 @@ description: Verified patterns for building OpenStorm UI with GPUI and gpui-kit 
 
 GPUI changes fast upstream, so blog posts, Zed's own code and older examples are often wrong for our pinned version. Every pattern here was checked against the pinned source.
 
+## Packaged Debug actions
+
+Check `Window::is_action_available` after switching editors. It uses the focused node from the rendered frame. `dispatch_action` defers delivery to that node (gpui-pre 0.3.16 `src/window.rs:3141-3153,4021-4054`). Let the watch picker render before typing through `dispatch_keystroke` (`src/window.rs:3302,6503`). The picker takes text from `key_char` and emits the confirmation that opens the panel (`crates/storm-ui/src/picker.rs:219-231,245-259`).
+
 ## Rules
 
 - Confirm every API in the pinned source (`cargo fetch`, then `~/.cargo/registry/src` or `~/.cargo/git/checkouts`) before using it.

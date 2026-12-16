@@ -118,7 +118,7 @@ impl TextEdit {
         }
     }
 
-    fn to_input_edit(self) -> InputEdit {
+    pub(crate) fn to_input_edit(self) -> InputEdit {
         let point = |point: Point| tree_sitter::Point::new(point.row, point.column);
         InputEdit {
             start_byte: self.start_byte,
@@ -268,7 +268,7 @@ fn scoped_delimiters(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
 }
 
 /// Moves earlier edited ranges to where `edit` leaves them in the new text.
-fn shift_ranges(ranges: &mut [Range<usize>], edit: &TextEdit) {
+pub(crate) fn shift_ranges(ranges: &mut [Range<usize>], edit: &TextEdit) {
     let map = |byte: usize, inside: usize| {
         if byte <= edit.start_byte {
             byte
@@ -286,7 +286,7 @@ fn shift_ranges(ranges: &mut [Range<usize>], edit: &TextEdit) {
 }
 
 /// Sorts ranges and joins those that overlap or touch.
-fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+pub(crate) fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_by_key(|range| (range.start, range.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {

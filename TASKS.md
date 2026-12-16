@@ -658,7 +658,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: Pass every T88 check above, including the three shared checks. Retain the edited tree while comparing unaffected descendant IDs and deliver a completed stale result after editing in the mounted test. In `html_scss_queries` retain the [literal snapshot cases](https://github.com/harryy2510/openstorm/blob/7741636cccae2de6b77c3170e566ae76112a58c1/crates/storm-syntax/tests/snapshots.rs#L197-L245) and mismatch diagnostics. Require `library.$color` as Variable at 16..30 and 50..64, `blue` as String at 32..36 and `color` as Property at 43..48, plus nested selectors and unqualified `$ink`.
 
 ### T116 Discard invalidated syntax trees across the buffer limit
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-editor (highlight.rs request_regions, finish and invalidation tests)
 - scope: Recover #74's 8 MiB eviction before the running-job guard for existing languages. Clear spans, coverage, pending edits and the tree immediately and reject returning trees after invalidation, even if the buffer shrinks first.
@@ -679,7 +679,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: In `oversized_rows_stay_plain_across_stale_delivery` hold a successful SCSS reparse at 8 MiB and edit another visible row past the cap. Inspect the cached `.box {}` row before clearing it for fresh comparison, before delivery, after delivery and on repaint. Require plain runs, no tree and correct colors after shrinking. Retain SCSS `shrinking_before_delivery_requires_a_fresh_tree` and all T115, T116 and T119 checks.
 
 ### T122 Query incremental Markdown highlights in storm-syntax
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-syntax (Cargo.toml, markdown.rs, lib.rs export, shared helpers in tree.rs and highlight.rs, tests), Cargo.lock
 - scope: Export a documented Markdown document API (Send) for background callers using [tree-sitter-md 0.5.4](https://docs.rs/tree-sitter-md/0.5.4/tree_sitter_md/) with the parser feature for both grammars. Parse chunked TextSource, apply ordered TextEdits to both layers, report changed ranges on cancellable reparse and return HighlightSpans for the requested window of the parsed revision using existing SyntaxError, TokenKind, edit conversion, capture collection and D8 flattening.
@@ -835,7 +835,7 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - done when: Mounted `debug_node_errors` checks T103's invalid overrides, missing Node and a non-UTF-8 Node runtime with a valid adapter. Require actionable panel errors before spawn, untouched project and PATH decoys and recovery after repair. A stale executable shim with a missing interpreter must fail without fallback. Extend Linux Actions' `js_debug_ui_` smoke with Finder PATH and injected fallback, terminal PATH precedence and an explicit name-sensitive symlink over a working competitor. Have forwarding shims record their invoked path, arguments, cwd and PATH before executing real Node. Prove separate launches of the pinned adapter and target script through the selected shim, distinguish version probes, and check a bare-name Node descendant independently for the named override. Repeat with a renamed absolute shim outside PATH so a bare runtime cannot pass. Retain the gutter breakpoint, watch, step and stop checks. `debug_chrome_selection` checks the same adapter selection with a distinct browser and unchanged browser arguments. Keep Linux's real Chrome and macOS's mapped Node smoke green.
 
 ### T106 Prove mapped Node debugging from the Mac ZIP
-- status: todo
+- status: done
 - needs: T59, T65
 - crates: storm-app (debug_panel/packaged.rs and opt-in wiring), scripts/release, .github/workflows/ci.yml
 - scope: Add a required macOS Actions smoke on PRs and main after timed sessions whenever packaging succeeds, even after a perf failure. From an unrelated cwd with a fresh profile and `OPENSTORM_JS_DEBUG` unset, run the release app extracted from this job's ZIP under a path with spaces and drive the mounted Debug panel through normal actions, leaving the Debug panel's Node selection and existing smoke tests intact.
