@@ -162,3 +162,9 @@ Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` in
 
 - Inspect the last frame with `Window::painted_quads` (gpui-pre 0.3.16 `src/window.rs:3504,3751`). Match the scaled 3 px error fill at distinct horizontal positions in a vertical split (`crates/storm-editor/src/editor.rs:2511-2518`).
 - GPUI's deterministic scheduler polls background work while advancing time (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:452-470`). For a stalled child, poll the same future on a real thread with `block_on` (futures-executor 0.3.34 `src/local_pool.rs:313`). Require `test_kill_process` to return `SRCH` for the recorded PID after cancellation (rustix 1.1.6 `src/process/kill.rs:65`). For stale replies, hold the finished result before publication with oneshots (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`).
+
+## Find in Files stage costs
+
+A [short read](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) can leave a tail. Split a match between chained byte slices and check the whole hit, with the replayed prefix counted once (`crates/storm-search/src/find.rs:263,867`). Use the production searcher for this test. grep-regex 0.1.15 sets a CRLF terminator in `src/matcher.rs:322-329` and grep-searcher 0.1.18 checks it in `src/searcher/mod.rs:859-875`.
+
+For large files, grep-searcher 0.1.18 defaults to no mmap and no multiline search (`src/searcher/mmap.rs:22-23`, `src/searcher/mod.rs:199-201`). Its `search_path` opens the file and delegates to `search_reader` under those settings (`src/searcher/mod.rs:658-671,704-742,785-817`). Count file reads below that reader. Report its combined read and match time separately from the initial open/read and from `search_slice`. The app uses one temporary project (tempfile 3.27.0 `src/dir/mod.rs:64,379`) to check the single-use stderr record in `crates/storm-app/src/perf/search.rs:138`.
