@@ -128,6 +128,29 @@ fn idle_gate_parity() {
             .unwrap();
         assert_eq!(result.status.code(), Some(expected), "{result:?}");
     };
+    write(Role::Baseline, 0.);
+    write(Role::Candidate, 0.);
+    let legacy = fs::read_to_string(dir.join("main")).unwrap();
+    assert!(!legacy.contains("active_at_start"));
+    assert!(!legacy.contains("active_throughout"));
+    check("show", 0);
+    let with_flags = |flags: &str| {
+        let json = legacy.replace(r#""idle":{"#, &format!(r#""idle":{{{flags},"#));
+        fs::write(dir.join("main"), json).unwrap();
+    };
+    for flags in [
+        r#""active_at_start":null"#,
+        r#""active_throughout":null"#,
+        r#""active_at_start":null,"active_throughout":null"#,
+    ] {
+        with_flags(flags);
+        check("show", 2);
+    }
+    with_flags(r#""active_at_start":false,"active_throughout":false"#);
+    check("show", 0);
+    write(Role::Candidate, 0.151);
+    check("show", 1);
+
     write(Role::Baseline, 10.);
     write(Role::Candidate, 10.5);
     check("show", 0);

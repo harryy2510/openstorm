@@ -2,7 +2,7 @@
 
 use std::io;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Report;
 
@@ -24,10 +24,17 @@ pub struct Sample {
     pub sample_seconds: f64,
     /// Wall time including the final process query. For diagnosis only.
     pub elapsed_seconds: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "focus_flag")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_at_start: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "focus_flag")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_throughout: Option<bool>,
+}
+
+// Only an omitted field can represent unknown focus on a legacy baseline.
+fn focus_flag<'de, D: Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
 }
 
 impl Report {
