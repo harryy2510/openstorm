@@ -1,13 +1,11 @@
 """One disposable hosted Mac diagnostic. No production report or gate output."""
 
-import ctypes as ct
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import select
-import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -56,6 +54,13 @@ def fetch():
                 if z.getinfo("openstorm").file_size > 256 * 1024**2:
                     raise ValueError("oversized app")
                 data = z.read("openstorm")
+                if key == "A":
+                    if z.getinfo("storm-perf").file_size > 64 * 1024**2:
+                        raise ValueError("oversized harness")
+                    harness = BIN / "storm-perf"
+                    harness.write_bytes(z.read("storm-perf"))
+                    harness.chmod(0o500)
+                    item["harness_sha256"] = hashlib.sha256(harness.read_bytes()).hexdigest()
         app = BIN / key / "openstorm"
         app.parent.mkdir()
         app.write_bytes(data)
@@ -130,91 +135,12 @@ def timing(pid, row):
     row.update(sample_seconds=30, process_cpu_seconds=delta / 100, cpu_percent=delta / 30)
 
 
-# Apple XNU bsd/sys/{proc_info,proc_info_private,resource}.h and
-# osfmk/kern/bsd_kern.c. Query the running kernel, without task ports.
-def thread_times(pid):
-    proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    info = proc.proc_pidinfo
-    info.argtypes = [ct.c_int, ct.c_int, ct.c_uint64, ct.c_void_p, ct.c_int]
-    ids = (ct.c_uint64 * 512)()
-    size = info(pid, 28, 0, ids, ct.sizeof(ids))  # PROC_PIDLISTTHREADIDS
-    if size <= 0 or size % 8 or size >= ct.sizeof(ids):
-        raise OSError(ct.get_errno(), f"thread list bytes {size}")
-    threads = {}
-    layout = struct.Struct("=QQ8i64s")  # proc_threadinfo
-    buf = ct.create_string_buffer(layout.size)
-    for tid in ids[:size // 8]:
-        if info(pid, 15, tid, buf, layout.size) != layout.size:  # PROC_PIDTHREADID64INFO
-            threads[str(tid)] = {"errno": ct.get_errno()}
-            continue
-        user, system, _, _, state, *_, name = layout.unpack(buf.raw)
-        threads[str(tid)] = dict(user_ns=user, system_ns=system, state=state,
-                                 name=name.split(b"\0")[0].decode(errors="replace"))
-    return threads
-
-
-def wakeups(pid):
-    proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    usage = (ct.c_uint64 * 12)()  # rusage_info_v0, starts with 16-byte UUID
-    if proc.proc_pid_rusage(pid, 0, ct.byref(usage)) != 0:
-        raise OSError(ct.get_errno(), "proc_pid_rusage")
-    return dict(package_idle=usage[4], interrupt=usage[5])
-
-
-def snapshot(pid):
-    result = {"start_ns": time.monotonic_ns()}
-    for key, probe in [("threads", thread_times), ("wakeups", wakeups)]:
-        try:
-            result[key] = probe(pid)
-        except (AttributeError, OSError) as exc:
-            result[key + "_unavailable"] = str(exc)[:256]
-    result["end_ns"] = time.monotonic_ns()
-    return result
-
-
-def stacks(pid, row):
-    # Keep only a bounded prefix. sample includes waits, so correlate thread
-    # numbers with the same session's positive CPU deltas before reading paths.
-    path = TEMP / (row["id"] + ".sample")
-    with tempfile.TemporaryFile() as log:
-        try:
-            p = sp.run(["/usr/bin/sample", str(pid), "15", "1", "-file", str(path)],
-                       stdout=log, stderr=sp.STDOUT, timeout=45)
-            row["sample_status"] = p.returncode
-        except (OSError, sp.TimeoutExpired) as exc:
-            row["sample_error"] = str(exc)[:256]
-        log.seek(0)
-        row["sample_log"] = log.read(2048).decode(errors="replace")
-    if path.exists():
-        row["sample_bytes"] = path.stat().st_size
-        with path.open("rb") as f:
-            (OUT / path.name).write_bytes(f.read(2 * 1024**2))
-        path.unlink()
-    else:
-        row["sample_bytes"] = 0
-
-
-def attribution(pid, row):
-    before = row["before"] = snapshot(pid)
-    if row["mode"] == "stacks":
-        stacks(pid, row)
-    else:
-        time.sleep(30)
-    after = row["after"] = snapshot(pid)
-    if "wakeups" in before and "wakeups" in after:
-        row["wakeups_delta"] = {k: v - before["wakeups"][k] for k, v in after["wakeups"].items()}
-    common = row["thread_delta_ns"] = {}
-    for tid, end in after.get("threads", {}).items():
-        start = before.get("threads", {}).get(tid, {})
-        if "user_ns" in start and "user_ns" in end:
-            common[tid] = {k: end[k] - start[k] for k in ("user_ns", "system_ns")}
-    row["active_tids"] = [tid for tid, d in common.items() if sum(d.values()) > 0]
-
-
 def session(app, row):
     env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LANG") if k in os.environ}
     env.update(OPENSTORM_PERF="startup", OPENSTORM_PERF_IDLE_FOCUS="1")
+    row["launch_ns"] = time.monotonic_ns()
     with tempfile.TemporaryFile() as log, sp.Popen(
+            # Launch timestamp brackets the gap after the paired analysis command.
             [app], stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, env=env, bufsize=0) as child:
         try:
             row["pid"] = child.pid
@@ -224,10 +150,9 @@ def session(app, row):
                 raise ValueError("no focused idle capability")
             time.sleep(2)
             row["active_at_start"] = request(child, "begin", "active_at_start")
+            row["begin_ns"] = time.monotonic_ns()
             if row["mode"] == "timing":
                 timing(child.pid, row)
-            elif row["mode"] != "warm":
-                attribution(child.pid, row)
             row["active_throughout"] = request(child, "finish", "active_throughout")
             if row["active_throughout"] and not row["active_at_start"]:
                 raise ValueError("contradictory focus")
@@ -241,39 +166,70 @@ def session(app, row):
     row["focused"] = row["active_at_start"] and row["active_throughout"]
 
 
+def condition(block, delay):
+    # e310345 storm-perf/src/main.rs measure_sessions ends with three paired
+    # analysis rounds CA, AC, CA then idle CA. A has identical harness source.
+    prefix = f"{block:02}-analysis"
+    reports = [OUT / f"{prefix}-{k}.json" for k in "CA"]
+    cmd = [BIN / "storm-perf", "run", "--analysis-only", "--runs", "3",
+           "--app", BIN / "C/openstorm", "--base", BIN / "A/openstorm",
+           "--out", reports[0], "--base-out", reports[1], "--work", TEMP / prefix]
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LANG") if k in os.environ}
+    # Move the same pause across the workload to keep block duration comparable.
+    time.sleep(35 - delay)
+    start = time.monotonic_ns()
+    with (OUT / f"{prefix}.log").open("wb") as log:
+        sp.run(cmd, stdout=log, stderr=sp.STDOUT, timeout=60, check=True, env=env)
+    end = time.monotonic_ns()
+    for path in reports:
+        data = json.loads(path.read_text(), object_pairs_hook=unique)
+        for metric in ("analysis_index_cold_ms", "analysis_saved_file_ms"):
+            if len(data["samples"][metric]) != 3:
+                raise ValueError("incomplete paired analysis")
+    time.sleep(delay)
+    return dict(analysis_start_ns=start, analysis_end_ns=end, delay_seconds=delay)
+
+
 def measure():
     manifest = json.loads((OUT / "sources.json").read_text())
-    plan = [("warm", "ABC"), *(("timing", pair) for pair in PAIRS),
-            ("counters", "ABC"), ("counters", "CBA"), ("stacks", "BCA")]
+    for key in SOURCES:
+        app = BIN / key / "openstorm"
+        if hashlib.sha256(app.read_bytes()).hexdigest() != manifest[key]["app_sha256"]:
+            raise ValueError("app changed")
+    if hashlib.sha256((BIN / "storm-perf").read_bytes()).hexdigest() != manifest["A"]["harness_sha256"]:
+        raise ValueError("harness changed")
+    plan = [(pair, delay) for i, pair in enumerate(PAIRS)
+            for delay in ((0, 35) if i % 2 == 0 else (35, 0))]
     save("design.json", dict(
         plan=plan, os=platform.mac_ver()[0], arch=platform.machine(),
         image=os.getenv("ImageVersion"), cores=os.cpu_count(),
         monotonic=vars(time.get_clock_info("monotonic")),
+        workload="A harness --analysis-only --runs 3, C vs A before every pair",
+        contrast="First minus second CPU seconds with pause before analysis minus same gap with pause after.",
         limitations=[
-            "Only completed focused rows qualify. Warmups excluded. No prior editor or search load.",
+            "Only completed focused pairs and complete matched contrasts qualify. Warmups excluded.",
             "ps prints centiseconds. Both endpoints quantized. Percent uses 30 s, elapsed includes final ps.",
-            "Counters and stacks are separate launches. Thread times in ns from microsecond fields.",
-            "Only matched TIDs have deltas. Snapshots are staggered and can miss transient work.",
-            "Wakeups are process package-idle and interrupt counts, not all wakes or per-thread counts.",
-            "sample perturbs the app and includes blocked frames. Match active TIDs in that session.",
-            "15 s at 1 ms requested, first 2 MiB retained. Rare activity can be missed.",
-            "Missing or denied probes are unknown. This VM cannot establish a cause or reference budget."
+            "Delay from harness exit includes report reads. Use launch_ns and begin_ns for actual gaps.",
+            "No build, editor or search load. One VM, one block per order and delay, possible time drift.",
+            "This isolates recent analysis exposure. It cannot establish cause or clear the CI failure."
         ]))
+    for key in "ABC":
+        warm = dict(mode="warm", source=key)
+        session(BIN / key / "openstorm", warm)
+        save(f"warm-{key}.json", warm)
     incomplete = False
-    for block, (mode, order) in enumerate(plan):
+    for block, (order, delay) in enumerate(plan):
+        print(block, order, delay, flush=True)
+        workload = condition(block, delay)
         for slot, key in enumerate(order):
-            name = f"{block:02}-{slot}-{mode}-{key}"
-            print(name, flush=True)
-            app = BIN / key / "openstorm"
-            if hashlib.sha256(app.read_bytes()).hexdigest() != manifest[key]["app_sha256"]:
-                raise ValueError("app changed")
-            row = dict(id=name, mode=mode, block=block, order=order, slot=slot, source=key,
-                       revision=SOURCES[key][2], run=SOURCES[key][0], completed=False)
+            name = f"{block:02}-{slot}-timing-{key}"
+            row = dict(id=name, mode="timing", block=block, order=order, slot=slot, source=key,
+                       revision=SOURCES[key][2], run=SOURCES[key][0], completed=False, **workload)
             save(name + ".json", row)
             try:
-                session(app, row)
+                session(BIN / key / "openstorm", row)
                 row["completed"] = True
-                if mode != "warm" and not row["focused"]:
+                if not row["focused"]:
                     incomplete = True
             except Exception as exc:
                 row["error"] = repr(exc)[:512]

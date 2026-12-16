@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   idle:
-    if: github.repository == 'harryy2510/openstorm' && github.event.created && github.run_attempt == 1
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == 'eb619f771211613f8da9a08dd856c376483e9052' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 32
+    timeout-minutes: 48
     steps:
       - name: Record diagnostic identity
         run: |
@@ -24,9 +24,11 @@ jobs:
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
+          GODEBUG: netdns=go
+          RES_OPTIONS: "timeout:1 attempts:2"
         run: python3 -I scripts/idle-407.py fetch
-      - name: Measure empty startup windows on this Mac
-        timeout-minutes: 24
+      - name: Compare immediate and delayed idle after paired analysis
+        timeout-minutes: 40
         run: python3 -I scripts/idle-407.py measure
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
