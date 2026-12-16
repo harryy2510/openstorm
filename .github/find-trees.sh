@@ -2,7 +2,7 @@
 set -euo pipefail
 fixture=search-fixture-v1
 evidence=target/evidence
-app=target/release/openstorm
+app=target/${VARIANT:-control}/openstorm
 perf=target/release/storm-perf
 
 # Match search_fixture::prepare without opening any project file. A regenerated
@@ -24,10 +24,15 @@ case ${1:-} in
         exit 0
         ;;
     measure)
-        export ORDER="$2" BLOCK="$evidence/$2"
+        export ORDER="$2" BLOCK="$evidence/$2" VARIANT="$3"
+        case "$VARIANT" in
+            control) revision=$REVISION ;;
+            probe) revision=$GITHUB_SHA ;;
+            *) exit 1 ;;
+        esac
         mkdir -p "$BLOCK/outer" "$BLOCK/first"
         "$perf" run --app "$0" --runs 3 --launches 5 --idle-secs 30 \
-            --revision "$REVISION" --run-id "$SOURCE_RUN" --search-cache "target/${ORDER:0:1}" \
+            --revision "$revision" --run-id "$GITHUB_RUN_ID" --search-cache "target/${ORDER:0:1}" \
             --out "$BLOCK/outer/report.json" --work "$BLOCK/outer" 2>&1 | tee "$BLOCK/outer.log"
         for tree in "${ORDER:0:1}" "${ORDER:3:1}"; do
             identity "$tree" > "$evidence/$tree-after.txt"
