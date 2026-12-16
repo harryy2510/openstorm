@@ -38,4 +38,6 @@ At the pinned revision, `crates/oxc_linter/src/lint_runner.rs:223-241` construct
 
 Read the override with `var_os` only after project opt-in. Select an absolute file or the directory's `tsgolint`. Until supervised execution takes the selected path directly, keep the pinned runner disabled for bundled selections and reject ambiguous explicit directories. [Path::is_dir](https://doc.rust-lang.org/std/path/struct.Path.html#method.is_dir) queries metadata and treats errors as false. Classify the override once with `metadata()`, propagate errors and carry the directory into the ambiguity check. Keep the canonical target checks. Oxc independently rechecks the override and candidates (`tsgolint.rs:1481-1501`).
 
-In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:99-121,149-161,350-445`).
+On Unix, check the canonical regular file with `rustix::fs::access` and `Access::EXEC_OK` (rustix 1.1.6, `src/fs/abs.rs:244`, `src/backend/libc/fs/types.rs:23`). An execute bit for other users does not grant the owner execution rights. The launch can still fail if permissions change.
+
+In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:94-116,144-156,362-488`).

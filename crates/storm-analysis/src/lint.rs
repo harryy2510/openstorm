@@ -73,13 +73,8 @@ fn executable(path: &Path) -> Result<PathBuf, String> {
         return Err("Expected a regular tsgolint file".into());
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err("tsgolint is not executable".into());
-        }
-    }
+    rustix::fs::access(&path, rustix::fs::Access::EXEC_OK)
+        .map_err(|error| format!("tsgolint is not executable: {error}"))?;
     Ok(path)
 }
 
@@ -275,7 +270,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lint_selection() {
-        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
         let root = fixture("selection");
         let bundle = root.join("Other Applications/Storm Preview.app");
@@ -299,6 +295,22 @@ mod tests {
         assert_eq!(explicit(&custom).unwrap(), custom);
         assert_eq!(explicit(&dir).unwrap(), file);
         assert!(require_explicit_runner(Some(dir.as_os_str()), launch).is_ok());
+
+        // Root may execute a file with only the other-execute bit set.
+        if file.metadata().unwrap().uid() != 0 {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o645)).unwrap();
+            assert!(explicit(&file).is_err());
+            assert!(explicit(&dir).is_err());
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o645)).unwrap();
+            assert!(select_executable(None, launch).is_err());
+            for path in [&file, &binary] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert_eq!(explicit(&file).unwrap(), file);
+            assert_eq!(explicit(&dir).unwrap(), file);
+            assert_eq!(select_executable(None, launch).unwrap().path, binary);
+        }
+
         helper(&dir.join("tsrs-lint"));
         assert!(require_explicit_runner(Some(file.as_os_str()), launch).is_ok());
         assert_eq!(explicit(&dir).unwrap(), file);
@@ -418,6 +430,39 @@ mod tests {
         fs::write(&path, "debugger;").unwrap();
         let error = lint(&project, &path, "debugger;").unwrap_err();
         assert!(error.contains(OVERRIDE), "{error}");
+        assert_eq!(DISCOVERIES.load(Ordering::Relaxed), 1);
+        fs::write("../finished", "").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lint_denied_override() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let name = "lint_denied_override";
+        if std::env::var_os("OPENSTORM_LINT_CASE").as_deref() != Some(OsStr::new(name)) {
+            let dir = fixture("denied");
+            let file = dir.join("tsgolint");
+            helper(&file);
+            if file.metadata().unwrap().uid() != 0 {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o645)).unwrap();
+                let overrides = [Some(file.as_os_str()), Some(dir.as_os_str())];
+                assert!(isolated(name, &overrides));
+            }
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let project = Path::new("../project").canonicalize().unwrap();
+        fs::write(
+            project.join(".oxlintrc.json"),
+            r#"{"options":{"typeAware":true}}"#,
+        )
+        .unwrap();
+        let path = project.join("source.ts");
+        fs::write(&path, "debugger;").unwrap();
+        let error = lint(&project, &path, "debugger;").unwrap_err();
+        assert!(error.contains("not executable"), "{error}");
         assert_eq!(DISCOVERIES.load(Ordering::Relaxed), 1);
         fs::write("../finished", "").unwrap();
     }
