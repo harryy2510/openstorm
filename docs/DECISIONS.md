@@ -23,6 +23,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 - Accept simple literal assignments before node in [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) launchers. Reject PATH changes and unsupported split syntax so the launcher cannot silently replace the selected interpreter.
 - Pass an explicit Node path to /usr/bin/env as an absolute command with literal assignments, interpreter flags and the original manager path. A stale shim can pass access checks and still let a name lookup fall through to a different Node. Reject '=' in the override for these wrappers because env parses that argument as an assignment.
 - [Empty PATH entries can search cwd](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html). When a direct override needs no search and no directories remain, use /dev/null as a non-searchable child PATH.
+- For Node and Chrome debugging, check the resolved child PATH for executable sh and pgrep before starting the adapter. The pinned adapter needs both to stop a process tree, including a detached browser after a failed attach. Reject missing tools instead of appending directories that could change Node selection.
 
 ## D24 Private reference dispatch (2026-12-16)
 

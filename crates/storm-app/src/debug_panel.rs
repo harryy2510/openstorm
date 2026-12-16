@@ -17,6 +17,7 @@ use storm_debug::{
 };
 use storm_editor::{Editor, actions::ToggleBreakpoint};
 use storm_lsp::lsp_types::{Position, PositionEncodingKind};
+use storm_run::RunTools;
 use storm_ui::{Slot, Theme};
 
 use crate::{EditorLocation, MainWindow, SearchMode};
@@ -80,6 +81,9 @@ enum Tab {
 }
 
 struct DebugPanel {
+    tools: RunTools,
+    adapter: Option<PathBuf>,
+    browser: Option<PathBuf>,
     session: Option<DebugSession>,
     state: DebugState,
     watches: Vec<String>,
@@ -97,6 +101,9 @@ impl gpui_kit::EventEmitter<SourceFrame> for DebugPanel {}
 impl DebugPanel {
     fn new() -> Self {
         Self {
+            tools: RunTools::new(env::var_os("PATH"), env::var_os("OPENSTORM_NODE")),
+            adapter: env::var_os("OPENSTORM_JS_DEBUG").map(PathBuf::from),
+            browser: env::var_os("OPENSTORM_CHROME").map(PathBuf::from),
             session: None,
             state: DebugState {
                 status: DebugStatus::Stopped,
@@ -132,9 +139,13 @@ impl DebugPanel {
         self.pending_breakpoints = None;
         self.navigated = 0;
         self.set_tab(Tab::Console, cx);
+        let tools = self.tools.clone();
+        let adapter = self.adapter.clone();
         let prepare = cx.background_executor().spawn(async move {
-            let (node, adapter) = debugger_executables()?;
+            let (node, path) = tools.direct_node()?;
+            let adapter = debug_adapter(adapter)?;
             let root = root.canonicalize()?;
+            require_stop_tools(&path)?;
             let launch = match launch {
                 DebugLaunch::Node { program, arguments } => DebugLaunch::Node {
                     program: program.canonicalize()?,
@@ -142,7 +153,7 @@ impl DebugPanel {
                 },
                 chrome => chrome,
             };
-            DebugSession::start(node, adapter, root, launch, breakpoints)
+            DebugSession::start_with_path(node, adapter, root, launch, breakpoints, Some(path))
         });
         self.task = Some(cx.spawn(async move |entity, cx| {
             let session = match prepare.await {
@@ -180,13 +191,18 @@ impl DebugPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self
+        let Some(mut state) = self
             .session
             .as_ref()
             .and_then(|session| session.changes_since(Some(self.state.revision)))
         else {
             return;
         };
+        if self.state.status == DebugStatus::Starting
+            && let DebugStatus::Failed(message) = &mut state.status
+        {
+            *message = format!("Check Node and js-debug: {message}");
+        }
         let console_grew = state
             .console
             .back()
@@ -444,22 +460,24 @@ impl Render for DebugPanel {
     }
 }
 
-fn debugger_executables() -> io::Result<(PathBuf, PathBuf)> {
-    let node = env::var_os("OPENSTORM_NODE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let search_path = env::var_os("PATH").unwrap_or_default();
-            storm_run::path_executable("node", &search_path)
-        });
-    #[cfg(target_os = "macos")]
-    let node = node.or_else(|| {
-        storm_run::path_executable(
-            "node",
-            std::ffi::OsStr::new("/opt/homebrew/bin:/usr/local/bin"),
-        )
-    });
-    let node = node.ok_or_else(|| io::Error::other("Install Node.js or set OPENSTORM_NODE."))?;
-    let adapter = env::var_os("OPENSTORM_JS_DEBUG").map(PathBuf::from);
+// js-debug needs sh and pgrep on Stop and when it fails to attach to Chrome.
+// Check the adapter's actual PATH without adding competing Node installations.
+fn require_stop_tools(path: &std::ffi::OsStr) -> io::Result<()> {
+    for tool in ["sh", "pgrep"] {
+        if !env::split_paths(path).any(|dir| {
+            let file = dir.join(tool);
+            file.is_file() && rustix::fs::access(&file, rustix::fs::Access::EXEC_OK).is_ok()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Add {tool} to PATH to stop Node or Chrome and their children."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn debug_adapter(adapter: Option<PathBuf>) -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let adapter = adapter.or_else(|| {
         Some(
@@ -473,8 +491,7 @@ fn debugger_executables() -> io::Result<(PathBuf, PathBuf)> {
     let adapter = adapter.filter(|path| path.is_file()).ok_or_else(|| {
         io::Error::other("Set OPENSTORM_JS_DEBUG to the js-debug flatSessionLauncher.js file.")
     })?;
-    // Version-manager shims select Node from their executable name.
-    Ok((node, adapter.canonicalize()?))
+    adapter.canonicalize()
 }
 
 impl MainWindow {
@@ -624,7 +641,7 @@ impl MainWindow {
                 if let Some(url) = url {
                     let launch = DebugLaunch::Chrome {
                         url: url.into(),
-                        executable: env::var_os("OPENSTORM_CHROME").map(PathBuf::from),
+                        executable: panel.browser.clone(),
                         arguments: Vec::new(),
                     };
                     panel.start(root, launch, self.debug.breakpoints.clone(), cx);
@@ -719,11 +736,6 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs, thread,
-        time::{Duration, Instant},
-    };
-
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
@@ -820,69 +832,7 @@ mod tests {
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
-
-    #[gpui_kit::test]
-    #[ignore = "requires the pinned js-debug stdio bundle and a local Node debugger socket"]
-    async fn js_debug_ui_launches_and_steps_at_a_gutter_breakpoint(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().canonicalize().unwrap().join("debug.cjs");
-        fs::write(
-            &path,
-            "let answer = 40;\nanswer += 2;\nconsole.log(answer);\nsetInterval(() => {}, 1000);\n",
-        )
-        .unwrap();
-        cx.update(crate::init);
-        let open = cx.update(|cx| crate::open(Some(path.clone()), cx));
-        cx.run_until_parked();
-        let window = open.await.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-        cx.simulate_keystrokes("down cmd-f8");
-        window
-            .update(&mut cx, |view, _, _| {
-                assert_eq!(view.debug.breakpoints[&path], BTreeSet::from([2]));
-            })
-            .unwrap();
-        cx.dispatch_action(AddDebugWatch);
-        cx.simulate_input("answer + 1");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_keystrokes("ctrl-d");
-        let panel = window
-            .update(&mut cx, |view, _, _| {
-                view.debug.panel.as_ref().unwrap().0.clone()
-            })
-            .unwrap();
-        let wait = |cx: &mut VisualTestContext, predicate: &dyn Fn(&DebugState) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            loop {
-                cx.run_until_parked();
-                if panel.read_with(cx, |panel, _| predicate(&panel.state)) {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "debug state: {:?}",
-                    panel.read_with(cx, |panel, _| panel.state.clone())
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        wait(&mut cx, &|state| {
-            state.frames.first().is_some_and(|frame| frame.line == 2)
-                && state.watches.iter().any(|watch| watch.value == "41")
-        });
-        window
-            .update(&mut cx, |view, _, cx| {
-                let editor = view.editor().unwrap().read(cx);
-                assert_eq!(editor.buffer().offset_to_point(editor.caret()).line, 1);
-            })
-            .unwrap();
-        cx.simulate_keystrokes("f8");
-        wait(&mut cx, &|state| {
-            state.frames.first().is_some_and(|frame| frame.line == 3)
-                && state.watches.iter().any(|watch| watch.value == "43")
-        });
-        cx.dispatch_action(StopDebugging);
-        wait(&mut cx, &|state| state.status == DebugStatus::Stopped);
-    }
 }
+
+#[cfg(test)]
+mod selection;

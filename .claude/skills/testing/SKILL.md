@@ -156,6 +156,8 @@ For pending Run discovery, retain the panel's task in the test while stopping, r
 
 ## Debug adapter environment
 
+Link temporary command names to checked-in executable scripts (`crates/storm-debug/src/client/tests/path.rs:19-30`). A concurrent [fork](https://man7.org/linux/man-pages/man2/fork.2.html) can inherit a generated script's writer and cause [execve](https://man7.org/linux/man-pages/man2/execve.2.html) to fail with ETXTBSY. Check the resolved targets separately from the names recorded by `$0`.
+
 Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` invocation from the adapter (`crates/storm-debug/src/mock_shutdown.py:44-55`). Keep the absolute forwarding shim outside the two competing search directories. Check its invoked name and the DAP runtime separately. [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) preserves unrelated inherited variables and [current_dir](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir) makes relative program paths ambiguous (`crates/storm-debug/src/lib.rs:136-143`).
 
 ## Mounted Problems
@@ -168,3 +170,13 @@ Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` in
 A [short read](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) can leave a tail. Split a match between chained byte slices and check the whole hit, with the replayed prefix counted once (`crates/storm-search/src/find.rs:263,867`). Use the production searcher for this test. grep-regex 0.1.15 sets a CRLF terminator in `src/matcher.rs:322-329` and grep-searcher 0.1.18 checks it in `src/searcher/mod.rs:859-875`.
 
 For large files, grep-searcher 0.1.18 defaults to no mmap and no multiline search (`src/searcher/mmap.rs:22-23`, `src/searcher/mod.rs:199-201`). Its `search_path` opens the file and delegates to `search_reader` under those settings (`src/searcher/mod.rs:658-671,704-742,785-817`). Count file reads below that reader. Report its combined read and match time separately from the initial open/read and from `search_slice`. The app uses one temporary project (tempfile 3.27.0 `src/dir/mod.rs:64,379`) to check the single-use stderr record in `crates/storm-app/src/perf/search.rs:138`.
+
+## Debug panel Node selection
+
+Record the executable, cwd, PATH and arguments separately for each PID before forwarding to real Node (`crates/storm-app/src/debug_panel/selection.rs`, `Selection::install`). The pinned js-debug adapter can probe a different Node with `--version` for renamed runtimes (`src/targets/node/nodeBinaryProvider.ts:302-326,386-392`). Match the adapter file and the actual program independently. In the project directory js-debug rewrites the absolute script to `./debug.cjs` (`src/targets/node/processLauncher.ts:32-42`). For a bare-name child, inherit PATH alone so the adapter does not attach to that second process.
+
+For isolated Node smokes, link only sh and pgrep into a mirrored system directory. The pinned adapter starts sh by name (`src/targets/node/killTree.ts:42-54`). Its script uses pgrep and shell kill (`src/targets/node/terminateProcess.sh:6-13`). Stop waits for child exit (`src/targets/node/program.ts:65-78`). After Stop, check each forwarding shim's PID with `test_kill_process` (`crates/storm-app/src/debug_panel/selection.rs`, `Selection::assert_calls`). The shim uses exec, so Node keeps that PID.
+
+For restricted PATH coverage, start with a working Node recorder in the fallback directory and no inherited PATH. Add sh alone, then repair pgrep on the same panel. Require untouched launch markers until both tools are executable and verify the adapter's exact PATH after repair (`crates/storm-app/src/debug_panel/selection.rs`, `debug_node_stop_tools`). The worker checks execute access with rustix 1.1.6 (`src/fs/abs.rs:244`).
+
+Repeat the restricted PATH test for Chrome (`debug_chrome_selection`). The pinned adapter starts the browser detached (`src/targets/browser/launcher.ts:126-143`). When attachment fails, it can call the same killTree helper before a browser connection exists (`src/targets/browser/browserLauncher.ts:220-235`, `src/targets/browser/spawn/browserProcess.ts:206-208`).
