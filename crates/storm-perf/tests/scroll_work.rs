@@ -222,6 +222,12 @@ mod comparison {
             let trace: Trace = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(trace.enabled, mode == "on");
             assert!(trace.valid(&samples, missed));
+            // The 550 px control includes a partial 36th row at the default 15.6 px pitch.
+            for step in &trace.steps {
+                for [start, end] in [step.before, step.after] {
+                    assert_eq!(end, (start + 36).min(10001));
+                }
+            }
             let movement: Vec<_> = trace.steps.iter().map(|s| (s.before, s.after)).collect();
             if trace.enabled {
                 assert!(trace.steps.iter().any(|s| s.jobs[0] + s.gap_jobs[0] > 0));

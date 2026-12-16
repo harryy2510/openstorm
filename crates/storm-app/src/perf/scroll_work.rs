@@ -74,9 +74,7 @@ impl Trace {
     }
 
     pub(super) fn attach(&self, editor: &mut Editor) {
-        if self.enabled {
-            editor.observe_scroll(self.probe.clone());
-        }
+        editor.configure_scroll_control(self.enabled.then(|| self.probe.clone()));
     }
 
     pub(super) fn begin(&mut self, before: Range<usize>) {
@@ -147,7 +145,35 @@ impl Trace {
 mod tests {
     use super::*;
     use crate::perf::{Driver, Painted, Step};
+    use gpui_kit::{TestAppContext, px, size};
+    use storm_buffer::Buffer;
     use storm_editor::scroll_work::Phase;
+
+    #[gpui_kit::test]
+    fn scroll_work_viewport(cx: &mut TestAppContext) {
+        cx.update(storm_editor::init);
+        for mode in [None, Some(true), Some(false), Some(false), Some(true)] {
+            let buffer = Buffer::new(&"row\n".repeat(100));
+            let (editor, window) = cx.add_window_view(|_, cx| Editor::new(buffer, None, cx));
+            if let Some(enabled) = mode {
+                let trace = Trace::new(PathBuf::new(), enabled);
+                editor.update(window, |editor, cx| {
+                    trace.attach(editor);
+                    cx.notify();
+                });
+            }
+            for (height, ordinary_rows) in [(570., 37), (585., 38)] {
+                window.simulate_resize(size(px(1000.), px(height)));
+                window.run_until_parked();
+                editor.read_with(window, |editor, _| {
+                    let layout = editor.layout();
+                    let expected = if mode.is_some() { 36 } else { ordinary_rows };
+                    assert_eq!(layout.visible_lines(), 0..expected);
+                    assert_eq!(layout.viewport_height, mode.map_or(height, |_| 550.));
+                });
+            }
+        }
+    }
 
     #[test]
     fn scroll_work_steps() {

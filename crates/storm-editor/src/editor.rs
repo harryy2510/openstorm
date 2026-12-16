@@ -374,6 +374,8 @@ pub struct Editor {
     brackets: structure::Brackets,
     folds: fold::Folds,
     #[cfg(feature = "scroll-work")]
+    scroll_control: bool,
+    #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
     #[cfg(all(feature = "scroll-work", test))]
     held: Option<Option<JobOutput>>,
@@ -472,6 +474,8 @@ impl Editor {
             highlight_task: None,
             brackets: structure::Brackets::default(),
             folds: fold::Folds::default(),
+            #[cfg(feature = "scroll-work")]
+            scroll_control: false,
             #[cfg(feature = "scroll-work")]
             work: None,
             #[cfg(all(feature = "scroll-work", test))]
@@ -1742,8 +1746,9 @@ impl Editor {
     }
 
     #[cfg(feature = "scroll-work")]
-    pub fn observe_scroll(&mut self, probe: Probe) {
-        self.work = Some(probe);
+    pub fn configure_scroll_control(&mut self, probe: Option<Probe>) {
+        self.scroll_control = true;
+        self.work = probe;
     }
 
     pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -2824,6 +2829,14 @@ impl Render for Editor {
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::key_down));
+        // Fresh Mac windows can leave different amounts of space for the canvas.
+        // Size the actual editor before prepaint, including when the probe is off.
+        #[cfg(feature = "scroll-work")]
+        let editor = if self.scroll_control {
+            editor.max_w(px(800.)).max_h(px(550.))
+        } else {
+            editor
+        };
         let content = div()
             .flex_1()
             .min_h_0()
@@ -2834,6 +2847,10 @@ impl Render for Editor {
                 canvas(
                     move |bounds, window, cx| {
                         entity.update(cx, |editor, cx| {
+                            #[cfg(feature = "scroll-work")]
+                            if editor.scroll_control {
+                                assert_eq!(bounds.size, size(px(800.), px(550.)));
+                            }
                             editor.update_bounds(bounds, cx);
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);

@@ -13,7 +13,7 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
     editor.update(cx, |editor, _| {
         editor.highlighter = Some(Highlighter::new(Language::TypeScript));
         editor.held = Some(None);
-        editor.observe_scroll(probe.clone());
+        editor.work = Some(probe.clone());
         let observer = probe.clone();
         let seen = frames.clone();
         editor.set_paint_probe(Some(Rc::new(move |_| {
