@@ -31,7 +31,7 @@ mod tool_workload;
 
 pub use crate::problems::packaged::run_packaged_lint;
 pub use projects::run_projects;
-pub(crate) use search::worker::Scan;
+pub(crate) use search::worker::{Observer, Scan};
 
 /// A separate process measures both index operations without opening a window.
 pub fn run_analysis(root: Option<&Path>) {

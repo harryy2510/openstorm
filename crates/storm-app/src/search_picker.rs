@@ -145,6 +145,17 @@ impl ProjectSearch {
     }
 }
 
+pub(crate) fn index_worker<T: Send + 'static>(
+    executor: &gpui_kit::BackgroundExecutor,
+    observer: crate::perf::Observer,
+    scan: impl FnOnce() -> T + Send + 'static,
+) -> Task<T> {
+    executor.spawn(async move {
+        let _scan = crate::perf::Scan::Index.start(&observer);
+        scan()
+    })
+}
+
 impl MainWindow {
     pub(super) fn project_find_inputs(&self) -> Option<(PathBuf, Snapshot)> {
         Some((self.search.root.clone()?, self.search.index.snapshot()))
@@ -229,8 +240,7 @@ impl MainWindow {
         let pending = std::mem::take(&mut self.search.pending);
         self.search.index_cancel = Cancel::new();
         let cancel = self.search.index_cancel.clone();
-        let work = cx.background_executor().spawn(async move {
-            let _scan = crate::perf::Scan::Index.start();
+        let work = index_worker(cx.background_executor(), Default::default(), move || {
             if rebuild {
                 return storm_search::scan(&root, &cancel);
             }

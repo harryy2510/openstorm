@@ -17,12 +17,39 @@ pub(crate) enum Scan {
     Git,
 }
 
-impl Scan {
-    pub(crate) fn start(self) -> Option<impl Drop> {
-        if Session::from_env() != Some(Session::FindInFiles) {
-            return None;
+// Production observes the process session. Tests can drive these same worker
+// boundaries without setting process-wide environment variables.
+#[derive(Default)]
+pub(crate) struct Observer {
+    #[cfg(test)]
+    isolated: Option<std::sync::Arc<tests::Timeline>>,
+}
+
+impl Observer {
+    fn jobs(&self) -> Option<&Mutex<Jobs>> {
+        #[cfg(test)]
+        if let Some(timeline) = &self.isolated {
+            return Some(&timeline.jobs);
         }
-        Some(enter(&JOBS, self, Instant::now))
+        if Session::from_env() == Some(Session::FindInFiles) {
+            Some(&JOBS)
+        } else {
+            None
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(timeline) = &self.isolated {
+            return timeline.now();
+        }
+        Instant::now()
+    }
+}
+
+impl Scan {
+    pub(crate) fn start(self, observer: &Observer) -> Option<impl Drop> {
+        Some(enter(observer.jobs()?, self, move || observer.now()))
     }
 }
 
@@ -177,7 +204,14 @@ pub(super) fn emit_record() {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
     use std::thread;
+
+    use gpui_kit::TestAppContext;
+
+    use crate::git_panel::{SCAN_DELAY, git_worker};
+    use crate::search_picker::index_worker;
 
     use super::*;
 
@@ -230,6 +264,89 @@ mod tests {
         assert!(after.process > before.process);
     }
 
+    pub(super) struct Timeline {
+        pub(super) jobs: Mutex<Jobs>,
+        time: Mutex<Instant>,
+    }
+
+    impl Timeline {
+        fn observer(self: &Arc<Self>) -> Observer {
+            Observer {
+                isolated: Some(Arc::clone(self)),
+            }
+        }
+
+        pub(super) fn now(&self) -> Instant {
+            *self.time.lock().unwrap()
+        }
+
+        fn advance(&self, micros: u64) {
+            *self.time.lock().unwrap() += us(micros);
+        }
+
+        fn sample(&self, work: impl FnOnce()) -> [(usize, Duration); 2] {
+            let clock = || reading(self.now(), |_| Duration::ZERO);
+            let (_, record) = bracket(&self.jobs, clock, work);
+            record.overlap.map(|job| (job.jobs, job.busy))
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn find_overlap_workers(cx: &mut TestAppContext) {
+        let timeline = Arc::new(Timeline {
+            jobs: Mutex::default(),
+            time: Mutex::new(Instant::now()),
+        });
+        let idle = [(0, Duration::ZERO); 2];
+        let executor = &cx.background_executor;
+        let cancel = storm_search::Cancel::new();
+        let index = Arc::clone(&timeline);
+        let work = index_worker(executor, timeline.observer(), move || {
+            index.advance(2);
+            // A query starts during the scan. Cancellation does not end the
+            // worker until it returns, even if the query ends first.
+            let overlap = index.sample(|| {
+                index.advance(3);
+                cancel.cancel();
+                index.advance(4);
+            });
+            assert_eq!(overlap, [(1, us(7)), (0, us(0))]);
+            index.advance(5);
+            assert!(cancel.is_cancelled());
+            Err::<(), _>(io::ErrorKind::Interrupted)
+        });
+        assert_eq!(timeline.sample(|| timeline.advance(8)), idle);
+        cx.run_until_parked();
+        assert_eq!(work.await, Err(io::ErrorKind::Interrupted));
+        assert_eq!(timeline.sample(|| timeline.advance(9)), idle);
+
+        let git = Arc::clone(&timeline);
+        let work = git_worker(executor, timeline.observer(), move || {
+            assert_eq!(git.jobs.lock().unwrap().running, [0, 1]);
+            git.advance(11);
+            Err::<(), _>(storm_git::Error::NotRepository)
+        });
+        let mut work = std::pin::pin!(work);
+        // Drive the foreground future separately so the timer can finish
+        // without also polling the dispatched background scan.
+        let mut poll = || work.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(poll().is_pending());
+        cx.run_until_parked();
+        assert_eq!(timeline.sample(|| timeline.advance(10)), idle);
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        assert!(poll().is_pending());
+        assert_eq!(timeline.sample(|| timeline.advance(12)), idle);
+        let overlap = timeline.sample(|| {
+            timeline.advance(13);
+            cx.run_until_parked();
+            timeline.advance(14);
+        });
+        assert_eq!(overlap, [(0, us(0)), (1, us(11))]);
+        assert!(matches!(work.await, Err(storm_git::Error::NotRepository)));
+        assert_eq!(timeline.sample(|| timeline.advance(15)), idle);
+    }
+
     #[test]
     fn find_overlap() {
         let jobs = Mutex::default();
@@ -240,9 +357,6 @@ mod tests {
             at: now(),
             thread: Duration::ZERO,
             process: Duration::ZERO,
-        };
-        let queued = async {
-            let _scan = enter(&jobs, Scan::Git, now);
         };
         let finished = enter(&jobs, Scan::Git, now);
         tick.set(2);
@@ -262,7 +376,6 @@ mod tests {
         });
         tick.set(25);
         drop(spanning);
-        drop(queued);
         assert_eq!(
             record.line(),
             "find_worker elapsed_us=16 thread_cpu_us=0 process_cpu_us=0 \
