@@ -17,7 +17,15 @@ def emit(event, **fields):
     print("openstorm-perf", json.dumps(dict(event=event, **fields)), flush=True)
 
 mode = os.environ["OPENSTORM_PERF"]
-if mode == "startup":
+if mode == "startup" and os.getenv("OPENSTORM_PERF_IDLE_FOCUS") == "1":
+    emit("first_frame", idle_focus=True)
+    if input() != "begin":
+        raise ValueError("expected begin")
+    emit("idle_begin", active_at_start=True)
+    if input() != "finish":
+        raise ValueError("expected finish")
+    emit("idle_finish", active_throughout=True)
+elif mode == "startup":
     emit("first_frame")
     signal.pause()
 elif mode == "open":
