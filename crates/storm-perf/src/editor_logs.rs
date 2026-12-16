@@ -2,10 +2,11 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
 
 use serde_json::json;
 
@@ -26,13 +27,16 @@ impl Target {
 
 pub(super) struct Index<'a> {
     file: File,
+    path: PathBuf,
     args: &'a [String],
 }
 
 impl<'a> Index<'a> {
     pub(super) fn new(work: &Path, args: &'a [String]) -> io::Result<Self> {
+        let path = work.join("editor-rounds.log");
         Ok(Self {
-            file: File::create(work.join("editor-rounds.log"))?,
+            file: at(&path, File::create(&path))?,
+            path,
             args,
         })
     }
@@ -53,8 +57,8 @@ impl<'a> Index<'a> {
         let scrolling = ("scroll", "scroll", large);
         for (session, event, source) in [typing, scrolling] {
             let name = format!("{session}-{round}.log");
-            let mut log = File::create(target.work.join(&name))?;
-            let result = capture(&mut log, |stderr| {
+            let path = target.work.join(&name);
+            let result = capture(&path, |stderr| {
                 let app = &target.app;
                 let env = &target.env;
                 let mut run = Run::start_with_stderr(app, env, session, Some(source), stderr)?;
@@ -69,8 +73,7 @@ impl<'a> Index<'a> {
             let (frames, missed) = match result {
                 Ok(data) => data,
                 Err(error) => {
-                    writeln!(self.file, "{entry}")?;
-                    return Err(error);
+                    return combine(Err(error), at(&self.path, writeln!(self.file, "{entry}")));
                 }
             };
             let s = &mut target.samples;
@@ -87,54 +90,53 @@ impl<'a> Index<'a> {
             pool.extend_from_slice(&frames);
             entry["frame_end"] = json!(pool.len());
             sessions.push(frames);
-            writeln!(self.file, "{entry}")?;
+            at(&self.path, writeln!(self.file, "{entry}"))?;
         }
         Ok(())
     }
 }
 
-// Start draining before spawn. Keep one extra byte to distinguish exact fits.
-// The closure drops Run (kill and wait) before we wait for EOF or write evidence.
+fn at<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+fn combine<T>(result: io::Result<T>, evidence: io::Result<()>) -> io::Result<T> {
+    match (result, evidence) {
+        (Err(e), Err(other)) => Err(io::Error::new(e.kind(), format!("{e}\n{other}"))),
+        (result, Ok(())) => result,
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
 fn capture<T>(
-    log: &mut File,
+    path: &Path,
     measure: impl FnOnce(std::process::Stdio) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (mut reader, writer) = io::pipe()?;
-    let prefix = Arc::new(Mutex::new(Vec::new()));
-    let output = Arc::clone(&prefix);
-    let (send, done) = mpsc::channel();
-    thread::Builder::new().spawn(move || {
-        let result = (|| -> io::Result<()> {
-            let mut buffer = [0; 8192];
-            loop {
-                let n = match reader.read(&mut buffer) {
-                    Ok(0) => return Ok(()),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    other => other?,
-                };
-                let mut bytes = output.lock().unwrap();
-                let keep = n.min(LIMIT + 1 - bytes.len());
-                bytes.extend_from_slice(&buffer[..keep]);
-                if bytes.len() > LIMIT {
-                    drop(bytes);
-                    io::copy(&mut reader, &mut io::sink())?;
-                    return Ok(());
-                }
-            }
-        })();
-        let _ = send.send(result);
+    let mut log = at(path, File::create(path))?;
+    let (mut reader, writer) = UnixStream::pair()?;
+    let stderr = OwnedFd::from(writer.try_clone()?);
+    let drain = thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::with_capacity(LIMIT + 1);
+        let mut prefix = (&mut reader).take((LIMIT + 1) as u64);
+        let result = prefix
+            .read_to_end(&mut bytes)
+            .and_then(|_| io::copy(&mut reader, &mut io::sink()));
+        (bytes, result.map(|_| ()))
     })?;
-    let result = measure(writer.into());
-    // A descendant can inherit the descriptor and outlive the measured process.
-    let drained = done.recv_timeout(Duration::from_secs(2));
-    let bytes = prefix.lock().unwrap();
-    if bytes.len() > LIMIT || drained.is_err() {
-        log.write_all(&bytes[..bytes.len().min(LIMIT - MARKER.len())])?;
-        log.write_all(MARKER)?;
-    } else {
-        log.write_all(&bytes)?;
-    }
-    let value = result?;
-    drained.map_err(io::Error::other)??;
-    Ok(value)
+    let result = measure(stderr.into());
+    // Run has reaped the app. Shut down all copies of the writing endpoint,
+    // including descendants' copies. The reader still receives queued bytes.
+    let shutdown = writer.shutdown(Shutdown::Write);
+    drop(writer);
+    let evidence = drain
+        .join()
+        .map_err(|_| io::Error::other("stderr reader panicked"))
+        .and_then(|(mut bytes, read)| {
+            if bytes.len() > LIMIT {
+                bytes.truncate(LIMIT - MARKER.len());
+                bytes.extend_from_slice(MARKER);
+            }
+            combine(combine(shutdown, read), log.write_all(&bytes))
+        });
+    combine(result, at(path, evidence))
 }

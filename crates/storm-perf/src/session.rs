@@ -251,9 +251,12 @@ impl Run {
                     ));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let status = self.child.wait()?;
+                    let reason = match self.child.try_wait()? {
+                        Some(status) => format!("exited ({status})"),
+                        None => "closed stdout or exited".to_owned(),
+                    };
                     return Err(io::Error::other(format!(
-                        "the app exited ({status}) before the {name} event"
+                        "the app {reason} before the {name} event"
                     )));
                 }
             };
@@ -500,6 +503,18 @@ mod tests {
         assert_eq!(end.json["file"], "a.ts");
         drop(run);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnected_stdout_keeps_available_status() {
+        let dir = temp_dir("exit-status");
+        let app = fake_app(&dir, "exit 3");
+        let mut run = start(&app, "type", None, &dir.join("log"));
+        let status = run.child.wait().unwrap();
+        let error = run.wait_for("end", Duration::from_secs(10)).unwrap_err();
+        assert!(error.to_string().contains(&status.to_string()), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

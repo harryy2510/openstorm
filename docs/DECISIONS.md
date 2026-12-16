@@ -7,6 +7,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 ## D25 Ordinary editor stderr retention (2026-12-16)
 
 - A later round used to erase an earlier session's stderr. Keep a 64 KiB prefix per role, round and session, including a truncation marker on overflow. Three paired rounds retain at most 768 KiB of editor stderr.
+- End capture at app teardown. Shut down the shared Unix socket writer and drain queued data so a helper holding stderr cannot stall the harness or invalidate a complete session.
 - Write the index after each attempt so diagnostics survive a failed run. Only validated sessions get report offsets. Keep the index separate from D15 reports and gate inputs.
 
 ## D24 Private reference dispatch (2026-12-16)
