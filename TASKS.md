@@ -820,12 +820,19 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - scope: Integrate [#97 at f69730a](https://github.com/harryy2510/openstorm/tree/f69730ac7351130e327b81fabd27449289d8f878) on current main, including its D25 and testing notes. Preserve every T105 requirement, test and shutdown fix, including worker checks for executable sh and pgrep before Node or Chrome spawn without widening PATH.
 - done when: Pass every T105 check, `debug_node_stop_tools` and `debug_chrome_selection` rejection and repair cases, and all isolated real launches with every recorded PID gone after Stop. Inspect both diagnostics on both sides of all three fresh Mac pairs against instrumented main. Link the exact head, tested merge, baseline, runs, logs and samples, compare stages and worker activity, and require a passing unchanged gate and fresh Perf guard approval. If regression persists, isolate the cause and cover any production fix with an Actions regression test before acceptance. Split out work beyond this scope. Never replay a failed job or infer a cause from a later pass.
 
+### T113 Separate file opens, initial reads and EOF checks in Find in Files
+- status: todo
+- needs: T108, T111
+- crates: storm-search (find.rs and tests), storm-app (perf/search.rs and tests), .claude/skills/perf
+- scope: [The first search on #105](https://github.com/harryy2510/openstorm/actions/runs/49862197908/artifacts/17031386701) spent 392,548 of 419,496 µs in open/read. In the existing diagnostic traversal, split that interval at operation boundaries and keep count, total elapsed time, maximum and first visited ordinal attaining that maximum for each operation in constant space, without changing reads or retaining paths or contents.
+- done when: In Actions, `find_io_costs` uses controlled clocks to reconcile the three disjoint totals with `open_read` before rounding, including failed opens and reads, empty files, ties, short reads, growth at 8 KiB and a large file with all tail work in `mixed_stream`. Retain T107 and T111 coverage, including exact byte counts, cancellation, hit order and zero ordinary clock reads. `find_io_log` checks one bounded record per successful Find session on a background worker after T108 timing and before the result, with the exact callback time and no output for Search Everywhere. Link all six ordinary paired Mac logs to their report samples, revisions and runs under unchanged D15. Compare maxima and totals alongside worker CPU, treating missing legacy fields as unknown. Elapsed time alone cannot establish the cause.
+
 ### M4 Empty-window activity during idle
 
 [#98's paired gate](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7764112964) measured 0.07 versus 0.02 CPU seconds in 30 s. [Same-build controls](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207) changed sign and no late profiler rows matched. It remains unknown whether the launcher rendered or painted during sampling. T106 stays in its existing fix round.
 
 ### T110 Count launcher renders and paints during the idle focus check
-- status: todo
+- status: done
 - needs: T99, T101
 - crates: storm-app (lib.rs, perf.rs, perf/idle.rs and tests), .claude/skills/perf
 - scope: Within T99's begin and finish observations, count the sampled launcher's `MainWindow::render` calls and existing `paint_marker` canvas paint callbacks separately in constant space. After receiving finish, before replying, write one bounded stderr record to the existing `idle.log`, preserving the stdout protocol, workload, timing, focus checks, D15 comparisons and SPEC budgets.
@@ -844,6 +851,13 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - crates: storm-app (perf/idle.rs and tests), .claude/skills/perf
 - scope: For [#98's idle investigation](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), count each activation observer callback and each repeat poll of the existing finish future that returns pending, excluding its initial poll and completion. Append both counts to T110's bounded background log write only after finish arrives following CPU collection, without adding timers, wakes, polls or changes to the protocol, workload or gates.
 - done when: In Actions, mounted `idle_focus_activity` forces extra pending polls and focus loss then recovery independently and checks exact counts and latched focus loss. `idle_launcher_activity` and `idle_quiet_interval` verify zero extra polls and callbacks at rest and no added probe traffic. `idle_activity_lifetime` and `idle_activity_log` check cleanup, unavailable counts for invalid roots and one ordered record with all four counters before the finish reply. Retain T99, T101 and T110 checks. Link both Mac idle logs with each report's revision, run, focus flags and raw CPU under unchanged D15. Missing fields are unknown. The focus interval brackets the CPU sample and the counters cannot attribute CPU time.
+
+### T114 Record the launcher's frame source after idle sampling
+- status: todo
+- needs: T112
+- crates: storm-app (perf/idle.rs, tests and Cargo.toml), Cargo.lock, .claude/skills/perf
+- scope: For [#98](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), after CPU collection and a valid finish, disarm T112 and call GPUI 0.3.16 `App::debug_state` once outside the window update only if the original launcher is the sole window. Match its window ID, discard the snapshot immediately and append only the [frame source](https://docs.rs/crate/gpui-pre-macos/0.3.16/source/src/window.rs#2343-2359) kind (CADisplayLink or CVDisplayLink), attached flag and CA-only active, paused and woken flags to the existing bounded background write.
+- done when: In Actions, `idle_frame_source` checks both kinds including detached CV, false versus unknown, missing or mistyped fields, an updating or mismatched window and an oversized unknown kind. Assert exact bounded output with no snapshot, titles, IDs or arbitrary strings. Mounted `idle_frame_lifetime` counts one read after finish and none for ordinary sessions, EOF, errors, extra windows or a closed or replaced launcher. Retain T112's four counters, focus and reply order in `idle_activity_log` and no extra wakes, polls, timers, frames or writes in `idle_quiet_interval`. Link both Mac idle logs to each report's revision, run, focus and raw CPU under unchanged protocol, workload, D15 and SPEC budgets. Require the candidate's actual kind and supported flags. Missing evidence is unknown. Finish state cannot establish earlier activity or CPU cause.
 
 ### T66 M4 engineering and candidate gate
 - status: todo

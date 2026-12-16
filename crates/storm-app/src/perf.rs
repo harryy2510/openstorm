@@ -24,12 +24,15 @@ use storm_editor::{Editor, Painted};
 use crate::MainWindow;
 
 mod idle;
+#[cfg(test)]
+pub(crate) mod isolation;
 mod large;
 mod projects;
 mod search;
 mod tool_workload;
 
 pub use crate::problems::packaged::run_packaged_lint;
+pub(crate) use idle::Startup;
 pub use projects::run_projects;
 pub(crate) use search::worker::{Observer, Scan};
 
@@ -144,6 +147,10 @@ impl Session {
 
     /// The session `OPENSTORM_PERF` names, if any. Read once: render calls this every frame.
     pub fn from_env() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(session) = isolation::SESSION.get() {
+            return Some(session);
+        }
         static SESSION: OnceLock<Option<Session>> = OnceLock::new();
         *SESSION.get_or_init(|| std::env::var(ENV).ok().as_deref().and_then(Self::parse))
     }
@@ -201,44 +208,69 @@ pub fn phase(phase: &str) {
 
 /// As [`phase`], but only the first time it is called with this `flag`.
 fn phase_once(flag: &AtomicBool, name: &str) {
-    if Session::from_env() == Some(Session::Startup) && !flag.swap(true, Ordering::Relaxed) {
+    if !flag.swap(true, Ordering::Relaxed) {
         phase(name);
     }
 }
 
 /// The main window's first render started: phase `render1`.
-pub(crate) fn on_render() {
+pub(crate) fn on_render(startup: &Startup) {
     static DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    isolation::track(|events| events.renders += 1);
+    startup.rendered();
     phase_once(&DONE, "render1");
 }
 
-/// In the startup session, an empty element painted after everything else in the main window,
-/// so the first paint's end shows as phase `paint1`. Elsewhere, nothing.
-pub(crate) fn paint_marker() -> Option<impl IntoElement> {
+/// Count the callback independently of the render that built this canvas.
+pub(crate) fn paint_marker(startup: Startup) -> impl IntoElement {
     static DONE: AtomicBool = AtomicBool::new(false);
-    (Session::from_env() == Some(Session::Startup))
-        .then(|| canvas(|_, _, _| {}, |_, _, _, _| phase_once(&DONE, "paint1")).absolute())
+    #[cfg(test)]
+    isolation::track(|events| events.markers += 1);
+    canvas(
+        |_, _, _| {},
+        move |_, _, _, _| {
+            #[cfg(test)]
+            isolation::track(|events| events.paints += 1);
+            startup.painted();
+            phase_once(&DONE, "paint1");
+        },
+    )
+    .absolute()
 }
 
 /// Called as a main window opens, before its first frame. In the startup session, reports the
 /// end of the first frame: the start of the second one, so it may be late by one refresh but
 /// never early.
-pub(crate) fn on_window_open(window: &mut Window) {
-    let Some(startup) = idle::Startup::new(Session::from_env(), || {
+pub(crate) fn on_window_open(window: &mut Window) -> Option<Startup> {
+    let startup = Startup::new(Session::from_env(), || {
+        #[cfg(test)]
+        if let Some(session) = isolation::SESSION.get() {
+            assert_eq!(session, Session::Startup, "search read the idle flag");
+            isolation::track(|events| events.flags += 1);
+            return Some("1".into());
+        }
         std::env::var("OPENSTORM_PERF_IDLE_FOCUS").ok()
-    }) else {
-        return;
-    };
+    })?;
     // A reopened window must never start a second reader on the same pipe.
-    static CLAIMED: AtomicBool = AtomicBool::new(false);
-    if startup == idle::Startup::Observe && CLAIMED.swap(true, Ordering::Relaxed) {
-        return;
+    let already_claimed = || {
+        #[cfg(test)]
+        if isolation::SESSION.get().is_some() {
+            return false;
+        }
+        static CLAIMED: AtomicBool = AtomicBool::new(false);
+        CLAIMED.swap(true, Ordering::Relaxed)
+    };
+    if matches!(startup, Startup::Observe(_)) && already_claimed() {
+        return Some(Startup::Ordinary);
     }
     emit(r#"{"event":"phase","phase":"window"}"#);
+    let first = startup.clone();
     window.on_next_frame(move |window, _| {
         emit(r#"{"event":"phase","phase":"frame1"}"#);
-        window.on_next_frame(move |window, cx| startup.first_frame(window, cx));
+        window.on_next_frame(move |window, cx| first.first_frame(window, cx));
     });
+    Some(startup)
 }
 
 /// Starts `session` in the window that opened. Called once the first window has opened.
