@@ -154,6 +154,10 @@ A pinned wrapper can bypass PATH. In `run_interpreter` (`crates/storm-run/tests/
 
 For pending Run discovery, retain the panel's task in the test while stopping, replacing or closing it. Otherwise dropping the task can cancel the suspended future before it reaches the post-probe guard. Release the worker with a oneshot, drain the executor and assert `Task::is_ready` before inspecting the panel (`futures-channel` 0.3.34 `src/oneshot.rs:104,341,455`, `gpui-pre-scheduler` 0.3.16 `src/executor.rs:600`, `crates/storm-app/src/run_panel/tests/discovery.rs`, `run_pending`).
 
+## Debug adapter environment
+
+Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` invocation from the adapter (`crates/storm-debug/src/mock_shutdown.py:44-55`). Keep the absolute forwarding shim outside the two competing search directories. Check its invoked name and the DAP runtime separately. [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) preserves unrelated inherited variables and [current_dir](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir) makes relative program paths ambiguous (`crates/storm-debug/src/lib.rs:136-143`).
+
 ## Mounted Problems
 
 - Inspect the last frame with `Window::painted_quads` (gpui-pre 0.3.16 `src/window.rs:3504,3751`). Match the scaled 3 px error fill at distinct horizontal positions in a vertical split (`crates/storm-editor/src/editor.rs:2511-2518`).

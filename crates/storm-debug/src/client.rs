@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -156,6 +157,18 @@ impl DebugSession {
         launch: DebugLaunch,
         breakpoints: Breakpoints,
     ) -> io::Result<Self> {
+        Self::start_with_path(node, adapter, project, launch, breakpoints, None)
+    }
+
+    /// Pass the resolved Node shim unchanged and scope PATH to its process tree.
+    pub fn start_with_path(
+        node: PathBuf,
+        adapter: PathBuf,
+        project: PathBuf,
+        launch: DebugLaunch,
+        breakpoints: Breakpoints,
+        path: Option<OsString>,
+    ) -> io::Result<Self> {
         let arguments = launch.arguments(&project, &node)?;
         let state = Arc::new(Mutex::new(DebugState::default()));
         let (commands, inbox) = mpsc::sync_channel(16);
@@ -171,7 +184,8 @@ impl DebugSession {
             .name("openstorm-debug".into())
             .spawn(move || {
                 let result = if matches!(stop_signal.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    Session::start(&node, &adapter, &project).and_then(|mut adapter| {
+                    let session = Session::start_with_path(&node, &adapter, &project, path);
+                    session.and_then(|mut adapter| {
                         let mut client =
                             Client::new(&mut adapter, &publish, arguments, breakpoints);
                         let result = client.run(inbox, inbox_settings, stop_signal);
@@ -909,6 +923,9 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(unix)]
+    mod path;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 

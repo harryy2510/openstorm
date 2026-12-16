@@ -772,7 +772,7 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - done when: `direct_node_order` asserts literal executable and PATH values for both APIs with competing absolute entries, empty and relative entries, non-executables, absent PATH and Finder's `/usr/bin:/bin:/usr/sbin:/sbin`. Check injected fallbacks and D25 defaults (/opt/homebrew/bin then /usr/local/bin on macOS only). `direct_node_override` checks a symlink named node in a directory with spaces ahead of a competitor, a renamed executable with no search directories (/dev/null PATH), and non-UTF-8 path bytes. Reject empty, relative, missing, dangling, directory and non-executable overrides despite a working fallback. Retain T102's wrapper and descendant tests.
 
 ### T104 Isolate the debug adapter's child PATH
-- status: todo
+- status: done
 - needs: T59, T65
 - crates: storm-debug (lib.rs, client.rs and tests)
 - scope: Thread an explicit OsString PATH through DebugSession and Session to [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) for the adapter alone. Keep existing start calls inheriting PATH, project cwd, private TMPDIR, D18 cleanup and separate Node and Chrome launch arguments.
