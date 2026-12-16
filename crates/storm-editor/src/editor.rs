@@ -361,6 +361,9 @@ pub struct Editor {
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
+    viewport: RefCell<Option<PreparedViewport>>,
+    #[cfg(test)]
+    rows_styled: std::cell::Cell<usize>,
     /// The reparse that runs on the background executor, if any.
     highlight_task: Option<Task<()>>,
     brackets: structure::Brackets,
@@ -457,6 +460,9 @@ impl Editor {
             formatting: None,
             format_error: None,
             highlighter,
+            viewport: RefCell::default(),
+            #[cfg(test)]
+            rows_styled: std::cell::Cell::new(0),
             highlight_task: None,
             brackets: structure::Brackets::default(),
             folds: fold::Folds::default(),
@@ -533,6 +539,7 @@ impl Editor {
                 }
             }
             DocumentChange::Reload { length } => {
+                self.viewport.take();
                 self.wrap.reset_source();
                 self.horizontal = horizontal::Horizontal::default();
                 self.folds.reset();
@@ -871,6 +878,8 @@ impl Editor {
         }
         let length = buffer.len_chars();
         *self.buffer.borrow_mut() = buffer;
+        // A newly loaded buffer can have the same version as its predecessor.
+        self.viewport.take();
         self.wrap.reset_source();
         self.horizontal = horizontal::Horizontal::default();
         self.folds.reset();
@@ -1489,6 +1498,8 @@ impl Editor {
             .is_some_and(|highlighter| highlighter.finish(output));
         self.sync_highlights(cx);
         if changed {
+            // A new syntax window can recolor unchanged text.
+            self.viewport.take();
             cx.notify();
         }
     }
@@ -1507,6 +1518,8 @@ impl Editor {
         let end = rope.line_to_byte(visible.end);
         let mut rows = (end - byte <= 16 * 1024).then(|| rope.lines_at(visible.start));
         visible.map(move |line| {
+            #[cfg(test)]
+            self.rows_styled.set(self.rows_styled.get() + 1);
             let slice = match &mut rows {
                 Some(rows) => rows.next().expect("visible lines are inside the rope"),
                 None => rope.line(line),
@@ -2054,12 +2067,31 @@ impl Editor {
     }
 }
 
+type PreparedLine = (usize, Rc<ColoredLine>, Option<Rc<ShapedLine>>);
+
+#[derive(PartialEq)]
+struct RowStyle {
+    window: gpui_kit::AnyWindowHandle,
+    appearance: WindowAppearance,
+    font: EditorFont,
+    metrics: Metrics,
+    cells: usize,
+    version: u64,
+    syntax_version: Option<u64>,
+}
+
+struct PreparedViewport {
+    style: RowStyle,
+    visible: Range<usize>,
+    lines: Rc<Vec<PreparedLine>>,
+}
+
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
     layout: Layout,
     blank: Option<ink::Blank>,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, Option<ShapedLine>)>,
+    lines: Rc<Vec<PreparedLine>>,
     gutter: Vec<(usize, GutterMarker)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
@@ -2160,6 +2192,8 @@ impl Editor {
 /// one run and coloring the glyphs at paint time keeps the cost of a line to one shape, cached
 /// by its text alone.
 struct ColoredLine {
+    #[cfg(test)]
+    text: String,
     layout: Arc<LineLayout>,
     colors: Vec<(usize, Hsla)>,
 }
@@ -2250,38 +2284,78 @@ impl Editor {
         let ranges = map_rows.then(|| self.visible_source_lines(&buffer, visible.clone()));
         let ranges = ranges.as_deref().unwrap_or(std::slice::from_ref(&visible));
         let gutter = self.gutter_markers(&buffer, ranges, &visible, wrapped);
+        // Only plain source rows have stable display indices and tab origins.
+        // Keep one viewport, without retaining a rope snapshot across edits.
+        let plain = !folded && !self.wrap.enabled && self.left == 0;
+        let reusable = plain && self.horizontal.origins.is_empty();
+        let style = RowStyle {
+            window: window.window_handle(),
+            appearance,
+            font: self.font.clone(),
+            metrics: self.metrics,
+            cells: max_cells,
+            version: buffer.version(),
+            syntax_version: self.highlighter.as_ref().map(Highlighter::version),
+        };
+        let previous = self.viewport.take();
+        let previous = previous.filter(|old| reusable && old.style == style);
+        // Seek directly to the exposed strip on either side of the overlap.
+        let mut missing = [visible.clone(), 0..0];
+        let ranges = if let Some(old) = &previous {
+            missing[0].end = old.visible.start.clamp(visible.start, visible.end);
+            missing[1] = old.visible.end.clamp(visible.start, visible.end)..visible.end;
+            &missing[..]
+        } else {
+            ranges
+        };
         let mut whole_rows = ranges
             .iter()
+            .filter(|range| !range.is_empty())
             .flat_map(|range| self.styled_rows(rope, range.clone(), max_cells));
         for display in visible.clone() {
-            let (line, styled, segment) = if wrapped {
-                let row = self.visual_row(&buffer, display);
-                let start = row.offset(&buffer);
-                let styled = self.styled_row(&buffer, &row, start, max_cells);
-                (row.line, styled, Some((row, start)))
+            let cached = previous.as_ref().filter(|v| v.visible.contains(&display));
+            let (line, shaped, number, segment) = if let Some(old) = cached {
+                let (_, shaped, number) = &old.lines[display - old.visible.start];
+                (display, shaped.clone(), number.clone(), None)
             } else {
-                let (line, styled) = whole_rows.next().unwrap();
-                (line, styled, None)
+                let (line, styled, segment) = if wrapped {
+                    let row = self.visual_row(&buffer, display);
+                    let start = row.offset(&buffer);
+                    let styled = self.styled_row(&buffer, &row, start, max_cells);
+                    (row.line, styled, Some((row, start)))
+                } else {
+                    let (line, styled) = whole_rows.next().unwrap();
+                    (line, styled, None)
+                };
+                let first = segment
+                    .as_ref()
+                    .is_none_or(|(row, _)| row.columns.start == 0);
+                let StyledLine { text, runs } = styled;
+                let line_colors = runs
+                    .into_iter()
+                    .map(|(bytes, kind)| {
+                        let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
+                        (bytes, color)
+                    })
+                    .collect();
+                run[0].len = text.len();
+                run[0].color = colors.text;
+                let shaped = Rc::new(ColoredLine {
+                    layout: text_system.layout_line(text.as_str(), font_size, &run, None),
+                    colors: line_colors,
+                    #[cfg(test)]
+                    text,
+                });
+                let number = first.then(|| {
+                    let number = SharedString::from((line + 1).to_string());
+                    run[0].len = number.len();
+                    run[0].color = colors.line_number;
+                    Rc::new(text_system.shape_line(number, font_size, &run, None))
+                });
+                (line, shaped, number, segment)
             };
-            let first = segment
-                .as_ref()
-                .is_none_or(|(row, _)| row.columns.start == 0);
             let last = segment.as_ref().is_none_or(|(row, _)| row.last);
             let y = px(layout.line_y(display));
-            let StyledLine { text, runs } = styled;
-            let line_colors = runs
-                .into_iter()
-                .map(|(bytes, kind)| {
-                    let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
-                    (bytes, color)
-                })
-                .collect();
-            run[0].len = text.len();
-            run[0].color = colors.text;
-            let shaped = ColoredLine {
-                layout: text_system.layout_line(text.as_str(), font_size, &run, None),
-                colors: line_colors,
-            };
             run[0].color = colors.line_number;
             if last
                 && let Some(hint) = hints.and_then(|hints| hints.get(&line))
@@ -2295,11 +2369,6 @@ impl Editor {
                     inlay_hints.push((point(x, y), glyphs));
                 }
             }
-            let number = first.then(|| {
-                let number = SharedString::from((line + 1).to_string());
-                run[0].len = number.len();
-                text_system.shape_line(number, font_size, &run, None)
-            });
             lines.push((display, shaped, number));
 
             let hits = self.find_hits(display);
@@ -2384,6 +2453,15 @@ impl Editor {
                     ));
                 }
             }
+        }
+
+        let lines = Rc::new(lines);
+        if reusable {
+            self.viewport.replace(Some(PreparedViewport {
+                style,
+                visible: visible.clone(),
+                lines: lines.clone(),
+            }));
         }
 
         let caret_display = self
@@ -2558,8 +2636,8 @@ fn paint(
             }
         }
         let gutter_right = layout.fold_marker_span().start;
-        for (line, text, number) in lines {
-            let y = px(layout.line_y(line));
+        for (line, text, number) in lines.iter() {
+            let y = px(layout.line_y(*line));
             if let Some(number) = number {
                 let number_x = px(gutter_right) - number.width();
                 report(number.paint(
@@ -2574,7 +2652,7 @@ fn paint(
             if let Err(error) = paint_colored(
                 bounds.origin + point(px(layout.text_left()), y),
                 line_height,
-                &text,
+                text,
                 colors.text,
                 blank,
                 window,
@@ -5867,6 +5945,98 @@ mod tests {
             assert!(!frames.is_empty());
             assert!(frames.iter().all(|frame| frame.highlighted));
         }
+    }
+
+    #[gpui_kit::test]
+    fn ten_line_scroll_prepares_only_exposed_typescript_rows(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text: String = (0..500).map(|n| format!("const v{n} = {n};\r\n")).collect();
+        let (editor, cx) = open_ts(cx, &text);
+        cx.run_until_parked();
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+
+        for step in [10, 10, -10] {
+            let before = editor.update(cx, |editor, cx| {
+                let old = editor.viewport.borrow().as_ref().unwrap().lines.clone();
+                assert!(old.len() > 10);
+                editor.rows_styled.set(0);
+                editor.scroll_by(f64::from(step) * f64::from(editor.metrics.line_height), cx);
+                old
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                let viewport = editor.viewport.borrow();
+                let viewport = viewport.as_ref().unwrap();
+                assert_eq!(viewport.visible, editor.layout().visible_lines());
+                assert_eq!(viewport.lines.len(), viewport.visible.len());
+                assert_eq!(editor.rows_styled.get(), 10);
+                let mut reused = 0;
+                for (line, row, number) in viewport.lines.iter() {
+                    assert_eq!(row.text, format!("const v{line} = {line};"));
+                    let number = number.as_ref().unwrap();
+                    assert_eq!(number.text.as_str(), (line + 1).to_string());
+                    if let Some((_, old, Some(gutter))) = before.iter().find(|r| r.0 == *line) {
+                        assert!(Rc::ptr_eq(row, old));
+                        assert!(Rc::ptr_eq(number, gutter));
+                        reused += 1;
+                    }
+                }
+                assert_eq!(reused, before.len() - 10);
+            });
+        }
+    }
+
+    fn compare_fresh_frame(editor: &Editor, window: &mut Window, appearance: WindowAppearance) {
+        let origin = editor.bounds.origin;
+        let cached = editor.frame(origin, appearance, true, window);
+        editor.viewport.take();
+        let fresh = editor.frame(origin, appearance, true, window);
+        assert_eq!(cached.lines.len(), fresh.lines.len());
+        for (a, b) in cached.lines.iter().zip(fresh.lines.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.text, b.1.text);
+            assert_eq!(a.1.colors, b.1.colors);
+            assert_eq!(a.1.layout.width, b.1.layout.width);
+            assert_eq!(a.1.layout.font_size, b.1.layout.font_size);
+            assert_eq!(a.2.as_ref().unwrap().text, b.2.as_ref().unwrap().text);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn prepared_rows_follow_edits_highlight_delivery_and_style(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open_ts(cx, "const value = 'abcdef';\n");
+        cx.run_until_parked();
+        let pending = cx.update(|window, cx| {
+            let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+            editor.update(cx, |editor, cx| {
+                editor.insert_text("// ", cx);
+                editor.sync_highlights(cx);
+                compare_fresh_frame(editor, window, appearance);
+                let viewport = editor.viewport.borrow();
+                let row = &viewport.as_ref().unwrap().lines[0].1;
+                assert_eq!(row.text, "// const value = 'abcdef';");
+                row.colors.clone()
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+            editor.update(cx, |editor, _| {
+                compare_fresh_frame(editor, window, appearance);
+                let rows = editor.viewport.borrow().as_ref().unwrap().lines.clone();
+                assert_ne!(rows[0].1.colors, pending);
+                compare_fresh_frame(editor, window, WindowAppearance::Dark);
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                editor.font.size += 2.;
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                editor.bounds.size.width = px(editor.layout().column_x(8));
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                editor.left = 3;
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                assert!(editor.viewport.borrow().is_none());
+            });
+        });
     }
 
     #[gpui_kit::test]
