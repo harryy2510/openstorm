@@ -725,12 +725,39 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 - scope: Pass the app's PATH and Node override through T96 and T97 for Run, rerun and gutter launches. Keep all probes and spawning on the background executor, preserve Debug and Terminal behavior and show actionable lookup and launch failures in Run.
 - done when: Mounted `finder_run` drives the normal panel through real child exit with `/usr/bin:/bin:/usr/sbin:/sbin` and injected Mac fallback directories. Assert Node file, Vitest gutter file and line, nested npm and pnpm env-node wrappers and native bun by recorded executable, interpreter, cwd, literal arguments including npm's separator, output and status. `terminal_run` repeats with competing PATH tools and an explicit Node override, checking precedence and untouched cwd decoys. `run_recovery` shows missing manager, missing interpreter, invalid override and spawn failure with remedies, then succeeds on rerun after repair. `run_pending` holds discovery across stop, replacement and close and checks no stale status or surviving session.
 
+### M4 Focus during empty-window CPU sampling
+
+SPEC measures a focused window. `cx.activate(true)` requests activation and startup reports a paint. Neither proves the measured window stayed active. A window can [lose key status](https://developer.apple.com/documentation/AppKit/NSWindow/didResignKeyNotification) and [regain it](https://developer.apple.com/documentation/appkit/nswindow) between reads. There is no evidence this explains #79.
+
+Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report contract under T69's `idle` object. Boolean `active_at_start` records the settled window's state and `active_throughout` requires an active start, no loss and an active finish on that same window. Both absent means unknown. Never infer focus from CPU, process identity or matching endpoints. Run all checks in Actions.
+
+### T99 Observe the empty window across one idle sample
+- status: todo
+- needs: T65
+- crates: storm-app (perf.rs and perf/idle.rs)
+- scope: Only for startup with `OPENSTORM_PERF_IDLE_FOCUS=1`, advertise `idle_focus: true` on the existing `first_frame` event and accept `begin` and `finish` lines on stdin off the UI thread. On begin, subscribe and read `is_window_active()` together on the GPUI thread before acknowledging `idle_begin` with `active_at_start`, then retain the observer as in perf/projects.rs and reply to finish with `idle_finish` and `active_throughout`.
+- done when: Headless `idle_activation_history` drives the observer through steady active, inactive then active, loss, and loss then recovery before finish. Assert the exact flag pairs (true/true, false/false, true/false, true/false). `idle_window_lifetime` checks another window cannot certify a closed or replaced window, subscription cleanup on finish, EOF and error, and rejection of reversed commands. `idle_quiet_interval` counts zero probe writes, scheduled frames, timers or polls between replies even across transitions. `ordinary_startup` keeps warm-ups, timed launches, normal use and projects free of the new handshake.
+
+### T100 Require focused empty-window evidence on the reference Mac
+- status: todo
+- needs: T86
+- crates: scripts/reference/measure
+- scope: In reports.py require both focus fields to be literal true in the ordinary candidate report. Keep T86's other checks, failure diagnostics and separate assessment of inactive project CPU.
+- done when: Hosted agent-scripts `test_reference_idle_focus` uses independent raw fixtures in test_collect.py. Accept a single macos-aarch64 candidate with the exact main SHA and Nightly run ID, 60 s configured, 61 s elapsed, 0.24 s process CPU, 0.4% and both flags true. Reject either missing, false, null, numeric, string or duplicated flag, contradictory flags, baseline role, paired report, wrong SHA or run, 30 s, elapsed below 60 s, division by elapsed time and 0.30 s CPU at exactly 0.5%. `test_complete_reports` still checks all four reports and retains failed evidence. No live dispatch is needed for this PR.
+
+### T101 Bracket the existing idle sample and report focus per binary
+- status: todo
+- needs: T69, T85, T99
+- crates: storm-perf (main.rs, session.rs, idle.rs and tests), .claude/skills/perf
+- scope: Opt only the empty-window startup child into T99 with piped stdin, begin after the two-second settle before RSS and finish after capturing final CPU and elapsed time. Record each role's own flags with its revision and run ID, keeping focus diagnostic on hosted CI and requiring positive proof for reference acceptance in T100.
+- done when: `idle_protocol` uses scripted children and injected process reads to prove first frame, settle, begin acknowledgement, RSS, initial CPU, configured sleep, final CPU, elapsed capture and finish in order with no intervening probe traffic. `idle_protocol_errors` rejects malformed, duplicate or out-of-order replies, impossible flags, EOF and stalls after advertisement with bounded teardown and child reaping. `idle_pairing` covers single, paired, same-binary and legacy main launches. Require capability on the new candidate and self-pair. A legacy baseline's plain first frame continues immediately without commands or a timeout, with both fields absent and its CPU still compared. Preserve false flags and raw samples on regression. `idle_gate_parity` checks candidate then baseline after timed rounds, 30 s hosted and 60 s reference, process CPU divided by configured seconds times 100, unchanged 5% and 0.15 percentage point floors, strict reference limit, exit codes and unconditional failure uploads. Retain T69's planted regression and the five-second slowdown self-check without revision flags. Search-only and analysis-only self-checks still skip idle.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65, T89, T94, T98
+- needs: T47, T57, T65, T89, T94, T98, T100, T101
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks for that revision. Confirm it includes T88 through T94 and T96 through T98 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks for that revision. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94 and T96 through T98 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
