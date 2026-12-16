@@ -727,7 +727,7 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 - done when: `run_env_node` starts an absolute executable with a real `#!/usr/bin/env node` line and a recording node in a separate directory with spaces. Verify interpreter identity, literal argv, cwd, unrelated inherited variables, output and exit status. `run_path_isolation` overlaps two sessions with different node executables, checks each descendant sees only its intended PATH, and checks the parent and an ordinary session remain unchanged. `run_path_cleanup` verifies stop and drop reap child work with the explicit PATH and a subsequent launch succeeds.
 
 ### T98 Use discovered tools in the Run panel
-- status: todo
+- status: done
 - needs: T102, T97, T65
 - crates: storm-app (run_panel.rs and tests)
 - scope: Pass the app's PATH and Node override through T102 and T97 for Run, rerun and gutter launches. Keep all probes and spawning on the background executor, preserve Debug and Terminal behavior and show actionable lookup and launch failures in Run.
