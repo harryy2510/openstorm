@@ -223,3 +223,272 @@ fn literal_arguments_and_working_directory_round_trip() {
         io::ErrorKind::InvalidInput
     );
 }
+
+#[cfg(unix)]
+mod tools {
+    use std::{
+        env,
+        os::unix::ffi::OsStrExt,
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+
+    use storm_run::RunTools;
+
+    use super::*;
+
+    const WRAPPER: &str = "#!/usr/bin/env node\n";
+    const RECORDER: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n";
+
+    fn tool(dir: &Path, name: &str, body: &str) -> PathBuf {
+        write(dir, name, body);
+        let path = dir.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn config(target: Target) -> Configuration {
+        Configuration {
+            name: "test".into(),
+            cwd: "web".into(),
+            target,
+            arguments: vec!["two words".into(), "$literal".into(), "".into()],
+        }
+    }
+
+    fn node() -> Configuration {
+        config(Target::Node {
+            file: "web/file.js".into(),
+        })
+    }
+
+    fn script(manager: PackageManager) -> Configuration {
+        config(Target::PackageScript {
+            manager,
+            script: "dev".into(),
+        })
+    }
+
+    fn project() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        write(project.path(), "web/file.js", "");
+        write(
+            project.path(),
+            "web/package.json",
+            r#"{"scripts":{"dev":"vite"}}"#,
+        );
+        project
+    }
+
+    fn search(dirs: &[&Path]) -> RunTools {
+        RunTools {
+            path: Some(env::join_paths(dirs).unwrap()),
+            node: None,
+            fallback: vec![],
+        }
+    }
+
+    #[test]
+    fn run_tool_order() {
+        let defaults = RunTools::new(None, None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                defaults.fallback,
+                ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)
+            );
+        } else {
+            assert!(defaults.fallback.is_empty());
+        }
+        let project = project();
+        let root = project.path();
+        let first = root.join("first prefix");
+        let second = root.join("second");
+        let terminal = root.join("terminal");
+        let minimal = root.join("system");
+        let bytes = root.join(OsStr::from_bytes(b"bin\xff"));
+        let target = tool(&second, "node", RECORDER);
+        write(&first, "node", "");
+        let mut tools = search(&[&minimal, &bytes]);
+        tools.fallback = vec![first.clone(), second.clone()];
+        let (run, path) = node().resolve(root, &tools).unwrap();
+        assert_eq!(run.executable, target);
+        assert_eq!(
+            path,
+            env::join_paths([&minimal, &bytes, &first, &second]).unwrap()
+        );
+        fs::remove_file(first.join("node")).unwrap();
+        symlink(&target, first.join("node")).unwrap();
+        tools.path = None;
+        assert_eq!(
+            node().resolve(root, &tools).unwrap().0.executable,
+            first.join("node")
+        );
+        let preferred = tool(&terminal, "node", RECORDER);
+        tools.path = Some(env::join_paths([&terminal, &second]).unwrap());
+        assert_eq!(node().resolve(root, &tools).unwrap().0.executable, preferred);
+        #[cfg(target_os = "linux")]
+        {
+            let raw = tool(&bytes, "node", RECORDER);
+            tools.path = Some(bytes.into_os_string());
+            assert_eq!(node().resolve(root, &tools).unwrap().0.executable, raw);
+        }
+        tools.fallback.clear();
+        tools.path = None;
+        assert!(node().resolve(root, &tools).is_err());
+    }
+
+    fn launch(config: &Configuration, root: &Path, tools: &RunTools) -> String {
+        let (run, path) = config.resolve(root, tools).unwrap();
+        let output = Command::new(run.executable)
+            .current_dir(run.cwd)
+            .args(run.arguments)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn run_interpreter() {
+        let project = project();
+        let root = project.path();
+        let managers = root.join("manager prefix");
+        let runtime = root.join("node prefix");
+        let mut tools = search(&[&managers]);
+        tools.fallback.push(runtime.clone());
+        let launcher = tool(&managers, "npm-cli.js", WRAPPER);
+        let npm = managers.join("npm");
+        symlink(launcher, &npm).unwrap();
+        let pnpm = tool(&managers, "pnpm", WRAPPER);
+        let default = tool(&runtime, "node", RECORDER);
+        let custom = tool(&root.join("custom"), "node", RECORDER);
+        for expected in [default, custom.clone()] {
+            for (manager, path, separator) in [
+                (PackageManager::Npm, &npm, "--\n"),
+                (PackageManager::Pnpm, &pnpm, ""),
+            ] {
+                let output = launch(&script(manager), root, &tools);
+                assert_eq!(
+                    output,
+                    format!(
+                        "{}\n{}\nrun\ndev\n{separator}two words\n$literal\n\n",
+                        expected.display(),
+                        path.display()
+                    )
+                );
+            }
+            tools.node = Some(custom.clone());
+        }
+        tools.fallback.clear();
+        tools.node = Some(root.join("missing"));
+        for (manager, name) in [(PackageManager::Bun, "bun"), (PackageManager::Pnpm, "pnpm")] {
+            let path = managers.join(name);
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+            symlink("/bin/echo", path).unwrap();
+            let output = launch(&script(manager), root, &tools);
+            assert_eq!(output, "run dev two words $literal \n");
+        }
+    }
+
+    fn error(config: &Configuration, root: &Path, tools: &RunTools, words: &[&str]) {
+        let message = config.resolve(root, tools).unwrap_err().to_string();
+        for word in words {
+            assert!(message.contains(word), "{message:?} lacks {word:?}");
+        }
+    }
+
+    #[test]
+    fn run_tool_errors() {
+        let project = project();
+        let root = project.path();
+        let bin = root.join("bin");
+        let mut tools = search(&[&bin]);
+        let npm = script(PackageManager::Npm);
+        error(&npm, root, &tools, &["npm", "PATH"]);
+        tool(&bin, "npm", WRAPPER);
+        error(&npm, root, &tools, &["node", "PATH"]);
+        error(&node(), root, &tools, &["node", "PATH"]);
+        let vitest = config(Target::Vitest {
+            file: "web/file.js".into(),
+            line: 42,
+        });
+        error(&vitest, root, &tools, &["Install Vitest"]);
+        let package = root.join("node_modules/vitest");
+        write(&package, "vitest.mjs", "");
+        write(&package, "package.json", r#"{"version":"2.0.0"}"#);
+        error(&vitest, root, &tools, &["Vitest 3"]);
+        write(&package, "package.json", r#"{"version":"3.1.0"}"#);
+        tool(&bin, "node", RECORDER);
+        write(root, "blocked", "");
+        for bad in [
+            PathBuf::new(),
+            "bin/node".into(),
+            root.join("missing"),
+            root.join("blocked"),
+            bin.clone(),
+        ] {
+            tools.node = Some(bad);
+            for target in [&npm, &vitest, &node()] {
+                error(target, root, &tools, &["OPENSTORM_NODE", "absolute"]);
+            }
+        }
+        let renamed = tool(root, "node22", RECORDER);
+        tools.node = Some(renamed.clone());
+        error(&npm, root, &tools, &["OPENSTORM_NODE", "named node"]);
+        let (run, _) = vitest.resolve(root, &tools).unwrap();
+        assert_eq!(run.executable, renamed);
+        assert_eq!(node().resolve(root, &tools).unwrap().0.executable, renamed);
+        assert_eq!(
+            run.arguments[0],
+            package.join("vitest.mjs").canonicalize().unwrap()
+        );
+        let file = root.join("web/file.js").canonicalize().unwrap();
+        let mut selection = file.into_os_string();
+        selection.push(":42");
+        assert_eq!(run.arguments[2], selection);
+    }
+
+    #[test]
+    fn run_decoys() {
+        let project = project();
+        let root = project.path();
+        let bins = ["node_modules/.bin", "web/node_modules/.bin"];
+        for dir in ["", "web", "web/bin"].into_iter().chain(bins) {
+            for name in ["node", "npm"] {
+                tool(&root.join(dir), name, "#!/bin/sh\nexit 99\n");
+            }
+        }
+        let npm = script(PackageManager::Npm);
+        let mut tools = search(&[]);
+        for path in ["", "::", ".:bin:node_modules/.bin:..:"] {
+            tools.path = Some(path.into());
+            error(&node(), root, &tools, &["node", "PATH"]);
+            error(&npm, root, &tools, &["npm", "PATH"]);
+        }
+        tools.node = Some(tool(root, "custom-node", RECORDER));
+        let (_, path) = node().resolve(root, &tools).unwrap();
+        assert!(!path.is_empty());
+        assert!(env::split_paths(&path).all(|entry| entry.is_absolute()));
+        let status = Command::new("/usr/bin/env")
+            .arg("node")
+            .current_dir(root.join("web"))
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_ne!(status.code(), Some(99));
+
+        let safe = root.join("safe");
+        tool(&safe, "npm", WRAPPER);
+        tools = search(&[Path::new(""), Path::new("."), Path::new("bin"), &safe]);
+        error(&npm, root, &tools, &["node", "PATH"]);
+        let expected = tool(&safe, "node", RECORDER);
+        let (_, path) = npm.resolve(root, &tools).unwrap();
+        assert_eq!(path, safe.as_os_str());
+        let output = launch(&npm, root, &tools);
+        assert_eq!(output.lines().next(), expected.to_str());
+    }
+}

@@ -12,7 +12,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod discovery;
 mod session;
+pub use discovery::RunTools;
 pub use session::{RunOutput, RunSession, RunStatus, SourceLocation};
 
 const MAX_JSON_BYTES: usize = 1024 * 1024;
@@ -289,6 +291,21 @@ impl Configuration {
     }
 
     pub fn invocation(&self, root: &Path, search_path: &OsStr) -> io::Result<Invocation> {
+        self.prepare(root, |program| {
+            path_executable(program, search_path).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{program} was not found on PATH"),
+                )
+            })
+        })
+    }
+
+    fn prepare(
+        &self,
+        root: &Path,
+        resolve: impl FnOnce(&str) -> io::Result<PathBuf>,
+    ) -> io::Result<Invocation> {
         self.validate()?;
         let root = root.canonicalize()?;
         let mut cwd = within(&root, &self.cwd)?;
@@ -341,12 +358,7 @@ impl Configuration {
             }
         };
         arguments.extend(self.arguments.iter().map(OsString::from));
-        let executable = path_executable(program, search_path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{program} was not found on PATH"),
-            )
-        })?;
+        let executable = resolve(program)?;
         Ok(Invocation {
             executable,
             cwd,

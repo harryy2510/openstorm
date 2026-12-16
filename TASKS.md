@@ -705,7 +705,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` and macOS install directories. An absolute [npm launcher](https://raw.githubusercontent.com/npm/cli/latest/bin/npm-cli.js) still needs `/usr/bin/env` to find Node. T96 and T97 can start together in separate storm-run files. T98 connects both in the existing Run panel. Use isolated temporary tools and injected search inputs in Actions, independent of software on the runner.
 
 ### T96 Resolve Run tools and interpreter paths
-- status: todo
+- status: done
 - needs: T55, T59
 - crates: storm-run (lib.rs, discovery module and configuration tests)
 - scope: Add a configuration resolver returning an absolute `Invocation` and child PATH from immutable inputs, retaining the current explicit search API. Prefer explicit `OPENSTORM_NODE` for Node and Vitest, otherwise resolve node like npm, pnpm and bun from absolute PATH entries in order followed only on macOS by [Homebrew](https://docs.brew.sh/Installation) at `/opt/homebrew/bin` then `/usr/local/bin` without shell or version probes.

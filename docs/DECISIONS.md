@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D25 Run interpreter selection (2026-12-16)
+
+- Finder launches can lack the [Homebrew directories](https://docs.brew.sh/Installation). Use absolute PATH entries first, then the Apple silicon and Intel bin directories on macOS.
+- Inspect the manager's first 512 bytes for an env-node shebang. Resolve the manager before prepending an explicit Node directory. Reject an override that the wrapper cannot select by name. Direct Node and Vitest runs accept renamed executables.
+- [Empty PATH entries can search cwd](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html). When a direct override needs no search and no directories remain, use /dev/null as a non-searchable child PATH.
+
 ## D24 Private reference dispatch (2026-12-16)
 
 - A public PR must never schedule work on the owner's MacBook. Ship an inert template and require a protected private workflow and a runner group restricted to that workflow and ref.
