@@ -156,6 +156,8 @@ For pending Run discovery, retain the panel's task in the test while stopping, r
 
 ## Debug adapter environment
 
+Link temporary command names to checked-in executable scripts (`crates/storm-debug/src/client/tests/path.rs:19-30`). A concurrent [fork](https://man7.org/linux/man-pages/man2/fork.2.html) can inherit a generated script's writer and cause [execve](https://man7.org/linux/man-pages/man2/execve.2.html) to fail with ETXTBSY. Check the resolved targets separately from the names recorded by `$0`.
+
 Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` invocation from the adapter (`crates/storm-debug/src/mock_shutdown.py:44-55`). Keep the absolute forwarding shim outside the two competing search directories. Check its invoked name and the DAP runtime separately. [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) preserves unrelated inherited variables and [current_dir](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir) makes relative program paths ambiguous (`crates/storm-debug/src/lib.rs:136-143`).
 
 ## Mounted Problems
