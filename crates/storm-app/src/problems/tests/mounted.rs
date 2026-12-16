@@ -143,15 +143,39 @@ impl Mounted {
         });
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, phase: &str) {
         let path = self.path.clone();
         self.update(|view, cx| {
             let panel = view.problems.panel.as_ref().unwrap().0.read(cx);
-            assert!(panel.rows.is_empty());
+            assert!(
+                panel.rows.is_empty(),
+                "{phase}: {} {:#?}",
+                panel.status,
+                panel
+                    .rows
+                    .iter()
+                    .map(|row| (&row.path, &row.detail, &row.message, row.target.version))
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(panel.status, "0 in open files");
             assert!(view.problem_fixes(&path, 0..usize::MAX, cx).1.is_empty());
         });
         self.markers(0);
+    }
+
+    fn recover(&mut self) {
+        // An empty module would itself trigger unicorn/no-empty-file.
+        self.edit("export const ready = true;\n");
+        self.clear("immediately after the fix");
+        self.advance();
+        self.clear("after linting the fix");
+        let path = self.path.clone();
+        self.update(|view, cx| {
+            let buffer = view.editors[&path].read(cx).buffer();
+            let file = &view.problems.files[&path];
+            assert_eq!(file.version, buffer.version());
+            assert!(buffer.rope().is_instance(&file.source));
+        });
     }
 
     fn finish(self) {
@@ -196,12 +220,26 @@ async fn lint_problems(cx: &mut TestAppContext) {
         assert_eq!(view.editor().unwrap().read(cx).caret(), start);
     });
     app.markers(2);
+    app.recover();
+    assert_eq!(fs::read(&path).unwrap(), b"");
+
     app.edit("");
-    app.clear();
+    app.clear("immediately after deleting all text");
     app.advance();
-    app.clear();
-    app.update(|view, _| assert!(view.problems.files.contains_key(&path)));
-    assert_eq!(fs::read(path).unwrap(), b"");
+    app.update(|view, cx| {
+        let panel = view.problems.panel.as_ref().unwrap().0.read(cx);
+        assert_eq!(panel.rows.len(), 1);
+        let row = &panel.rows[0];
+        assert_eq!(row.path, "source.ts:1");
+        assert_eq!(row.detail, "Oxlint unicorn(no-empty-file)");
+        assert!(!row.error);
+        let buffer = view.editors[&path].read(cx).buffer();
+        assert_eq!(row.target.version, buffer.version());
+        assert!(buffer.rope().is_instance(&row.target.source));
+        assert_eq!(panel.status, "1 in open files");
+        assert!(view.problem_fixes(&path, 0..usize::MAX, cx).1.is_empty());
+    });
+    app.markers(0);
     app.finish();
 }
 
@@ -246,7 +284,7 @@ async fn lint_stale(cx: &mut TestAppContext) {
                 assert!(view.problems.running.is_none());
                 assert!(!view.problems.files.contains_key(&path));
             });
-            app.clear();
+            app.clear("after releasing stale lint");
             if !reopen {
                 app.update(|view, cx| {
                     view.close_path(view.panes.active(), path.clone(), cx);
@@ -364,11 +402,7 @@ async fn lint_failure(cx: &mut TestAppContext) {
         });
         app.markers(1);
         app.helper(PEER);
-        app.edit("");
-        app.advance();
-        app.clear();
-        let path = app.path.clone();
-        app.update(|view, _| assert!(view.problems.files.contains_key(&path)));
+        app.recover();
     }
     app.finish();
 }
