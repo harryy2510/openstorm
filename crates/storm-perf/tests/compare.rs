@@ -86,3 +86,99 @@ fn aggregate_regression_without_baseline_samples_still_fails_without_session_cla
     assert!(summary.contains("| +13.0% | REGRESSED |"));
     assert!(!summary.contains("sessions (ms)"));
 }
+
+#[test]
+fn idle_gate_parity() {
+    use storm_perf::idle::{Role, Sample};
+
+    let dir = std::env::temp_dir().join(format!("idle-exit-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let write = |role, percent: f64| {
+        let candidate = role == Role::Candidate;
+        let revision = if candidate { "a" } else { "b" };
+        let mut data = report([1.; 3], [1.; 3]);
+        data.metrics.insert("idle_cpu_percent".into(), percent);
+        data.idle = Some(Sample {
+            role,
+            revision: revision.repeat(40),
+            run_id: if candidate { 101 } else { 102 },
+            process_cpu_seconds: percent * 60. / 100.,
+            sample_seconds: 60.,
+            elapsed_seconds: 61.,
+            active_at_start: candidate.then_some(false),
+            active_throughout: candidate.then_some(false),
+        });
+        let file = if candidate { "now" } else { "main" };
+        fs::write(dir.join(file), serde_json::to_vec(&data).unwrap()).unwrap();
+    };
+    let check = |mode: &str, expected| {
+        let result = Command::new(env!("CARGO_BIN_EXE_storm-perf"))
+            .current_dir(&dir)
+            .args([
+                "compare",
+                "--report",
+                "now",
+                "--baseline",
+                "main",
+                "--require-idle",
+                "--budgets",
+                mode,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+    };
+    write(Role::Baseline, 0.);
+    write(Role::Candidate, 0.);
+    let legacy = fs::read_to_string(dir.join("main")).unwrap();
+    assert!(!legacy.contains("active_at_start"));
+    assert!(!legacy.contains("active_throughout"));
+    check("show", 0);
+    let with_flags = |flags: &str| {
+        let json = legacy.replace(r#""idle":{"#, &format!(r#""idle":{{{flags},"#));
+        fs::write(dir.join("main"), json).unwrap();
+    };
+    for flags in [
+        r#""active_at_start":null"#,
+        r#""active_throughout":null"#,
+        r#""active_at_start":null,"active_throughout":null"#,
+    ] {
+        with_flags(flags);
+        check("show", 2);
+    }
+    with_flags(r#""active_at_start":false,"active_throughout":false"#);
+    check("show", 0);
+    write(Role::Candidate, 0.151);
+    check("show", 1);
+
+    write(Role::Baseline, 10.);
+    write(Role::Candidate, 10.5);
+    check("show", 0);
+    write(Role::Candidate, 10.51);
+    check("show", 1);
+    write(Role::Baseline, 0.);
+    write(Role::Candidate, 0.15);
+    check("show", 0);
+    write(Role::Candidate, 0.151);
+    check("show", 1);
+    let raw = fs::read_to_string(dir.join("now")).unwrap();
+    assert!(raw.contains(r#""active_throughout":false"#));
+    assert!(raw.contains("process_cpu_seconds"));
+    write(Role::Baseline, 0.49);
+    write(Role::Candidate, 0.499);
+    check("gate", 0);
+    write(Role::Candidate, 0.5);
+    check("gate", 1);
+    check("show", 0);
+    let mut base: Report = serde_json::from_slice(&fs::read(dir.join("main")).unwrap()).unwrap();
+    let sample = base.idle.as_mut().unwrap();
+    sample.revision = "a".repeat(40);
+    sample.run_id = 101;
+    fs::write(dir.join("main"), serde_json::to_vec(&base).unwrap()).unwrap();
+    check("show", 2);
+    write(Role::Baseline, 0.49);
+    let invalid = raw.replace("active_at_start\":false", "active_at_start\":null");
+    fs::write(dir.join("now"), invalid).unwrap();
+    check("show", 2);
+    fs::remove_dir_all(dir).unwrap();
+}
