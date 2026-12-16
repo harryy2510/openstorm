@@ -125,3 +125,22 @@ Count each render and canvas paint independently of the one-shot startup phases 
 Release the activation subscription and counters before logging. GPUI 0.3.16 runs `App::spawn` on the foreground executor (`src/app.rs:2712-2721`). Pass the owned line to `AsyncApp::background_spawn` (`src/app/async_context.rs:131-136`) and await the write before replying. In `idle_activity_log`, hold the writer with a oneshot while switching windows and redrawing. Check `BackgroundExecutor::is_main_thread` inside the writer (`src/executor.rs:297`). The deterministic scheduler marks each runnable as foreground or background during its poll (`gpui-pre-scheduler/src/test_scheduler.rs:409-414`).
 
 For mounted session isolation, `idle_search_isolation` opens a project through `crate::open` and checks the same `perf_search_inputs` used by the harness. GPUI 0.3.16 draws before returning the handle (`src/app.rs:1801-1818`). `simulate_next_frame` drains one batch of callbacks (`src/window.rs:3337-3344`), so advance twice for the nested startup callbacks. Park after each activation because the test platform delivers focus changes on the foreground executor (`src/platform/test/platform.rs:391-410`). Keep the flag trap and hook counters scoped to the test thread.
+
+### Matching a search regression to the idle isolation test
+
+On #105 the [earlier Mac job](https://github.com/harryy2510/openstorm/actions/runs/49808914929/job/153460754549) failed D15 in all three Find rounds (PR 141.308, 77.034, 129.220 ms against main 57.062, 57.423, 60.750 ms). A [separate instrumented run](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7777023835) found slower small reads. Keep that failure distinct from the ordinary comparison below.
+
+The [paired report](https://github.com/harryy2510/openstorm/actions/runs/49856350772/artifacts/17029401529) tested [merge 3c0904a](https://github.com/harryy2510/openstorm/commit/3c0904af277ea6a14d5e57495e6e98f4e31ebd00) of head `a5bf55c` with [main 22b3d91](https://github.com/harryy2510/openstorm/actions/runs/49852776765). Both binaries include T111's EOF lookahead in open/read (`crates/storm-search/src/find.rs:263-287`). Each log's `find_stages.first_hit_us` divided by 1,000 matched its report sample. Each searched 2,501 files, read 114,494 bytes, skipped none and used no streams. Both job counts were zero throughout. Times are in ms, indexed by log suffix. Worker CPU includes return after cancellation.
+
+| Log | First hit | Worker CPU | Metadata | Open/read | Index overlap | Git overlap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| main 0 | 45.786 | 44.900 | 7.670 | 34.571 | 0.000 | 0.000 |
+| pr 0 | 118.940 | 115.193 | 22.125 | 86.120 | 0.000 | 0.000 |
+| main 1 | 40.930 | 40.207 | 6.376 | 31.648 | 0.000 | 0.000 |
+| pr 1 | 43.463 | 42.839 | 7.030 | 33.246 | 0.000 | 0.000 |
+| main 2 | 46.357 | 45.841 | 7.713 | 34.872 | 0.000 | 0.000 |
+| pr 2 | 44.579 | 44.142 | 7.150 | 34.127 | 0.000 | 0.000 |
+
+Only the first PR sample exceeded main's slowest by both 5% and 10 ms. Worker CPU rose in that pair and open/read had the largest stage increase. With all samples retained, the median fell from 45.786 to 44.579 ms (2.6%). The [unchanged D15 comparison passed](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7779982203) on the same workload (`crates/storm-perf/src/lib.rs:161-166,298-301`). Reference budgets remain separate.
+
+In `idle_search_isolation` (`crates/storm-app/src/perf/isolation.rs:51-125`), both Search Everywhere and Find in Files reach index readiness, redraw and lose focus with no idle hooks. Reading the idle flag fails immediately (`perf.rs:245-247`). The enabled launcher exercises the observer, activation, render, marker and paint hooks as a positive control. This test stops at search inputs and window events. It cannot measure worker CPU or explain either slowdown. The [matched callbacks](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7779915029) do not establish a cause.
