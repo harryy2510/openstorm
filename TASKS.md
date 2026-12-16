@@ -762,7 +762,7 @@ Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report 
 
 ### M4 Select the same Node for Debug and Run
 
-Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the project directory. [Rust leaves that lookup ambiguous](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir). Debug already checks macOS install directories but inherits the original PATH. Start T103 and T104 together. T105 connects them. Use immutable launch inputs and temporary tools in GitHub Actions only.
+Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the project directory. [Rust leaves that lookup ambiguous](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir). Debug already checks macOS install directories but inherits the original PATH. T103 and T104 shipped. T109 connects them after T107 and T108. Use immutable launch inputs and temporary tools in GitHub Actions only.
 
 ### T103 Share Run's direct Node resolver
 - status: done
@@ -779,7 +779,8 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - done when: `debug_path_isolation` overlaps two sessions with recording adapters. Assert each actual PATH, cwd, distinct temporary storage, unrelated inherited variables and the exact recorder chosen by a descendant invoking `/usr/bin/env node` against a competitor. Check the parent and an ordinary launch retain their environment. `debug_launch_arguments` captures DAP requests with PATH supplied. Require the exact absolute shim for Node and the configured browser or default for Chrome, preserving URL and runtime arguments. `debug_path_cleanup` checks stop and drop reap launched work and permit restart. Retain both mapped real adapter tests.
 
 ### T105 Use Run's Node selection in the Debug panel
-- status: todo
+- status: blocked
+- reason: [PR #97](https://github.com/harryy2510/openstorm/pull/97#issuecomment-7763451411) reached four fix rounds. [Find in Files](https://github.com/harryy2510/openstorm/pull/97#issuecomment-7763402772) regressed in all three pairs at f69730a. The cause is unknown. Keep #97 open and preserve its branch and tests for T109.
 - needs: T98, T103, T104
 - crates: storm-app (debug_panel.rs and tests)
 - scope: Replace debugger_executables' Node lookup with T103 on the background executor for Node and Chrome. Pass its path pair through T104, retaining the configured or bundled adapter, UTF-8 DAP checks and browser selection.
@@ -789,15 +790,42 @@ Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the projec
 - status: done
 - needs: T59, T65
 - crates: storm-app (debug_panel/packaged.rs and opt-in wiring), scripts/release, .github/workflows/ci.yml
-- scope: Add a required macOS Actions smoke on PRs and main after timed sessions whenever packaging succeeds, even after a perf failure. From an unrelated cwd with a fresh profile and `OPENSTORM_JS_DEBUG` unset, run the release app extracted from this job's ZIP under a path with spaces and drive the mounted Debug panel through normal actions, leaving T105's Node selection and existing smoke tests intact.
+- scope: Add a required macOS Actions smoke on PRs and main after timed sessions whenever packaging succeeds, even after a perf failure. From an unrelated cwd with a fresh profile and `OPENSTORM_JS_DEBUG` unset, run the release app extracted from this job's ZIP under a path with spaces and drive the mounted Debug panel through normal actions, leaving the Debug panel's Node selection and existing smoke tests intact.
 - done when: `packaged_debug` records the actual adapter process argv and requires the extracted app's `Contents/Resources/js-debug/src/flatSessionLauncher.js` over stdio (D18). Set a breakpoint on the TypeScript increment, add the watch `answer + 1` and invoke Debug Current File on the saved JavaScript with a source map that shifts line numbers. Require the exact TypeScript path and line in both the top frame and active editor at the breakpoint and after Step Over, local `answer` values 40 then 42 and watch values 41 then 43. Resume to console output `fixture answer 42` with the target kept alive. `packaged_debug_stop` verifies distinct live PIDs from the adapter launch and the target’s own `process.pid` before Stop and requires Stopped and both PIDs gone before app exit or harness cleanup. Fail on timeout, premature exit, missing evidence or leaks and clean up on failure.
+
+### M4 Find in Files evidence and Debug recovery
+
+Start T107 and T108 together. In storm-app/src/perf/search.rs, T107 owns first_text_hit and T108 owns its caller measure. Keep their signatures stable and use separate helpers for the two records in run. Each buffers one bounded, distinct diagnostic record for stderr emission in run after all timing and before search_results in the existing pr/main find-in-files-{round}.log. Use GitHub Actions only. No extra traversal, prewarming, waiting for other jobs, per-file output or changes to ordinary search behavior.
+
+For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleToken, serial snapshot order and the original timer from before Cancel creation through the first file callback including the injected delay. Cancel there as today. Keep sample counts, alternating order, legacy main comparison, uploads on failure, all self-checks, D15 rules and SPEC budgets. A missing legacy record means unknown. Never subtract diagnostic costs from the gated sample.
+
+### T107 Separate file access from matching in Find in Files
+- status: todo
+- needs: T21, T29
+- crates: storm-search (find.rs and exports), storm-app (perf/search.rs and tests)
+- scope: Add opt-in aggregate timings to the same traversal as find_in_files. Record first-hit microseconds, files visited, searched and skipped, bytes read, and disjoint elapsed times for metadata, open/read and slice matching including collection, identifying mixed streaming paths separately.
+- done when: Actions `find_stage_costs` uses controlled clocks and inputs to distinguish each cost, skipped files, short reads and large streaming files without double counting. `find_probe_parity` compares hits, order, cancellation and errors with ordinary search, including binary, oversized and no-match cases, and checks no diagnostic clock reads on ordinary calls. Mac logs show 2,500 misses then the first hit, and each candidate time matches its report sample.
+
+### T108 Measure search worker and overlapping project work
+- status: todo
+- needs: T29, T65
+- crates: storm-app (Cargo.toml, perf/search.rs, search_picker.rs, git_panel.rs and tests), .claude/skills/perf
+- scope: Bracket the synchronous first_text_hit call on its worker with elapsed, [thread and process CPU](https://github.com/bytecodealliance/rustix/blob/v1.1.6/src/clockid.rs) deltas. Track actual file-index and Git scan worker intervals overlapping that bracket, including jobs already running, and distinguish this wider interval from the callback timer.
+- done when: Actions `find_worker_clocks` injects distinct elapsed, thread and process readings and verifies deltas on the same worker. `find_overlap` checks queued, finished, spanning, wholly nested and cancelled work, with neither polling nor extra scheduling. Check real clock reads on Linux and macOS. Document how to match each role and zero-based round to its report, revision and source run. Mac logs retain all candidate records. Neither a CPU gap nor overlap proves contention.
+
+### T109 Integrate Debug selection with fresh search evidence
+- status: todo
+- needs: T98, T103, T104, T107, T108
+- crates: storm-app (debug_panel.rs and tests), docs, .claude/skills/testing
+- scope: Integrate [#97 at f69730a](https://github.com/harryy2510/openstorm/tree/f69730ac7351130e327b81fabd27449289d8f878) on current main, including its D25 and testing notes. Preserve every T105 requirement, test and shutdown fix, including worker checks for executable sh and pgrep before Node or Chrome spawn without widening PATH.
+- done when: Pass every T105 check, `debug_node_stop_tools` and `debug_chrome_selection` rejection and repair cases, and all isolated real launches with every recorded PID gone after Stop. Inspect both diagnostics on both sides of all three fresh Mac pairs against instrumented main. Link the exact head, tested merge, baseline, runs, logs and samples, compare stages and worker activity, and require a passing unchanged gate and fresh Perf guard approval. If regression persists, isolate the cause and cover any production fix with an Actions regression test before acceptance. Split out work beyond this scope. Never replay a failed job or infer a cause from a later pass.
 
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65, T89, T94, T98, T100, T101, T105, T106
+- needs: T47, T57, T65, T89, T94, T98, T100, T101, T106, T109
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103 through T105 selection and isolation tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T106's extracted ZIP launch and teardown from the same main CI run. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94, T97, T98 and T102 through T106 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks, T103, T104 and T109 selection, isolation and shutdown tests, Linux real Debug UI and Chrome launches and macOS mapped Node launch for that revision. Link T106's extracted ZIP launch and teardown from the same main CI run. Link T100's passing private Actions report for that exact Nightly with both empty-window focus flags true and CPU below 0.5% over 60 s. Confirm it includes T88 through T94, T97, T98 and T102 through T104 and T106 through T109, including T105's full behavior via T109, and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
