@@ -422,14 +422,15 @@ impl Highlighter {
 
     /// Like `request`, with visible ranges on either side of folded lines.
     pub fn request_regions(&mut self, rope: &Rope, visible: &[Range<usize>]) -> Option<Job> {
-        if self.running || self.disabled {
-            return None;
-        }
+        // Paint may cache shifted spans while the previous job is still out.
         if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
             self.invalidate();
             // The tree is several times the text: do not keep it for a buffer that is not
             // highlighted.
             self.tree = None;
+            return None;
+        }
+        if self.running || self.disabled {
             return None;
         }
         let current = !self.full && self.pending.is_empty();
@@ -487,14 +488,17 @@ impl Highlighter {
         })
     }
 
-    /// Takes the result of a job. The tree always comes back, so edits stay incremental. The
-    /// spans are kept only if the text has not changed since the job started, and dropped
-    /// otherwise. Returns whether the spans held changed.
+    /// Keep a stale tree for incremental edits unless the edit history was invalidated.
+    /// Returns whether the spans held changed.
     pub fn finish(&mut self, output: JobOutput) -> bool {
         self.running = false;
-        self.tree = output.tree;
+        // Crossing the buffer limit discards edits, even if the buffer shrinks again
+        // before delivery. Only the next full parse can supply a usable tree.
+        if !self.full {
+            self.tree = output.tree;
+        }
         match output.result {
-            Ok(spans) if output.version == self.version => {
+            Ok(spans) if !self.full && output.version == self.version => {
                 self.spans = spans;
                 self.covered = output.window;
                 true
@@ -504,8 +508,6 @@ impl Highlighter {
                 false
             }
             Err(SyntaxError::Cancelled) => {
-                // The text changed: the tree kept its edits, and the queued ones go in the
-                // next job.
                 self.dropped += 1;
                 self.cancelled += 1;
                 false
@@ -1025,6 +1027,101 @@ mod tests {
 
         assert!(highlighter.tree.is_none());
         assert!(highlighter.spans().is_empty());
+    }
+
+    #[test]
+    fn oversized_pending_job() {
+        for cancel in [false, true] {
+            check_oversized_delivery(cancel, false);
+        }
+    }
+
+    #[test]
+    fn typescript_shrinking_before_delivery_requires_a_fresh_tree() {
+        for cancel in [false, true] {
+            check_oversized_delivery(cancel, true);
+        }
+    }
+
+    fn check_oversized_delivery(cancel: bool, shrink_first: bool) {
+        let initial = "const value = 1;\n";
+        let mut rope = Rope::from_str(initial);
+        let mut highlighter = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut highlighter, &rope, 0..1));
+
+        // Force enough new syntax to reach the parser's cancellation callback.
+        let mut tail = big_source();
+        tail.push_str(&" ".repeat(MAX_HIGHLIGHT_BYTES - initial.len() - tail.len()));
+        let end = rope.len_chars();
+        let edit = text_edit(&rope, end..end, &tail);
+        highlighter.record_edit(edit);
+        rope.insert(end, &tail);
+        assert_eq!(rope.len_bytes(), 8 * 1024 * 1024);
+        let job = highlighter.request(&rope, 0..1).unwrap();
+        assert!(!job.full);
+        assert!(job.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+        assert_eq!(job.edits, [edit]);
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(line.kind_at(0), Some(TokenKind::Keyword));
+
+        let grow = |highlighter: &mut Highlighter, rope: &mut Rope| {
+            highlighter.record_edit(text_edit(rope, 0..0, " "));
+            rope.insert(0, " ");
+            assert_eq!(rope.len_bytes(), MAX_HIGHLIGHT_BYTES + 1);
+            assert_eq!(highlighter.pending.len(), 1);
+            assert!(highlighter.request(rope, 0..1).is_none());
+            assert!(highlighter.is_running());
+            assert_evicted(highlighter, rope);
+        };
+        let output = if cancel {
+            grow(&mut highlighter, &mut rope);
+            let output = job.run();
+            assert_eq!(output.result, Err(SyntaxError::Cancelled));
+            output
+        } else {
+            let output = job.run();
+            assert!(!output.result.as_ref().unwrap().is_empty());
+            grow(&mut highlighter, &mut rope);
+            output
+        };
+        assert!(output.tree.as_ref().is_some_and(SyntaxTree::has_tree));
+
+        let shrink = |highlighter: &mut Highlighter, rope: &mut Rope| {
+            let tail = rope.line_to_char(1)..rope.len_chars();
+            highlighter.record_edit(text_edit(rope, tail.clone(), ""));
+            rope.remove(tail);
+        };
+        if shrink_first {
+            shrink(&mut highlighter, &mut rope);
+            assert!(highlighter.request(&rope, 0..1).is_none());
+            assert_evicted(&highlighter, &rope);
+        }
+        assert!(!highlighter.finish(output));
+        assert!(!highlighter.is_running());
+        assert_eq!(highlighter.dropped(), 1);
+        assert_eq!(highlighter.cancelled(), usize::from(cancel));
+        assert_evicted(&highlighter, &rope);
+        if !shrink_first {
+            assert!(highlighter.request(&rope, 0..1).is_none());
+            shrink(&mut highlighter, &mut rope);
+        }
+        let next = highlighter.request(&rope, 0..1).unwrap();
+        assert!(next.full && next.tree.is_none() && next.edits.is_empty());
+        assert!(highlighter.finish(next.run()));
+        let mut fresh = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut fresh, &rope, 0..1));
+        assert_eq!(highlighter.spans(), fresh.spans());
+        let line = line_at(&highlighter, &rope, 0);
+        assert_eq!(line.kind_at(1), Some(TokenKind::Keyword));
+    }
+
+    fn assert_evicted(highlighter: &Highlighter, rope: &Rope) {
+        assert!(highlighter.full);
+        assert!(highlighter.tree.is_none());
+        assert!(highlighter.pending.is_empty());
+        assert!(highlighter.spans().is_empty());
+        assert_eq!(highlighter.covered.ranges(), std::slice::from_ref(&(0..0)));
+        assert_eq!(line_at(highlighter, rope, 0).kind_at(1), None);
     }
 
     /// 5,000 lines: a parse that is long enough to see the cancel flag.
