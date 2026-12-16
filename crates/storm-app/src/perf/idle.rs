@@ -5,22 +5,80 @@ use std::io::{self, BufRead, Write as _};
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, AsyncApp, EntityId, Render, Window, WindowHandle};
+use serde_json::Value;
 
 use super::{MainWindow, Session, emit, try_emit};
+
+#[cfg(feature = "idle-journal")]
+mod journal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     renders: u64,
     paints: u64,
+    pending_polls: u64,
+    activations: u64,
 }
 
 fn record(counts: Option<Counts>) -> String {
     match counts {
-        Some(Counts { renders, paints }) => {
-            format!("idle_activity renders={renders} paints={paints}")
-        }
+        Some(Counts {
+            renders,
+            paints,
+            pending_polls,
+            activations,
+        }) => format!(
+            "idle_activity renders={renders} paints={paints} \
+             pending_polls={pending_polls} activations={activations}"
+        ),
         None => "idle_activity unavailable".into(),
     }
+}
+
+// Keep only known labels and literal booleans. The full snapshot can contain
+// titles and other private state. Never forward it to the logging task.
+fn frame_source(snapshot: &Value, id: u64) -> String {
+    let unknown = " frame_source=unknown";
+    let Some([window]) = snapshot["windows"].as_array().map(Vec::as_slice) else {
+        return unknown.into();
+    };
+    if window["id"].as_u64() != Some(id) || window.get("updating").is_some() {
+        return unknown.into();
+    }
+    let source = &window["platform"]["frame_source"];
+    let flag = |name: &str| match source[name].as_bool() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let attached = flag("attached");
+    match source["kind"].as_str() {
+        Some("CADisplayLink") => format!(
+            " frame_source=CADisplayLink attached={attached} active={} paused={} woken={}",
+            flag("active"),
+            flag("paused"),
+            flag("woken")
+        ),
+        Some("CVDisplayLink") => format!(" frame_source=CVDisplayLink attached={attached}"),
+        _ => unknown.into(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn read_frame_source(cx: &App, id: u64) -> String {
+    let snapshot = cx.debug_state();
+    #[cfg(test)]
+    {
+        FRAME_READS.set(FRAME_READS.get() + 1);
+        let window = &snapshot["windows"][0];
+        assert_eq!(window["id"].as_u64(), Some(id));
+        assert!(window.get("updating").is_none());
+    }
+    frame_source(&snapshot, id)
 }
 
 // One slot on the observed launcher. Each hook checks it at call time,
@@ -32,7 +90,7 @@ impl Activity {
     fn arm(&self) -> Armed {
         self.0.set(Some(Counts::default()));
         Armed {
-            slot: self.0.clone(),
+            activity: self.clone(),
         }
     }
 
@@ -46,12 +104,32 @@ impl Activity {
 }
 
 struct Armed {
-    slot: Rc<Cell<Option<Counts>>>,
+    activity: Activity,
+}
+
+impl Armed {
+    async fn wait_finish(&self, finish: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        // Exclude the initial registration and the poll delivering finish.
+        // Forward the executor's waker unchanged. Never request another poll.
+        let mut finish = std::pin::pin!(finish);
+        let mut registered = false;
+        std::future::poll_fn(|cx| {
+            let result = finish.as_mut().poll(cx);
+            if result.is_pending() {
+                if registered {
+                    self.activity.increment(|counts| &mut counts.pending_polls);
+                }
+                registered = true;
+            }
+            result
+        })
+        .await
+    }
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.slot.set(None);
+        self.activity.0.set(None);
     }
 }
 
@@ -183,11 +261,13 @@ impl<V: Render + 'static> Probe<V> {
                     let activity = (self.launcher)(view)
                         .ok_or_else(|| io::Error::other("startup launcher missing"))?;
                     let lost = self.lost.clone();
+                    let callbacks = activity.clone();
                     #[cfg(test)]
                     super::isolation::track(|events| events.observers += 1);
                     let observer = cx.observe_window_activation(window, move |_, window, _| {
                         #[cfg(test)]
                         super::isolation::track(|events| events.activations += 1);
+                        callbacks.increment(|counts| &mut counts.activations);
                         if !window.is_window_active() {
                             lost.set(true);
                         }
@@ -197,26 +277,41 @@ impl<V: Render + 'static> Probe<V> {
             })
             .map_err(io::Error::other)??;
 
-        // Arm the blocking read before acknowledging begin. The observer only
+        #[cfg(feature = "idle-journal")]
+        let journal = cx.update(|cx| journal::Capture::begin(cx, self.handle.window_id()));
+
+        // Arm the blocking read before acknowledging begin. The observer
         // latches loss, even if the user switches back before the next command.
         let finish = read("finish");
         let begin = format!(r#"{{"event":"idle_begin","active_at_start":{start}}}"#);
         write(&begin)?;
-        finish.await?;
-        let result = cx.update(|cx| {
+        armed.wait_finish(finish).await?;
+        let (active, line) = cx.update(|cx| {
             let result = self.handle.update(cx, |view, window, cx| {
                 if cx.entity_id() != self.root || (self.launcher)(view).is_none() {
                     return None;
                 }
-                Some((window.is_window_active(), armed.slot.get()))
+                Some((window.is_window_active(), armed.activity.0.get()))
             });
             drop(armed);
-            result.ok().flatten()
+            drop(observer);
+            let (active, counts) = result.ok().flatten().unwrap_or((false, None));
+            let mut line = record(counts);
+            #[cfg(feature = "idle-journal")]
+            let suffix = journal.finish(counts.is_some());
+            // During handle.update GPUI only reports the window as updating.
+            // Keep the root check and the snapshot in the same foreground turn.
+            if counts.is_some()
+                && let [only] = cx.windows().as_slice()
+                && only.window_id() == self.handle.window_id()
+            {
+                line.push_str(&read_frame_source(cx, only.window_id().as_u64()));
+            }
+            #[cfg(feature = "idle-journal")]
+            line.push_str(&suffix);
+            (active, line)
         });
-        let (active, counts) = result.unwrap_or((false, None));
         let throughout = start && !self.lost.get() && active;
-        drop(observer);
-        let line = record(counts);
         cx.background_spawn(async move { log(line).await }).await;
         write(&format!(
             r#"{{"event":"idle_finish","active_throughout":{throughout}}}"#
@@ -244,7 +339,18 @@ mod tests {
 
     fn assert_record(records: Records, expected: &str) {
         // Exactly one stderr record, with only the begin reply sent so far.
-        assert_eq!(*records.lock().unwrap(), [(1, expected.to_owned())]);
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let (before, line) = &records[0];
+        assert_eq!(*before, 1);
+        #[cfg(feature = "idle-journal")]
+        let line = {
+            let (prefix, suffix) = line.split_once(" journal_complete=").unwrap();
+            let complete = !expected.ends_with(" unavailable");
+            assert!(suffix.starts_with(&format!("{complete} skip_coverage=retained_only ")));
+            prefix
+        };
+        assert_eq!(line, expected);
     }
 
     struct Sample {
@@ -255,6 +361,7 @@ mod tests {
         replies: Arc<Mutex<Vec<String>>>,
         records: Records,
         polls: Rc<Cell<usize>>,
+        waker: Rc<std::cell::OnceCell<std::task::Waker>>,
         lost: Rc<Cell<bool>>,
     }
 
@@ -285,6 +392,8 @@ mod tests {
             let stderr = records.clone();
             let polls = Rc::new(Cell::new(0));
             let count = polls.clone();
+            let waker = Rc::new(std::cell::OnceCell::new());
+            let initial = waker.clone();
             let (input, finish) = oneshot::channel::<&'static [u8]>();
             let task = cx.spawn(move |cx| async move {
                 let mut next = Some(finish);
@@ -313,6 +422,7 @@ mod tests {
                 };
                 let mut sample = std::pin::pin!(probe.sample(&cx, read, write, log));
                 poll_fn(|cx| {
+                    initial.get_or_init(|| cx.waker().clone());
                     count.set(count.get() + 1);
                     sample.as_mut().poll(cx)
                 })
@@ -331,6 +441,7 @@ mod tests {
                 replies,
                 records,
                 polls,
+                waker,
                 lost,
             }
         }
@@ -343,6 +454,52 @@ mod tests {
             assert_eq!(self.records.lock().unwrap().len(), usize::from(success));
             std::mem::take(&mut *self.replies.lock().unwrap())
         }
+    }
+
+    #[cfg(feature = "idle-journal")]
+    #[gpui_kit::test]
+    async fn idle_journal_lifetime(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, _) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        for abort in [&b""[..], b"bad\n"] {
+            let sample = Sample::start(cx, target, launcher_activity);
+            assert_eq!(journal::LIVE.get(), 1);
+            sample.end(abort, false).await;
+            assert_eq!(journal::LIVE.get(), 0);
+        }
+
+        redraw(cx, target);
+        let mut sample = Sample::start(cx, target, launcher_activity);
+        let polls = sample.polls.get();
+        cx.run_until_parked();
+        let dispatcher = cx.background_executor.dispatcher().as_test().unwrap();
+        assert!(!dispatcher.advance_clock_to_next_timer());
+        assert_eq!(sample.polls.get(), polls);
+        assert!(sample.records.lock().unwrap().is_empty());
+        assert_eq!(sample.replies.lock().unwrap().len(), 1);
+        target
+            .update(cx, |_, w, cx| {
+                assert_eq!(w.simulate_next_frame(cx), 0);
+                let root = cx.entity_id();
+                w.on_next_frame(move |_, cx| cx.notify(root));
+                assert_eq!(w.simulate_next_frame(cx), 1);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        redraw(cx, other);
+        sample.input.send(b"finish\n").unwrap();
+        cx.run_until_parked();
+        assert_eq!(sample.writing.try_recv().unwrap(), Some(()));
+        assert_eq!(journal::LIVE.get(), 0);
+        redraw(cx, target);
+        sample.release.send(()).unwrap();
+        sample.task.await.unwrap();
+        let records = sample.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1.contains(" journal_complete=true "));
+        assert!(records[0].1.ends_with(" draws=1 presents=0 lost=0"));
     }
 
     #[gpui_kit::test]
@@ -430,7 +587,7 @@ mod tests {
         let (other, _) = launcher(cx);
         activate(cx, target);
         let sample = Sample::start(cx, target, launcher_activity);
-        assert!(activity.0.get().is_some());
+        assert_eq!(activity.0.get(), Some(Counts::default()));
         check_quiet(cx, target, other, sample).await;
         assert!(activity.0.get().is_none());
     }
@@ -483,7 +640,10 @@ mod tests {
         cx.run_until_parked();
         let records = rest.records.clone();
         rest.end(b"finish\n", true).await;
-        assert_record(records, "idle_activity renders=0 paints=0");
+        assert_record(
+            records,
+            "idle_activity renders=0 paints=0 pending_polls=0 activations=0",
+        );
 
         let sample = Sample::start(cx, target, launcher_activity);
         redraw(cx, other);
@@ -493,6 +653,7 @@ mod tests {
             let expected = Counts {
                 renders: n,
                 paints: n,
+                ..Counts::default()
             };
             assert_eq!(activity.0.get(), Some(expected));
         }
@@ -505,7 +666,47 @@ mod tests {
         sample.end(b"finish\n", true).await;
         redraw(cx, target);
         assert!(activity.0.get().is_none());
-        assert_record(records, "idle_activity renders=4 paints=3");
+        assert_record(
+            records,
+            "idle_activity renders=4 paints=3 pending_polls=0 activations=0",
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn idle_focus_activity(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, activity) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        let sample = Sample::start(cx, target, launcher_activity);
+        let initial = sample.polls.get();
+        for n in 1..=3 {
+            sample.waker.get().unwrap().wake_by_ref();
+            cx.run_until_parked();
+            assert_eq!(sample.polls.get() - initial, n);
+            let counts = activity.0.get().unwrap();
+            assert_eq!(counts.pending_polls, n as u64);
+            assert_eq!(counts.activations, 0);
+        }
+
+        activate(cx, other);
+        assert_eq!(activity.0.get().unwrap().activations, 1);
+        activate(cx, target);
+        let counts = activity.0.get().unwrap();
+        assert_eq!(counts.activations, 2);
+        assert_eq!(counts.pending_polls, 3);
+        assert!(sample.records.lock().unwrap().is_empty());
+        let records = sample.records.clone();
+        let replies = sample.end(b"finish\n", true).await;
+        let rejected = r#"{"event":"idle_finish","active_throughout":false}"#;
+        assert_eq!(replies[1], rejected);
+        assert_record(
+            records,
+            &format!(
+                "idle_activity renders={} paints={} pending_polls=3 activations=2",
+                counts.renders, counts.paints
+            ),
+        );
     }
 
     #[gpui_kit::test]
@@ -597,16 +798,151 @@ mod tests {
         let replies = sample.replies.lock().unwrap();
         assert_eq!(replies.len(), 2);
         assert!(replies[0].starts_with(r#"{"event":"idle_begin","#));
-        assert_record(sample.records, "idle_activity renders=1 paints=1");
+        assert_record(
+            sample.records,
+            "idle_activity renders=1 paints=1 pending_polls=0 activations=0",
+        );
         assert!(replies[1].starts_with(r#"{"event":"idle_finish","#));
 
         let max = Counts {
             renders: u64::MAX,
             paints: u64::MAX,
+            pending_polls: u64::MAX,
+            activations: u64::MAX,
         };
         let line = record(Some(max));
-        assert!(line.len() < 80);
+        let (launcher, focus) = line.split_once(" pending_polls=").unwrap();
+        assert!(launcher.len() < 80);
+        assert!(focus.len() < 56);
+        let expected = "idle_activity renders=18446744073709551615 paints=18446744073709551615 \
+                        pending_polls=18446744073709551615 activations=18446744073709551615";
+        assert_eq!(line, expected);
         assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn idle_frame_source() {
+        use serde_json::json;
+
+        let snapshot = |source: Value| {
+            json!({"windows": [{
+                "id": 4231, "title": "private", "active": true,
+                "platform": {"frame_source": source, "renderer": "private"}
+            }]})
+        };
+        let ca = snapshot(json!({
+            "kind": "CADisplayLink", "attached": true, "active": false,
+            "paused": true, "woken": false, "extra": "private"
+        }));
+        assert_eq!(
+            frame_source(&ca, 4231),
+            " frame_source=CADisplayLink attached=true active=false paused=true woken=false"
+        );
+        let partial = snapshot(json!({
+            "kind": "CADisplayLink", "attached": 0, "paused": "false", "woken": null
+        }));
+        assert_eq!(
+            frame_source(&partial, 4231),
+            " frame_source=CADisplayLink attached=unknown active=unknown paused=unknown woken=unknown"
+        );
+        for attached in [true, false] {
+            let cv = snapshot(json!({
+                "kind": "CVDisplayLink", "attached": attached, "display_id": 99,
+                "active": true, "paused": false, "woken": true
+            }));
+            assert_eq!(
+                frame_source(&cv, 4231),
+                format!(" frame_source=CVDisplayLink attached={attached}")
+            );
+        }
+        let missing = snapshot(json!({"kind": "CVDisplayLink"}));
+        assert_eq!(
+            frame_source(&missing, 4231),
+            " frame_source=CVDisplayLink attached=unknown"
+        );
+        let mut updating = ca.clone();
+        updating["windows"][0]["updating"] = json!(true);
+        let mut wrong_type = ca.clone();
+        wrong_type["windows"][0]["id"] = json!("4231");
+        let unknown = " frame_source=unknown";
+        assert_eq!(frame_source(&ca, 42), unknown);
+        for invalid in [
+            updating,
+            wrong_type,
+            json!({}),
+            json!({"windows": [ca["windows"][0], ca["windows"][0]]}),
+            snapshot(json!({"kind": 7})),
+            snapshot(json!({"kind": "private\n".repeat(8192)})),
+            snapshot(Value::Null),
+        ] {
+            assert_eq!(frame_source(&invalid, 4231), unknown);
+        }
+        let max = Counts {
+            renders: u64::MAX,
+            paints: u64::MAX,
+            pending_polls: u64::MAX,
+            activations: u64::MAX,
+        };
+        let line = record(Some(max)) + &frame_source(&partial, 4231);
+        assert!(line.len() < 256);
+        assert!(!line.contains('\n'));
+    }
+
+    #[gpui_kit::test]
+    async fn idle_frame_lifetime(cx: &mut TestAppContext) {
+        FRAME_READS.set(0);
+        cx.update(crate::init);
+        let startup = Some(Startup::Ordinary);
+        let ordinary = cx.add_window(|w, cx| MainWindow::new(None, None, startup, w, cx));
+        ordinary
+            .update(cx, |_, w, cx| Startup::Ordinary.first_frame(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(FRAME_READS.get(), 0);
+        let (target, activity) = launcher(cx);
+        ordinary.update(cx, |_, w, _| w.remove_window()).unwrap();
+        activate(cx, target);
+        for line in [&b""[..], b"bad\n", b"finish"] {
+            let sample = Sample::start(cx, target, launcher_activity);
+            sample.end(line, false).await;
+            assert_eq!(FRAME_READS.get(), 0);
+        }
+        let sample = Sample::start(cx, target, launcher_activity);
+        assert!(activity.0.get().is_some());
+        assert_eq!(FRAME_READS.get(), 0);
+        let records = sample.records.clone();
+        sample.end(b"finish\n", true).await;
+        assert!(activity.0.get().is_none());
+        assert_eq!(FRAME_READS.get(), 1);
+        // The test platform supplies no native frame source.
+        assert_record(
+            records,
+            "idle_activity renders=0 paints=0 pending_polls=0 activations=0 frame_source=unknown",
+        );
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        let extra = cx.add_window(|_, _| Empty);
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
+        extra.update(cx, |_, w, _| w.remove_window()).unwrap();
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        target
+            .update(cx, |_, w, cx| {
+                w.replace_root(cx, |w, cx| {
+                    let startup = Some(Startup::Observe(Activity::default()));
+                    MainWindow::new(None, None, startup, w, cx)
+                });
+            })
+            .unwrap();
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
+
+        let sample = Sample::start(cx, target, launcher_activity);
+        let _replacement = launcher(cx);
+        target.update(cx, |_, w, _| w.remove_window()).unwrap();
+        sample.end(b"finish\n", true).await;
+        assert_eq!(FRAME_READS.get(), 1);
     }
 
     #[test]

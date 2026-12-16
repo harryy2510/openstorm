@@ -1,8 +1,7 @@
 //! One Find in Files session per process. Track worker lifetimes even before
 //! the query begins, without retaining a history or waiting for jobs to finish.
 
-use std::io;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::time::{ClockId, clock_gettime};
@@ -10,7 +9,6 @@ use rustix::time::{ClockId, clock_gettime};
 use super::Session;
 
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(Mutex::default);
-static RECORD: OnceLock<Record> = OnceLock::new();
 
 pub(crate) enum Scan {
     Index,
@@ -189,21 +187,15 @@ fn bracket<T>(
     (result, record)
 }
 
-pub(super) fn measure(search: impl FnOnce() -> io::Result<u64>) -> io::Result<u64> {
+pub(super) fn measure<T>(search: impl FnOnce() -> T) -> (T, String) {
     let (result, record) = bracket(&JOBS, read, search);
-    let _ = RECORD.set(record);
-    result
-}
-
-pub(super) fn emit_record() {
-    if let Some(record) = RECORD.get() {
-        eprintln!("{}", record.line());
-    }
+    (result, record.line())
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::io;
     use std::sync::Arc;
     use std::task::{Context, Waker};
     use std::thread;

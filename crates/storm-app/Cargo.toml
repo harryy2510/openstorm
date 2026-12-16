@@ -3,15 +3,26 @@ name = "storm-app"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "openstorm"
+
+[features]
+idle-journal = ["gpui-kit/profiler"]
+scroll-work = ["storm-editor/scroll-work"]
 
 [[bin]]
 name = "openstorm"
 path = "src/main.rs"
 
+[[bin]]
+name = "openstorm-scroll-work"
+path = "src/scroll_work_main.rs"
+required-features = ["scroll-work"]
+
 [dependencies]
 futures = "0.3"
 gpui-kit.workspace = true
 rustix = { version = "1.1.6", features = ["fs", "time"] }
+serde_json = "1.0.157"
 storm-analysis = { path = "../storm-analysis" }
 storm-buffer = { path = "../storm-buffer" }
 storm-debug = { path = "../storm-debug" }

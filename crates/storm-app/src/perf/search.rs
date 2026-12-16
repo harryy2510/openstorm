@@ -2,11 +2,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, WindowHandle};
+use gpui_kit::{App, BackgroundExecutor, WindowHandle};
 use storm_search::{Cancel, FindOptions, FindStages, FindSummary, Snapshot};
 
 use super::{Session, emit};
@@ -51,8 +50,8 @@ pub(super) fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut A
         };
         let result = match inputs {
             Ok((root, files)) if files.len() == EXPECTED_FILES => {
-                poll.spawn(async move { measure(session, root, files, delay) })
-                    .await
+                let log = |line: String| eprintln!("{line}");
+                measure(&poll, session, root, files, delay, log).await
             }
             Ok((_, files)) => Err(io::Error::other(format!(
                 "expected {EXPECTED_FILES} project files, found {}",
@@ -60,16 +59,8 @@ pub(super) fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut A
             ))),
             Err(error) => Err(error),
         };
-        if session == Session::FindInFiles {
-            worker::emit_record();
-        }
         match result {
             Ok(samples) => {
-                if session == Session::FindInFiles
-                    && let Some(record) = stage_record(samples[0])
-                {
-                    eprintln!("{record}");
-                }
                 emit(&format!(
                     r#"{{"event":"search_results","samples_us":{samples:?}}}"#
                 ));
@@ -83,23 +74,38 @@ pub(super) fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut A
     .detach();
 }
 
-fn measure(
+async fn measure(
+    executor: &BackgroundExecutor,
     session: Session,
     root: PathBuf,
     files: Snapshot,
     delay: Duration,
+    mut log: impl FnMut(String) + Send + 'static,
 ) -> io::Result<Vec<u64>> {
-    if session == Session::FindInFiles {
-        let time = worker::measure(|| first_text_hit(&root, &files, delay))?;
-        return Ok(vec![time]);
-    }
+    executor
+        .spawn(async move {
+            if session == Session::FindInFiles {
+                let (result, record) = worker::measure(|| first_text_hit(&root, &files, delay));
+                log(record);
+                let sample = result?;
+                let time = sample.first_hit_us;
+                sample.log(&mut log);
+                Ok(vec![time])
+            } else {
+                file_queries(&root, &files, delay)
+            }
+        })
+        .await
+}
+
+fn file_queries(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<Vec<u64>> {
     QUERIES
         .iter()
         .cycle()
         .take(100)
         .map(|query| {
             let start = Instant::now();
-            let first = perf_first_file(&root, &files, query, || {
+            let first = perf_first_file(root, files, query, || {
                 if !delay.is_zero() {
                     thread::sleep(delay);
                 }
@@ -110,11 +116,17 @@ fn measure(
         .collect()
 }
 
-fn first_text_hit(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<u64> {
+struct FindSample {
+    first_hit_us: u64,
+    summary: FindSummary,
+    stages: FindStages,
+}
+
+fn first_text_hit(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<FindSample> {
     let start = Instant::now();
     let cancel = Cancel::new();
     let mut first = None;
-    let stages = storm_search::find_in_files_with_stages(
+    let (summary, stages) = storm_search::find_in_files_with_stages(
         root,
         files,
         &FindOptions::new("NeedleToken"),
@@ -129,40 +141,67 @@ fn first_text_hit(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<
     )
     .map_err(io::Error::other)?;
     let sample = first.ok_or_else(|| io::Error::other("no matching text found in the fixture"))?;
-    *FIND_STAGES.lock().unwrap() = Some(stages);
-    Ok(sample)
+    Ok(FindSample {
+        first_hit_us: sample,
+        summary,
+        stages,
+    })
 }
 
 fn micros(start: Instant) -> u64 {
     start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
 }
 
-// One search session per process. Buffer only numbers until the worker has
-// finished, then use the exact sample going into search_results.
-static FIND_STAGES: Mutex<Option<(FindSummary, FindStages)>> = Mutex::new(None);
+impl FindSample {
+    // Consume the sample once, after the worker clocks stop and before the result.
+    fn log(self, mut log: impl FnMut(String)) {
+        let Self {
+            first_hit_us,
+            summary,
+            stages,
+        } = self;
+        log(format!(
+            concat!(
+                "find_stages first_hit_us={} visited={} searched={} skipped={} bytes_read={} ",
+                "metadata_us={} open_read_us={} slice_match_us={} streams={} mixed_stream_us={}"
+            ),
+            first_hit_us,
+            stages.visited,
+            summary.files_searched,
+            summary.files_skipped,
+            stages.bytes_read,
+            stages.metadata.as_micros(),
+            stages.open_read.as_micros(),
+            stages.slice_match.as_micros(),
+            stages.streams,
+            stages.mixed_stream.as_micros(),
+        ));
+        let mut line = format!("find_io first_hit_us={first_hit_us}");
+        for (name, cost) in [
+            ("open", stages.open),
+            ("initial_read", stages.initial_read),
+            ("eof_check", stages.eof_check),
+        ] {
+            use std::fmt::Write;
 
-fn stage_record(first_hit_us: u64) -> Option<String> {
-    let (summary, stages) = FIND_STAGES.lock().unwrap().take()?;
-    Some(format!(
-        concat!(
-            "find_stages first_hit_us={} visited={} searched={} skipped={} bytes_read={} ",
-            "metadata_us={} open_read_us={} slice_match_us={} streams={} mixed_stream_us={}"
-        ),
-        first_hit_us,
-        stages.visited,
-        summary.files_searched,
-        summary.files_skipped,
-        stages.bytes_read,
-        stages.metadata.as_micros(),
-        stages.open_read.as_micros(),
-        stages.slice_match.as_micros(),
-        stages.streams,
-        stages.mixed_stream.as_micros(),
-    ))
+            write!(
+                line,
+                " {name}_count={} {name}_total_us={} {name}_max_us={} {name}_first_max_visit={}",
+                cost.count,
+                cost.total.as_micros(),
+                cost.max.as_micros(),
+                cost.first_max_visit,
+            )
+            .unwrap();
+        }
+        log(line);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::*;
 
     #[test]
@@ -174,12 +213,88 @@ mod tests {
         }
         let files = storm_search::FileIndex::from_relative_paths(paths).snapshot();
         let sample = first_text_hit(dir.path(), &files, Duration::ZERO).unwrap();
-        let record = stage_record(sample).unwrap();
+        let time = sample.first_hit_us;
+        let mut records = Vec::new();
+        sample.log(|line| records.push(line));
+        assert_eq!(records.len(), 2);
+        let record = &records[0];
         assert!(record.starts_with(&format!(
-            "find_stages first_hit_us={sample} visited=2 searched=2 skipped=0 bytes_read=15 "
+            "find_stages first_hit_us={time} visited=2 searched=2 skipped=0 bytes_read=15 "
         )));
         assert!(record.ends_with(" streams=0 mixed_stream_us=0"));
         assert_eq!(record.lines().count(), 1);
-        assert!(stage_record(sample).is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn find_io_log(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let path = PathBuf::from("private.ts");
+        let files = storm_search::FileIndex::from_relative_paths([path.clone()]).snapshot();
+        let executor = &cx.background_executor;
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let writer = || {
+            let lines = lines.clone();
+            let worker = executor.clone();
+            move |line: String| {
+                assert!(!worker.is_main_thread());
+                lines.lock().unwrap().push(line);
+            }
+        };
+        let find = || {
+            measure(
+                executor,
+                Session::FindInFiles,
+                root.clone(),
+                files.clone(),
+                Duration::ZERO,
+                writer(),
+            )
+        };
+        assert!(find().await.is_err());
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        lines.lock().unwrap().clear();
+        std::fs::write(root.join(path), "NeedleToken").unwrap();
+        let samples = find().await.unwrap();
+        {
+            let records = lines.lock().unwrap();
+            assert_eq!(records.len(), 3);
+            assert!(records[0].starts_with("find_worker "));
+            let sample = samples[0];
+            assert!(records[1].starts_with(&format!("find_stages first_hit_us={sample} ")));
+            let line = &records[2];
+            assert!(line.len() < 1024);
+            assert_eq!(line.lines().count(), 1);
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some("find_io"));
+            assert_eq!(fields.next().unwrap(), format!("first_hit_us={sample}"));
+            for name in ["open", "initial_read", "eof_check"] {
+                assert_eq!(fields.next().unwrap(), format!("{name}_count=1"));
+                let mut duration = |kind: &str| {
+                    let prefix = format!("{name}_{kind}_us=");
+                    let value = fields.next().unwrap().strip_prefix(&prefix).unwrap();
+                    value.parse::<u128>().unwrap()
+                };
+                assert_eq!(duration("total"), duration("max"));
+                assert_eq!(fields.next().unwrap(), format!("{name}_first_max_visit=1"));
+            }
+            assert_eq!(fields.next(), None);
+        }
+        lines.lock().unwrap().clear();
+        let paths = QUERIES.map(PathBuf::from);
+        let files = storm_search::FileIndex::from_relative_paths(paths).snapshot();
+        let result = measure(
+            executor,
+            Session::Search,
+            root,
+            files,
+            Duration::ZERO,
+            writer(),
+        )
+        .await;
+        assert_eq!(result.unwrap().len(), 100);
+        assert!(lines.lock().unwrap().is_empty());
     }
 }

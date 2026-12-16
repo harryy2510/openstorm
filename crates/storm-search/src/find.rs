@@ -206,6 +206,26 @@ pub struct FindSummary {
     pub cancelled: bool,
 }
 
+/// Attempts include failures. A zero ordinal means no attempts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IoCost {
+    pub count: usize,
+    pub total: Duration,
+    pub max: Duration,
+    pub first_max_visit: usize,
+}
+
+impl IoCost {
+    fn record(&mut self, visit: usize, cost: Duration) {
+        if self.count == 0 || cost > self.max {
+            self.max = cost;
+            self.first_max_visit = visit;
+        }
+        self.count += 1;
+        self.total += cost;
+    }
+}
+
 /// Aggregate diagnostic costs for one traversal. Streaming interleaves reads
 /// with matching, so its time is separate from both open/read and slice time.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -216,6 +236,9 @@ pub struct FindStages {
     pub streams: usize,
     pub metadata: Duration,
     pub open_read: Duration,
+    pub open: IoCost,
+    pub initial_read: IoCost,
+    pub eof_check: IoCost,
     pub slice_match: Duration,
     pub mixed_stream: Duration,
 }
@@ -233,13 +256,13 @@ thread_local! {
 fn diagnostic_now() -> Instant {
     #[cfg(test)]
     {
-        // Each successive interval lasts one microsecond longer.
+        // Each successive interval lasts 501 ns longer.
         thread_local! {
             static EPOCH: Instant = Instant::now();
         }
         let n = CLOCK_READS.get();
         CLOCK_READS.set(n + 1);
-        EPOCH.with(|epoch| *epoch + Duration::from_micros(n * (n + 1) / 2))
+        EPOCH.with(|epoch| *epoch + Duration::from_nanos(501 * n * (n + 1) / 2))
     }
     #[cfg(not(test))]
     Instant::now()
@@ -268,27 +291,39 @@ impl Probe<'_> {
         searcher: &mut Searcher,
         sink: &mut Collector<'_>,
     ) -> io::Result<()> {
+        let mut file = self.time(open, |s, cost| {
+            s.open.record(s.visited, cost);
+            s.open_read += cost;
+        })?;
         let mut n = 0;
-        let opened = self.time(
-            || {
-                let mut file = open()?;
-                if len <= SMALL_FILE_BYTES as u64 {
-                    // Request only the expected bytes plus one for growth.
-                    n = file.read(&mut small[..=len as usize])?;
-                    // A short read can equal stale metadata. Check EOF in the
-                    // spare byte and keep any lookahead for stream replay.
-                    if n != 0 && n as u64 == len {
-                        n += file.read(&mut small[n..=n])?;
-                    }
+        if len <= SMALL_FILE_BYTES as u64 {
+            // Request only the expected bytes plus one for growth.
+            n = self.time(
+                || file.read(&mut small[..=len as usize]),
+                |s, cost| {
+                    s.initial_read.record(s.visited, cost);
+                    s.open_read += cost;
+                },
+            )?;
+            if let Some(s) = &mut self.stages {
+                s.bytes_read += n as u64;
+            }
+            // A short read can equal stale metadata. Check EOF in the
+            // spare byte and keep any lookahead for stream replay.
+            if n != 0 && n as u64 == len {
+                let extra = self.time(
+                    || file.read(&mut small[n..=n]),
+                    |s, cost| {
+                        s.eof_check.record(s.visited, cost);
+                        s.open_read += cost;
+                    },
+                )?;
+                if let Some(s) = &mut self.stages {
+                    s.bytes_read += extra as u64;
                 }
-                Ok::<_, io::Error>(file)
-            },
-            |s, cost| s.open_read += cost,
-        );
-        if let Some(s) = &mut self.stages {
-            s.bytes_read += n as u64;
+                n += extra;
+            }
         }
-        let file = opened?;
         let bytes = &small[..n];
         let matcher = sink.matcher;
         if n as u64 == len {
@@ -835,6 +870,19 @@ mod tests {
             .collect()
     }
 
+    fn ticks(n: u64) -> Duration {
+        Duration::from_nanos(501 * n)
+    }
+
+    fn cost(count: usize, total: u64, max: u64, first_max_visit: usize) -> IoCost {
+        IoCost {
+            count,
+            total: ticks(total),
+            max: ticks(max),
+            first_max_visit,
+        }
+    }
+
     #[test]
     fn find_stage_costs() {
         let dir = TempDir::new("find-costs");
@@ -852,21 +900,24 @@ mod tests {
         let (summary, stages) = result.unwrap();
         assert_eq!(summary.total_results, 0);
         assert_eq!((summary.files_searched, summary.files_skipped), (2, 2));
-        // The clock charges 1, 3, 5 for the miss, 7, 9, 11 for binary,
-        // 13 for oversized metadata, then 15, 17, 19 for the stream.
+        // Metadata, open, initial, EOF and slice cost 1..9 and 11..19 (odd ticks).
+        // Oversized metadata costs 21. The stream costs 23, 25 and 27.
         assert_eq!(
             stages,
             FindStages {
                 visited: 4,
                 bytes_read: SMALL_FILE_BYTES as u64 + 9,
                 streams: 1,
-                metadata: Duration::from_micros(36),
-                open_read: Duration::from_micros(29),
-                slice_match: Duration::from_micros(16),
-                mixed_stream: Duration::from_micros(19),
+                metadata: ticks(56),
+                open_read: ticks(85),
+                open: cost(3, 41, 25, 4),
+                initial_read: cost(2, 20, 15, 2),
+                eof_check: cost(2, 24, 17, 2),
+                slice_match: ticks(28),
+                mixed_stream: ticks(27),
             }
         );
-        assert_eq!(CLOCK_READS.get(), 20);
+        assert_eq!(CLOCK_READS.get(), 28);
     }
 
     fn search_reader(
@@ -874,6 +925,17 @@ mod tests {
         len: u64,
         stages: Option<&mut FindStages>,
     ) -> (io::Result<()>, Vec<Hit>) {
+        search_open(|| Ok(reader), len, stages)
+    }
+
+    fn search_open<R: Read>(
+        open: impl FnOnce() -> io::Result<R>,
+        len: u64,
+        mut stages: Option<&mut FindStages>,
+    ) -> (io::Result<()>, Vec<Hit>) {
+        if let Some(s) = &mut stages {
+            s.visited += 1;
+        }
         let options = FindOptions::new("needle");
         let matcher = build_matcher(&options).unwrap();
         let cancel = Cancel::new();
@@ -894,7 +956,7 @@ mod tests {
         };
         CLOCK_READS.set(0);
         let result = Probe { stages }.search(
-            || Ok(reader),
+            open,
             len,
             &mut [0; SMALL_FILE_BYTES + 1],
             &mut build_searcher(&options),
@@ -912,9 +974,9 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].preview, "needle");
         assert_eq!((stages.bytes_read, stages.streams), (7, 1));
-        assert_eq!(stages.open_read, Duration::from_micros(1));
+        assert_eq!(stages.open_read, ticks(4));
         assert_eq!(stages.slice_match, Duration::ZERO);
-        assert_eq!(stages.mixed_stream, Duration::from_micros(3));
+        assert_eq!(stages.mixed_stream, ticks(5));
     }
 
     fn needle(line: u64) -> Hit {
@@ -1036,16 +1098,20 @@ mod tests {
             let (result, _) = search_reader(&mut reader, 3, measured.then_some(&mut stages));
             result.unwrap();
             if measured {
-                assert_eq!(&reader.1[..2], &[1, 1]);
-                assert!(reader.1[2..].iter().all(|&clock| clock == 3));
-                assert_eq!(CLOCK_READS.get(), 4);
+                assert_eq!(&reader.1[..2], &[3, 5]);
+                assert!(reader.1[2..].iter().all(|&clock| clock == 7));
+                assert_eq!(CLOCK_READS.get(), 8);
                 assert_eq!(
                     stages,
                     FindStages {
                         bytes_read: 7,
                         streams: 1,
-                        open_read: Duration::from_micros(1),
-                        mixed_stream: Duration::from_micros(3),
+                        visited: 1,
+                        open_read: ticks(9),
+                        open: cost(1, 1, 1, 1),
+                        initial_read: cost(1, 3, 3, 1),
+                        eof_check: cost(1, 5, 5, 1),
+                        mixed_stream: ticks(7),
                         ..FindStages::default()
                     }
                 );
@@ -1058,14 +1124,18 @@ mod tests {
             let (result, _) = search_reader(&mut reader, 7, measured.then_some(&mut stages));
             result.unwrap();
             if measured {
-                assert_eq!(reader.1, [1, 1]);
-                assert_eq!(CLOCK_READS.get(), 4);
+                assert_eq!(reader.1, [3, 5]);
+                assert_eq!(CLOCK_READS.get(), 8);
                 assert_eq!(
                     stages,
                     FindStages {
                         bytes_read: 7,
-                        open_read: Duration::from_micros(1),
-                        slice_match: Duration::from_micros(3),
+                        visited: 1,
+                        open_read: ticks(9),
+                        open: cost(1, 1, 1, 1),
+                        initial_read: cost(1, 3, 3, 1),
+                        eof_check: cost(1, 5, 5, 1),
+                        slice_match: ticks(7),
                         ..FindStages::default()
                     }
                 );
@@ -1078,12 +1148,16 @@ mod tests {
             let (result, _) = search_reader(reader, 7, measured.then_some(&mut stages));
             assert!(result.is_err());
             if measured {
-                assert_eq!(CLOCK_READS.get(), 2);
+                assert_eq!(CLOCK_READS.get(), 6);
                 assert_eq!(
                     stages,
                     FindStages {
                         bytes_read: 7,
-                        open_read: Duration::from_micros(1),
+                        visited: 1,
+                        open_read: ticks(9),
+                        open: cost(1, 1, 1, 1),
+                        initial_read: cost(1, 3, 3, 1),
+                        eof_check: cost(1, 5, 5, 1),
                         ..FindStages::default()
                     }
                 );
@@ -1091,6 +1165,59 @@ mod tests {
                 assert_eq!(CLOCK_READS.get(), 0);
             }
         }
+    }
+
+    #[test]
+    fn find_io_costs() {
+        let mut s = FindStages::default();
+        let fail = || Err::<io::Empty, _>(io::Error::other("open failed"));
+        let (result, _) = search_open(fail, 7, Some(&mut s));
+        assert_eq!(result.unwrap_err().to_string(), "open failed");
+        assert_eq!(s.open, cost(1, 1, 1, 1));
+        assert_eq!(s.open_read, ticks(1));
+        assert!(search_reader(ReadFailure, 7, Some(&mut s)).0.is_err());
+        assert_eq!(s.initial_read, cost(1, 3, 3, 2));
+        assert_eq!(s.open_read, ticks(5));
+        assert_eq!(s.bytes_read, 0);
+
+        let reader = b"needle".as_slice().chain(ReadFailure);
+        assert!(search_reader(reader, 6, Some(&mut s)).0.is_err());
+        assert_eq!(s.bytes_read, 6);
+        assert_eq!(s.eof_check, cost(1, 5, 5, 3));
+        search_reader(io::empty(), 0, Some(&mut s)).0.unwrap();
+        assert_eq!(s.slice_match, ticks(5));
+        assert_eq!(s.eof_check.count, 1);
+
+        let short = b"nee".as_slice().chain(b"dle".as_slice());
+        let (result, hits) = search_reader(short, 6, Some(&mut s));
+        result.unwrap();
+        assert_eq!(hits, [needle(1)]);
+        assert_eq!(s.mixed_stream, ticks(5));
+
+        let mut prefix = vec![b'x'; SMALL_FILE_BYTES - 4];
+        prefix.extend_from_slice(b"\nnee");
+        let growing = prefix.as_slice().chain(b"dle".as_slice());
+        let len = SMALL_FILE_BYTES as u64;
+        let (result, hits) = search_reader(growing, len, Some(&mut s));
+        result.unwrap();
+        assert_eq!(hits, [needle(2)]);
+        assert_eq!(s.mixed_stream, ticks(12));
+        let large = vec![b'x'; SMALL_FILE_BYTES + 1];
+        search_reader(&large[..], len + 1, Some(&mut s)).0.unwrap();
+        assert_eq!(s.mixed_stream, ticks(15));
+        assert_eq!(s.streams, 3);
+        assert_eq!(s.bytes_read, 2 * len + 16);
+        // Each simulated file resets the clock. Equal costs keep the first visit.
+        assert_eq!(s.open, cost(7, 7, 1, 1));
+        assert_eq!(s.initial_read, cost(5, 15, 3, 2));
+        assert_eq!(s.eof_check, cost(2, 10, 5, 3));
+        assert_eq!(s.open_read, ticks(32));
+        let total = s.open.total + s.initial_read.total + s.eof_check.total;
+        assert_eq!(s.open_read, total);
+        let mut zero = IoCost::default();
+        zero.record(4, Duration::ZERO);
+        zero.record(5, Duration::ZERO);
+        assert_eq!(zero, cost(2, 0, 0, 4));
     }
 
     #[test]
