@@ -139,3 +139,32 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 ## Project teardown
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
+
+## Run interpreter discovery
+
+Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:349,361`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).
+
+For [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) assignments, record both the interpreter path and NODE_ENV with a competing node on PATH. Keep that competitor available when testing a missing override (`crates/storm-run/tests/configuration.rs:402,527`).
+
+For native package managers, symlink each name to `/bin/sh` and write the recorder as `web/run` (`crates/storm-run/tests/configuration.rs:418-427`). [POSIX sh](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html) opens the command file in the working directory. Print `"$0"` and `"$@"` one per line to check argument boundaries, including empty arguments. A multicall `/bin/echo` can reject the manager name.
+
+On Linux, use an executable shim whose shebang names a missing interpreter. [execvp continues searching after ENOENT](https://github.com/bminor/glibc/blob/glibc-2.39/posix/execvpe.c#L136-L163). Have a competing node write a marker, then require no marker and a failed launch naming the shim (`crates/storm-run/tests/configuration.rs:432-455`).
+
+A pinned wrapper can bypass PATH. In `run_interpreter` (`crates/storm-run/tests/configuration.rs:379-399`), launch [`/usr/bin/env node`](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) separately with the same resolved child PATH. Check the fallback recorder first, then keep it available and require the override's exact path for both npm and pnpm.
+
+For pending Run discovery, retain the panel's task in the test while stopping, replacing or closing it. Otherwise dropping the task can cancel the suspended future before it reaches the post-probe guard. Release the worker with a oneshot, drain the executor and assert `Task::is_ready` before inspecting the panel (`futures-channel` 0.3.34 `src/oneshot.rs:104,341,455`, `gpui-pre-scheduler` 0.3.16 `src/executor.rs:600`, `crates/storm-app/src/run_panel/tests/discovery.rs`, `run_pending`).
+
+## Debug adapter environment
+
+Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` invocation from the adapter (`crates/storm-debug/src/mock_shutdown.py:44-55`). Keep the absolute forwarding shim outside the two competing search directories. Check its invoked name and the DAP runtime separately. [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) preserves unrelated inherited variables and [current_dir](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir) makes relative program paths ambiguous (`crates/storm-debug/src/lib.rs:136-143`).
+
+## Mounted Problems
+
+- Inspect the last frame with `Window::painted_quads` (gpui-pre 0.3.16 `src/window.rs:3504,3751`). Match the scaled 3 px error fill at distinct horizontal positions in a vertical split (`crates/storm-editor/src/editor.rs:2511-2518`).
+- GPUI's deterministic scheduler polls background work while advancing time (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:452-470`). For a stalled child, poll the same future on a real thread with `block_on` (futures-executor 0.3.34 `src/local_pool.rs:313`). Require `test_kill_process` to return `SRCH` for the recorded PID after cancellation (rustix 1.1.6 `src/process/kill.rs:65`). For stale replies, hold the finished result before publication with oneshots (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`).
+
+## Find in Files stage costs
+
+A [short read](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) can leave a tail. Split a match between chained byte slices and check the whole hit, with the replayed prefix counted once (`crates/storm-search/src/find.rs:263,867`). Use the production searcher for this test. grep-regex 0.1.15 sets a CRLF terminator in `src/matcher.rs:322-329` and grep-searcher 0.1.18 checks it in `src/searcher/mod.rs:859-875`.
+
+For large files, grep-searcher 0.1.18 defaults to no mmap and no multiline search (`src/searcher/mmap.rs:22-23`, `src/searcher/mod.rs:199-201`). Its `search_path` opens the file and delegates to `search_reader` under those settings (`src/searcher/mod.rs:658-671,704-742,785-817`). Count file reads below that reader. Report its combined read and match time separately from the initial open/read and from `search_slice`. The app uses one temporary project (tempfile 3.27.0 `src/dir/mod.rs:64,379`) to check the single-use stderr record in `crates/storm-app/src/perf/search.rs:138`.

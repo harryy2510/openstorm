@@ -27,7 +27,7 @@ pub(super) mod diff_rows;
 mod history;
 
 const PANEL: &str = "git";
-const SCAN_DELAY: Duration = Duration::from_millis(240);
+pub(crate) const SCAN_DELAY: Duration = Duration::from_millis(240);
 
 actions!(openstorm, [ToggleGit, RefreshGit]);
 
@@ -430,6 +430,20 @@ impl Render for GitPanel {
     }
 }
 
+pub(crate) async fn git_worker<T: Send + 'static>(
+    executor: &gpui_kit::BackgroundExecutor,
+    observer: crate::perf::Observer,
+    scan: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    executor.timer(SCAN_DELAY).await;
+    executor
+        .spawn(async move {
+            let _scan = crate::perf::Scan::Git.start(&observer);
+            scan()
+        })
+        .await
+}
+
 impl MainWindow {
     pub(crate) fn perf_compare_worktree(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let Some(change) = self
@@ -550,14 +564,12 @@ impl MainWindow {
         };
         let executor = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
-            executor.timer(SCAN_DELAY).await;
-            let result = executor
-                .spawn(async move {
-                    let status = read_status(&dir, Arc::clone(&active))?;
-                    let changes = needs_rows.then(|| ChangeList::build(&status, &active));
-                    Ok((status, changes))
-                })
-                .await;
+            let result = git_worker(&executor, Default::default(), move || {
+                let status = read_status(&dir, Arc::clone(&active))?;
+                let changes = needs_rows.then(|| ChangeList::build(&status, &active));
+                Ok((status, changes))
+            })
+            .await;
             this.update(cx, |this, cx| {
                 this.git.scan = None;
                 let (status, changes, error) = match result {

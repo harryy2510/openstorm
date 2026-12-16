@@ -4,6 +4,26 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D27 Snapshot lint in Problems (2026-12-16)
+
+- A project runs one Problems job at a time. An edit or final tab close signals cancellation immediately. Keep the slot until the worker has reaped its helper. Dropping the project also signals cancellation.
+- A file can reopen with its old version. Match both the version and the rope before publishing findings, fixes or errors.
+- Keep native Oxlint and TypeScript findings when type-aware lint fails. Show the first current failure in the header even when the row limit hides its file. Replace the status on the next snapshot.
+
+## D26 Ordinary editor stderr retention (2026-12-16)
+
+- A later round used to erase an earlier session's stderr. Keep a 64 KiB prefix per role, round and session, including a truncation marker on overflow. Three paired rounds retain at most 768 KiB of editor stderr.
+- End capture at app teardown. Shut down the shared Unix socket writer and drain queued data so a helper holding stderr cannot stall the harness or invalidate a complete session.
+- Write the index after each attempt so diagnostics survive a failed run. Only validated sessions get report offsets. Keep the index separate from D15 reports and gate inputs.
+
+## D25 Run interpreter selection (2026-12-16)
+
+- Finder launches can lack the [Homebrew directories](https://docs.brew.sh/Installation). Use absolute PATH entries first, then the Apple silicon and Intel bin directories on macOS.
+- Inspect the manager's first 512 bytes for an env-node shebang. Resolve the manager before prepending an explicit Node directory. Reject an override that the wrapper cannot select by name. Direct Node and Vitest runs accept renamed executables.
+- Accept simple literal assignments before node in [env -S](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html) launchers. Reject PATH changes and unsupported split syntax so the launcher cannot silently replace the selected interpreter.
+- Pass an explicit Node path to /usr/bin/env as an absolute command with literal assignments, interpreter flags and the original manager path. A stale shim can pass access checks and still let a name lookup fall through to a different Node. Reject '=' in the override for these wrappers because env parses that argument as an assignment.
+- [Empty PATH entries can search cwd](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html). When a direct override needs no search and no directories remain, use /dev/null as a non-searchable child PATH.
+
 ## D24 Private reference dispatch (2026-12-16)
 
 - A public PR must never schedule work on the owner's MacBook. Ship an inert template and require a protected private workflow and a runner group restricted to that workflow and ref.

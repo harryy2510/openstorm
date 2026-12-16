@@ -8802,7 +8802,10 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "oxc_syntax",
+ "rustix",
  "salsa",
+ "serde",
+ "serde_json",
  "storm-workspace",
 ]
 

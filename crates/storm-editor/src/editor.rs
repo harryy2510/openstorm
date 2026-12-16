@@ -124,6 +124,9 @@ pub struct PaintedView {
     pub bytes: usize,
     pub lines: usize,
     pub caret: usize,
+    /// Count and last (display row, error) from the painted problem gutter.
+    pub problem_count: usize,
+    pub last_problem: Option<(usize, bool)>,
     pub before_caret: Option<char>,
     pub caret_visible: bool,
     pub row: usize,
@@ -2489,6 +2492,8 @@ impl Editor {
                     bytes: rope.len_bytes(),
                     lines: buffer.line_count(),
                     caret: self.head,
+                    problem_count: 0,
+                    last_problem: None,
                     before_caret: self.head.checked_sub(1).map(|offset| rope.char(offset)),
                     caret_visible: caret_bounds.is_some_and(|rect| {
                         self.left <= caret.column
@@ -2593,6 +2598,10 @@ fn paint(
                         size(px(3.), line_height * 0.4),
                     );
                     window.paint_quad(fill(rect, color));
+                    if let Some((_, painted)) = &mut view {
+                        painted.problem_count += 1;
+                        painted.last_problem = Some((line, error));
+                    }
                 }
                 GutterMarker::Change(change) => {
                     let (color, height) = match change {

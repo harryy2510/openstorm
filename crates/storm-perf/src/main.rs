@@ -5,18 +5,20 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use storm_perf::idle::{Role, Sample};
-use storm_perf::session::{self, Run};
+use storm_perf::session::{self, IdleRun, Run};
 use storm_perf::{
     Budgets, FRAME_MS_120HZ, Kind, MAX_REGRESSION, Report, Row, Verdict, compare, markdown, median,
     passed, percentile, process,
 };
 
+mod editor_logs;
 mod large;
 mod projects;
 mod search_fixture;
@@ -103,11 +105,39 @@ struct Samples {
     scroll_over: Vec<f64>,
     rss_mb: Option<f64>,
     idle_cpu: Option<(Duration, Duration, Duration)>,
+    focus: Option<(bool, bool)>,
     file_search: Vec<f64>,
     file_search_sessions: Vec<Vec<f64>>,
     text_search: Vec<f64>,
     analysis_cold: Vec<f64>,
     analysis_saved: Vec<f64>,
+}
+
+trait Meter {
+    fn sleep(&mut self, duration: Duration);
+    fn rss(&mut self, pid: u32) -> io::Result<u64>;
+    fn cpu(&mut self, pid: u32) -> io::Result<Duration>;
+    fn elapsed(&mut self, start: Instant) -> Duration;
+}
+
+struct System;
+
+impl Meter for System {
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn rss(&mut self, pid: u32) -> io::Result<u64> {
+        process::rss_bytes(pid)
+    }
+
+    fn cpu(&mut self, pid: u32) -> io::Result<Duration> {
+        process::cpu_time(pid)
+    }
+
+    fn elapsed(&mut self, start: Instant) -> Duration {
+        start.elapsed()
+    }
 }
 
 impl Target {
@@ -174,35 +204,34 @@ impl Target {
         Ok(())
     }
 
-    fn measure_idle(&mut self, idle: Duration) -> io::Result<()> {
-        let mut run = self.start("startup", None)?;
-        run.wait_for("first_frame", SESSION_TIMEOUT)?;
-        thread::sleep(SETTLE);
+    fn measure_idle(
+        &mut self,
+        idle: Duration,
+        legacy: bool,
+        meter: &mut impl Meter,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let log = self.work.join("idle.log");
+        let mut run = IdleRun::start(&self.app, &self.env, &log)?;
+        let capable = run.first_frame(legacy, SESSION_TIMEOUT)?;
+        meter.sleep(SETTLE);
+        let start = capable.then(|| run.begin(timeout)).transpose()?;
         let pid = run.pid();
-        self.samples.rss_mb = Some(process::rss_bytes(pid)? as f64 / (1024. * 1024.));
-        let before = process::cpu_time(pid)?;
-        let start = Instant::now();
-        thread::sleep(idle);
-        let used = process::cpu_time(pid)?.saturating_sub(before);
-        self.samples.idle_cpu = Some((used, idle, start.elapsed()));
-        Ok(())
-    }
-
-    fn measure_editor(&mut self, small: &Path, large: &Path) -> io::Result<()> {
-        let mut run = self.start("type", Some(small))?;
-        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
-        let (typed, missed) = run.frames("keystrokes", SESSION_TIMEOUT)?;
-        drop(run);
-        let mut run = self.start("scroll", Some(large))?;
-        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
-        let (samples, missing) = run.frames("scroll", SESSION_TIMEOUT)?;
-        let over = samples.iter().filter(|&&ms| ms > FRAME_MS_120HZ).count();
-        self.samples.keystrokes.extend(&typed);
-        self.samples.keystroke_sessions.push(typed);
-        self.samples.keystrokes_missed.push(missed);
-        self.samples.scroll_over.push(over as f64 + missing);
-        self.samples.scroll.extend(&samples);
-        self.samples.scroll_sessions.push(samples);
+        let rss = meter.rss(pid)?;
+        let before = meter.cpu(pid)?;
+        let clock = Instant::now();
+        meter.sleep(idle);
+        let used = meter.cpu(pid)?.saturating_sub(before);
+        let elapsed = meter.elapsed(clock);
+        self.samples.focus = match start {
+            Some(active) => Some((active, run.finish(active, timeout)?)),
+            None => {
+                run.close()?;
+                None
+            }
+        };
+        self.samples.rss_mb = Some(rss as f64 / (1024. * 1024.));
+        self.samples.idle_cpu = Some((used, idle, elapsed));
         Ok(())
     }
 
@@ -271,11 +300,7 @@ impl Target {
     ) -> io::Result<Report> {
         let mut report = self.report(paired, probe_only);
         if let Some((used, interval, elapsed)) = self.samples.idle_cpu {
-            let (role, rev, id) = if self.name == "pr" {
-                (Role::Candidate, "--revision", "--run-id")
-            } else {
-                (Role::Baseline, "--base-revision", "--base-run-id")
-            };
+            let (role, rev, id) = self.source_flags();
             if let Some(revision) = flag(args, rev) {
                 report.idle = Some(Sample {
                     role,
@@ -284,8 +309,15 @@ impl Target {
                     process_cpu_seconds: used.as_secs_f64(),
                     sample_seconds: interval.as_secs_f64(),
                     elapsed_seconds: elapsed.as_secs_f64(),
+                    active_at_start: self.samples.focus.map(|flags| flags.0),
+                    active_throughout: self.samples.focus.map(|flags| flags.1),
                 });
                 report.check_idle(role)?;
+                if role == Role::Baseline
+                    && let Some(candidate) = flag(args, "--revision")
+                {
+                    check_self_pair(&report, candidate, number(args, "--run-id", 0)?)?;
+                }
             }
         }
         Ok(report)
@@ -411,14 +443,19 @@ impl Target {
     }
 }
 
+fn editor_interval(args: &[String]) -> io::Result<Option<Duration>> {
+    let idle = Duration::from_secs(number(args, "--idle-secs", 60)?);
+    let probe = args
+        .iter()
+        .any(|arg| arg == "--search-only" || arg == "--analysis-only");
+    Ok((!probe).then_some(idle))
+}
+
 fn run(args: &[String]) -> io::Result<bool> {
     let app = flag(args, "--app").ok_or_else(|| io::Error::other(USAGE))?;
     let out = PathBuf::from(flag(args, "--out").unwrap_or("perf-report.json"));
     let base_out = PathBuf::from(flag(args, "--base-out").unwrap_or("perf-main.json"));
     let work = PathBuf::from(flag(args, "--work").unwrap_or("target/perf"));
-    let runs = number(args, "--runs", 3)?.max(1);
-    let launches = number(args, "--launches", 3)?.max(1);
-    let idle = Duration::from_secs(number(args, "--idle-secs", 60)?);
     let app_env = flag(args, "--app-env")
         .map(|pair| {
             pair.split_once('=')
@@ -441,22 +478,14 @@ fn run(args: &[String]) -> io::Result<bool> {
         ));
     }
     let paired = targets.len() == 2;
-    let search = if analysis_only {
-        None
-    } else {
-        let cache = flag(args, "--search-cache").map_or(work.as_path(), Path::new);
-        Some(search_fixture::prepare(cache)?)
-    };
-    if !search_only && !analysis_only {
-        measure_editor_session(&mut targets, &work, runs, launches, idle)?;
-    }
-    if let Some(fixture) = search {
-        measure_project(&mut targets, &fixture, runs, Target::measure_search)?;
-    }
-    if !search_only {
-        let fixture = analysis_fixture(&work)?;
-        measure_project(&mut targets, &fixture, runs, Target::measure_analysis)?;
-    }
+    measure_sessions(
+        &mut targets,
+        &work,
+        args,
+        &mut System,
+        search_fixture::prepare,
+        analysis_fixture,
+    )?;
     for target in &targets {
         let path = if target.name == "pr" { &out } else { &base_out };
         let report = target.report_with_idle(args, paired, search_only || analysis_only)?;
@@ -465,6 +494,40 @@ fn run(args: &[String]) -> io::Result<bool> {
         eprintln!("storm-perf: wrote {}", path.display());
     }
     Ok(true)
+}
+
+fn measure_sessions(
+    targets: &mut [Target],
+    work: &Path,
+    args: &[String],
+    meter: &mut impl Meter,
+    prepare_search: fn(&Path) -> io::Result<PathBuf>,
+    prepare_analysis: fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<()> {
+    let runs = number(args, "--runs", 3)?.max(1);
+    let launches = number(args, "--launches", 3)?.max(1);
+    let idle = editor_interval(args)?;
+    let search = if args.iter().any(|arg| arg == "--analysis-only") {
+        None
+    } else {
+        let cache = flag(args, "--search-cache").map_or(work, Path::new);
+        Some(prepare_search(cache)?)
+    };
+    if idle.is_some() {
+        measure_editor_session(targets, work, runs, launches, args)?;
+    }
+    if let Some(fixture) = search {
+        measure_project(targets, &fixture, runs, Target::measure_search)?;
+    }
+    if !args.iter().any(|arg| arg == "--search-only") {
+        let fixture = prepare_analysis(work)?;
+        measure_project(targets, &fixture, runs, Target::measure_analysis)?;
+    }
+    // D15 keeps both idle windows outside all timed rounds, including project probes.
+    if let Some(idle) = idle {
+        measure_idle_pair(targets, idle, meter)?;
+    }
+    Ok(())
 }
 
 fn measure_project(
@@ -508,8 +571,9 @@ fn measure_editor_session(
     work: &Path,
     runs: u64,
     launches: u64,
-    idle: Duration,
+    args: &[String],
 ) -> io::Result<()> {
+    let mut logs = editor_logs::Index::new(work, args)?;
     let small = session::write_source(work, 5_000)?;
     let large = session::write_source(work, 10_000)?;
 
@@ -542,23 +606,35 @@ fn measure_editor_session(
             }
         }
         let mut order = targets.iter_mut();
-        if paired && round % 2 == 1 {
-            order
-                .next_back()
-                .expect("paired target")
-                .measure_editor(&small, &large)?;
-        }
-        for target in order {
+        for position in 1..=order.len() {
+            let target = if round % 2 == 1 {
+                order.next_back()
+            } else {
+                order.next()
+            }
+            .expect("one turn per target");
             eprintln!(
                 "storm-perf: editor round {} of {runs}, {}",
                 round + 1,
                 target.name
             );
-            target.measure_editor(&small, &large)?;
+            logs.measure(target, round + 1, position, &small, &large)?;
         }
     }
+    Ok(())
+}
+
+fn measure_idle_pair(
+    targets: &mut [Target],
+    idle: Duration,
+    meter: &mut impl Meter,
+) -> io::Result<()> {
+    let candidate = targets[0].app.metadata()?;
     for target in targets {
-        target.measure_idle(idle)?;
+        let app = target.app.metadata()?;
+        let same_file = (app.dev(), app.ino()) == (candidate.dev(), candidate.ino());
+        let legacy = target.name == "main" && !same_file;
+        target.measure_idle(idle, legacy, meter, Duration::from_secs(5))?;
     }
     Ok(())
 }
@@ -594,6 +670,18 @@ fn budget_mode(args: &[String]) -> io::Result<Budgets> {
     }
 }
 
+// CI also identifies a self-pair by source, even when the binary was copied.
+fn check_self_pair(base: &Report, revision: &str, run_id: u64) -> io::Result<()> {
+    if let Some(sample) = &base.idle
+        && sample.revision.eq_ignore_ascii_case(revision)
+        && sample.run_id == run_id
+        && sample.active_at_start.is_none()
+    {
+        return Err(io::Error::other("missing self-pair idle focus"));
+    }
+    Ok(())
+}
+
 fn compare_files(args: &[String]) -> io::Result<bool> {
     let report = read_report(Path::new(
         flag(args, "--report").ok_or_else(|| io::Error::other(USAGE))?,
@@ -605,6 +693,9 @@ fn compare_files(args: &[String]) -> io::Result<bool> {
         report.check_idle(Role::Candidate)?;
         if let Some(base) = &baseline {
             base.check_idle(Role::Baseline)?;
+            if let Some(sample) = &report.idle {
+                check_self_pair(base, &sample.revision, sample.run_id)?;
+            }
         }
     }
     // A baseline from another kind of machine says nothing about this one.
@@ -685,6 +776,9 @@ fn append_session_failures(out: &mut String, rows: &[Row], base: &Report, report
 }
 
 #[cfg(test)]
+mod idle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -712,6 +806,7 @@ mod tests {
                         Duration::from_secs(30),
                         Duration::from_secs(31),
                     )),
+                    focus: Some((true, true)),
                     ..Samples::default()
                 },
             };
