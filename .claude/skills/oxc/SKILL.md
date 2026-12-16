@@ -50,6 +50,8 @@ On Unix, check the canonical regular file with `rustix::fs::access` and `Access:
 
 In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:85-121,151-162,345-474`).
 
+Keep the native messages returned by `run_source` before selecting or running tsgolint (pinned `crates/oxc_linter/src/lint_runner.rs:316-335,352`). In OpenStorm, `lint_report` returns the helper error alongside the sorted native findings (`crates/storm-analysis/src/lint.rs:145-216`). The strict `lint_cancellable` API still returns a helper failure as an error.
+
 ### Does the paired scroll session exercise lint?
 
 The harness opens a 10,000-line file (`crates/storm-perf/src/main.rs:191-203,513-514`). A file window has no project root or tree (`crates/storm-app/src/lib.rs:489,723`), so `queue_problems` returns before spawning the lint worker (`crates/storm-app/src/problems.rs:209-218,299-301`). To exercise helper selection, open a project with `options.typeAware` set to true (`crates/storm-analysis/src/lint.rs:130-185`).
@@ -62,3 +64,7 @@ In each paired artifact, identify the binaries by `idle.revision` and `idle.run_
 | [49719728320](https://github.com/harryy2510/openstorm/actions/runs/49719728320/artifacts/16964871453) | 1d2ffd7 (9, 4, 6) | 769efb2 (13, 4, 1) | 0.33 |
 
 A hosted regression must exceed 5%, three frames per session and three standard deviations of counting noise (`crates/storm-perf/src/lib.rs:125-130,258-260,303-308,330-332`). Only the first pair crossed all three. The reports do not establish its cause or certify the reference Mac's zero-drop budget (D15).
+
+### Clean lint snapshots
+
+The default plugins include Unicorn and correctness rules warn by default (pinned `crates/oxc_linter/src/config/plugins.rs:124-128`, `config/config_builder.rs:285-293,546-558`). An empty TypeScript file produces `unicorn(no-empty-file)` (`rules/unicorn/no_empty_file.rs:94-125`). Use a named export for a clean snapshot. Check for zero rows immediately after an edit and check the new snapshot separately after the debounce.
