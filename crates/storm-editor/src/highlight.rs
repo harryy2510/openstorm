@@ -487,6 +487,11 @@ impl Highlighter {
         })
     }
 
+    #[cfg(feature = "scroll-work")]
+    pub(crate) fn accepts(&self, output: &JobOutput) -> bool {
+        output.result.is_ok() && output.version == self.version
+    }
+
     /// Takes the result of a job. The tree always comes back, so edits stay incremental. The
     /// spans are kept only if the text has not changed since the job started, and dropped
     /// otherwise. Returns whether the spans held changed.
