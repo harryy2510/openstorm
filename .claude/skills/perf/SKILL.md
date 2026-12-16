@@ -172,3 +172,9 @@ On PRs, inspect the separate `scroll-work` artifact after the ordinary Mac sessi
 In `comparison.json`, read all six ordinary sessions by role, round and position alongside each diagnostic's on-time and late groups. Divide totals by that group's painted frame count only when nonzero. Phases in ns are foreground highlight sync, row preparation, paint and residual. Off has zero diagnostic reads and work, so its entire elapsed interval is residual. Counts are text layout, gutter shaping (each exposed, overlapping), jobs during the step and jobs in the preceding gap (each launches, accepted deliveries). These are calls, including cache hits, at GPUI 0.3.16 `src/text_system.rs:865,685`. The app writes after timing via its background executor (`src/app.rs:2644`, `src/executor.rs:120`, gpui-pre-scheduler `src/executor.rs:610`).
 
 Keep raw nanoseconds through reconciliation before D14 truncation. Serde JSON 1.0.157 serializes u128 within u64 range (`src/value/ser.rs:134`). Compare counts and durations without subtracting probe costs. These CPU-side intervals cannot attribute GPU time, replace D15 or clear #116.
+
+## Overlapping editor rows (T119)
+
+GPUI 0.3.16 builds decoration runs in `src/text_system.rs:685-714` and resolves font runs before the layout cache lookup at `:865-881`. Share the clipped text layout and shaped gutter number for one viewport in the same window (`src/window.rs:2959,8486`). Recompute markers every frame. Sync highlights before preparing rows so crossing 8 MiB clears shifted spans. A returned syntax window can recolor unchanged text. See `crates/storm-editor/src/editor.rs:1556-1562,2352-2436`.
+
+In `scroll_work_counts`, the first step starts cold, the second keeps the held job and reuses the overlap, and the third edits the source. Expect ten exposed layout and gutter calls per step and zero overlapping calls only on step two. Compare the six indexed ordinary scroll sessions separately.

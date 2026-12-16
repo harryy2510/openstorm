@@ -12,6 +12,7 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
     let frames = Rc::new(RefCell::new(Vec::new()));
     editor.update(cx, |editor, _| {
         editor.highlighter = Some(Highlighter::new(Language::TypeScript));
+        editor.viewport.take();
         editor.held = Some(None);
         editor.work = Some(probe.clone());
         let observer = probe.clone();
@@ -45,9 +46,10 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
         let after = editor.read_with(cx, |e, _| e.layout().visible_lines());
         assert_eq!(after.start, step * 10);
         let overlap = after.clone().filter(|row| before.contains(row)).count();
-        let expected = [after.len() - overlap, overlap];
-        assert_eq!(expected[0], 10);
-        assert!(expected[1] > 0);
+        assert_eq!(after.len() - overlap, 10);
+        assert!(overlap > 0);
+        // Only step two shares the previous revision and syntax window.
+        let expected = [10, if step == 2 { 0 } else { overlap }];
         let frames = frames.borrow();
         let work = &frames[0];
         assert_eq!(work.text, expected);
