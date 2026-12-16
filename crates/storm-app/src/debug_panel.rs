@@ -146,10 +146,13 @@ impl DebugPanel {
             let adapter = debug_adapter(adapter)?;
             let root = root.canonicalize()?;
             let launch = match launch {
-                DebugLaunch::Node { program, arguments } => DebugLaunch::Node {
-                    program: program.canonicalize()?,
-                    arguments,
-                },
+                DebugLaunch::Node { program, arguments } => {
+                    require_stop_tools(&path)?;
+                    DebugLaunch::Node {
+                        program: program.canonicalize()?,
+                        arguments,
+                    }
+                }
                 chrome => chrome,
             };
             DebugSession::start_with_path(node, adapter, root, launch, breakpoints, Some(path))
@@ -457,6 +460,23 @@ impl Render for DebugPanel {
             )
             .child(rows)
     }
+}
+
+// js-debug runs sh by name on Stop and uses pgrep to find descendants.
+// Check the adapter's actual PATH without adding competing Node installations.
+fn require_stop_tools(path: &std::ffi::OsStr) -> io::Result<()> {
+    for tool in ["sh", "pgrep"] {
+        if !env::split_paths(path).any(|dir| {
+            let file = dir.join(tool);
+            file.is_file() && rustix::fs::access(&file, rustix::fs::Access::EXEC_OK).is_ok()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Add {tool} to PATH to stop Node and its children."),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn debug_adapter(adapter: Option<PathBuf>) -> io::Result<PathBuf> {

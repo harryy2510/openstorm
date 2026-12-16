@@ -133,6 +133,8 @@ async fn debug_node_errors(cx: &mut TestAppContext) {
     let mut run = Mounted::open(cx, "").await;
     run.recorder();
     let root = run.root.clone();
+    symlink("/bin/sh", root.join("competitor/sh")).unwrap();
+    symlink("/usr/bin/pgrep", root.join("competitor/pgrep")).unwrap();
     let dangling = root.join("dangling");
     symlink(root.join("missing"), &dangling).unwrap();
     let disabled = root.join("disabled");
@@ -171,6 +173,40 @@ async fn debug_node_errors(cx: &mut TestAppContext) {
     let program = root.join("debug.cjs");
     let expected = format!("pwa-node\n{}\n{}", text(&shim), text(&program));
     run.recorded(&shim, &expected);
+}
+
+#[gpui_kit::test]
+async fn debug_node_stop_tools(cx: &mut TestAppContext) {
+    let mut run = Mounted::open(cx, "").await;
+    run.recorder();
+    let root = run.root.clone();
+    let fallback = root.join("Homebrew bin");
+    let shim = fallback.join("node");
+    tool(&shim, RECORDER);
+    run.panel.update(&mut run.cx, |panel, _| {
+        panel.tools.path = None;
+        panel.tools.fallback = vec![fallback.clone()];
+    });
+    run.reject(None, "Add sh to PATH");
+
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    symlink("/bin/sh", bin.join("sh")).unwrap();
+    run.panel.update(&mut run.cx, |panel, _| {
+        panel.tools.path = Some(bin.clone().into_os_string());
+    });
+    run.reject(None, "Add pgrep to PATH");
+    fs::write(bin.join("pgrep"), "").unwrap();
+    run.reject(None, "Add pgrep to PATH");
+
+    fs::remove_file(bin.join("pgrep")).unwrap();
+    symlink("/usr/bin/pgrep", bin.join("pgrep")).unwrap();
+    run.cx.dispatch_action(DebugCurrentFile);
+    let program = root.join("debug.cjs");
+    let expected = format!("pwa-node\n{}\n{}", text(&shim), text(&program));
+    run.recorded(&shim, &expected);
+    let path = env::join_paths([bin, fallback]).unwrap();
+    assert_eq!(fs::read(root.join("path")).unwrap(), path.as_bytes());
 }
 
 #[gpui_kit::test]
