@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     io::{self, Read},
     os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
@@ -46,6 +47,21 @@ pub struct RunSession {
 
 impl RunSession {
     pub fn start(invocation: Invocation) -> io::Result<Self> {
+        Self::launch(invocation, None)
+    }
+
+    /// Launch a resolved executable with a PATH for its interpreters and descendants.
+    pub fn start_with_path(invocation: Invocation, path: OsString) -> io::Result<Self> {
+        if !invocation.executable.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Run requires an absolute executable path",
+            ));
+        }
+        Self::launch(invocation, Some(path))
+    }
+
+    fn launch(invocation: Invocation, path: Option<OsString>) -> io::Result<Self> {
         let output = Arc::new(Mutex::new(RunOutput::default()));
         let state = output.clone();
         let (stop, signal) = mpsc::sync_channel(1);
@@ -53,7 +69,7 @@ impl RunSession {
         thread::Builder::new()
             .name("openstorm-run".into())
             .spawn(move || {
-                let status = run(invocation, &signal, &state, &notify)
+                let status = run(invocation, path, &signal, &state, &notify)
                     .unwrap_or_else(|error| RunStatus::Failed(error.to_string()));
                 let mut state = state.lock().expect("run output lock");
                 state.status = status;
@@ -84,6 +100,7 @@ impl RunSession {
 
 fn run(
     invocation: Invocation,
+    path: Option<OsString>,
     stop: &mpsc::Receiver<()>,
     state: &Mutex<RunOutput>,
     notify: &async_channel::Sender<()>,
@@ -94,7 +111,11 @@ fn run(
     if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
         return Ok(RunStatus::Stopped);
     }
-    let mut child = Command::new(invocation.executable)
+    let mut command = Command::new(invocation.executable);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .current_dir(invocation.cwd)
         .args(invocation.arguments)
         .stdin(Stdio::null())
@@ -102,6 +123,7 @@ fn run(
         .stderr(writer)
         .process_group(0)
         .spawn()?;
+    drop(command); // Release the parent copies of the pipe writers.
     let group = Pid::from_child(&child);
     let mut output = OutputReader::new(reader);
     let finished = loop {
@@ -261,7 +283,7 @@ mod tests {
                 arguments: vec![],
             };
             assert_eq!(
-                run(invocation, &signal, &state, &notify).unwrap(),
+                run(invocation, None, &signal, &state, &notify).unwrap(),
                 RunStatus::Stopped
             );
         }

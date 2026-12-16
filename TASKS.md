@@ -659,7 +659,7 @@ Both PRs run these checks in GitHub Actions for each new language, with literal 
 T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/lint.rs` silently skips requested rules. The Mac ZIP ships TypeScript and js-debug alone. Start T90 and T91 together. T92 follows T91. T93 joins both lanes and T94 proves the packaged path. Use immutable inputs throughout, with no process environment changes or additional helper processes. Run all checks in GitHub Actions.
 
 ### T90 Bundle the pinned Apple silicon tsgolint
-- status: todo
+- status: done
 - needs: T11, T42
 - crates: scripts/release, .github/workflows/ci.yml, .claude/skills/release
 - scope: In the shared CI and Nightly `package-macos.sh` path, verify [@oxlint-tsgolint/darwin-arm64 7.0.2008](https://registry.npmjs.org/@oxlint-tsgolint%2fdarwin-arm64/7.0.2008) against `sha512-RXcQ439KXqspwHtw39825cyFmvrkOa1AA2CnqFNNG0pVJB0FdhpfQZsDLjRc/3Mt/uEG0MWOG50Hl09J2Ra9UA==` before extraction. Install only the executable and [MIT LICENSE](https://cdn.jsdelivr.net/npm/@oxlint-tsgolint/darwin-arm64@7.0.2008/LICENSE) under `Contents/Resources/tsgolint/` before sealing the app.
@@ -693,12 +693,44 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - scope: Add a required hosted macOS CI smoke after packaging on PRs and main. Launch the extracted release app from an unrelated directory with a fresh profile, `OXLINT_TSGOLINT_PATH` unset and no installed linter, and drive the normal editor and Problems path.
 - done when: `packaged_lint` opens a TS project with tsconfig, type-aware lint enabled and `typescript/no-floating-promises` set to error. With only an async function saved, insert an unsaved call, assert the exact Oxlint rule, severity, range and marker, then remove the call and require clearing with disk bytes unchanged. Record the actual bundled child path and check T91 decoys stay untouched. `packaged_lint_failure` uses a separately re-sealed test copy missing the helper and requires visible failure without fallback. Fail CI on timeout, missing assertions or leaked children.
 
+### T95 Keep typing and scroll evidence for every round
+- status: todo
+- needs: T69, T85
+- crates: storm-perf, .claude/skills/perf
+- scope: In `storm-perf run`, give each ordinary typing and scroll session its own stderr log under the existing work directory and index it in an uploaded `*.log` alongside the reports. Record the session, round, actual execution order, candidate or baseline, source run ID and full revision when supplied, and the corresponding per-role sample index and pooled frame range, keeping diagnostic work outside measured intervals.
+- done when: In Actions, `editor_round_logs` drives three paired rounds with distinct stderr markers and unequal painted counts. Independently assert all 12 logs, candidate first then baseline first then candidate first, exact source identities and matching report slices, percentiles and miss or drop counts. Cover a single target and identical binaries in both roles. `failed_editor_round` forces a later malformed session with oversized stderr, checks a documented byte cap and truncation marker, and retains earlier logs and the failed attempt with its identity and no fabricated samples even without a final report. The run must still fail. `editor_evidence_upload` checks the existing unconditional macOS artifact paths include the index, logs and all prior evidence on session or comparison failure. Preserve workloads, timers, sample order, report values, self-checks, D15 comparisons and SPEC budgets.
+
+### M4 Run from a Mac app launch
+
+Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` and macOS install directories. An absolute [npm launcher](https://raw.githubusercontent.com/npm/cli/latest/bin/npm-cli.js) still needs `/usr/bin/env` to find Node. T96 and T97 can start together in separate storm-run files. T98 connects both in the existing Run panel. Use isolated temporary tools and injected search inputs in Actions, independent of software on the runner.
+
+### T96 Resolve Run tools and interpreter paths
+- status: todo
+- needs: T55, T59
+- crates: storm-run (lib.rs, discovery module and configuration tests)
+- scope: Add a configuration resolver returning an absolute `Invocation` and child PATH from immutable inputs, retaining the current explicit search API. Prefer explicit `OPENSTORM_NODE` for Node and Vitest, otherwise resolve node like npm, pnpm and bun from absolute PATH entries in order followed only on macOS by [Homebrew](https://docs.brew.sh/Installation) at `/opt/homebrew/bin` then `/usr/local/bin` without shell or version probes.
+- done when: `run_tool_order` checks production Mac defaults, injected equivalents with minimal, absent and terminal PATH, spaces, non-UTF-8 paths, symlinks, non-executables and no Mac fallback elsewhere. `run_interpreter` checks the resulting PATH selects the intended Node for env-node wrappers even across separate prefixes. Honor the override for those wrappers or report an incompatible override explicitly if it cannot be selected by name. Native bun and standalone pnpm must work without Node. `run_tool_errors` names the missing tool or interpreter and remedy, rejects empty, relative, missing or non-executable Node overrides when needed without fallback, and preserves missing or unsupported project Vitest errors. `run_decoys` excludes empty and relative entries from both searches and child PATH, with no implicit cwd, project or node_modules/.bin lookup. Keep T55's validated project Vitest entry point.
+
+### T97 Apply PATH only to the Run child
+- status: done
+- needs: T54
+- crates: storm-run (session.rs and session tests)
+- scope: Add a RunSession entry point taking the existing Invocation and an explicit OsString PATH, using [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone. Preserve the existing start API and inherited environment for callers without an explicit path, with no global mutation.
+- done when: `run_env_node` starts an absolute executable with a real `#!/usr/bin/env node` line and a recording node in a separate directory with spaces. Verify interpreter identity, literal argv, cwd, unrelated inherited variables, output and exit status. `run_path_isolation` overlaps two sessions with different node executables, checks each descendant sees only its intended PATH, and checks the parent and an ordinary session remain unchanged. `run_path_cleanup` verifies stop and drop reap child work with the explicit PATH and a subsequent launch succeeds.
+
+### T98 Use discovered tools in the Run panel
+- status: todo
+- needs: T96, T97, T65
+- crates: storm-app (run_panel.rs and tests)
+- scope: Pass the app's PATH and Node override through T96 and T97 for Run, rerun and gutter launches. Keep all probes and spawning on the background executor, preserve Debug and Terminal behavior and show actionable lookup and launch failures in Run.
+- done when: Mounted `finder_run` drives the normal panel through real child exit with `/usr/bin:/bin:/usr/sbin:/sbin` and injected Mac fallback directories. Assert Node file, Vitest gutter file and line, nested npm and pnpm env-node wrappers and native bun by recorded executable, interpreter, cwd, literal arguments including npm's separator, output and status. `terminal_run` repeats with competing PATH tools and an explicit Node override, checking precedence and untouched cwd decoys. `run_recovery` shows missing manager, missing interpreter, invalid override and spawn failure with remedies, then succeeds on rerun after repair. `run_pending` holds discovery across stop, replacement and close and checks no stale status or surviving session.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
-- needs: T47, T57, T65, T89, T94
+- needs: T47, T57, T65, T89, T94, T98
 - crates: docs, .github/workflows
 - scope: verify the exact main Nightly on the reference MacBook and record the v1 engineering checklist, candidate revision and download.
-- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Confirm it includes T88 through T94 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
+- done when: before accepting the candidate, link the successful T88 and T89 syntax and editor checks and paired macOS reports in HANDOFF. Link T90 archive, T94 packaged Problems and paired macOS evidence for the measured main revision. Link the T98 Mac Run checks for that revision. Confirm it includes T88 through T94 and T96 through T98 and passes CI and Nightly. The exact published Apple silicon package passes the checksum and archive checks, the reference budgets pass and HANDOFF lists the remaining owner validation and signing steps.
 
 ### T67 M4 owner daily-use gate
 - status: todo
