@@ -1,7 +1,7 @@
 //! Highlight spans for a small sample of each language. Each line of a snapshot is the token
 //! kind and the span's text between bars. Read a changed snapshot before accepting it.
 
-use storm_syntax::{Language, SyntaxTree};
+use storm_syntax::{Language, SyntaxTree, TokenKind};
 
 fn snapshot(language: Language, text: &str) -> Vec<String> {
     let mut tree = SyntaxTree::new(language).unwrap();
@@ -208,20 +208,34 @@ fn html_scss_queries() {
             "function |box|",
         ]
     );
-    let nested = ".outer { .child { color: $ink; } }";
-    let mut tree = SyntaxTree::new(Language::Scss).unwrap();
-    tree.parse(nested).unwrap();
-    assert!(!tree.has_errors());
-    let spans = tree.highlights(nested, 0..nested.len());
-    for (range, token, kind) in [
-        (10..15, "child", storm_syntax::TokenKind::Property),
-        (18..23, "color", storm_syntax::TokenKind::Property),
-        (25..29, "$ink", storm_syntax::TokenKind::Variable),
-    ] {
-        assert_eq!(&nested[range.clone()], token);
-        assert!(spans.iter().any(|s| s.range == range && s.kind == kind));
-    }
+    assert_scss_spans(
+        ".outer { .child { color: $ink; } }",
+        [
+            (10..15, "child", TokenKind::Property),
+            (18..23, "color", TokenKind::Property),
+            (25..29, "$ink", TokenKind::Variable),
+        ],
+    );
+    assert_scss_spans(
+        "@use 'library'; library.$color: blue; .a { color: library.$color; }",
+        [
+            (16..30, "library.$color", TokenKind::Variable),
+            (43..48, "color", TokenKind::Property),
+            (50..64, "library.$color", TokenKind::Variable),
+        ],
+    );
     let css = snapshot(Language::Css, scss);
     assert!(!css.iter().any(|token| token == "variable |$ink|"));
     assert!(!css.iter().any(|token| token == "function |box|"));
+}
+
+fn assert_scss_spans(text: &str, expected: [(std::ops::Range<usize>, &str, TokenKind); 3]) {
+    let mut tree = SyntaxTree::new(Language::Scss).unwrap();
+    tree.parse(text).unwrap();
+    assert!(!tree.has_errors());
+    let spans = tree.highlights(text, 0..text.len());
+    for (range, token, kind) in expected {
+        assert_eq!(&text[range.clone()], token);
+        assert!(spans.iter().any(|s| s.range == range && s.kind == kind));
+    }
 }

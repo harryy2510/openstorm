@@ -42,7 +42,7 @@ const SCSS_RULES: &str = r#"
 [(tag_name) (nesting_selector)] @tag
 [(class_name) (id_name) (property_name)] @property
 (pseudo_class_selector (class_name) @attribute)
-((property_name) @variable (#match? @variable "^[$]"))
+((property_name) @variable (#match? @variable "^([a-zA-Z_]+[.])?[$]"))
 (mixin_statement name: (identifier) @function)
 (function_statement name: (identifier) @function)
 "#;
