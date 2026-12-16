@@ -1,7 +1,7 @@
-name: T106 idle evidence 407
+name: T106 focused idle stacks 407
 on:
   push:
-    branches: [agent/t106-idle-407]
+    branches: [agent/407-idle-stacks]
 
 permissions:
   contents: read
@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   idle:
-    if: github.repository == 'harryy2510/openstorm' && github.event.before == 'af9242b40bf05716fe5189db9a350a6f8ec180f5' && github.run_attempt == 1
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 96
+    timeout-minutes: 112
     steps:
       - name: Record diagnostic identity
         run: |
@@ -27,13 +27,13 @@ jobs:
           GODEBUG: netdns=go
           RES_OPTIONS: "timeout:1 attempts:2"
         run: python3 -I scripts/idle-407.py fetch
-      - name: Compare successive focused windows with fresh launches after full paired workloads
-        timeout-minutes: 86
+      - name: Compare separate focused profiler and control launches after full paired workloads
+        timeout-minutes: 102
         run: python3 -I scripts/idle-407.py measure
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: idle-407-${{ github.run_id }}
+          name: idle-stacks-407-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 7
           if-no-files-found: error

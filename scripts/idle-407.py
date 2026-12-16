@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import ctypes as ct
 import shutil
 import signal
@@ -28,10 +29,9 @@ SOURCES = {
           "58d30af9dd93d91e8f6302ec9d1540acc61586544de14ad9484272d80a36c24b"),
 }
 HEAD = "3cce622469cae2264bfb4b9819456c8023a8f4f4"
-# Same build in both workload roles. Reverse the sequence order for each
-# build on the return pass. R retains one process, F launches one per slot.
-PLAN = [("A", "RF"), ("B", "FR"), ("C", "RF"),
-        ("C", "FR"), ("B", "RF"), ("A", "FR")]
+# Each build sees both relative orders for every pair of modes.
+PLAN = [("A", "UST"), ("B", "STU"), ("C", "TUS"),
+        ("C", "SUT"), ("B", "UTS"), ("A", "TSU")]
 
 
 def save(name, value):
@@ -248,10 +248,11 @@ def request(child, transcript, command, field):
     return reply[field]
 
 
-def launch(folder, key, env, mode, first, count, base):
+def launch(folder, key, env, mode, base, probes, tools):
     # Match the A harness startup protocol and two-second settle. The app
     # latches any loss of activation between begin and finish (perf/idle.rs).
-    stem = folder / f"{mode}{first}"
+    stem = folder / mode
+    captures = []
     app_env = dict(env, OPENSTORM_PERF="startup", OPENSTORM_PERF_IDLE_FOCUS="1")
     points = []
     with stem.with_suffix(".log").open("wb") as log, \
@@ -272,9 +273,11 @@ def launch(folder, key, env, mode, first, count, base):
                 time.sleep(2)
                 start = request(child, transcript, "begin", "active_at_start")
                 signal.alarm(0)
-                for index in range(count + 1):
+                for index in range(4):
                     if index:
-                        time.sleep(30)
+                        deadline = time.monotonic_ns() + 30_000_000_000
+                        captures.append(probes["capture"](folder, child.pid, mode, index, tools))
+                        time.sleep(max(0, deadline - time.monotonic_ns()) / 1e9)
                     point = endpoint(child.pid, os.getpid())
                     print(json.dumps(point), file=raw, flush=True)
                     points.append(point)
@@ -292,14 +295,15 @@ def launch(folder, key, env, mode, first, count, base):
     rows = []
     for offset, (before, after) in enumerate(zip(points, points[1:])):
         row = window(before, after, key, os.getpid(), base)
-        rows.append(dict(**row, mode=mode, slot=first + offset, launched_ns=launched,
+        rows.append(dict(**row, mode=mode, slot=1 + offset, launched_ns=launched,
+                         probe=captures[offset],
                          first_frame_ns=frame_ns, age_ns=before["ps_start_ns"] - launched,
                          raw=stem.name + ".jsonl", endpoint_indices=[offset, offset + 1],
                          active_at_start=start, active_throughout=active, focused=start and active))
     return rows
 
 
-def block(i, key, modes, observer, base):
+def block(i, key, modes, observer, base, probes, tools):
     order = key * 2
     folder = OUT / f"{i:02}-{order}-{modes}"
     folder.mkdir()
@@ -335,12 +339,14 @@ def block(i, key, modes, observer, base):
     controls = summarize(folder, order, child.pid, base)
     rows = []
     for mode in modes:
-        for first in ([1] if mode == "R" else [1, 2, 3]):
-            rows.extend(launch(folder, key, env, mode, first, 3 if mode == "R" else 1, base))
-            save(folder / "windows.json", rows)
-    if (len({(r["pid"], r["process_start"]) for r in rows}) != 4
+        rows.extend(launch(folder, key, env, mode, base, probes, tools))
+        save(folder / "windows.json", rows)
+    if (len({(r["pid"], r["process_start"]) for r in rows}) != 3
             or [(r["mode"], r["slot"]) for r in rows] != [(m, s) for m in modes for s in (1, 2, 3)]):
         raise ValueError("missing launch or slot")
+    for row in rows:
+        probes["finish"](folder, row)
+        save(folder / "windows.json", rows)
     return controls and complete(rows)
 
 
@@ -361,27 +367,36 @@ def measure():
     base = (ct.c_uint32 * 2)()
     if ct.CDLL(None).mach_timebase_info(ct.byref(base)) != 0 or not all(base):
         raise RuntimeError("no Mach timebase")
+    probes = runpy.run_path(str(Path(__file__).with_name("idle-stacks.py")))
+    probes["check_parser"]()
+    tools = probes["availability"]()
+    save("profilers.json", tools)
     save("design.json", dict(
         plan=PLAN, os=platform.mac_ver()[0], arch=platform.machine(),
         image=os.getenv("ImageVersion"), cores=os.cpu_count(),
         timebase_numer=base[0], timebase_denom=base[1],
         workload="A harness generates fresh fixtures per block. Three full rounds, five launches, 30 s idle.",
-        modes=dict(R="One focus latch over three consecutive 30 s windows with shared endpoints.",
-                   F="Three separate launches with a focused 30 s window each."),
-        contrast="For slots 2 and 3 compare (R_slot - R1) - (F_slot - F1) by build and order.",
-        question="Does process CPU fall with launch age beyond fresh-launch variation?",
+        modes=dict(U="Three retained 30 s windows with no profiler.",
+                   S="Same with sample in slots 1 and 3, 15 s at 1 ms requested.",
+                   T="Same with Time Profiler in slots 1 and 3, 15 s requested."),
+        contrast="By build and order show S-U and T-U per slot and change from slot 1 to 3.",
+        question="Which active main and worker paths differ between first and older focused windows?",
         limitations=[
             "Only complete focused pairs. Compare thread IDs within a PID, account for churn and errors.",
             "Raw ps endpoints are quantized. Observer startup adds delay. Read elapsed and endpoint spans.",
             "Wakes count interrupt and package-idle events separately. Neither counts all scheduled work.",
-            "Ordinal slots. Fresh launches add restart and settle time. Inspect endpoint timestamps.",
-            "One hosted VM. Activity between endpoints is unknown. Association cannot prove cause.",
+            "One focus latch per launch. Check all three slots. Slot 2 may show observer carryover.",
+            "Report actual probe spans and failures. Missing, denied, truncated or unmatched stacks are unknown.",
+            "Time Profiler requires target PID, same-window TID and running samples in the exported table.",
+            "sample includes sleeping stacks. Positive TID delta and non-wait leaves are only candidates.",
+            "Observer cost includes startup and teardown. No subtraction gives unobserved stack counts.",
+            "One hosted VM. Association cannot prove cause. Job success does not imply usable profiles.",
             "No gate, reference verdict or substitution for original CI. No failed job replay."
         ]))
     incomplete = False
     for i, (key, modes) in enumerate(PLAN):
         print(i, key, modes, flush=True)
-        if not block(i, key, modes, observer, base):
+        if not block(i, key, modes, observer, base, probes, tools):
             incomplete = True
     if incomplete:
         raise SystemExit("Incomplete evidence. Inspect raw records.")
