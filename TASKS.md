@@ -680,7 +680,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: Linux `tsgolint_reports_type_aware_rule_against_the_current_snapshot` still passes with its explicit override. `lint_snapshot` checks Unicode byte spans, configured warnings, disabled rules, fixes and unchanged disk bytes. `lint_child_limits` uses controlled children that stall before reading a 512 KiB snapshot, flood output, send malformed frames or exit nonzero without diagnostics. Check bounded errors, prompt cancellation, kill and reap on timeout or cancellation, joined readers and success on the next request. Dropping stale output alone does not stop a child.
 
 ### T93 Connect packaged lint to Problems
-- status: todo
+- status: done
 - needs: T90, T92, T65
 - crates: storm-app, storm-analysis
 - scope: Wire selection and cancellation into `storm-app/src/problems.rs` for the current document and project. Surface bounded, actionable lint failures in Problems while retaining independent TypeScript and native findings.
@@ -765,7 +765,7 @@ Start T99 and T100 together. T101 consumes T99. T100 and T101 share this report 
 Debug accepts a relative `OPENSTORM_NODE` before starting js-debug in the project directory. [Rust leaves that lookup ambiguous](https://doc.rust-lang.org/std/process/struct.Command.html#method.current_dir). Debug already checks macOS install directories but inherits the original PATH. Start T103 and T104 together. T105 connects them. Use immutable launch inputs and temporary tools in GitHub Actions only.
 
 ### T103 Share Run's direct Node resolver
-- status: todo
+- status: done
 - needs: T102
 - crates: storm-run (discovery.rs and configuration tests)
 - scope: Expose the direct Node branch of T102 through RunTools, returning the absolute executable with its original shim name and the child PATH as OsString. Share selection and PATH construction with Configuration::resolve without requiring a project file or applying manager wrapper restrictions.

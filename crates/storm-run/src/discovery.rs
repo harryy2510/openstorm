@@ -31,6 +31,14 @@ impl RunTools {
         }
     }
 
+    /// Resolve Node on a worker without a project or package manager. Pass the
+    /// absolute shim path and PATH to the child even when changing its cwd.
+    pub fn direct_node(&self) -> io::Result<(PathBuf, OsString)> {
+        let mut dirs = self.directories();
+        let executable = node(&mut dirs, self.node.as_deref(), false)?;
+        Ok((executable, child_path(dirs)?))
+    }
+
     fn directories(&self) -> Vec<PathBuf> {
         self.path
             .iter()
@@ -69,15 +77,18 @@ impl Configuration {
             Ok(manager)
         })?;
         invocation.arguments.splice(..0, prefix);
-        // An empty Unix PATH can search cwd. A renamed, absolute Node override
-        // can launch directly even when there are no search directories.
-        if dirs.is_empty() {
-            dirs.push("/dev/null".into());
-        }
-        let path = env::join_paths(dirs)
-            .map_err(|_| invalid("Use directories without PATH separators for Run tools"))?;
-        Ok((invocation, path))
+        Ok((invocation, child_path(dirs)?))
     }
+}
+
+fn child_path(dirs: Vec<PathBuf>) -> io::Result<OsString> {
+    // An empty Unix PATH can search cwd. A renamed, absolute Node override
+    // can launch directly even when there are no search directories.
+    if dirs.is_empty() {
+        return Ok("/dev/null".into());
+    }
+    env::join_paths(dirs)
+        .map_err(|_| invalid("Use directories without PATH separators for Run tools"))
 }
 
 fn executable(path: &Path) -> bool {

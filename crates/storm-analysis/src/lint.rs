@@ -133,6 +133,25 @@ pub fn lint_cancellable(
     source: &str,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Finding>, String> {
+    let report = lint_report(root, path, source, cancelled)?;
+    match report.helper_error {
+        Some(error) => Err(error),
+        None => Ok(report.findings),
+    }
+}
+
+/// A helper failure must not discard the independent in-process pass.
+pub struct LintReport {
+    pub findings: Vec<Finding>,
+    pub helper_error: Option<String>,
+}
+
+pub fn lint_report(
+    root: &Path,
+    path: &Path,
+    source: &str,
+    cancelled: &AtomicBool,
+) -> Result<LintReport, String> {
     let path_arg = [Arc::from(path.as_os_str())];
     let filesystem = Document { path, source };
     let mut plugins = ExternalPluginStore::new(false);
@@ -148,23 +167,11 @@ pub fn lint_cancellable(
     } else {
         (ConfigStoreBuilder::default(), false)
     };
-    let helper = if type_aware {
-        let configured = std::env::var_os(OVERRIDE);
-        Some(select_executable(configured.as_deref(), || {
-            if cfg!(target_os = "macos") {
-                std::env::current_exe()
-            } else {
-                Err(io::Error::other(format!("Set {OVERRIDE} outside macOS")))
-            }
-        })?)
-    } else {
-        None
-    };
     let config = builder
         .build(&mut plugins)
         .map_err(|error| error.to_string())?;
     let config = ConfigStore::new(config, Default::default(), plugins);
-    let resolved = helper.as_ref().map(|_| config.resolve(path));
+    let resolved = type_aware.then(|| config.resolve(path));
     let linter =
         Linter::new(LintOptions::default(), config, None).with_fix(FixKind::SafeFixOrSuggestion);
     let runner = LintRunner::builder(LintServiceOptions::new(root), linter)
@@ -177,17 +184,35 @@ pub fn lint_cancellable(
         .into_iter()
         .filter_map(|message| finding(message, source))
         .collect();
-    if let (Some(helper), Some(config)) = (helper, resolved) {
-        let directives = runner.directives_coordinator().take(path);
-        let request = snapshot::Request::new(path, source, &config, directives)?;
-        let output = child::run(&helper, &request.input, cancelled, Duration::from_secs(10))?;
-        findings.extend(request.decode(&output)?);
+    let mut helper_error = None;
+    if let Some(config) = resolved {
+        let run = || {
+            let configured = std::env::var_os(OVERRIDE);
+            let helper = select_executable(configured.as_deref(), || {
+                if cfg!(target_os = "macos") {
+                    std::env::current_exe()
+                } else {
+                    Err(io::Error::other(format!("Set {OVERRIDE} outside macOS")))
+                }
+            })?;
+            let directives = runner.directives_coordinator().take(path);
+            let request = snapshot::Request::new(path, source, &config, directives)?;
+            let output = child::run(&helper, &request.input, cancelled, Duration::from_secs(10))?;
+            request.decode(&output)
+        };
+        match run() {
+            Ok(typed) => findings.extend(typed),
+            Err(error) => helper_error = Some(error),
+        }
     }
     findings.sort_unstable_by(|a, b| {
         (a.range.start, a.range.end, &a.code).cmp(&(b.range.start, b.range.end, &b.code))
     });
     findings.truncate(MAX_FINDINGS);
-    Ok(findings)
+    Ok(LintReport {
+        findings,
+        helper_error,
+    })
 }
 
 fn finding(message: Message, source: &str) -> Option<Finding> {
