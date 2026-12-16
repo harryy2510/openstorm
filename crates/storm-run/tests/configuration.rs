@@ -593,4 +593,127 @@ mod tools {
         let output = launch(&npm, root, &tools);
         assert_eq!(output.lines().next(), expected.to_str());
     }
+
+    fn assert_direct(root: &Path, tools: &RunTools, executable: &Path, path: &OsStr) {
+        let (direct, direct_path) = tools.direct_node().unwrap();
+        assert_eq!(direct.as_os_str(), executable.as_os_str());
+        assert_eq!(direct_path, path);
+        let (run, run_path) = node().resolve(root, tools).unwrap();
+        assert_eq!(run.executable.as_os_str(), executable.as_os_str());
+        assert_eq!(run_path, path);
+    }
+
+    #[test]
+    fn direct_node_order() {
+        let project = project();
+        let root = project.path();
+        let blocked = root.join("blocked");
+        let first = root.join("first");
+        let second = root.join("second");
+        let apple = root.join("apple");
+        let intel = root.join("intel");
+        write(&blocked, "node", "");
+        let preferred = tool(&first, "node", RECORDER);
+        tool(&second, "node", RECORDER);
+        let fallback = tool(&apple, "node", RECORDER);
+        let alternate = tool(&intel, "node", RECORDER);
+        let mut tools = search(&[
+            Path::new(""),
+            &blocked,
+            Path::new("bin"),
+            &first,
+            Path::new("."),
+            &second,
+        ]);
+        tools.fallback = vec![apple.clone(), intel.clone()];
+        let path = env::join_paths([&blocked, &first, &second, &apple, &intel]).unwrap();
+        assert_direct(root, &tools, &preferred, &path);
+
+        tools.path = Some(blocked.clone().into_os_string());
+        let path = env::join_paths([&blocked, &apple, &intel]).unwrap();
+        assert_direct(root, &tools, &fallback, &path);
+
+        tools.path = None;
+        let path = env::join_paths([&apple, &intel]).unwrap();
+        assert_direct(root, &tools, &fallback, &path);
+        fs::remove_file(&fallback).unwrap();
+        assert_direct(root, &tools, &alternate, &path);
+
+        // Pin a renamed executable on Linux, where /usr/bin/node may exist.
+        let finder = "/usr/bin:/bin:/usr/sbin:/sbin";
+        tools.path = Some(finder.into());
+        let mut expected = OsString::from(finder);
+        expected.push(":");
+        expected.push(&path);
+        if cfg!(target_os = "macos") {
+            assert_direct(root, &tools, &alternate, &expected);
+        } else {
+            let renamed = tool(root, "node22", RECORDER);
+            tools.node = Some(renamed.clone());
+            assert_direct(root, &tools, &renamed, &expected);
+        }
+
+        let renamed = tool(root, "runtime", RECORDER);
+        let defaults = RunTools::new(Some(finder.into()), Some(renamed.clone().into_os_string()));
+        let path = if cfg!(target_os = "macos") {
+            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        } else {
+            finder
+        };
+        assert_direct(root, &defaults, &renamed, OsStr::new(path));
+    }
+
+    #[test]
+    fn direct_node_override() {
+        let project = project();
+        let root = project.path();
+        let prefix = root.join("node shims");
+        let competitor = root.join("competitor");
+        let target = tool(root, "real-node", RECORDER);
+        let other = tool(&competitor, "node", RECORDER);
+        fs::create_dir(&prefix).unwrap();
+        let shim = prefix.join("node");
+        symlink(&target, &shim).unwrap();
+        let mut tools = search(&[&competitor]);
+        tools.node = Some(shim.clone());
+        let path = env::join_paths([&prefix, &competitor]).unwrap();
+        assert_direct(root, &tools, &shim, &path);
+
+        let bytes = root.join(OsStr::from_bytes(b"bin\xff"));
+        tools.path = Some(bytes.clone().into_os_string());
+        let path = env::join_paths([&prefix, &bytes]).unwrap();
+        assert_direct(root, &tools, &shim, &path);
+        #[cfg(target_os = "linux")]
+        {
+            let raw = tool(&bytes, "node", RECORDER);
+            tools.node = Some(raw.clone());
+            tools.path = None;
+            assert_direct(root, &tools, &raw, bytes.as_os_str());
+        }
+
+        tools.path = None;
+        tools.node = Some(target.clone());
+        assert_direct(root, &tools, &target, OsStr::new("/dev/null"));
+
+        tools.fallback.push(competitor.clone());
+        tools.node = None;
+        assert_direct(root, &tools, &other, competitor.as_os_str());
+        write(root, "blocked", "");
+        let dangling = root.join("dangling");
+        symlink(root.join("absent"), &dangling).unwrap();
+        for bad in [
+            PathBuf::new(),
+            "competitor/node".into(),
+            root.join("missing"),
+            dangling,
+            competitor,
+            root.join("blocked"),
+        ] {
+            tools.node = Some(bad);
+            let message = tools.direct_node().unwrap_err().to_string();
+            assert!(message.contains("OPENSTORM_NODE"), "{message}");
+            assert!(message.contains("absolute"), "{message}");
+            error(&node(), root, &tools, &["OPENSTORM_NODE", "absolute"]);
+        }
+    }
 }
