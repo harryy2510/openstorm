@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/agent/test.sh
+      - run: ruby scripts/release/test-packaged-debug-workflow.rb
       - run: ruby scripts/release/test-tsgolint-workflow.rb
 
   linux:
@@ -261,6 +262,9 @@ jobs:
           if [ -z "$paths" ]; then exit 0; fi
           ditto -x -k dist/OpenStorm-macos-arm64.zip "$RUNNER_TEMP/projects-bundle"
           target/release/storm-perf projects --app "$RUNNER_TEMP/projects-bundle/OpenStorm.app/Contents/MacOS/openstorm" --out perf-projects.json --budgets show
+      - name: packaged_debug and packaged_debug_stop
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: python3 scripts/release/test-packaged-debug.py dist/OpenStorm-macos-arm64.zip
       # Keep repeated packaging outside measured sessions, even when a gate fails.
       - name: tsgolint_archive and reject_tsgolint_package
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}

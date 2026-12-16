@@ -14,6 +14,10 @@ description: How OpenStorm builds and publishes the nightly macOS release and pa
 - `package-macos.sh` archives and extracts the bundle with `ditto`, then verifies the extracted copy with `codesign --verify --deep --strict` before writing the output ZIP.
 - Check the published commit using `gh api repos/{owner}/{repo}/git/ref/tags/nightly --jq '.object.sha'` and the build SHA in the release notes. The release API at `repos/{owner}/{repo}/releases/tags/nightly` includes the ZIP digest in `.assets[].digest`.
 
+## Packaged Node debugging
+
+`scripts/release/test-packaged-debug.py:38-55` uses a [Node preload](https://nodejs.org/docs/latest-v24.x/api/cli.html#--require-module) to record the launch from inside the actual process. [Node argv](https://nodejs.org/docs/latest-v24.x/api/process.html#processargv) starts with the resolved executable, then the entry point. Match the app parent PID, exact entry point and both pipes (`crates/storm-debug/src/lib.rs:136-154`). Compare the target's own PID separately. The pinned js-debug launcher uses the inherited process group (`src/targets/node/subprocessProgramLauncher.ts:46-50`). Reserve group cleanup for failure. Require both PIDs gone before releasing the app from its Stopped checkpoint.
+
 ## Rules
 
 - Packaging seals the app with an ad hoc signature. Developer ID signing and notarization require the owner's Apple developer credentials.

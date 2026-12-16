@@ -119,12 +119,15 @@ pub enum Session {
     ToolScroll,
     /// Type or scroll in a large plain-text fixture.
     Large,
+    /// Exercise the debugger in the extracted Mac release.
+    PackagedDebug,
 }
 
 impl Session {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "large" => Some(Self::Large),
+            "packaged_debug" => Some(Self::PackagedDebug),
             "startup" => Some(Self::Startup),
             "open" => Some(Self::Open),
             "type" => Some(Self::Type),
@@ -241,6 +244,7 @@ pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     match session {
         Session::Startup => return,
         Session::Large => return large::run(handle, cx),
+        Session::PackagedDebug => return crate::debug_panel::packaged::run(handle, cx),
         Session::Search | Session::FindInFiles => return search::run(session, handle, cx),
         Session::ToolType | Session::ToolScroll => return tool_workload::run(session, handle, cx),
         _ => {}
@@ -332,7 +336,7 @@ impl Driver {
         }
         match self.session {
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
-            Session::Large => Step::Done,
+            Session::Large | Session::PackagedDebug => Step::Done,
             Session::Type | Session::ToolType => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
@@ -347,7 +351,7 @@ impl Driver {
 
     fn report(&self) -> String {
         let event = match self.session {
-            Session::Large => "done",
+            Session::Large | Session::PackagedDebug => "done",
             Session::Type | Session::ToolType => "keystrokes",
             Session::Scroll | Session::ToolScroll => "scroll",
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
