@@ -369,3 +369,92 @@ fn idle_gate_parity() {
         "        with:\n          name: perf-report\n          path: |\n            perf-*.json"
     )));
 }
+
+// One fresh process per slot. Keep observations even if finish or teardown fails.
+#[test]
+#[ignore = "hosted Mac idle-journal workflow supplies the app and unique output directory"]
+fn idle_journal_pair() {
+    let dir = PathBuf::from(std::env::var_os("JOURNAL_SLOT").unwrap());
+    let app = PathBuf::from(std::env::var_os("JOURNAL_APP").unwrap());
+    let tag = std::env::var("JOURNAL_TAG").unwrap();
+    fs::create_dir(&dir).unwrap();
+    journal_sample(&app, &[], &dir, &tag, &mut System).unwrap();
+}
+
+fn journal_sample(
+    app: &Path,
+    env: &[(String, String)],
+    dir: &Path,
+    tag: &str,
+    meter: &mut impl Meter,
+) -> io::Result<()> {
+    use serde_json::json;
+
+    let mut row = json!({
+        "sample_seconds": HOSTED.as_secs(),
+        "elapsed_seconds": null, "process_cpu_seconds": null,
+        "active_at_start": null, "active_throughout": null
+    });
+    let mut measure = || -> io::Result<()> {
+        let timeout = Duration::from_secs(5);
+        let mut run = IdleRun::start(app, env, &dir.join("idle.log"))?;
+        run.first_frame(false, SESSION_TIMEOUT)?;
+        meter.sleep(SETTLE);
+        let active = run.begin(timeout)?;
+        row["active_at_start"] = json!(active);
+        let pid = run.pid();
+        meter.rss(pid)?;
+        let before = meter.cpu(pid)?;
+        let clock = Instant::now();
+        meter.sleep(HOSTED);
+        let after = meter.cpu(pid);
+        let elapsed = meter.elapsed(clock);
+        row["elapsed_seconds"] = json!(elapsed.as_secs_f64());
+        row["process_cpu_seconds"] = json!(after?.saturating_sub(before).as_secs_f64());
+        row["active_throughout"] = json!(run.finish(active, timeout)?);
+        Ok(())
+    };
+    let result = measure();
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("idle.log"))
+        .unwrap();
+    writeln!(log, "\nlaunch {tag}").unwrap();
+    row["error"] = json!(result.as_ref().err().map(ToString::to_string));
+    fs::write(dir.join("sample.json"), row.to_string()).unwrap();
+    result
+}
+
+#[test]
+fn idle_journal_sequence() {
+    for fail in [false, true] {
+        let mut script = Script::new("journal");
+        let mut body = handshake(true, true);
+        if fail {
+            body = body.replace(END, "exit 1");
+        }
+        let app = script.target("pr", &body);
+        let work = app.work;
+        let result = journal_sample(&app.app, &app.env, &work, "tag", &mut script);
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(
+            script.trace(),
+            "pr-frame\nsleep-2\nbegin\nrss\ncpu\nsleep-30\ncpu\nelapsed\nfinish\n"
+        );
+        let data = fs::read(work.join("sample.json")).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(row["sample_seconds"], 30);
+        assert_eq!(row["elapsed_seconds"], 61.0);
+        assert_eq!(row["process_cpu_seconds"], 0.1);
+        assert_eq!(row["active_at_start"].as_bool(), Some(true));
+        assert_eq!(row["error"].is_string(), fail);
+        if fail {
+            assert!(row["active_throughout"].is_null());
+        } else {
+            assert_eq!(row["active_throughout"].as_bool(), Some(true));
+        }
+        let log = fs::read_to_string(work.join("idle.log")).unwrap();
+        assert!(log.ends_with("\nlaunch tag\n"));
+    }
+}

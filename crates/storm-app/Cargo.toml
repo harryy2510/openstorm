@@ -6,6 +6,7 @@ publish.workspace = true
 default-run = "openstorm"
 
 [features]
+idle-journal = ["gpui-kit/profiler"]
 scroll-work = ["storm-editor/scroll-work"]
 
 [[bin]]
