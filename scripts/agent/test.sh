@@ -259,6 +259,8 @@ check "an https remote with a token names the repo" "o/r" "$(remote_repo token h
 check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@github.com/o/r.git)"
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
+python3 -B "$here/../reference/test_reference.py" || exit 1
+
 if python3 -B "$here/../reference/measure/test_collect.py"; then
   pass=$((pass + 1))
 else
