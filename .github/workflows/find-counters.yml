@@ -1,0 +1,96 @@
+name: Find worker counters (407)
+on:
+  push:
+    branches: [agent/407-find-counters]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  counters:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      M: a7a9de2f8ca1020b69215bc382cf303cd2770a3d
+      P: a8d0411e026838788cc1f4ee923913ab65ade3de
+      KEY: search-fixture-v1-5e7982a7d55de64ab38ce0f9c13a0098e21ab722494681c9af7975088c493800
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record SDK and build the same probe into both sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence perf-main
+          git diff --exit-code "$P" HEAD -- . ':!.github'
+          test "$(git rev-parse "$P^{tree}")" = 0896c996792035245489280ca8d14ecb471fe956
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          {
+            echo "$GITHUB_SHA $GITHUB_RUN_ID $ImageOS $ImageVersion $SDKROOT"
+            uname -a
+            sw_vers
+            sysctl hw.model hw.ncpu hw.memsize
+            sysctl machdep.cpu.brand_string hw.physicalcpu hw.logicalcpu || true
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            rustc -Vv
+            for h in sys/resource.h libproc.h sys/qos.h pthread/qos.h; do
+              header="$SDKROOT/usr/include/$h"
+              shasum -a 256 "$header"
+              grep -nE 'RUSAGE_INFO_V2|ri_pageins|ri_diskio_bytesread|proc_pid_rusage|qos_class_self|QOS_CLASS_' "$header" || true
+            done
+          } | tee evidence/machine.txt
+          xcrun clang -O2 -Wall -Werror -mmacosx-version-min=13.0 -isysroot "$SDKROOT" -c .github/counters.c -o "$PWD/evidence/probe.o"
+          build() {
+            git restore --source="$1" --worktree -- crates
+            git diff --exit-code "$1" -- crates Cargo.toml Cargo.lock
+            git apply .github/counters.patch
+            cargo rustc --locked --release -p storm-app --bin openstorm -- -C "link-arg=$PWD/evidence/probe.o"
+          }
+          build "$M"
+          cp target/release/openstorm perf-main/openstorm
+          build "$P"
+          cargo build --locked --release --bin storm-perf
+          git diff -- crates > evidence/applied.patch
+          shasum -a 256 target/release/{openstorm,storm-perf} perf-main/openstorm evidence/probe.o > evidence/hashes.txt
+      - uses: actions/cache/restore@v4
+        id: fixture
+        with:
+          path: |
+            target/search-fixture/search-fixture-v1
+            target/search-fixture/search-fixture-v1.ready
+          key: ${{ env.KEY }}
+          fail-on-cache-miss: true
+      - name: One instrumented pair per round with adjacent empty samples
+        shell: bash
+        env:
+          HIT: ${{ steps.fixture.outputs.cache-hit }}
+          MATCHED: ${{ steps.fixture.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          test "$HIT" = true && test "$MATCHED" = "$KEY" || exit 1
+          {
+            echo "$MATCHED"
+            df -h target/search-fixture
+            stat -f '%d %i %T' target/search-fixture/search-fixture-v1
+            mount | grep -E ' on / | on /System/Volumes/Data '
+            uptime
+            ps -A -r -o pcpu,comm | sed -n '1,16p'
+          } | tee evidence/before.txt
+          set -x
+          target/release/storm-perf run --app target/release/openstorm --base perf-main/openstorm --base-out perf-main.json --base-revision "$M" --base-run-id "$GITHUB_RUN_ID" --revision "$P" --run-id "$GITHUB_RUN_ID" --runs 3 --launches 5 --idle-secs 30 --out perf-report.json --work target/perf --search-cache target/search-fixture
+          uptime > evidence/after.txt
+          python3 .github/read-counters.py | tee evidence/summary.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: find-counters-407-${{ github.run_id }}
+          path: |
+            evidence/*.txt
+            evidence/*.patch
+            evidence/*.jsonl
+            perf-*.json
+            target/perf/**/*.log
+          if-no-files-found: error

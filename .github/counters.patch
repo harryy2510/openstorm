@@ -1,0 +1,63 @@
+diff --git a/crates/storm-app/src/perf/search.rs b/crates/storm-app/src/perf/search.rs
+index b8e91fe..fe7f779 100644
+--- a/crates/storm-app/src/perf/search.rs
++++ b/crates/storm-app/src/perf/search.rs
+@@ -90,7 +90,9 @@ fn measure(
+     delay: Duration,
+ ) -> io::Result<Vec<u64>> {
+     if session == Session::FindInFiles {
++        storm_search::diagnostic_event(0);
+         let time = worker::measure(|| first_text_hit(&root, &files, delay))?;
++        storm_search::diagnostic_event(5);
+         return Ok(vec![time]);
+     }
+     QUERIES
+diff --git a/crates/storm-search/src/find.rs b/crates/storm-search/src/find.rs
+index 143fb87..ad506e8 100644
+--- a/crates/storm-search/src/find.rs
++++ b/crates/storm-search/src/find.rs
+@@ -270,9 +270,9 @@ impl Probe<'_> {
+     ) -> io::Result<()> {
+         let (file, n) = self.time(
+             || {
+-                let mut file = open()?;
++                let mut file = crate::sampled(2, open)?;
+                 let n = if len <= SMALL_FILE_BYTES as u64 {
+-                    file.read(small)?
++                    crate::sampled(3, || file.read(small))?
+                 } else {
+                     0
+                 };
+@@ -480,7 +480,7 @@ fn run(
+         path.push(root);
+         path.push(entry.relative_path());
+         let metadata = probe.time(
+-            || fs::metadata(&path),
++            || crate::sampled(1, || fs::metadata(&path)),
+             |s, cost| {
+                 s.visited += 1;
+                 s.metadata += cost;
+diff --git a/crates/storm-search/src/lib.rs b/crates/storm-search/src/lib.rs
+index 3e3239e..7541d11 100644
+--- a/crates/storm-search/src/lib.rs
++++ b/crates/storm-search/src/lib.rs
+@@ -17,3 +17,19 @@ pub use find::{
+ };
+ pub use fuzzy::{Batch, Match, rank, search};
+ pub use index::{FileEntry, FileEvent, FileIndex, Snapshot, scan};
++
++#[allow(unsafe_code)]
++pub fn diagnostic_event(event: u32) {
++    unsafe extern "C" {
++        fn find_event(event: u32);
++    }
++    // SAFETY: SDK shim takes one unsigned int by value and owns its thread-local buffer.
++    unsafe { find_event(event) }
++}
++
++fn sampled<T>(stage: u32, work: impl FnOnce() -> T) -> T {
++    diagnostic_event(stage);
++    let result = work();
++    diagnostic_event(4);
++    result
++}
