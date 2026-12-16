@@ -184,7 +184,9 @@ fn node_launcher(manager: &Path) -> io::Result<Option<NodeLauncher>> {
         {
             return Err(invalid(UNSUPPORTED));
         }
-        launcher.assignments.push(OsStr::from_bytes(word).to_owned());
+        launcher
+            .assignments
+            .push(OsStr::from_bytes(word).to_owned());
     }
     Err(invalid(UNSUPPORTED))
 }
