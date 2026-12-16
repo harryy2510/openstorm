@@ -36,15 +36,23 @@ The formatter and the analysis crates use revision `f6bebcc93578755daa0e9701e190
 
 At the pinned revision, `crates/oxc_linter/src/lint_runner.rs:223-241` constructs the type-aware state only when enabled. Its constructor calls discovery (`tsgolint.rs:64`). Discovery reads `OXLINT_TSGOLINT_PATH` with `var`, so a non-Unicode value falls through to ancestor `node_modules/.bin` and PATH. Directories normally prefer `tsrs-lint` (`tsgolint.rs:1454-1527`).
 
-Read the override with `var_os` only after project opt-in. Select an absolute file or the directory's `tsgolint`. Until supervised execution takes the selected path directly, keep the pinned runner disabled for bundled selections and reject ambiguous explicit directories. [Path::is_dir](https://doc.rust-lang.org/std/path/struct.Path.html#method.is_dir) queries metadata and treats errors as false. Classify the override once with `metadata()`, propagate errors and carry the directory into the ambiguity check. Keep the canonical target checks. Oxc independently rechecks the override and candidates (`tsgolint.rs:1481-1501`).
+Read the override with `var_os` only after project opt-in. Select an absolute file or the directory's `tsgolint`. Check the canonical bundle location and pass the selected path directly to `Command::new`. Keep the native runner's type-aware flag off so it cannot rediscover a different executable.
+
+### Type-aware snapshots
+
+- At the same pin, resolve the document with `ConfigStore::resolve` (`config/config_store.rs:464`). Filter enabled type-aware rules and send their options (`generated/rules_enum.rs:4627,12618,16401`, `options/allow_warn_deny.rs:22`). Use version 2 with `configs[].file_paths` and `source_overrides` keyed by that exact path. Request fixes and suggestions via headless flags (`tsgolint.rs:426-444,660-755`).
+- The regular pass records directives (`service/runtime.rs:1115-1125`). Take them from `runner.directives_coordinator()` (`lint_runner.rs:140,352`). Match the rule and both TypeScript aliases at the byte span, falling back to the first label for a zero span (`disable_directives.rs:368`, `tsgolint.rs:1333-1354`). Use the resolved severity. Each group of edits is a single alternative over the snapshot (`tsgolint.rs:948-984`).
+- Internal diagnostics always use `PossibleFixes::None` (`tsgolint.rs:599-612`). Only merge fixes and suggestions for enabled, unsuppressed rule diagnostics on the requested file. Check both diagnostic and edit ranges against the UTF-8 snapshot.
+- Read a four-byte little-endian payload length and one type byte before the JSON payload (`tsgolint.rs:1362-1435`). Check remaining bytes before slicing. Encode and decode with serde_json 1.0.157 (`src/macros.rs:54`, `src/ser.rs:2213`, `src/de.rs:2787`).
+- Use nonblocking pipes (`rustix` 1.1.6, `src/io/ioctl.rs:64`) so stalled stdin or inherited pipe ends cannot prevent shutdown. Kill, [wait](https://doc.rust-lang.org/std/process/struct.Child.html#method.wait) and join the reader before returning. Check the recorded PID after shutdown with `test_kill_process` (`src/pid.rs:43`, `src/process/kill.rs:65`).
 
 On Unix, check the canonical regular file with `rustix::fs::access` and `Access::EXEC_OK` (rustix 1.1.6, `src/fs/abs.rs:244`, `src/backend/libc/fs/types.rs:23`). An execute bit for other users does not grant the owner execution rights. The launch can still fail if permissions change.
 
-In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:94-116,144-156,362-488`).
+In isolated test processes, count selection calls separately from the launch marker. Opt-out should make zero calls and an invalid opt-in should make one without launching anything (`crates/storm-analysis/src/lint.rs:85-121,151-162,345-474`).
 
 ### Does the paired scroll session exercise lint?
 
-The harness opens a 10,000-line file (`crates/storm-perf/src/main.rs:191-203,513-514`). A file window has no project root or tree (`crates/storm-app/src/lib.rs:489,723`), so `queue_problems` returns before spawning the lint worker (`crates/storm-app/src/problems.rs:209-218,299-301`). To exercise helper selection, open a project with `options.typeAware` set to true (`crates/storm-analysis/src/lint.rs:164-184`).
+The harness opens a 10,000-line file (`crates/storm-perf/src/main.rs:191-203,513-514`). A file window has no project root or tree (`crates/storm-app/src/lib.rs:489,723`), so `queue_problems` returns before spawning the lint worker (`crates/storm-app/src/problems.rs:209-218,299-301`). To exercise helper selection, open a project with `options.typeAware` set to true (`crates/storm-analysis/src/lint.rs:130-185`).
 
 In each paired artifact, identify the binaries by `idle.revision` and `idle.run_id`. Compare `samples.scroll_frames_over_budget` in `perf-report.json` (PR merge) and `perf-main.json` (baseline). Each session counts frames above 1/120 s plus misses. `metrics.scroll_frames_over_budget` is the mean.
 
