@@ -43,11 +43,15 @@ def ordinary(report, revision, nightly):
     for key, limit in LIMITS.items():
         check(metrics[key] < limit, key)
     check(metrics['empty_window_rss_mb'] > 0, 'RSS')
+    check(isinstance(idle, dict) and idle.get('active_at_start') is True
+          and idle.get('active_throughout') is True, 'idle focus')
     check(idle['role'] == 'candidate' and idle['revision'] == revision and integer(idle['run_id'])
           and idle['run_id'] == nightly and idle['sample_seconds'] == 60
           and number(idle['elapsed_seconds']) and idle['elapsed_seconds'] >= 60
-          and number(idle['process_cpu_seconds']) and math.isclose(
-              idle['process_cpu_seconds'] / 60 * 100, metrics['idle_cpu_percent'], abs_tol=1e-9), 'idle')
+          and number(idle['process_cpu_seconds']), 'idle')
+    percent = idle['process_cpu_seconds'] / 60 * 100
+    check(percent < LIMITS['idle_cpu_percent']
+          and math.isclose(percent, metrics['idle_cpu_percent'], abs_tol=1e-9), 'idle')
     # run defaults to three rounds, each with three launches and opens.
     launches = {'cold_start_ms', 'open_to_highlight_ms'}
     for key in METRICS - {'idle_cpu_percent', 'empty_window_rss_mb'}:

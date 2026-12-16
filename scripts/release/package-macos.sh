@@ -17,7 +17,8 @@ fi
 
 mkdir -p "$app/Contents/MacOS" "$(dirname "$archive")"
 cp "$binary" "$app/Contents/MacOS/openstorm"
-bash "$here/bundle-typescript-macos.sh" "$app" "${@:3}"
+python3 "$here/bundle-tsgolint.py" "$app" "${@:4:1}"
+bash "$here/bundle-typescript-macos.sh" "$app" "${@:3:1}"
 debugger=${OPENSTORM_JS_DEBUG_BUNDLE:?Pass the built js-debug bundle directory}
 test -s "$debugger/LICENSE"
 test -s "$debugger/src/flatSessionLauncher.js"
@@ -29,8 +30,10 @@ plutil -lint "$app/Contents/Info.plist"
 test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = io.github.harryy2510.openstorm
 
 # The Mach-O linker's signature covers the executable only. Seal the finished app bundle.
+codesign --force --sign - "$app/Contents/Resources/tsgolint/tsgolint"
 codesign --force --sign - "$app"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$scratch/OpenStorm-macos-arm64.zip"
 ditto -x -k "$scratch/OpenStorm-macos-arm64.zip" "$scratch/unpacked"
+codesign --verify --strict "$scratch/unpacked/OpenStorm.app/Contents/Resources/tsgolint/tsgolint"
 codesign --verify --deep --strict --verbose=2 "$scratch/unpacked/OpenStorm.app"
 mv "$scratch/OpenStorm-macos-arm64.zip" "$archive"

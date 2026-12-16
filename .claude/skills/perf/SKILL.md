@@ -79,6 +79,8 @@ In the isolated private Actions job only, after verifying the bundle and harness
 
 The full run defaults to three rounds with three launches per round (`crates/storm-perf/src/main.rs:445-450,539-590`). Each scroll advances ten lines to the last row at the top (`crates/storm-app/src/perf.rs:94,367`, `crates/storm-editor/src/layout.rs:247`). The native server lives at `Contents/Resources/typescript/lib/tsc` (`scripts/release/bundle-typescript-macos.sh:8-22`). Keep `hardware.json`, the four `perf-*.json` reports, `summary.md`, `assessment.txt` and all `*.log` files including logs under `work/` on failure too. Review inactive CPU separately. The automated verdict alone cannot close a milestone.
 
+For the ordinary reference report, require literal `true` for both `idle.active_at_start` and `idle.active_throughout` (`scripts/reference/measure/reports.py:46-54`). Test duplicate flags in raw bytes through `collect.py:22-35`. Its `object_pairs_hook` rejects repeated keys before [Python's default JSON decoder](https://docs.python.org/3/library/json.html#repeated-names-within-an-object) can discard earlier values.
+
 ## Overlapping editor rows
 
 GPUI 0.3.16 builds decoration runs in `src/text_system.rs:685-714` and resolves font runs before the layout cache lookup at `:865-881`. Keep the prepared layout and shaped gutter number together for one viewport in the same window (`src/window.rs:2959,8486`). Measure work at the rope iterator and compare shared row and gutter identities after mounted scrolls. A highlight result can change colors without changing the buffer version (`crates/storm-editor/src/editor.rs:1494-1504,2287-2357`).
