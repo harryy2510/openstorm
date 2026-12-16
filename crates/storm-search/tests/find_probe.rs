@@ -40,7 +40,25 @@ struct Sample {
     counts: Option<(usize, u64, usize)>,
 }
 
-fn measure(root: &Path, files: &Snapshot, pair: usize, slot: usize, mode: Mode) -> Sample {
+fn record_first_callback(
+    log: &mut impl Write,
+    first: &mut Option<(u128, FileHits)>,
+    ns: u128,
+    file: FileHits,
+) {
+    assert!(first.is_none(), "duplicate NeedleToken callback");
+    writeln!(log, "first_ns={ns}").unwrap();
+    *first = Some((ns, file));
+}
+
+fn measure(
+    root: &Path,
+    files: &Snapshot,
+    pair: usize,
+    slot: usize,
+    mode: Mode,
+    log: &mut File,
+) -> Sample {
     let start = Instant::now();
     let cancel = Cancel::new();
     let options = FindOptions::new("NeedleToken");
@@ -48,7 +66,7 @@ fn measure(root: &Path, files: &Snapshot, pair: usize, slot: usize, mode: Mode) 
     let found = |file| {
         let elapsed = start.elapsed();
         cancel.cancel();
-        assert!(first.replace((elapsed.as_nanos(), file)).is_none());
+        record_first_callback(log, &mut first, elapsed.as_nanos(), file);
     };
     let (summary, counts) = match mode {
         Plain => {
@@ -99,12 +117,37 @@ fn complete(samples: &[Sample], expected: &FileHits) -> bool {
         })
 }
 
+// Read back the artifact before certifying it. Derive the schedule independently
+// of the written labels and compare each time with its measured callback.
+fn evidence_matches(text: &str, header: &str, samples: &[Sample]) -> bool {
+    let mut lines = text.lines();
+    if lines.next() != Some(header) || samples.len() != PAIRS * 2 {
+        return false;
+    }
+    for (index, sample) in samples.iter().enumerate() {
+        let pair = index / 2;
+        let slot = index % 2;
+        let order = ORDERS[pair % ORDERS.len()];
+        let mode = order[slot];
+        let label = format!("pair={pair} order={order:?} slot={slot} mode={mode:?}");
+        let time = format!("first_ns={}", sample.first_ns);
+        let details = format!("{sample:?}");
+        for field in [label, time, details] {
+            if lines.next() != Some(field.as_str()) {
+                return false;
+            }
+        }
+    }
+    lines.next().is_none()
+}
+
 #[test]
 #[ignore = "macOS Actions supplies the existing 50,000-file fixture after timed sessions"]
 fn find_probe_pair() {
     let workspace = PathBuf::from(env::var_os("GITHUB_WORKSPACE").unwrap());
     let root = workspace.join("target/search-fixture/search-fixture-v1");
-    let mut log = File::create(workspace.join("find-probe.txt")).unwrap();
+    let path = workspace.join("find-probe.txt");
+    let mut log = File::create(&path).unwrap();
     let revision = env::var("GITHUB_SHA").unwrap();
     let run = env::var("GITHUB_RUN_ID").unwrap();
     let attempt = env::var("GITHUB_RUN_ATTEMPT").unwrap();
@@ -117,8 +160,8 @@ fn find_probe_pair() {
         let order = ORDERS[pair % ORDERS.len()];
         for (slot, mode) in order.into_iter().enumerate() {
             writeln!(log, "pair={pair} order={order:?} slot={slot} mode={mode:?}").unwrap();
-            let sample = measure(&root, &files, pair, slot, mode);
-            writeln!(log, "first_ns={} {sample:?}", sample.first_ns).unwrap();
+            let sample = measure(&root, &files, pair, slot, mode, &mut log);
+            writeln!(log, "{sample:?}").unwrap();
             samples.push(sample);
         }
     }
@@ -129,11 +172,13 @@ fn find_probe_pair() {
     let hit = &expected.hits[0];
     assert_eq!(&hit.preview[hit.highlight.clone()], "NeedleToken");
     assert!(complete(&samples, expected));
+    let text = std::fs::read_to_string(path).unwrap();
+    let header = format!("revision={revision} run={run} attempt={attempt}");
+    assert!(evidence_matches(&text, &header, &samples));
     writeln!(log, "complete").unwrap();
 }
 
-#[test]
-fn find_probe_pair_order() {
+fn example_samples() -> (FileHits, Vec<Sample>) {
     let expected = FileHits {
         path: "first.tsx".into(),
         hits: vec![Hit {
@@ -156,13 +201,19 @@ fn find_probe_pair_order() {
                 pair,
                 slot,
                 mode,
-                first_ns: 42,
+                first_ns: samples.len() as u128 + 42,
                 file: expected.clone(),
                 summary: expected_summary(),
                 counts: (mode == Stages).then_some((2_501, 114_494, 0)),
             });
         }
     }
+    (expected, samples)
+}
+
+#[test]
+fn find_probe_pair_order() {
+    let (expected, samples) = example_samples();
     assert!(complete(&samples, &expected));
     assert!(!complete(&samples[..22], &expected));
     assert!(!complete(&samples[..23], &expected));
@@ -185,4 +236,54 @@ fn find_probe_pair_order() {
     reject(|s| s.counts = Some((2_501, 114_493, 0)));
     reject(|s| s.counts = Some((2_501, 114_494, 1)));
     reject(|s| s.counts = None);
+}
+
+#[test]
+fn find_probe_written_evidence() {
+    let (_, samples) = example_samples();
+    let header = "revision=abc run=123 attempt=2";
+    let mut log = Vec::new();
+    writeln!(log, "{header}").unwrap();
+    for sample in &samples {
+        let (pair, slot, mode) = (sample.pair, sample.slot, sample.mode);
+        let order = ORDERS[pair % ORDERS.len()];
+        writeln!(log, "pair={pair} order={order:?} slot={slot} mode={mode:?}").unwrap();
+        record_first_callback(&mut log, &mut None, sample.first_ns, sample.file.clone());
+        writeln!(log, "{sample:?}").unwrap();
+    }
+    let text = String::from_utf8(log).unwrap();
+    assert!(evidence_matches(&text, header, &samples));
+    for field in [
+        "revision=abc",
+        "run=123",
+        "attempt=2",
+        "pair=",
+        "order=",
+        "slot=",
+        "mode=",
+    ] {
+        let bad = text.replacen(field, "", 1);
+        assert!(!evidence_matches(&bad, header, &samples));
+    }
+    for sample in &samples {
+        let time = format!("first_ns={}\n", sample.first_ns);
+        for replacement in ["", "first_ns=0\n"] {
+            let bad = text.replace(&time, replacement);
+            assert!(!evidence_matches(&bad, header, &samples));
+        }
+    }
+}
+
+#[test]
+fn find_probe_duplicate_callback_keeps_first_time() {
+    let (file, _) = example_samples();
+    let mut log = Vec::new();
+    let mut first = None;
+    record_first_callback(&mut log, &mut first, 42, file.clone());
+    let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        record_first_callback(&mut log, &mut first, 99, file);
+    }));
+    assert!(duplicate.is_err());
+    assert_eq!(log, b"first_ns=42\n");
+    assert_eq!(first.unwrap().0, 42);
 }
