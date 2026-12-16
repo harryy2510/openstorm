@@ -4,6 +4,11 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D25 Ordinary editor stderr retention (2026-12-16)
+
+- A later round used to erase an earlier session's stderr. Keep a 64 KiB prefix per role, round and session, including a truncation marker on overflow. Three paired rounds retain at most 768 KiB of editor stderr.
+- Write the index after each attempt so diagnostics survive a failed run. Only validated sessions get report offsets. Keep the index separate from D15 reports and gate inputs.
+
 ## D24 Private reference dispatch (2026-12-16)
 
 - A public PR must never schedule work on the owner's MacBook. Ship an inert template and require a protected private workflow and a runner group restricted to that workflow and ref.

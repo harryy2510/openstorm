@@ -17,6 +17,7 @@ use storm_perf::{
     passed, percentile, process,
 };
 
+mod editor_logs;
 mod large;
 mod projects;
 mod search_fixture;
@@ -188,24 +189,6 @@ impl Target {
         Ok(())
     }
 
-    fn measure_editor(&mut self, small: &Path, large: &Path) -> io::Result<()> {
-        let mut run = self.start("type", Some(small))?;
-        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
-        let (typed, missed) = run.frames("keystrokes", SESSION_TIMEOUT)?;
-        drop(run);
-        let mut run = self.start("scroll", Some(large))?;
-        run.expect_event("first_highlight", SESSION_TIMEOUT)?;
-        let (samples, missing) = run.frames("scroll", SESSION_TIMEOUT)?;
-        let over = samples.iter().filter(|&&ms| ms > FRAME_MS_120HZ).count();
-        self.samples.keystrokes.extend(&typed);
-        self.samples.keystroke_sessions.push(typed);
-        self.samples.keystrokes_missed.push(missed);
-        self.samples.scroll_over.push(over as f64 + missing);
-        self.samples.scroll.extend(&samples);
-        self.samples.scroll_sessions.push(samples);
-        Ok(())
-    }
-
     fn measure_search(&mut self, root: &Path, round: u64) -> io::Result<bool> {
         let mut picker = self.start_log("search", Some(root), &format!("search-{round}"))?;
         let handshake = if self.name == "main" {
@@ -271,11 +254,7 @@ impl Target {
     ) -> io::Result<Report> {
         let mut report = self.report(paired, probe_only);
         if let Some((used, interval, elapsed)) = self.samples.idle_cpu {
-            let (role, rev, id) = if self.name == "pr" {
-                (Role::Candidate, "--revision", "--run-id")
-            } else {
-                (Role::Baseline, "--base-revision", "--base-run-id")
-            };
+            let (role, rev, id) = self.source_flags();
             if let Some(revision) = flag(args, rev) {
                 report.idle = Some(Sample {
                     role,
@@ -448,7 +427,7 @@ fn run(args: &[String]) -> io::Result<bool> {
         Some(search_fixture::prepare(cache)?)
     };
     if !search_only && !analysis_only {
-        measure_editor_session(&mut targets, &work, runs, launches, idle)?;
+        measure_editor_session(&mut targets, &work, runs, launches, idle, args)?;
     }
     if let Some(fixture) = search {
         measure_project(&mut targets, &fixture, runs, Target::measure_search)?;
@@ -509,7 +488,9 @@ fn measure_editor_session(
     runs: u64,
     launches: u64,
     idle: Duration,
+    args: &[String],
 ) -> io::Result<()> {
+    let mut logs = editor_logs::Index::new(work, args)?;
     let small = session::write_source(work, 5_000)?;
     let large = session::write_source(work, 10_000)?;
 
@@ -542,19 +523,19 @@ fn measure_editor_session(
             }
         }
         let mut order = targets.iter_mut();
-        if paired && round % 2 == 1 {
-            order
-                .next_back()
-                .expect("paired target")
-                .measure_editor(&small, &large)?;
-        }
-        for target in order {
+        for position in 1..=order.len() {
+            let target = if round % 2 == 1 {
+                order.next_back()
+            } else {
+                order.next()
+            }
+            .expect("one turn per target");
             eprintln!(
                 "storm-perf: editor round {} of {runs}, {}",
                 round + 1,
                 target.name
             );
-            target.measure_editor(&small, &large)?;
+            logs.measure(target, round + 1, position, &small, &large)?;
         }
     }
     for target in targets {

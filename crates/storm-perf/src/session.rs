@@ -133,6 +133,17 @@ impl Run {
         file: Option<&Path>,
         log: &Path,
     ) -> io::Result<Self> {
+        Self::start_with_stderr(app, env, session, file, File::create(log)?.into())
+    }
+
+    /// The caller owns the drain when stderr is a pipe.
+    pub fn start_with_stderr(
+        app: &Path,
+        env: &[(String, String)],
+        session: &str,
+        file: Option<&Path>,
+        stderr: Stdio,
+    ) -> io::Result<Self> {
         let mut command = Command::new(app);
         command
             .envs(env.iter().map(|(key, value)| (key, value)))
@@ -143,7 +154,7 @@ impl Run {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(File::create(log)?);
+            .stderr(stderr);
         if let Some(file) = file {
             command.arg(file);
         }
