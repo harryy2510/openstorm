@@ -825,7 +825,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 [#98's paired gate](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7764112964) measured 0.07 versus 0.02 CPU seconds in 30 s. [Same-build controls](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207) changed sign and no late profiler rows matched. It remains unknown whether the launcher rendered or painted during sampling. T106 stays in its existing fix round.
 
 ### T110 Count launcher renders and paints during the idle focus check
-- status: todo
+- status: done
 - needs: T99, T101
 - crates: storm-app (lib.rs, perf.rs, perf/idle.rs and tests), .claude/skills/perf
 - scope: Within T99's begin and finish observations, count the sampled launcher's `MainWindow::render` calls and existing `paint_marker` canvas paint callbacks separately in constant space. After receiving finish, before replying, write one bounded stderr record to the existing `idle.log`, preserving the stdout protocol, workload, timing, focus checks, D15 comparisons and SPEC budgets.

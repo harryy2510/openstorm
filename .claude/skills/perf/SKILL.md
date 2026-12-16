@@ -111,3 +111,34 @@ The gated sample stops in the first callback. Worker `elapsed_us`, `thread_cpu_u
 Rustix 1.1.6 enables `clock_gettime` with `time` (`Cargo.toml:139`, `src/lib.rs:305-308`, `src/time/clock.rs:7,60`). Use `ClockId::ThreadCPUTime` and `ProcessCPUTime` on Linux and macOS (`src/clockid.rs:52,63,169,173`). Convert the returned Timespec with `Duration::try_from` (`src/timespec.rs:243`).
 
 In `find_overlap_workers` (`crates/storm-app/src/perf/search/worker.rs:295`), poll the Git foreground future once to start its timer. Advance the test clock and drain the executor with the foreground future held outside it. Poll once more to queue the scan, then measure the queue before draining again. GPUI 0.3.16 spawns the timer as a task (`gpui-pre/src/executor.rs:200-205,215`). The test dispatcher drains runnable tasks (`src/platform/test/dispatcher.rs:56,76`). Use the isolated observer's clock for the synchronous work.
+
+## Idle launcher activity
+
+In the paired macOS `perf-report` artifact, match `target/perf/pr/idle.log` to `perf-report.json` and `target/perf/main/idle.log` to `perf-main.json`. Check each report's `idle.role`, full `revision` and `run_id` as in Ordinary editor evidence. Record both focus flags, `process_cpu_seconds`, `sample_seconds`, `elapsed_seconds` and the gated percentage beside that role's counts. Keep self-check logs separate.
+
+Expect one `idle_activity renders=N paints=M` stderr line after finish arrives and before the stdout reply. `idle_activity unavailable` means the sampled launcher was lost. Missing legacy evidence is unknown. The focus check includes RSS collection and the command boundaries around both CPU reads (`crates/storm-perf/src/main.rs:213-231`). These counts cannot attribute process CPU or establish GPU presentation. [#98's controls](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207) changed sign and had no matched late profiler rows.
+
+Count each render and canvas paint independently of the one-shot startup phases (`crates/storm-app/src/perf.rs:208-225`). Arm and disarm inside the focus updates (`perf/idle.rs:168-207`). With gpui-pre 0.3.16, `WindowHandle::update` resolves the current root (`src/window.rs:8390-8406`). Check its ID even after a successful update. In a mounted test, notify and drain for a redraw (`src/app/context.rs:216`, `src/app.rs:2435-2450`). To count a render alone, discard the returned element before paint. GPUI allocates elements outside a draw using the thread-local arena (`src/element.rs:678`, `src/window.rs:8835-8844`). Only the canvas paint pass invokes the marker (`src/elements/canvas.rs:66-79`).
+
+Release the activation subscription and counters before logging. GPUI 0.3.16 runs `App::spawn` on the foreground executor (`src/app.rs:2712-2721`). Pass the owned line to `AsyncApp::background_spawn` (`src/app/async_context.rs:131-136`) and await the write before replying. In `idle_activity_log`, hold the writer with a oneshot while switching windows and redrawing. Check `BackgroundExecutor::is_main_thread` inside the writer (`src/executor.rs:297`). The deterministic scheduler marks each runnable as foreground or background during its poll (`gpui-pre-scheduler/src/test_scheduler.rs:409-414`).
+
+For mounted session isolation, `idle_search_isolation` opens a project through `crate::open` and checks the same `perf_search_inputs` used by the harness. GPUI 0.3.16 draws before returning the handle (`src/app.rs:1801-1818`). `simulate_next_frame` drains one batch of callbacks (`src/window.rs:3337-3344`), so advance twice for the nested startup callbacks. Park after each activation because the test platform delivers focus changes on the foreground executor (`src/platform/test/platform.rs:391-410`). Keep the flag trap and hook counters scoped to the test thread.
+
+### Matching a search regression to the idle isolation test
+
+On #105 the [earlier Mac job](https://github.com/harryy2510/openstorm/actions/runs/49808914929/job/153460754549) failed D15 in all three Find rounds (PR 141.308, 77.034, 129.220 ms against main 57.062, 57.423, 60.750 ms). A [separate instrumented run](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7777023835) found slower small reads. Keep that failure distinct from the ordinary comparison below.
+
+The [paired report](https://github.com/harryy2510/openstorm/actions/runs/49856350772/artifacts/17029401529) tested [merge 3c0904a](https://github.com/harryy2510/openstorm/commit/3c0904af277ea6a14d5e57495e6e98f4e31ebd00) of head `a5bf55c` with [main 22b3d91](https://github.com/harryy2510/openstorm/actions/runs/49852776765). Both binaries include T111's EOF lookahead in open/read (`crates/storm-search/src/find.rs:263-287`). Each log's `find_stages.first_hit_us` divided by 1,000 matched its report sample. Each searched 2,501 files, read 114,494 bytes, skipped none and used no streams. Both job counts were zero throughout. Times are in ms, indexed by log suffix. Worker CPU includes return after cancellation.
+
+| Log | First hit | Worker CPU | Metadata | Open/read | Index overlap | Git overlap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| main 0 | 45.786 | 44.900 | 7.670 | 34.571 | 0.000 | 0.000 |
+| pr 0 | 118.940 | 115.193 | 22.125 | 86.120 | 0.000 | 0.000 |
+| main 1 | 40.930 | 40.207 | 6.376 | 31.648 | 0.000 | 0.000 |
+| pr 1 | 43.463 | 42.839 | 7.030 | 33.246 | 0.000 | 0.000 |
+| main 2 | 46.357 | 45.841 | 7.713 | 34.872 | 0.000 | 0.000 |
+| pr 2 | 44.579 | 44.142 | 7.150 | 34.127 | 0.000 | 0.000 |
+
+Only the first PR sample exceeded main's slowest by both 5% and 10 ms. Worker CPU rose in that pair and open/read had the largest stage increase. With all samples retained, the median fell from 45.786 to 44.579 ms (2.6%). The [unchanged D15 comparison passed](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7779982203) on the same workload (`crates/storm-perf/src/lib.rs:161-166,298-301`). Reference budgets remain separate.
+
+In `idle_search_isolation` (`crates/storm-app/src/perf/isolation.rs:51-125`), both Search Everywhere and Find in Files reach index readiness, redraw and lose focus with no idle hooks. Reading the idle flag fails immediately (`perf.rs:245-247`). The enabled launcher exercises the observer, activation, render, marker and paint hooks as a positive control. This test stops at search inputs and window events. It cannot measure worker CPU or explain either slowdown. The [matched callbacks](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7779915029) do not establish a cause.
