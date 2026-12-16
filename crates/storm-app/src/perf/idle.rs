@@ -12,13 +12,21 @@ use super::{MainWindow, Session, emit, try_emit};
 struct Counts {
     renders: u64,
     paints: u64,
+    pending_polls: u64,
+    activations: u64,
 }
 
 fn record(counts: Option<Counts>) -> String {
     match counts {
-        Some(Counts { renders, paints }) => {
-            format!("idle_activity renders={renders} paints={paints}")
-        }
+        Some(Counts {
+            renders,
+            paints,
+            pending_polls,
+            activations,
+        }) => format!(
+            "idle_activity renders={renders} paints={paints} \
+             pending_polls={pending_polls} activations={activations}"
+        ),
         None => "idle_activity unavailable".into(),
     }
 }
@@ -32,7 +40,7 @@ impl Activity {
     fn arm(&self) -> Armed {
         self.0.set(Some(Counts::default()));
         Armed {
-            slot: self.0.clone(),
+            activity: self.clone(),
         }
     }
 
@@ -46,12 +54,32 @@ impl Activity {
 }
 
 struct Armed {
-    slot: Rc<Cell<Option<Counts>>>,
+    activity: Activity,
+}
+
+impl Armed {
+    async fn wait_finish(&self, finish: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        // Exclude the initial registration and the poll delivering finish.
+        // Forward the executor's waker unchanged. Never request another poll.
+        let mut finish = std::pin::pin!(finish);
+        let mut registered = false;
+        std::future::poll_fn(|cx| {
+            let result = finish.as_mut().poll(cx);
+            if result.is_pending() {
+                if registered {
+                    self.activity.increment(|counts| &mut counts.pending_polls);
+                }
+                registered = true;
+            }
+            result
+        })
+        .await
+    }
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.slot.set(None);
+        self.activity.0.set(None);
     }
 }
 
@@ -183,11 +211,13 @@ impl<V: Render + 'static> Probe<V> {
                     let activity = (self.launcher)(view)
                         .ok_or_else(|| io::Error::other("startup launcher missing"))?;
                     let lost = self.lost.clone();
+                    let callbacks = activity.clone();
                     #[cfg(test)]
                     super::isolation::track(|events| events.observers += 1);
                     let observer = cx.observe_window_activation(window, move |_, window, _| {
                         #[cfg(test)]
                         super::isolation::track(|events| events.activations += 1);
+                        callbacks.increment(|counts| &mut counts.activations);
                         if !window.is_window_active() {
                             lost.set(true);
                         }
@@ -197,18 +227,18 @@ impl<V: Render + 'static> Probe<V> {
             })
             .map_err(io::Error::other)??;
 
-        // Arm the blocking read before acknowledging begin. The observer only
+        // Arm the blocking read before acknowledging begin. The observer
         // latches loss, even if the user switches back before the next command.
         let finish = read("finish");
         let begin = format!(r#"{{"event":"idle_begin","active_at_start":{start}}}"#);
         write(&begin)?;
-        finish.await?;
+        armed.wait_finish(finish).await?;
         let result = cx.update(|cx| {
             let result = self.handle.update(cx, |view, window, cx| {
                 if cx.entity_id() != self.root || (self.launcher)(view).is_none() {
                     return None;
                 }
-                Some((window.is_window_active(), armed.slot.get()))
+                Some((window.is_window_active(), armed.activity.0.get()))
             });
             drop(armed);
             result.ok().flatten()
@@ -255,6 +285,7 @@ mod tests {
         replies: Arc<Mutex<Vec<String>>>,
         records: Records,
         polls: Rc<Cell<usize>>,
+        waker: Rc<std::cell::OnceCell<std::task::Waker>>,
         lost: Rc<Cell<bool>>,
     }
 
@@ -285,6 +316,8 @@ mod tests {
             let stderr = records.clone();
             let polls = Rc::new(Cell::new(0));
             let count = polls.clone();
+            let waker = Rc::new(std::cell::OnceCell::new());
+            let initial = waker.clone();
             let (input, finish) = oneshot::channel::<&'static [u8]>();
             let task = cx.spawn(move |cx| async move {
                 let mut next = Some(finish);
@@ -313,6 +346,7 @@ mod tests {
                 };
                 let mut sample = std::pin::pin!(probe.sample(&cx, read, write, log));
                 poll_fn(|cx| {
+                    initial.get_or_init(|| cx.waker().clone());
                     count.set(count.get() + 1);
                     sample.as_mut().poll(cx)
                 })
@@ -331,6 +365,7 @@ mod tests {
                 replies,
                 records,
                 polls,
+                waker,
                 lost,
             }
         }
@@ -430,7 +465,7 @@ mod tests {
         let (other, _) = launcher(cx);
         activate(cx, target);
         let sample = Sample::start(cx, target, launcher_activity);
-        assert!(activity.0.get().is_some());
+        assert_eq!(activity.0.get(), Some(Counts::default()));
         check_quiet(cx, target, other, sample).await;
         assert!(activity.0.get().is_none());
     }
@@ -483,7 +518,10 @@ mod tests {
         cx.run_until_parked();
         let records = rest.records.clone();
         rest.end(b"finish\n", true).await;
-        assert_record(records, "idle_activity renders=0 paints=0");
+        assert_record(
+            records,
+            "idle_activity renders=0 paints=0 pending_polls=0 activations=0",
+        );
 
         let sample = Sample::start(cx, target, launcher_activity);
         redraw(cx, other);
@@ -493,6 +531,7 @@ mod tests {
             let expected = Counts {
                 renders: n,
                 paints: n,
+                ..Counts::default()
             };
             assert_eq!(activity.0.get(), Some(expected));
         }
@@ -505,7 +544,47 @@ mod tests {
         sample.end(b"finish\n", true).await;
         redraw(cx, target);
         assert!(activity.0.get().is_none());
-        assert_record(records, "idle_activity renders=4 paints=3");
+        assert_record(
+            records,
+            "idle_activity renders=4 paints=3 pending_polls=0 activations=0",
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn idle_focus_activity(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, activity) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        let sample = Sample::start(cx, target, launcher_activity);
+        let initial = sample.polls.get();
+        for n in 1..=3 {
+            sample.waker.get().unwrap().wake_by_ref();
+            cx.run_until_parked();
+            assert_eq!(sample.polls.get() - initial, n);
+            let counts = activity.0.get().unwrap();
+            assert_eq!(counts.pending_polls, n as u64);
+            assert_eq!(counts.activations, 0);
+        }
+
+        activate(cx, other);
+        assert_eq!(activity.0.get().unwrap().activations, 1);
+        activate(cx, target);
+        let counts = activity.0.get().unwrap();
+        assert_eq!(counts.activations, 2);
+        assert_eq!(counts.pending_polls, 3);
+        assert!(sample.records.lock().unwrap().is_empty());
+        let records = sample.records.clone();
+        let replies = sample.end(b"finish\n", true).await;
+        let rejected = r#"{"event":"idle_finish","active_throughout":false}"#;
+        assert_eq!(replies[1], rejected);
+        assert_record(
+            records,
+            &format!(
+                "idle_activity renders={} paints={} pending_polls=3 activations=2",
+                counts.renders, counts.paints
+            ),
+        );
     }
 
     #[gpui_kit::test]
@@ -597,15 +676,25 @@ mod tests {
         let replies = sample.replies.lock().unwrap();
         assert_eq!(replies.len(), 2);
         assert!(replies[0].starts_with(r#"{"event":"idle_begin","#));
-        assert_record(sample.records, "idle_activity renders=1 paints=1");
+        assert_record(
+            sample.records,
+            "idle_activity renders=1 paints=1 pending_polls=0 activations=0",
+        );
         assert!(replies[1].starts_with(r#"{"event":"idle_finish","#));
 
         let max = Counts {
             renders: u64::MAX,
             paints: u64::MAX,
+            pending_polls: u64::MAX,
+            activations: u64::MAX,
         };
         let line = record(Some(max));
-        assert!(line.len() < 80);
+        let (launcher, focus) = line.split_once(" pending_polls=").unwrap();
+        assert!(launcher.len() < 80);
+        assert!(focus.len() < 56);
+        let expected = "idle_activity renders=18446744073709551615 paints=18446744073709551615 \
+                        pending_polls=18446744073709551615 activations=18446744073709551615";
+        assert_eq!(line, expected);
         assert!(!line.contains('\n'));
     }
 

@@ -846,7 +846,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: In Linux and macOS Actions, `find_stale_length` drives both modes with length 3 and chained chunks `b"nee"` and `b"dle\n"`. Require one `needle` hit at line 1, column 1, with preview `needle` and highlight `0..6`. `find_eof_boundary` covers empty input, true EOF at 8 KiB and growth past it with a match spanning the boundary and further tail hits in order. `find_eof_error` injects a read failure after a matching prefix and requires an error with no published hits. `find_eof_costs` checks seven bytes for the chained input, successful bytes even on error, no replay double count, no ordinary clock reads and disjoint controlled costs for open/read including lookahead, then either slice matching or one mixed stream. Retain T107 checks and link all three ordinary paired macOS Find in Files samples and logs against main with the unchanged D15 gate passing.
 
 ### T112 Count focus task polls and activation callbacks during idle
-- status: todo
+- status: done
 - needs: T110
 - crates: storm-app (perf/idle.rs and tests), .claude/skills/perf
 - scope: For [#98's idle investigation](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), count each activation observer callback and each repeat poll of the existing finish future that returns pending, excluding its initial poll and completion. Append both counts to T110's bounded background log write only after finish arrives following CPU collection, without adding timers, wakes, polls or changes to the protocol, workload or gates.
