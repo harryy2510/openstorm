@@ -269,8 +269,7 @@ jobs:
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 5
         run: python3 scripts/release/test-packaged-lint.py dist/OpenStorm-macos-arm64.zip
-      - id: ordinary
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: perf-report
@@ -283,6 +282,7 @@ jobs:
             target/perf-tools/**/*.log
             target/perf-large/**/*.log
           if-no-files-found: ignore
+        id: ordinary
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).
       - uses: actions/upload-artifact@v4
