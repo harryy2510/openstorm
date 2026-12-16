@@ -1457,6 +1457,8 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        perf::isolation::track(|events| events.draws += 1);
         if let Some(startup) = &self.startup {
             perf::on_render(startup);
         }

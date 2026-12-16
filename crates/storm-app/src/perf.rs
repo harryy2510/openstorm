@@ -24,6 +24,8 @@ use storm_editor::{Editor, Painted};
 use crate::MainWindow;
 
 mod idle;
+#[cfg(test)]
+pub(crate) mod isolation;
 mod large;
 mod projects;
 mod search;
@@ -142,6 +144,10 @@ impl Session {
 
     /// The session `OPENSTORM_PERF` names, if any. Read once: render calls this every frame.
     pub fn from_env() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(session) = isolation::SESSION.get() {
+            return Some(session);
+        }
         static SESSION: OnceLock<Option<Session>> = OnceLock::new();
         *SESSION.get_or_init(|| std::env::var(ENV).ok().as_deref().and_then(Self::parse))
     }
@@ -207,6 +213,8 @@ fn phase_once(flag: &AtomicBool, name: &str) {
 /// The main window's first render started: phase `render1`.
 pub(crate) fn on_render(startup: &Startup) {
     static DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    isolation::track(|events| events.renders += 1);
     startup.rendered();
     phase_once(&DONE, "render1");
 }
@@ -214,9 +222,13 @@ pub(crate) fn on_render(startup: &Startup) {
 /// Count the callback independently of the render that built this canvas.
 pub(crate) fn paint_marker(startup: Startup) -> impl IntoElement {
     static DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    isolation::track(|events| events.markers += 1);
     canvas(
         |_, _, _| {},
         move |_, _, _, _| {
+            #[cfg(test)]
+            isolation::track(|events| events.paints += 1);
             startup.painted();
             phase_once(&DONE, "paint1");
         },
@@ -229,11 +241,24 @@ pub(crate) fn paint_marker(startup: Startup) -> impl IntoElement {
 /// never early.
 pub(crate) fn on_window_open(window: &mut Window) -> Option<Startup> {
     let startup = Startup::new(Session::from_env(), || {
+        #[cfg(test)]
+        if let Some(session) = isolation::SESSION.get() {
+            assert_eq!(session, Session::Startup, "search read the idle flag");
+            isolation::track(|events| events.flags += 1);
+            return Some("1".into());
+        }
         std::env::var("OPENSTORM_PERF_IDLE_FOCUS").ok()
     })?;
     // A reopened window must never start a second reader on the same pipe.
-    static CLAIMED: AtomicBool = AtomicBool::new(false);
-    if matches!(startup, Startup::Observe(_)) && CLAIMED.swap(true, Ordering::Relaxed) {
+    let already_claimed = || {
+        #[cfg(test)]
+        if isolation::SESSION.get().is_some() {
+            return false;
+        }
+        static CLAIMED: AtomicBool = AtomicBool::new(false);
+        CLAIMED.swap(true, Ordering::Relaxed)
+    };
+    if matches!(startup, Startup::Observe(_)) && already_claimed() {
         return Some(Startup::Ordinary);
     }
     emit(r#"{"event":"phase","phase":"window"}"#);

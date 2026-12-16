@@ -112,6 +112,10 @@ impl Startup {
             };
             cx.spawn(async move |cx| {
                 let read = |expected: &'static str| {
+                    #[cfg(test)]
+                    if super::isolation::SESSION.get().is_some() {
+                        return cx.background_spawn(super::isolation::input(expected));
+                    }
                     cx.background_spawn(async move { command(io::stdin().lock(), expected) })
                 };
                 let log = |line: String| async move {
@@ -179,7 +183,11 @@ impl<V: Render + 'static> Probe<V> {
                     let activity = (self.launcher)(view)
                         .ok_or_else(|| io::Error::other("startup launcher missing"))?;
                     let lost = self.lost.clone();
+                    #[cfg(test)]
+                    super::isolation::track(|events| events.observers += 1);
                     let observer = cx.observe_window_activation(window, move |_, window, _| {
+                        #[cfg(test)]
+                        super::isolation::track(|events| events.activations += 1);
                         if !window.is_window_active() {
                             lost.set(true);
                         }
