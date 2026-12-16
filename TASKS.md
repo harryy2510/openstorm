@@ -624,7 +624,7 @@ T47 waits for a successful private run and review of inactive CPU against SPEC's
 - done when: Hosted `agent-scripts` tests with fake probes and harness check `reference_commands` for exact app paths, arguments and failure propagation. `complete_reports` requires all four fresh JSON reports, matching idle provenance, startup, highlight, typing, scroll, RSS, search and Oxc metrics, Git and Run frames, all eight D23 sessions for 100 MiB and a 5 MiB line in both wrap modes, five RSS increments, server lifecycle through cleanup and both 60 s CPU samples. Reject hosted VMs, unknown hardware, stale, malformed, missing or duplicate data and any failed gate. Retain diagnostics and flag inactive CPU for manual assessment.
 
 ### T87 Connect the private reference Actions job
-- status: todo
+- status: done
 - needs: T84, T85, T86
 - crates: scripts, docs
 - scope: Supply an inert template under `scripts/reference` and an owner runbook in `docs` following GitHub's [runner isolation](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners) and [dispatch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). Allow only owner `workflow_dispatch` on the protected private default branch, restrict runner access to that workflow and ref, pin actions and reviewed helpers, and pass only the candidate SHA to T84 with a scoped read token confined to retrieval.

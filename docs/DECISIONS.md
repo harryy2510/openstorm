@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D24 Private reference dispatch (2026-12-16)
+
+- A public PR must never schedule work on the owner's MacBook. Ship an inert template and require a protected private workflow and a runner group restricted to that workflow and ref.
+- The owner dispatches one reviewed main SHA. Pin helpers independently of the candidate. Keep retrieval credentials out of measurement, check the exact published pair and upload evidence under the private run and attempt even on measurement failure.
+- D15 still requires actual reference results and a manual inactive CPU assessment. Without runner isolation, leave the gate open.
+
 ## D23 Large-file paint evidence (2026-12-15)
 
 - Use separate plain-text processes for typing and scrolling in each fixture and wrap mode. Oversized files may never get syntax colors. Start after a ready paint with actual row breaks when wrapping is on.
