@@ -1,0 +1,50 @@
+name: Typing binary crossover (407)
+
+on:
+  push:
+    branches: [agent/407-typing]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  typing:
+    if: github.repository == 'harryy2510/openstorm' && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CACHE_KEY: search-fixture-v1-5e7982a7d55de64ab38ce0f9c13a0098e21ab722494681c9af7975088c493800
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise swapped slots, controls and invalid evidence
+        run: python3 .github/test_typing_crossover.py -v
+      - name: Pin both archives, source jobs, merge parents and main cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/typing_crossover.py pin
+      - uses: actions/cache/restore@v4
+        id: fixture
+        with:
+          path: |
+            target/search-fixture/search-fixture-v1
+            target/search-fixture/search-fixture-v1.ready
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      # Original paired run took 321 seconds. Allow over twice that per block.
+      - name: Run eight blocks once on the same Mac and index all sessions
+        timeout-minutes: 100
+        run: python3 .github/typing_crossover.py measure
+        env:
+          HIT: ${{ steps.fixture.outputs.cache-hit }}
+          MATCHED: ${{ steps.fixture.outputs.cache-matched-key }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: typing-crossover-407-${{ github.run_id }}
+          path: |
+            target/evidence/**/*.json
+            target/evidence/**/*.log
+          if-no-files-found: error
