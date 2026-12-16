@@ -180,3 +180,7 @@ For isolated Node smokes, link only sh and pgrep into a mirrored system director
 For restricted PATH coverage, start with a working Node recorder in the fallback directory and no inherited PATH. Add sh alone, then repair pgrep on the same panel. Require untouched launch markers until both tools are executable and verify the adapter's exact PATH after repair (`crates/storm-app/src/debug_panel/selection.rs`, `debug_node_stop_tools`). The worker checks execute access with rustix 1.1.6 (`src/fs/abs.rs:244`).
 
 Repeat the restricted PATH test for Chrome (`debug_chrome_selection`). The pinned adapter starts the browser detached (`src/targets/browser/launcher.ts:126-143`). When attachment fails, it can call the same killTree helper before a browser connection exists (`src/targets/browser/browserLauncher.ts:220-235`, `src/targets/browser/spawn/browserProcess.ts:206-208`).
+
+## Idle protocol fixtures
+
+Keep distinct checked-in launchers for each role. The idle harness compares device and inode to decide whether a baseline can use the legacy protocol (`crates/storm-perf/src/main.rs:632-636`). Each launcher reads its generated commands with shell dot in the same process (`crates/storm-perf/src/idle_tests/pr.sh:4` and `main.sh:4`). Hold writable handles on both command files through ordinary and idle launches to reproduce the writer overlap without relying on fork timing (`idle_tests.rs:291-308`).

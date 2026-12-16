@@ -30,6 +30,9 @@ use crate::layout::wrap::{Row, WrapMap};
 use crate::layout::{Layout, Metrics, display_column, window_start};
 use crate::motion::{self, Motion};
 
+#[cfg(feature = "scroll-work")]
+use crate::scroll_work::{Phase, Probe};
+
 mod cursors;
 mod find_bar;
 mod fold;
@@ -37,6 +40,8 @@ mod horizontal;
 mod ink;
 mod reformat;
 mod rows;
+#[cfg(all(feature = "scroll-work", test))]
+mod scroll_work_tests;
 mod structure;
 mod wrap;
 
@@ -368,6 +373,12 @@ pub struct Editor {
     highlight_task: Option<Task<()>>,
     brackets: structure::Brackets,
     folds: fold::Folds,
+    #[cfg(feature = "scroll-work")]
+    scroll_control: bool,
+    #[cfg(feature = "scroll-work")]
+    work: Option<Probe>,
+    #[cfg(all(feature = "scroll-work", test))]
+    held: Option<Option<JobOutput>>,
     paint_probe: Option<PaintProbe>,
     view_probe: Option<ViewProbe>,
 }
@@ -481,6 +492,12 @@ impl Editor {
             highlight_task: None,
             brackets: structure::Brackets::default(),
             folds: fold::Folds::default(),
+            #[cfg(feature = "scroll-work")]
+            scroll_control: false,
+            #[cfg(feature = "scroll-work")]
+            work: None,
+            #[cfg(all(feature = "scroll-work", test))]
+            held: None,
             paint_probe: None,
             view_probe: None,
         }
@@ -1476,6 +1493,8 @@ impl Editor {
     /// after an edit, or when the visible lines have no colors yet. Cheap when there is
     /// nothing to do, so the paint step calls it on every frame.
     fn sync_highlights(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "scroll-work")]
+        let _sync = Probe::time(&self.work, Phase::Sync);
         let visible = self.layout().visible_lines();
         let buffer = self.buffer.borrow();
         let regions = (self.folds.has_folds()
@@ -1494,6 +1513,10 @@ impl Editor {
         };
         drop(buffer);
         let work = cx.background_executor().spawn(async move { job.run() });
+        #[cfg(feature = "scroll-work")]
+        if let Some(probe) = &self.work {
+            probe.job(false);
+        }
         self.highlight_task = Some(cx.spawn(async move |this, cx| {
             let output = work.await;
             this.update(cx, |editor, cx| editor.finish_highlight(output, cx))
@@ -1504,6 +1527,20 @@ impl Editor {
     /// A job came back. It is dropped if the text changed since it started, and then the
     /// edits that came in meanwhile start the next one.
     fn finish_highlight(&mut self, output: JobOutput, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "scroll-work", test))]
+        if let Some(slot) = &mut self.held {
+            *slot = Some(output);
+            return;
+        }
+        #[cfg(feature = "scroll-work")]
+        if let Some(probe) = &self.work
+            && self
+                .highlighter
+                .as_ref()
+                .is_some_and(|h| h.accepts(&output))
+        {
+            probe.job(true);
+        }
         let changed = self
             .highlighter
             .as_mut()
@@ -1724,6 +1761,12 @@ impl Editor {
         }
         self.publish_document(DocumentChange::Save, cx);
         cx.notify();
+    }
+
+    #[cfg(feature = "scroll-work")]
+    pub fn configure_scroll_control(&mut self, probe: Option<Probe>) {
+        self.scroll_control = true;
+        self.work = probe;
     }
 
     pub fn scroll_by(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -2077,6 +2120,8 @@ impl Editor {
 
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
+    #[cfg(feature = "scroll-work")]
+    work: Option<Probe>,
     layout: Layout,
     blank: Option<ink::Blank>,
     colors: EditorColors,
@@ -2193,6 +2238,8 @@ impl Editor {
         focused: bool,
         window: &mut Window,
     ) -> Frame {
+        #[cfg(feature = "scroll-work")]
+        let _rows = Probe::time(&self.work, Phase::Rows);
         let colors = EditorColors::for_appearance(appearance);
         let layout = self.layout();
         let line_height = px(layout.metrics.line_height);
@@ -2303,6 +2350,10 @@ impl Editor {
                 layout: text_system.layout_line(text.as_str(), font_size, &run, None),
                 colors: line_colors,
             };
+            #[cfg(feature = "scroll-work")]
+            if let Some(probe) = &self.work {
+                probe.row(display, false);
+            }
             run[0].color = colors.line_number;
             if last
                 && let Some(hint) = hints.and_then(|hints| hints.get(&line))
@@ -2319,6 +2370,10 @@ impl Editor {
             let number = first.then(|| {
                 let number = SharedString::from((line + 1).to_string());
                 run[0].len = number.len();
+                #[cfg(feature = "scroll-work")]
+                if let Some(probe) = &self.work {
+                    probe.row(display, true);
+                }
                 text_system.shape_line(number, font_size, &run, None)
             });
             lines.push((display, shaped, number));
@@ -2426,6 +2481,8 @@ impl Editor {
             ))
         });
         Frame {
+            #[cfg(feature = "scroll-work")]
+            work: self.work.clone(),
             view: self.view_probe.clone().map(|probe| {
                 let painted = PaintedView {
                     version: buffer.version(),
@@ -2479,6 +2536,8 @@ fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
+    #[cfg(feature = "scroll-work")]
+    let painting = Probe::time(&frame.work, Phase::Paint);
     // Window-level listeners, so a drag goes on after the pointer leaves the
     // editor. The capture phase runs wherever the pointer is.
     let editor = entity.clone();
@@ -2494,6 +2553,8 @@ fn paint(
         }
     });
     let Frame {
+        #[cfg(feature = "scroll-work")]
+            work: _,
         layout,
         blank,
         colors,
@@ -2628,6 +2689,8 @@ fn paint(
             window.paint_quad(fill(caret, colors.caret));
         }
     });
+    #[cfg(feature = "scroll-work")]
+    drop(painting);
     if let Some((probe, painted)) = probe {
         probe(painted);
     }
@@ -2784,6 +2847,14 @@ impl Render for Editor {
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::key_down));
+        // Fresh Mac windows can leave different amounts of space for the canvas.
+        // Size the actual editor before prepaint, including when the probe is off.
+        #[cfg(feature = "scroll-work")]
+        let editor = if self.scroll_control {
+            editor.max_w(px(800.)).max_h(px(550.))
+        } else {
+            editor
+        };
         let content = div()
             .flex_1()
             .min_h_0()
@@ -2794,6 +2865,10 @@ impl Render for Editor {
                 canvas(
                     move |bounds, window, cx| {
                         entity.update(cx, |editor, cx| {
+                            #[cfg(feature = "scroll-work")]
+                            if editor.scroll_control {
+                                assert_eq!(bounds.size, size(px(800.), px(550.)));
+                            }
                             editor.update_bounds(bounds, cx);
                             editor.sync_brackets(false, cx);
                             editor.sync_fold(cx);

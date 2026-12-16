@@ -497,6 +497,11 @@ impl Highlighter {
         })
     }
 
+    #[cfg(feature = "scroll-work")]
+    pub(crate) fn accepts(&self, output: &JobOutput) -> bool {
+        output.result.is_ok() && !self.full && output.version == self.version
+    }
+
     /// Keep a stale tree for incremental edits unless the edit history was invalidated.
     /// Returns whether the spans held changed.
     pub fn finish(&mut self, output: JobOutput) -> bool {
