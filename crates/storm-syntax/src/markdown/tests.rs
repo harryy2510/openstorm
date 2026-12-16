@@ -1,13 +1,14 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::Point;
-use crate::highlight::QUERY_WINDOWS;
+use crate::highlight::{Item, QUERY_WINDOWS};
 
 thread_local! {
     pub(super) static PARSES: Cell<usize> = const { Cell::new(0) };
     pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static CAPTURES: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
     static STOP: Cell<Option<&'static Highlights>> = const { Cell::new(None) };
 }
 
@@ -51,9 +52,16 @@ fn markdown_queries() {
     let text = "# `x`";
     doc.parse(text).unwrap();
     assert_eq!(doc.highlights(text, 3..4), one(3..4, TokenKind::String));
-    assert_eq!(doc.highlights(text, 2..3), one(2..3, TokenKind::Punctuation));
+    assert_eq!(
+        doc.highlights(text, 2..3),
+        one(2..3, TokenKind::Punctuation)
+    );
     doc.parse("# abc").unwrap();
     assert_eq!(doc.highlights("# abc", 2..5), one(2..5, TokenKind::Type));
+    let ties = CAPTURES.take();
+    assert_eq!(ties.len(), 2);
+    assert_eq!(ties[0].kind, TokenKind::String);
+    assert_eq!(ties[1].kind, TokenKind::Type);
 }
 
 fn replace(doc: &mut MarkdownDocument, text: &mut String, from: &str, to: &str) {
@@ -87,9 +95,30 @@ fn same_as_fresh(doc: &MarkdownDocument, text: &str) {
 }
 
 #[test]
+fn markdown_heading_at_eof() {
+    let mut doc = MarkdownDocument::new().unwrap();
+    let mut text = "# abc".to_owned();
+    let changes = doc.reparse(&text).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0], 0..5);
+    for (from, to) in [("", "\n"), ("\n", "")] {
+        assert_eq!(doc.highlights(&text, 2..20), one(2..5, TokenKind::Type));
+        let at = 5;
+        let point = Point::new(0, at);
+        let edit = TextEdit::new(at, text.len(), point, point.advance(from), to);
+        doc.edit(&edit);
+        text.replace_range(at.., to);
+        let changes = doc.reparse(&text).unwrap();
+        assert!(changes.iter().all(|range| range.end <= text.len()));
+        same_as_fresh(&doc, &text);
+    }
+    assert_eq!(doc.highlights(&text, 2..20), one(2..5, TokenKind::Type));
+}
+
+#[test]
 fn markdown_edits() {
     let mut doc = MarkdownDocument::new().unwrap();
-    let mut text = "# Title\r\n\r\n*keep* and [go](old) then *end*\r\n\r\nlast\r\n".to_owned();
+    let mut text = "# Title\r\n\r\n`a` *keep* and [go](old) then *end*\r\n\r\nlast\r\n".to_owned();
     let first = doc.reparse(&text).unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0], 0..text.len());
@@ -111,12 +140,20 @@ fn markdown_edits() {
         section.named_child(0).unwrap().id()
     };
     assert_eq!(first_paragraph(&block), first_paragraph(&rev.block));
-    let emphasis = |tree: &Tree| {
-        let first = tree.root_node().named_child(0).unwrap();
-        assert_eq!(first.kind(), "emphasis");
-        first.id()
+    // A child's ID is its slot in the parent. Check a delimiter inside
+    // an unambiguous code span, away from the rebuilt link and its ancestors.
+    let delimiter = |tree: &Tree| {
+        let root = tree.root_node();
+        let code = root.named_child(0).unwrap();
+        assert_eq!(code.kind(), "code_span");
+        let opening = code.named_child(0).unwrap();
+        assert_eq!(opening.kind(), "code_span_delimiter");
+        let emphasis = root.named_child(1).unwrap();
+        assert_eq!(emphasis.kind(), "emphasis");
+        assert_eq!(&text[emphasis.byte_range()], "*keep*");
+        opening.id()
     };
-    assert_eq!(emphasis(&inline), emphasis(&rev.inline[2]));
+    assert_eq!(delimiter(&inline), delimiter(&rev.inline[2]));
     same_as_fresh(&doc, &text);
     for (before, after) in [
         (prefix, ""),
@@ -174,9 +211,11 @@ fn markdown_window() {
     assert!(doc.highlights(&text, 0..8).is_empty());
     doc.parse("").unwrap();
     assert!(doc.highlights("", 0..10).is_empty());
+    let empty_parses = PARSES.get();
+    assert_eq!(empty_parses, 1);
     doc.parse(&text).unwrap();
     let parses = PARSES.get();
-    assert_eq!(parses, 8193);
+    assert_eq!(parses - empty_parses, 8193);
     for (count, index) in [4095, 0, 2048, 4094].into_iter().enumerate() {
         let start = paragraph.len() * index;
         let window = start + 4..start + 8;
@@ -203,6 +242,27 @@ fn markdown_window() {
         assert_eq!(queries[0], (0, window.clone()));
         assert!(queries[1].0 > 0);
         assert_eq!(queries[1].1, window);
+        // Flattening would hide captures from other headings or the second emphasis.
+        let inline_base = doc.block.highlights.pattern_count();
+        let (block, inline): (Vec<_>, Vec<_>) = CAPTURES
+            .take()
+            .into_iter()
+            .partition(|item| item.pattern < inline_base);
+        let raw = |items: Vec<Item>| {
+            items
+                .into_iter()
+                .map(|item| (item.start..item.end, item.kind))
+                .collect::<Vec<_>>()
+        };
+        let heading = (start + 2..start + 17, TokenKind::Type);
+        assert_eq!(raw(block), [heading]);
+        assert_eq!(
+            raw(inline),
+            [
+                (start + 2..start + 7, TokenKind::Variable),
+                (start + 6..start + 7, TokenKind::Punctuation),
+            ]
+        );
         assert_eq!(VISITS.get(), count + 1);
         assert_eq!(PARSES.get(), parses);
     }

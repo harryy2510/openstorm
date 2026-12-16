@@ -14,6 +14,22 @@ use crate::{HighlightSpan, SyntaxError, TextEdit, TextSource, TokenKind};
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_WINDOW: usize = 256 * 1024;
 
+// ATX headings require a line ending in the block grammar. Keep a single
+// virtual newline after the document, so even an edit at EOF shifts it.
+// The inline parser and all public offsets use the original source.
+struct BlockSource<'a, S: ?Sized>(&'a S);
+
+impl<S: TextSource + ?Sized> TextSource for BlockSource<'_, S> {
+    fn chunk(&self, byte: usize) -> &[u8] {
+        let chunk = self.0.chunk(byte);
+        if chunk.is_empty() && (byte == 0 || !self.0.chunk(byte - 1).is_empty()) {
+            b"\n"
+        } else {
+            chunk
+        }
+    }
+}
+
 fn kind(name: &str) -> Option<TokenKind> {
     Some(match name {
         "text.title" => TokenKind::Type,
@@ -94,6 +110,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), SyntaxError> {
 
 struct Revision {
     block: Tree,
+    end: usize,
     inline: Vec<Tree>,
     // Search this compact index without touching any offscreen trees.
     bounds: Vec<Range<usize>>,
@@ -176,8 +193,8 @@ impl MarkdownDocument {
         check_cancel(cancel)?;
         let old = self.revision.as_ref();
         let previous = old.map(|rev| &rev.block);
-        let block = self.block.parse(text, previous, cancel)?;
-        let end = block.root_node().end_byte();
+        let block = self.block.parse(&BlockSource(text), previous, cancel)?;
+        let end = block.root_node().end_byte().saturating_sub(1);
         let mut changes = self.edited.clone();
         if let Some(tree) = previous {
             changed(tree, &block, &mut changes);
@@ -244,6 +261,7 @@ impl MarkdownDocument {
         check_cancel(cancel)?;
         self.revision = Some(Revision {
             block,
+            end,
             inline,
             bounds,
         });
@@ -266,7 +284,7 @@ impl MarkdownDocument {
         if !self.ready || window.is_empty() || window.len() > MAX_WINDOW {
             return Vec::new();
         }
-        let end = window.end.min(rev.block.root_node().end_byte());
+        let end = window.end.min(rev.end);
         if window.start >= end {
             return Vec::new();
         }
@@ -284,6 +302,8 @@ impl MarkdownDocument {
                 .highlights
                 .collect(tree, text, window.clone(), base, &mut items);
         }
+        #[cfg(test)]
+        tests::CAPTURES.set(items.clone());
         flatten(items, &window)
     }
 }
