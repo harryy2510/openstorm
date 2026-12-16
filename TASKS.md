@@ -666,7 +666,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: Mac `tsgolint_archive` checks the extracted ZIP for a regular executable arm64 Mach-O named `tsgolint`, the complete matching license with both notices, TypeScript, js-debug and deep strict signature verification. `reject_tsgolint_package` fails packaging before publication for corrupt bytes, linked or missing members, wrong architecture or missing license. Check the version against the Linux pin independently of the packaging helper.
 
 ### T91 Select a trusted lint executable
-- status: todo
+- status: done
 - needs: T42
 - crates: storm-analysis, .claude/skills/oxc
 - scope: Separate project opt-in from executable selection in `lint.rs`. For `options.typeAware: true`, prefer the explicit `OXLINT_TSGOLINT_PATH` or, only when unset, derive T90's exact path from the running Mac app's canonical `.app/Contents/MacOS/openstorm` location, bypassing [Oxc discovery](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_linter/src/tsgolint.rs#L1454).
