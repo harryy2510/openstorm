@@ -666,7 +666,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: Mac `tsgolint_archive` checks the extracted ZIP for a regular executable arm64 Mach-O named `tsgolint`, the complete matching license with both notices, TypeScript, js-debug and deep strict signature verification. `reject_tsgolint_package` fails packaging before publication for corrupt bytes, linked or missing members, wrong architecture or missing license. Check the version against the Linux pin independently of the packaging helper.
 
 ### T91 Select a trusted lint executable
-- status: todo
+- status: done
 - needs: T42
 - crates: storm-analysis, .claude/skills/oxc
 - scope: Separate project opt-in from executable selection in `lint.rs`. For `options.typeAware: true`, prefer the explicit `OXLINT_TSGOLINT_PATH` or, only when unset, derive T90's exact path from the running Mac app's canonical `.app/Contents/MacOS/openstorm` location, bypassing [Oxc discovery](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_linter/src/tsgolint.rs#L1454).
@@ -713,7 +713,7 @@ Run currently searches only inherited PATH. Debug also checks `OPENSTORM_NODE` a
 - done when: `run_tool_order` checks production Mac defaults, injected equivalents with minimal, absent and terminal PATH, spaces, non-UTF-8 paths, symlinks, non-executables and no Mac fallback elsewhere. `run_interpreter` checks the resulting PATH selects the intended Node for env-node wrappers even across separate prefixes. Honor the override for those wrappers or report an incompatible override explicitly if it cannot be selected by name. Native bun and standalone pnpm must work without Node. `run_tool_errors` names the missing tool or interpreter and remedy, rejects empty, relative, missing or non-executable Node overrides when needed without fallback, and preserves missing or unsupported project Vitest errors. `run_decoys` excludes empty and relative entries from both searches and child PATH, with no implicit cwd, project or node_modules/.bin lookup. Keep T55's validated project Vitest entry point.
 
 ### T102 Verify Node selection for Run and its descendants
-- status: todo
+- status: done
 - needs: T55, T59
 - crates: storm-run (lib.rs, discovery module and configuration tests), docs, .claude/skills/testing
 - scope: Bring the full T96 resolver, tests, decision and testing notes from [#82 at f1e6699](https://github.com/harryy2510/openstorm/tree/f1e6699b211ddd8f3ab6bb1c2f827e6bff3f6383) onto main in a new PR. Preserve the explicit search API and bounded launcher inspection, pin the absolute Node override for env-node wrappers and put its directory first in their child PATH.
