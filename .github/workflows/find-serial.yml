@@ -1,0 +1,110 @@
+name: Serial Find in Files fixture preparation (407)
+
+on:
+  push:
+    branches: [agent/407-serial]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  serial:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      REVISION: 31e1da87eff0f7e56c49c32f23ac347056b6c6f3
+      SOURCE_RUN: '49772892621'
+      CACHE_KEY: search-fixture-v1-5e7982a7d55de64ab38ce0f9c13a0098e21ab722494681c9af7975088c493800
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin the original main job, binaries and fixture cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/evidence target/release
+          cd target/evidence
+          printf '%s %s %s %s %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" > runner.txt
+          uname -a >> runner.txt
+          sysctl hw.memsize hw.ncpu >> runner.txt
+          test "$(uname -m)" = arm64
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$SOURCE_RUN" > run.json
+          jq -e '.id == (env.SOURCE_RUN | tonumber) and .head_sha == env.REVISION and
+            .head_branch == "main" and .event == "push" and .conclusion == "success" and
+            .run_attempt == 1 and .path == ".github/workflows/ci.yml"' run.json
+          gh api "$api/jobs/153335894026" > job.json
+          jq -e '.run_id == (env.SOURCE_RUN | tonumber) and .name == "macos" and
+            .head_sha == env.REVISION and .conclusion == "success"' job.json
+          gh api "$api/caches?key=$CACHE_KEY&ref=refs/heads/main" > cache.json
+          jq -e '[.actions_caches[] | select(.key == env.CACHE_KEY and
+            .version == "1676cb9347f3945169eadbb9e8235297b0438a03aecbb50e5a0c04254665565d" and
+            .size_in_bytes == 1898006) | .id] == [12130608862]' cache.json
+          artifact="$api/artifacts/16987473437"
+          digest=d3cdfaa7e37e521ac329e00900326f37b143322d1d6eaee7a44bc1e0419b4b4b
+          gh api "$artifact" > artifact.json
+          jq -e --arg digest "sha256:$digest" '.name == "macos-binaries" and .expired == false and
+            .digest == $digest and .workflow_run.id == (env.SOURCE_RUN | tonumber) and
+            .workflow_run.head_sha == env.REVISION' artifact.json
+          gh api "$artifact/zip" > ../binaries.zip
+          echo "$digest  ../binaries.zip" | shasum -a 256 -c -
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("../binaries.zip") as archive:
+              sizes = {"openstorm": 48019512, "storm-perf": 1107048}
+              if sorted(archive.namelist()) != sorted(sizes):
+                  raise SystemExit("unexpected archive members")
+              for name, size in sizes.items():
+                  if archive.getinfo(name).file_size != size:
+                      raise SystemExit(f"unexpected size for {name}")
+                  archive.extract(name, "../release")
+          PY
+          chmod +x ../release/{openstorm,storm-perf}
+          shasum -a 256 ../release/* > binaries.sha256
+          test ! -e ../search-fixture
+
+      # R uses a fresh exact restore. G leaves preparation to the same stock harness.
+      - uses: actions/cache/restore@v4
+        id: first
+        with: &fixture
+          path: |
+            target/search-fixture/search-fixture-v1
+            target/search-fixture/search-fixture-v1.ready
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: R1 restored
+        env:
+          HIT: ${{ steps.first.outputs.cache-hit }}
+          MATCHED: ${{ steps.first.outputs.cache-matched-key }}
+        run: python3 .github/find-serial.py R1
+      - name: G1 generated
+        run: python3 .github/find-serial.py G1
+      - name: G2 generated
+        run: python3 .github/find-serial.py G2
+      - uses: actions/cache/restore@v4
+        id: last
+        with: *fixture
+      - name: R2 restored
+        env:
+          HIT: ${{ steps.last.outputs.cache-hit }}
+          MATCHED: ${{ steps.last.outputs.cache-matched-key }}
+        run: python3 .github/find-serial.py R2
+      - name: Reconcile all 12 callbacks and compare all four trees after timing
+        run: python3 .github/find-serial.py compare
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: find-serial-407-${{ github.run_id }}
+          path: |
+            target/evidence/**/*.txt
+            target/evidence/**/*.json
+            target/evidence/**/*.log
+            target/evidence/**/*.sha256
+            target/perf/**/*.log
+            perf-report.json
+          if-no-files-found: error
