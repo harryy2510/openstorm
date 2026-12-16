@@ -814,7 +814,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: Actions `find_worker_clocks` injects distinct elapsed, thread and process readings and verifies deltas on the same worker. `find_overlap` checks queued, finished, spanning, wholly nested and cancelled work, with neither polling nor extra scheduling. Check real clock reads on Linux and macOS. Document how to match each role and zero-based round to its report, revision and source run. Mac logs retain all candidate records. Neither a CPU gap nor overlap proves contention.
 
 ### T109 Integrate Debug selection with fresh search evidence
-- status: todo
+- status: done
 - needs: T98, T103, T104, T107, T108
 - crates: storm-app (debug_panel.rs and tests), docs, .claude/skills/testing
 - scope: Integrate [#97 at f69730a](https://github.com/harryy2510/openstorm/tree/f69730ac7351130e327b81fabd27449289d8f878) on current main, including its D25 and testing notes. Preserve every T105 requirement, test and shutdown fix, including worker checks for executable sh and pgrep before Node or Chrome spawn without widening PATH.
