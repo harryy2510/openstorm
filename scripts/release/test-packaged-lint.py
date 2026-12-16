@@ -11,9 +11,9 @@ import sys
 import tempfile
 import time
 
+from lint_children import APP, HELPER, LintChildren
+
 SAVED = b"export async function build() { await Promise.resolve(); }\n"
-HELPER = Path("Contents/Resources/tsgolint/tsgolint")
-SERVER = Path("Contents/Resources/typescript/lib/tsc")
 PROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
 PROC.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
 PROC.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
@@ -55,24 +55,16 @@ def observe(proc, app, source, marker, missing):
     # The app waits at each checkpoint. Observe a new helper *during* each
     # snapshot, never crediting an earlier launch for the unsaved revision.
     deadline = time.monotonic() + 90
-    observed = {}
+    observed = LintChildren(app, missing)
+
+    def sample(phase):
+        observed.sample(phase, {pid: executable(pid) for pid in children(proc.pid)})
+
     pending = b""
     for phase in ("saved", "missing" if missing else "reported", "removed", "closed"):
-        helpers = set()
         while b"\n" not in pending:
             remaining(deadline, phase)
-            for pid in children(proc.pid):
-                if pid in observed:
-                    continue
-                path = executable(pid)
-                if path is None:
-                    continue
-                print(f"{phase}: child {pid} {path}", flush=True)
-                observed[pid] = path
-                if path == app / HELPER and not missing:
-                    helpers.add(pid)
-                elif path != app / SERVER:
-                    raise RuntimeError(f"unexpected child {pid} {path}")
+            sample(phase)
             if select.select([proc.stdout], [], [], 0.001)[0]:
                 data = os.read(proc.stdout.fileno(), 4096)
                 if not data or len(pending) + len(data) > 4096:
@@ -81,18 +73,17 @@ def observe(proc, app, source, marker, missing):
         line, _, pending = pending.partition(b"\n")
         if line != f"packaged-lint {phase}".encode():
             raise RuntimeError(f"expected {phase}, got {line!r}")
-        if len(helpers) != int(not missing and phase != "closed"):
-            raise RuntimeError(f"{phase}: wrong bundled launches: {helpers}")
-        if any(alive(pid) for pid in helpers):
-            raise RuntimeError(f"{phase}: lint child survived publication")
+        sample(phase)
+        observed.checkpoint(phase, alive)
         if source.read_bytes() != SAVED or marker.exists():
             raise RuntimeError(f"{phase}: disk changed or decoy ran")
         if phase == "closed":
             # Require teardown while OpenStorm is still alive. Account for
             # background LSP shutdown, and remember PIDs even after reparenting.
-            while children(proc.pid) or any(alive(pid) for pid in observed):
+            while observed.live or any(alive(pid) for pid in observed.seen):
                 remaining(deadline, "child shutdown")
                 time.sleep(0.02)
+                sample(phase)
         proc.stdin.write(b"continue\n")
         proc.stdin.flush()
     tail, _ = proc.communicate(timeout=remaining(deadline, "exit"))
@@ -130,7 +121,7 @@ def run(root, app, name, missing):
     for key in ("OXLINT_TSGOLINT_PATH", "OPENSTORM_TYPESCRIPT7", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
         env.pop(key, None)
     proc = subprocess.Popen(
-        [app / "Contents/MacOS/openstorm", project], env=env, cwd=cwd,
+        [app / APP, project], env=env, cwd=cwd,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
     )
     try:
@@ -163,6 +154,7 @@ def packaged_lint_failure(root, original):
 
 
 if __name__ == "__main__":
+    subprocess.run([sys.executable, Path(__file__).with_name("test-lint-children.py")], check=True)
     with tempfile.TemporaryDirectory(prefix="OpenStorm lint ") as tmp:
         root = Path(tmp).resolve()
         packaged_lint_failure(root, packaged_lint(root, sys.argv[1]))
