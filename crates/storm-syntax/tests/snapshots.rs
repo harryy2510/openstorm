@@ -137,3 +137,91 @@ fn css_spans() {
         ]
     );
 }
+
+#[test]
+fn syntax_paths() {
+    use std::path::Path;
+    use storm_syntax::CommentStyle;
+
+    for (path, expected) in [
+        ("page.HtMl", Some(Language::Html)),
+        ("page.HTM", Some(Language::Html)),
+        ("theme.ScSs", Some(Language::Scss)),
+        ("theme.CsS", Some(Language::Css)),
+        ("page.JsX", Some(Language::JavaScript)),
+        ("page.html.bak", None),
+        ("theme.sass", None),
+    ] {
+        assert_eq!(Language::from_path(Path::new(path)), expected, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"page.html\xff"));
+        assert_eq!(Language::from_path(path), None);
+        let path = Path::new(OsStr::from_bytes(b"\xff.scss"));
+        assert_eq!(Language::from_path(path), Some(Language::Scss));
+    }
+    for (language, name, style) in [
+        (Language::Html, "html", CommentStyle::Block("<!--", "-->")),
+        (Language::Scss, "scss", CommentStyle::Line("//")),
+    ] {
+        assert!(Language::ALL.contains(&language));
+        assert_eq!(language.name(), name);
+        assert_eq!(language.comment_style(), Some(style));
+    }
+}
+
+#[test]
+fn html_scss_queries() {
+    let html = r#"<p id="one">hi</p><!-- ok -->"#;
+    assert_eq!(
+        snapshot(Language::Html, html),
+        [
+            "punctuation.bracket |<|",
+            "tag |p|",
+            "attribute |id|",
+            "string |one|",
+            "punctuation.bracket |>|",
+            "punctuation.bracket |</|",
+            "tag |p|",
+            "punctuation.bracket |>|",
+            "comment |<!-- ok -->|",
+        ]
+    );
+
+    let scss = "$ink: red; @mixin box { .inner { color: $ink; } } .outer { @include box; }";
+    assert_eq!(
+        snapshot(Language::Scss, scss),
+        [
+            "variable |$ink|",
+            "string |red|",
+            "keyword |@mixin|",
+            "function |box|",
+            "property |inner|",
+            "property |color|",
+            "variable |$ink|",
+            "property |outer|",
+            "keyword |@include|",
+            "function |box|",
+        ]
+    );
+    let nested = ".outer { .child { color: $ink; } }";
+    let mut tree = SyntaxTree::new(Language::Scss).unwrap();
+    tree.parse(nested).unwrap();
+    assert!(!tree.has_errors());
+    let spans = tree.highlights(nested, 0..nested.len());
+    for (range, token, kind) in [
+        (10..15, "child", storm_syntax::TokenKind::Property),
+        (18..23, "color", storm_syntax::TokenKind::Property),
+        (25..29, "$ink", storm_syntax::TokenKind::Variable),
+    ] {
+        assert_eq!(&nested[range.clone()], token);
+        assert!(spans.iter().any(|s| s.range == range && s.kind == kind));
+    }
+    let css = snapshot(Language::Css, scss);
+    assert!(!css.iter().any(|token| token == "variable |$ink|"));
+    assert!(!css.iter().any(|token| token == "function |box|"));
+}

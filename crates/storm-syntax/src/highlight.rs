@@ -34,6 +34,19 @@ pub(crate) struct Highlights {
 /// @string` pattern, which then wins. Repeating the key pattern last makes keys win.
 const JSON_KEYS_LAST: &str = "(pair key: (_) @string.special.key)";
 
+// SCSS aliases variable declarations to property_name. Put the narrower
+// patterns last so they win over property_name and the bundled identifier.
+const SCSS_RULES: &str = r#"
+(comment) @comment
+(string_value) @string
+[(tag_name) (nesting_selector)] @tag
+[(class_name) (id_name) (property_name)] @property
+(pseudo_class_selector (class_name) @attribute)
+((property_name) @variable (#match? @variable "^[$]"))
+(mixin_statement name: (identifier) @function)
+(function_statement name: (identifier) @function)
+"#;
+
 fn query_source(language: Language) -> String {
     let parts: Vec<&str> = match language {
         Language::JavaScript => vec![
@@ -52,6 +65,8 @@ fn query_source(language: Language) -> String {
         ],
         Language::Json => vec![tree_sitter_json::HIGHLIGHTS_QUERY, JSON_KEYS_LAST],
         Language::Css => vec![tree_sitter_css::HIGHLIGHTS_QUERY],
+        Language::Html => vec![tree_sitter_html::HIGHLIGHTS_QUERY],
+        Language::Scss => vec![tree_sitter_scss::HIGHLIGHTS_QUERY, SCSS_RULES],
     };
     parts.join("\n")
 }
@@ -75,12 +90,16 @@ impl Highlights {
         static JAVASCRIPT: OnceLock<Result<Highlights, String>> = OnceLock::new();
         static JSON: OnceLock<Result<Highlights, String>> = OnceLock::new();
         static CSS: OnceLock<Result<Highlights, String>> = OnceLock::new();
+        static HTML: OnceLock<Result<Highlights, String>> = OnceLock::new();
+        static SCSS: OnceLock<Result<Highlights, String>> = OnceLock::new();
         let cell = match language {
             Language::TypeScript => &TYPESCRIPT,
             Language::Tsx => &TSX,
             Language::JavaScript => &JAVASCRIPT,
             Language::Json => &JSON,
             Language::Css => &CSS,
+            Language::Html => &HTML,
+            Language::Scss => &SCSS,
         };
         cell.get_or_init(|| Highlights::compile(language))
             .as_ref()

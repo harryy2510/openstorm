@@ -51,3 +51,10 @@ The state lives in `storm-editor/src/highlight.rs` (no GPUI types, so plain test
 `cargo bench -p storm-syntax` prints one JSON line: `syntax_reparse` with `median_reparse_us` for one keystroke in a 5,000-line file, `full_parse_ms` and `median_highlight_60_lines_us`.
 
 `cargo bench -p storm-editor` prints `editor_highlight`: `median_main_thread_us` (edit record and job request, on the main thread) and `median_edit_to_spans_us` (the whole path through reparse and the spans of 60 lines, on the background executor).
+
+## HTML and SCSS (T88)
+
+- HTML 0.23.2 uses `LANGUAGE.into()` and `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,38`). SCSS 1.0.0 returns the runtime's Language from `language()` and exposes `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,40`).
+- SCSS aliases class names and declaration keys, including variables, to `class_name` and `property_name` (`grammar.js:65-89`). Match dollar-prefixed declarations after properties. Put mixin and function names after the generic identifier in `queries/highlights.scm:54`.
+- For incremental reuse, retain a clone of the edited tree and compare the ID of an unaffected descendant before and after the reparse (tree-sitter 0.27.2 `binding_rust/lib.rs:1635-1648,2088`). An unchanged flag alone cannot prove reuse.
+- To test stale delivery, await the worker before editing again and only then hand its output to `finish_highlight`. Inspect the visible frame's byte runs for each appearance through `VisualTestContext::update` (gpui-pre 0.3.16 `src/app/test_context.rs:897`, `crates/storm-editor/src/editor.rs:2168,2271-2283`).

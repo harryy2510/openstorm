@@ -641,7 +641,7 @@ Both PRs run these checks in GitHub Actions for each new language, with literal 
 - `syntax_window_limits` checks the shared 256 KiB cap across folded regions, no job for a visible 5 MiB row, incremental recovery on return to a short row with pending edits, and plain text with no retained tree above 8 MiB. Keep parsing and query compilation on the background executor.
 
 ### T88 Highlight HTML and SCSS
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-syntax, storm-editor, Cargo.lock
 - scope: Register case-insensitive HTML (.html, .htm) and SCSS (.scss), including ALL, names, comment styles and lazy queries. Use [tree-sitter-html](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE` and [tree-sitter-scss](https://docs.rs/tree-sitter-scss/1.0.0/tree_sitter_scss/) `language()` with their respective `HIGHLIGHTS_QUERY` constants.
