@@ -279,6 +279,7 @@ pub struct Highlighter {
     language: Language,
     /// `None` until the first job has built it, and while a job holds it.
     tree: Option<SyntaxTree>,
+    dispose: Box<dyn Fn(SyntaxTree) + Send + Sync>,
     running: bool,
     /// Set after an error, so a broken grammar is not retried on every frame.
     disabled: bool,
@@ -313,6 +314,7 @@ impl Highlighter {
         Self {
             language,
             tree: None,
+            dispose: Box::new(drop),
             running: false,
             disabled: false,
             version: 0,
@@ -329,6 +331,11 @@ impl Highlighter {
     /// A highlighter for the language of `path`, or `None` for an unknown extension.
     pub fn for_path(path: &Path) -> Option<Self> {
         Language::from_path(path).map(Self::new)
+    }
+
+    /// The editor hands rejected trees to its worker pool. Standalone callers drop inline.
+    pub(super) fn set_disposer(&mut self, dispose: impl Fn(SyntaxTree) + Send + Sync + 'static) {
+        self.dispose = Box::new(dispose);
     }
 
     pub fn language(&self) -> Language {
@@ -427,7 +434,9 @@ impl Highlighter {
             self.invalidate();
             // The tree is several times the text: do not keep it for a buffer that is not
             // highlighted.
-            self.tree = None;
+            if let Some(tree) = self.tree.take() {
+                (self.dispose)(tree);
+            }
             return None;
         }
         if self.running || self.disabled {
@@ -496,6 +505,8 @@ impl Highlighter {
         // before delivery. Only the next full parse can supply a usable tree.
         if !self.full {
             self.tree = output.tree;
+        } else if let Some(tree) = output.tree {
+            (self.dispose)(tree);
         }
         match output.result {
             Ok(spans) if !self.full && output.version == self.version => {
@@ -623,6 +634,7 @@ pub(crate) fn style_line_from(
 mod tests {
     use super::*;
     use crate::layout::clip_line;
+    use gpui_kit::TestAppContext;
 
     fn span(range: Range<usize>, kind: TokenKind) -> HighlightSpan {
         HighlightSpan { range, kind }
@@ -1029,24 +1041,36 @@ mod tests {
         assert!(highlighter.spans().is_empty());
     }
 
-    #[test]
-    fn oversized_pending_job() {
+    #[gpui_kit::test]
+    fn oversized_pending_job(cx: &mut TestAppContext) {
         for cancel in [false, true] {
-            check_oversized_delivery(cancel, false);
+            check_oversized_delivery(cx, cancel, false);
         }
     }
 
-    #[test]
-    fn typescript_shrinking_before_delivery_requires_a_fresh_tree() {
+    #[gpui_kit::test]
+    fn typescript_shrinking_before_delivery_requires_a_fresh_tree(cx: &mut TestAppContext) {
         for cancel in [false, true] {
-            check_oversized_delivery(cancel, true);
+            check_oversized_delivery(cx, cancel, true);
         }
     }
 
-    fn check_oversized_delivery(cancel: bool, shrink_first: bool) {
+    fn check_oversized_delivery(cx: &mut TestAppContext, cancel: bool, shrink_first: bool) {
         let initial = "const value = 1;\n";
         let mut rope = Rope::from_str(initial);
-        let mut highlighter = Highlighter::new(Language::TypeScript);
+        let (sent, disposed) = std::sync::mpsc::channel();
+        let worker = cx.background_executor.clone();
+        let mut highlighter = crate::editor::editor_highlighter(
+            Path::new("example.ts"),
+            &cx.background_executor,
+            move |tree| {
+                assert!(!worker.is_main_thread());
+                assert!(tree.has_tree());
+                drop(tree);
+                sent.send(()).unwrap();
+            },
+        )
+        .unwrap();
         assert!(settle(&mut highlighter, &rope, 0..1));
 
         // Force enough new syntax to reach the parser's cancellation callback.
@@ -1096,7 +1120,9 @@ mod tests {
             assert!(highlighter.request(&rope, 0..1).is_none());
             assert_evicted(&highlighter, &rope);
         }
+        assert!(cx.background_executor.is_main_thread());
         assert!(!highlighter.finish(output));
+        assert!(disposed.try_recv().is_err());
         assert!(!highlighter.is_running());
         assert_eq!(highlighter.dropped(), 1);
         assert_eq!(highlighter.cancelled(), usize::from(cancel));
@@ -1107,6 +1133,8 @@ mod tests {
         }
         let next = highlighter.request(&rope, 0..1).unwrap();
         assert!(next.full && next.tree.is_none() && next.edits.is_empty());
+        cx.run_until_parked();
+        assert_eq!(disposed.try_iter().count(), 1);
         assert!(highlighter.finish(next.run()));
         let mut fresh = Highlighter::new(Language::TypeScript);
         assert!(settle(&mut fresh, &rope, 0..1));
