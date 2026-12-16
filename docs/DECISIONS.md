@@ -10,6 +10,12 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 - A file can reopen with its old version. Match both the version and the rope before publishing findings, fixes or errors.
 - Keep native Oxlint and TypeScript findings when type-aware lint fails. Show the first current failure in the header even when the row limit hides its file. Replace the status on the next snapshot.
 
+## D26 Ordinary editor stderr retention (2026-12-16)
+
+- A later round used to erase an earlier session's stderr. Keep a 64 KiB prefix per role, round and session, including a truncation marker on overflow. Three paired rounds retain at most 768 KiB of editor stderr.
+- End capture at app teardown. Shut down the shared Unix socket writer and drain queued data so a helper holding stderr cannot stall the harness or invalidate a complete session.
+- Write the index after each attempt so diagnostics survive a failed run. Only validated sessions get report offsets. Keep the index separate from D15 reports and gate inputs.
+
 ## D25 Run interpreter selection (2026-12-16)
 
 - Finder launches can lack the [Homebrew directories](https://docs.brew.sh/Installation). Use absolute PATH entries first, then the Apple silicon and Intel bin directories on macOS.
