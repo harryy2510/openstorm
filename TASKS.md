@@ -853,7 +853,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
 - done when: In Actions, mounted `idle_focus_activity` forces extra pending polls and focus loss then recovery independently and checks exact counts and latched focus loss. `idle_launcher_activity` and `idle_quiet_interval` verify zero extra polls and callbacks at rest and no added probe traffic. `idle_activity_lifetime` and `idle_activity_log` check cleanup, unavailable counts for invalid roots and one ordered record with all four counters before the finish reply. Retain T99, T101 and T110 checks. Link both Mac idle logs with each report's revision, run, focus flags and raw CPU under unchanged D15. Missing fields are unknown. The focus interval brackets the CPU sample and the counters cannot attribute CPU time.
 
 ### T114 Record the launcher's frame source after idle sampling
-- status: todo
+- status: done
 - needs: T112
 - crates: storm-app (perf/idle.rs, tests and Cargo.toml), Cargo.lock, .claude/skills/perf
 - scope: For [#98](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7771278207), after CPU collection and a valid finish, disarm T112 and call GPUI 0.3.16 `App::debug_state` once outside the window update only if the original launcher is the sole window. Match its window ID, discard the snapshot immediately and append only the [frame source](https://docs.rs/crate/gpui-pre-macos/0.3.16/source/src/window.rs#2343-2359) kind (CADisplayLink or CVDisplayLink), attached flag and CA-only active, paused and woken flags to the existing bounded background write.
