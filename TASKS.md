@@ -771,7 +771,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 These independent tasks use separate hosted Mac Actions jobs and disposable release builds. Each runs only after independent review of the diagnostic head. Pin source revisions and dependency checksums, record patches, binary digests, runner, order, run and attempt, and upload bounded sanitized records even on failure. Keep the ordinary workloads, reports, controls, D14, D15, reference checks and published binaries unchanged. No diagnostic clears a finding or reconstructs an earlier timing.
 
 ### T126 Separate native row layout from glyph submission on scroll
-- status: todo
+- status: done
 - needs: T121, T95
 - crates: scripts/perf/native-scroll, .github/workflows/native-scroll.yml
 - scope: Extend the [native counters](https://github.com/harryy2510/openstorm/pull/126#issuecomment-7792992096) in disposable copies of storm-editor and GPUI 0.3.16. Compare 0955c40 with [294326b](https://github.com/harryy2510/openstorm/commit/294326bbce595180d01e0ad97c4cfcf3101b7e6d) and separately with [3e2cd92](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7796750212). For body and gutter, time platform layout on actual cache misses including [Core Text](https://developer.apple.com/documentation/coretext/ctline) line creation and run extraction. Separate auxiliary tab lines. Separate platform, inner layout and native line costs. Time CPU and elapsed for row paint batches and nested raster misses, counting visible glyph and emoji requests, zero bounds, atlas raster callbacks and clipped versus accepted sprites. Keep nested work within its parent total. No per-glyph clocks or GPU claims.
