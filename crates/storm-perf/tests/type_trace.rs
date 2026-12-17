@@ -367,6 +367,36 @@ mod mac {
     }
 
     #[test]
+    #[ignore = "one isolated macOS diagnostic"]
+    fn focused_revision() {
+        std::env::set_current_dir(std::env::var_os("GITHUB_WORKSPACE").unwrap()).unwrap();
+        let root = Path::new("evidence").canonicalize().unwrap();
+        let source = write_source(&root, 5000).unwrap();
+        let app = Path::new("target/release/openstorm-type-trace");
+        let timeout = Duration::from_secs(120);
+        let path = root.join("trace.json");
+        let env = [("OPENSTORM_TYPE_TRACE".into(), path.display().to_string())];
+        let hash = digest(app);
+        let log = root.join("stderr.log");
+        let mut run = Run::start_with(app, &env, "type", Some(&source), &log).unwrap();
+        let pid = run.pid();
+        fs::write(root.join("launch.json"), json!({"pid": pid, "binary": hash}).to_string()).unwrap();
+        run.expect_event("first_highlight", timeout).unwrap();
+        let frames = run.expect_event("keystrokes", timeout).unwrap().json;
+        fs::write(root.join("d14.json"), frames.to_string()).unwrap();
+        assert_eq!(run.expect_event("end", timeout).unwrap().json, json!({"event": "end"}));
+        drop(run);
+        assert_eq!(digest(app), hash);
+        let trace = read(&path);
+        assert_eq!(trace["pid"], pid);
+        assert_eq!(trace["path"], path.to_str().unwrap());
+        assert_eq!(trace["lost"], 0);
+        let keys: Vec<Key> = serde_json::from_value(trace["keys"].clone()).unwrap();
+        reconcile(&keys, &serde_json::from_value(frames).unwrap()).unwrap();
+        assert_eq!(fs::metadata(log).unwrap().len(), 0);
+    }
+
+    #[test]
     #[ignore = "requires the separate Mac release binary and completed ordinary sessions"]
     fn type_trace_pairs() {
         std::env::set_current_dir(std::env::var_os("GITHUB_WORKSPACE").unwrap()).unwrap();

@@ -306,6 +306,17 @@ fn start_editor(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App
         if let Some(trace) = &driver.borrow().trace {
             trace.attach(editor);
         }
+        #[cfg(feature = "type-trace")]
+        if driver.borrow().typing.is_some() {
+            let input = driver.clone();
+            editor.focus_probe = Some(Rc::new(move |name, version, caret, focused| {
+                type_trace::note(&input, name, version, caret, focused);
+            }));
+            let painted = driver.clone();
+            editor.set_view_probe(Rc::new(move |view| {
+                type_trace::note(&painted, "view", view.version, view.caret, view.caret_visible);
+            }));
+        }
         editor.set_paint_probe(Some(Rc::new(move |painted| {
             probe.borrow_mut().painted(painted);
         })));
@@ -454,7 +465,12 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             #[cfg(feature = "type-trace")]
             type_trace::dispatch(&driver, || {
                 std::thread::sleep(injected_delay());
-                window.dispatch_keystroke(keystroke(c), cx);
+                let target = editor.read(cx);
+                type_trace::note(&driver, "send", target.buffer().version(), target.caret(),
+                                 target.focus_handle().is_focused(window));
+                let handled = window.dispatch_keystroke(keystroke(c), cx);
+                let target = editor.read(cx);
+                type_trace::note(&driver, "result", target.buffer().version(), target.caret(), handled);
             });
         }
         Step::Scroll => {

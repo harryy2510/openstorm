@@ -1,0 +1,57 @@
+name: T120 focused editor revision at paint
+on:
+  push:
+    branches: [diag/407-t120-focus]
+permissions:
+  contents: read
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 55
+    env:
+      PIN: 5c71d2faa67a6c8577a1a8262e3ccfe09942cc17
+      PREVIOUS: c0ff8e4bb66737728cb0173cff477d0680f79aca
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin the production source and retain diagnostic differences
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PIN"
+          git diff --exit-code "$PREVIOUS" "$PIN" -- Cargo.toml Cargo.lock crates ':(exclude)crates/storm-run/tests'
+          {
+            echo "diagnostic=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "source=$PIN previous=$PREVIOUS"
+            rustc -vV
+            sw_vers
+          } > evidence/source.txt
+          git diff "$PIN" HEAD -- crates > evidence/observer.patch
+          python3 -I .github/t120_focus.py --self-test
+      - name: Build the instrumented app and check D14 reconciliation
+        run: |
+          cargo build --locked --release -p storm-app --features type-trace --bin openstorm-type-trace
+          cargo test --locked -p storm-perf --test type_trace
+      - name: Collect one focused session
+        timeout-minutes: 8
+        run: |
+          cargo test --locked -p storm-perf --test type_trace -- --ignored --exact mac::focused_revision
+          python3 -I .github/t120_focus.py
+          test -s evidence/revisions.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: t120-focus-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/
+            !evidence/5000.ts
+          if-no-files-found: error
+          retention-days: 7

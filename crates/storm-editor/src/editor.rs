@@ -379,6 +379,7 @@ pub struct Editor {
     work: Option<Probe>,
     #[cfg(all(feature = "scroll-work", test))]
     held: Option<Option<JobOutput>>,
+    pub focus_probe: Option<Rc<dyn Fn(&'static str, u64, usize, bool)>>,
     paint_probe: Option<PaintProbe>,
     view_probe: Option<ViewProbe>,
 }
@@ -498,6 +499,7 @@ impl Editor {
             work: None,
             #[cfg(all(feature = "scroll-work", test))]
             held: None,
+            focus_probe: None,
             paint_probe: None,
             view_probe: None,
         }
@@ -1001,6 +1003,11 @@ impl Editor {
 
     /// Runs one editor action.
     pub(crate) fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(command, Command::Newline)
+            && let Some(probe) = &self.focus_probe
+        {
+            probe("enter", self.buffer().version(), self.head, self.focus_handle.is_focused(window));
+        }
         if self.go_to_input.is_some() {
             self.run_go_to_command(command, cx);
             return;
@@ -1465,6 +1472,9 @@ impl Editor {
         });
         let wrap_source = self.wrap_map(&buffer).map(|_| buffer.rope().clone());
         let inserted = buffer.edit(range.clone(), text);
+        if changed && let Some(probe) = &self.focus_probe {
+            probe("edit", buffer.version(), self.head, false);
+        }
         let edit = coordinates.map(|(syntax, before, column)| {
             let rope = buffer.rope();
             let edit =
@@ -1649,6 +1659,9 @@ impl Editor {
         if self.type_find(text, window, cx) {
             cx.stop_propagation();
             return;
+        }
+        if let Some(probe) = &self.focus_probe {
+            probe("text", self.buffer().version(), self.head, self.focus_handle.is_focused(window));
         }
         self.type_text(text, cx);
         cx.stop_propagation();

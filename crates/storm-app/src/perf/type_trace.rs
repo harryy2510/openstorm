@@ -51,6 +51,8 @@ pub(super) struct Trace {
     path: PathBuf,
     clock: fn() -> Stamp,
     keys: Vec<Key>,
+    events: Vec<(usize, &'static str, Stamp, u64, usize, bool)>,
+    lost: usize,
 }
 
 impl Trace {
@@ -68,6 +70,8 @@ impl Trace {
             path,
             clock: Stamp::read,
             keys: Vec::with_capacity(KEYSTROKES),
+            events: Vec::with_capacity(KEYSTROKES * 12),
+            lost: 0,
         })
     }
 
@@ -96,8 +100,25 @@ impl Trace {
                 })
             })
             .collect();
-        json!({"pid": std::process::id(), "path": self.path, "keys": keys})
+        let events: Vec<_> = self.events.iter().map(|&(ordinal, kind, stamp, version, caret, flag)| {
+            json!([ordinal, kind, stamp.nanos(origin), version, caret, flag])
+        }).collect();
+        json!({"pid": std::process::id(), "path": self.path, "keys": keys, "events": events,
+               "lost": self.lost, "columns": "ordinal kind [wall,thread,process]ns version caret flag",
+               "flags": "send/text/enter: focused, edit: unused, result: handled, view: caret visible"})
     }
+}
+
+// Called on the measured editor only. No driver borrow spans GPUI dispatch.
+pub(super) fn note(driver: &RefCell<Driver>, kind: &'static str, version: u64, caret: usize, flag: bool) {
+    let mut driver = driver.borrow_mut();
+    let Some(trace) = &mut driver.typing else { return };
+    let Some(key) = trace.keys.last() else { return };
+    if trace.events.len() == trace.events.capacity() {
+        trace.lost += 1;
+        return;
+    }
+    trace.events.push((key.ordinal, kind, (trace.clock)(), version, caret, flag));
 }
 
 // Release the driver borrow before calling GPUI.
