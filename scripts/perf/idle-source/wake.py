@@ -142,7 +142,10 @@ def join(stream, target, observer, anchors, coverage):
             elif e.code & 3 == 2:
                 opened = calls.pop(key, None)
                 if opened in linked:
-                    need(e.ns > opened.ns and (key[1] != TIMER or e.a == opened.a),
+                    # XNU timer_call.c:1014-1043 emits the same call,
+                    # function and first parameter on both edges.
+                    need(e.ns > opened.ns and (key[1] != TIMER or
+                         (e.a, e.b, e.c) == (opened.a, opened.b, opened.c)),
                          "mismatched initiating event")
                     linked.remove(opened)
         if who == target or (e.code == READY and e.a == tid) or (e.code in (SWITCH, HANDOFF) and e.b == tid):

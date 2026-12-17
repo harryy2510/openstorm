@@ -173,6 +173,9 @@ class Export(unittest.TestCase):
                 probe.test_stream((path, SECRET), (anchors, *OBS[1:]), WRITER, {})
 
             check(ROWS)
+            for field in ("a", "b", "c"):
+                with self.subTest(field), self.assertRaisesRegex(Unsupported, "mismatched initiating event"):
+                    check([e._replace(**{field: 99}) if e.code == TIMER + 2 else e for e in ROWS])
             for code in (NEW, EXIT, BLOCK, READY, SWITCH, WRITE + 1, WRITE + 2, TIMER + 1, TIMER + 2):
                 with self.subTest(code), self.assertRaises(Unsupported):
                     check([e for e in ROWS if e.code != code])
