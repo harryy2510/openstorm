@@ -20,10 +20,16 @@ impl Stamp {
     fn read() -> Self {
         #[cfg(test)]
         tests::READS.set(tests::READS.get() + 1);
+        Self::reading(Instant::now(), |id| {
+            Duration::try_from(clock_gettime(id)).expect("nonnegative CPU time")
+        })
+    }
+
+    fn reading(wall: Instant, cpu: impl Fn(ClockId) -> Duration) -> Self {
         Self {
-            wall: Instant::now(),
-            thread: clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap(),
-            process: clock_gettime(ClockId::ProcessCPUTime).try_into().unwrap(),
+            wall,
+            thread: cpu(ClockId::ThreadCPUTime),
+            process: cpu(ClockId::ProcessCPUTime),
         }
     }
 
@@ -134,25 +140,30 @@ mod tests {
     use super::*;
     use crate::perf::{Painted, Step};
     use gpui_kit::TestAppContext;
+    use std::cell::Cell;
 
     thread_local! {
-        pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        static NOW: std::cell::Cell<Option<Stamp>> = const { std::cell::Cell::new(None) };
+        pub(super) static READS: Cell<usize> = const { Cell::new(0) };
+        static NOW: Cell<Option<(Instant, u64, u64)>> = const { Cell::new(None) };
     }
 
     #[gpui_kit::test]
     fn type_trace_phases(cx: &mut TestAppContext) {
         let origin = Instant::now();
         let set = |wall, thread, process| {
-            NOW.set(Some(Stamp {
-                wall: origin + Duration::from_nanos(wall),
-                thread: Duration::from_nanos(thread),
-                process: Duration::from_nanos(process),
-            }));
+            let at = origin + Duration::from_nanos(wall);
+            NOW.set(Some((at, thread, process)));
         };
         let mut driver = Driver::new(Session::Type);
         let mut trace = Trace::new(Session::Type, || Some("trace".into())).unwrap();
-        trace.clock = || NOW.take().expect("unexpected clock read");
+        trace.clock = || {
+            let (wall, thread, process) = NOW.take().expect("unexpected clock read");
+            Stamp::reading(wall, |id| match id {
+                ClockId::ThreadCPUTime => Duration::from_nanos(thread),
+                ClockId::ProcessCPUTime => Duration::from_nanos(process),
+                _ => panic!("unexpected CPU clock"),
+            })
+        };
         driver.typing = Some(trace);
         driver.text.truncate(4);
         let driver = RefCell::new(driver);

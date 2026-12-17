@@ -141,10 +141,14 @@ struct Slot {
 
 fn ordered(slots: &[Slot]) -> bool {
     let mut seen = HashSet::new();
-    slots.len() == ORDER.len()
+    let pairs = slots
+        .chunks_exact(2)
+        .map(|pair| [pair[0].mode, pair[1].mode].concat());
+    slots.len() == 8
+        && pairs.eq(["AB", "BA", "AA", "BB"])
         && slots.iter().enumerate().all(|(i, s)| {
             s.index == i
-                && s.mode == ORDER[i]
+                && matches!(s.mode, "A" | "B")
                 && seen.insert(s.pid)
                 && s.trace.is_some() == (s.mode == "A")
                 && s.trace.as_ref().is_none_or(|t| t["pid"] == s.pid)
@@ -182,17 +186,25 @@ fn comparisons(traces: &[(usize, Phases)]) -> Vec<Value> {
 
 #[test]
 fn type_trace_evidence() {
+    let slot = |index: usize, mode: &'static str| Slot {
+        index,
+        mode,
+        pid: index as u32 + 1,
+        frames: json!({"samples_us": [index]}),
+        trace: (mode == "A").then(|| json!({"pid": index + 1, "keys": [index]})),
+    };
     let mut slots: Vec<_> = ORDER
         .into_iter()
         .enumerate()
-        .map(|(index, mode)| Slot {
-            index,
-            mode,
-            pid: index as u32 + 1,
-            frames: json!({"samples_us": [index]}),
-            trace: (mode == "A").then(|| json!({"pid": index + 1, "keys": [index]})),
-        })
+        .map(|(index, mode)| slot(index, mode))
         .collect();
+    assert!(ordered(&slots));
+    // Repeat AB instead of BA with unique evidence at the correct indices.
+    slots[2] = slot(2, "A");
+    slots[3] = slot(3, "B");
+    assert!(!ordered(&slots));
+    slots[2] = slot(2, "B");
+    slots[3] = slot(3, "A");
     assert!(ordered(&slots));
     assert!(!ordered(&slots[..7]));
     slots.swap(0, 1);

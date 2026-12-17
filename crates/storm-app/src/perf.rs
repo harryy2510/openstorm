@@ -379,7 +379,8 @@ impl Driver {
             #[cfg(feature = "type-trace")]
             if let Some(trace) = &mut self.typing {
                 let elapsed = trace.paint(start);
-                self.samples_us.push(elapsed.as_micros().try_into().unwrap());
+                self.samples_us
+                    .push(elapsed.as_micros().try_into().unwrap());
                 return;
             }
             #[cfg(all(feature = "scroll-work", test))]
