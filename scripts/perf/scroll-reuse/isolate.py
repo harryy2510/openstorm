@@ -154,3 +154,134 @@ def reconcile(data, frames, side, canvas):
     if side == "R" and enabled:
         need(any(s["reused"] for s in steps))
     return steps
+
+
+def reason(a, b, mode):
+    if "miss" in (a["state"], b["state"]):
+        return "miss"
+    for k in ("before", "after"):
+        if a[k] != b[k]:
+            return k
+    if mode == "on":
+        for k in ("overlap", "events", "palettes"):
+            if a[k] != b[k]:
+                return k
+        for lane, x, y in zip(("body", "gutter"), a["native"], b["native"], strict=True):
+            # Requests and cache hits may differ by design. Match actual misses,
+            # auxiliary lines, shaped runs/glyphs, glyph requests, raster and sprites.
+            for k in (3, 9, 18, *range(23, 32)):
+                if x[k] != y[k]:
+                    return f"{lane}[{k}]"
+
+
+def metrics(s, mode):
+    values = {"elapsed": s["elapsed_ns"]}
+    if mode == "on":
+        values["cpu"] = s["cpu"]
+        for unit, j, phases, residual in (("wall", 1, s["phases_ns"], s["residual_ns"]),
+                                         ("cpu", 2, s["phase_cpu"], s["residual_cpu"])):
+            platform, raster = (sum(lane[k+j] for lane in s["native"]) for k in (3, 18))
+            sync, rows, paint = phases
+            values.update({unit + "_" + name: n for name, n in zip(
+                ("sync", "preparation", "platform", "paint", "raster", "residual"),
+                (sync, rows - platform, platform, paint - raster, raster, residual))})
+    return values
+
+
+def compare(pair, records, ids, mode):
+    left, right = records[::-1] if pair in ("RU", "RA") else records
+    if not ids:
+        return {"inconclusive": True}
+    groups = defaultdict(list)
+    differences = defaultdict(list)
+    for i in ids:
+        a, b = left[i], right[i]
+        groups[a["state"] + "/" + b["state"]].append(i)
+        before, after = metrics(a, mode), metrics(b, mode)
+        for k in before:
+            differences[k].append(after[k] - before[k])
+
+    def summary(steps):
+        times = sorted(steps[i]["elapsed_ns"] // 1000 for i in ids)
+        return dict(p99_us=times[math.ceil(.99 * len(ids)) - 1],
+                    late=sum(steps[i]["state"] == "late" for i in ids))
+
+    return dict(control=summary(left), candidate=summary(right), states=groups,
+                median_delta_ns={k: median(v) for k, v in differences.items()})
+
+
+def analyze(slots, mode, control, interval):
+    relevant = [control+"R", "R"+control, "RR", control*2]
+    common = set(interval)
+    result = {}
+    exclusions = defaultdict(list)
+    ref = slots[relevant[0]][0]
+    for pair in relevant:
+        left, right = slots[pair]
+        excluded, matched = defaultdict(list), []
+        for i in interval:
+            why = reason(left[i], right[i], mode)
+            if why:
+                excluded[why].append(i)
+            else:
+                matched.append(i)
+            mismatch = why or reason(ref[i], left[i], mode)
+            if mismatch and i in common:
+                exclusions[pair + ":" + mismatch].append(i)
+                common.remove(i)
+        result[pair] = dict(matched=matched, excluded=excluded, unmatched=len(interval)-len(matched),
+                            **compare(pair, (left, right), matched, mode))
+    shared = {p: compare(p, slots[p], sorted(common), mode) for p in relevant}
+    return dict(pairs=result, common=sorted(common), excluded=exclusions, shared=shared)
+
+
+def assess(blocks, control):
+    values = []
+    missing = False
+    for block in blocks:
+        if not block["common"]:
+            missing = True
+            continue
+        def delta(pair):
+            return block["shared"][pair]["median_delta_ns"]["elapsed"]
+        spread = max(abs(delta("RR")), abs(delta(control*2)))
+        values.append([delta(control+"R"), delta("R"+control), spread])
+    ds = [x for a, b, _ in values for x in (a, b)]
+    return dict(inconclusive=missing, reversal=bool(ds and min(ds) < 0 < max(ds)),
+                repeats_beyond_spread=not missing and all(min(a, b) > spread for a, b, spread in values))
+
+
+def report(records):
+    for control in "UA":
+        for label, interval in [("all", range(1000)), ("first", range(500)), ("last", range(500, 1000))]:
+            results = {}
+            for mode in ("on", "off"):
+                blocks = [analyze(records[b, mode], mode, control, interval) for b in range(2)]
+                results[mode] = dict(blocks=blocks, **assess(blocks, control))
+            results["survives_off"] = all(v["repeats_beyond_spread"] for v in results.values())
+            results["reversal"] = assess(results["on"]["blocks"] + results["off"]["blocks"], control)["reversal"]
+            (out / f"R-minus-{control}-{label}.json").write_text(json.dumps(results))
+
+
+def capture():
+    env = os.environ
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    need(guard(env["GITHUB_REPOSITORY"], event["pull_request"]["head"]["repo"]["full_name"],
+               env["GITHUB_HEAD_REF"], env["GITHUB_EVENT_NAME"], event["action"],
+               env["GITHUB_BASE_REF"], env["GITHUB_RUN_ATTEMPT"]))
+    pins = {k: v for v, k in (line.split() for line in (out / "builds.txt").read_text().splitlines())}
+    seen, failures, records = set(), [], defaultdict(lambda: defaultdict(list))
+    canvas = None
+    for i, order in enumerate(schedule()):
+        try:
+            data, frames = launch(i, order, pins, seen)
+            if canvas is None:
+                canvas = data["initial"][0][:5]
+            steps = reconcile(data, frames, order[-1], canvas)
+            block, pair, mode, _, _ = order
+            records[block, mode][pair].append(steps)
+        except Exception as error:
+            failures.append([i, type(error).__name__])
+            (out / "failures.json").write_text(json.dumps(failures))
+    need(not failures and len(seen) == 56)
+    report(records)
