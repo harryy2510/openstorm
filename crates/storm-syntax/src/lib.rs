@@ -21,11 +21,13 @@
 
 mod highlight;
 mod language;
+mod markdown;
 mod theme;
 mod tree;
 
 pub use highlight::HighlightSpan;
 pub use language::{CommentStyle, Language};
+pub use markdown::MarkdownDocument;
 pub use theme::{Appearance, Rgb, Theme, TokenKind};
 pub use tree::{
     DelimiterPair, Point, SyntaxError, SyntaxStructure, SyntaxTree, TextEdit, TextSource,

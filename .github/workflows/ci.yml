@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/agent/test.sh
+      - run: ruby scripts/release/test-packaged-debug-workflow.rb
       - run: ruby scripts/release/test-tsgolint-workflow.rb
 
   linux:
@@ -53,6 +54,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
+      - run: cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
       - name: Capture the native workspace in both themes
         if: github.event_name == 'pull_request'
         id: workspace
@@ -261,6 +264,40 @@ jobs:
           if [ -z "$paths" ]; then exit 0; fi
           ditto -x -k dist/OpenStorm-macos-arm64.zip "$RUNNER_TEMP/projects-bundle"
           target/release/storm-perf projects --app "$RUNNER_TEMP/projects-bundle/OpenStorm.app/Contents/MacOS/openstorm" --out perf-projects.json --budgets show
+      - name: Scroll work controls after ordinary sessions
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir -p target/scroll-work
+          printf 'revision=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > target/scroll-work/source.txt
+          cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
+          cargo build --locked --release -p storm-app --features scroll-work --bin openstorm-scroll-work
+          shasum -a 256 target/release/openstorm-scroll-work >> target/scroll-work/source.txt
+          cargo test --locked -p storm-perf --test scroll_work scroll_work_trace -- --ignored
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: scroll-work
+          path: target/scroll-work/
+          if-no-files-found: warn
+      - name: Type trace controls after ordinary sessions
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir -p target/type-trace
+          printf 'revision=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > target/type-trace/source.txt
+          cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
+          cargo build --locked --release -p storm-app --features type-trace --bin openstorm-type-trace
+          shasum -a 256 target/release/openstorm-type-trace > target/type-trace/binary.sha256
+          cargo test --locked -p storm-perf --test type_trace type_trace_pairs -- --ignored
+          shasum -a 256 -c target/type-trace/binary.sha256
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: type-trace
+          path: target/type-trace/
+          if-no-files-found: warn
+      - name: packaged_debug and packaged_debug_stop
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: python3 scripts/release/test-packaged-debug.py dist/OpenStorm-macos-arm64.zip
       # Keep repeated packaging outside measured sessions, even when a gate fails.
       - name: tsgolint_archive and reject_tsgolint_package
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}

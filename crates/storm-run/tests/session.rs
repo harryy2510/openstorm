@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -11,13 +11,16 @@ use storm_run::{Invocation, RunOutput, RunSession, RunStatus};
 
 fn executable(path: &Path, script: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    // A concurrent fork can inherit a script writer and cause ETXTBSY at exec.
+    let scripts = Path::new("tests/session").canonicalize().unwrap();
+    symlink(scripts.join(script), path).unwrap();
 }
 
 fn wrapper(root: &Path) -> Invocation {
     let executable_path = root.join("manager bin/npm");
-    executable(&executable_path, "#!/usr/bin/env node\n");
+    if !executable_path.is_symlink() {
+        executable(&executable_path, "npm.sh");
+    }
     let cwd = root.join("app directory");
     fs::create_dir_all(&cwd).unwrap();
     Invocation {
@@ -27,10 +30,25 @@ fn wrapper(root: &Path) -> Invocation {
     }
 }
 
-fn interpreter(root: &Path, name: &str, body: &str) -> PathBuf {
-    let bin = root.join(name);
-    executable(&bin.join("node"), &format!("#!/bin/sh\n{body}\n"));
+fn interpreter(root: &Path, script: &str) -> PathBuf {
+    let bin = root.join("node tools");
+    executable(&bin.join("node"), script);
     bin
+}
+
+#[test]
+fn run_path_uses_checked_in_executables() {
+    let project = tempfile::tempdir().unwrap();
+    let scripts = Path::new("tests/session").canonicalize().unwrap();
+    for script in ["record.sh", "isolate.sh", "cleanup.sh"] {
+        let root = project.path().join(script);
+        let manager = wrapper(&root);
+        assert_eq!(wrapper(&root), manager);
+        let npm = manager.executable.canonicalize().unwrap();
+        assert_eq!(npm, scripts.join("npm.sh"));
+        let node = interpreter(&root, script).join("node");
+        assert_eq!(node.canonicalize().unwrap(), scripts.join(script));
+    }
 }
 
 fn wait_for(session: &RunSession, ready: impl Fn(&RunOutput) -> bool) -> RunOutput {
@@ -66,13 +84,7 @@ fn run_env_node() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path().canonicalize().unwrap();
     let mut invocation = wrapper(&root);
-    let bin = interpreter(
-        &root,
-        "node tools",
-        r#"printf '%s\n' "$0" "$@" "$PWD" "$HOME" "$CARGO_PKG_NAME"
-echo diagnostic >&2
-exit 17"#,
-    );
+    let bin = interpreter(&root, "record.sh");
     let literal = "two words; $(echo bad) * '$HOME'";
     invocation.arguments = vec!["--".into(), literal.into(), "".into()];
     let node = bin.join("node");
@@ -105,12 +117,7 @@ fn run_path_isolation() {
     let parent = env::var_os("PATH").unwrap();
     let launch = |name| {
         let dir = root.join(name);
-        let bin = interpreter(
-            &dir,
-            "node tools",
-            r#"echo "$0"
-/bin/sh -c 'echo ready; while [ ! -f release ]; do /bin/sleep 0.05; done; echo "$PATH"'"#,
-        );
+        let bin = interpreter(&dir, "isolate.sh");
         let invocation = wrapper(&dir);
         let release = invocation.cwd.join("release");
         let path = bin.clone().into_os_string();
@@ -150,14 +157,7 @@ fn run_path_isolation() {
 fn run_path_cleanup() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path().canonicalize().unwrap();
-    let bin = interpreter(
-        &root,
-        "node tools",
-        r#"if [ "$2" = retry ]; then echo success; exit 0; fi
-/bin/sleep 60 &
-echo "$$"
-wait"#,
-    );
+    let bin = interpreter(&root, "cleanup.sh");
     let path = bin.into_os_string();
     for stop in [true, false] {
         let session = RunSession::start_with_path(wrapper(&root), path.clone()).unwrap();

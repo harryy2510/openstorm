@@ -9,6 +9,9 @@ use serde_json::Value;
 
 use super::{MainWindow, Session, emit, try_emit};
 
+#[cfg(feature = "idle-journal")]
+mod journal;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     renders: u64,
@@ -274,6 +277,9 @@ impl<V: Render + 'static> Probe<V> {
             })
             .map_err(io::Error::other)??;
 
+        #[cfg(feature = "idle-journal")]
+        let journal = cx.update(|cx| journal::Capture::begin(cx, self.handle.window_id()));
+
         // Arm the blocking read before acknowledging begin. The observer
         // latches loss, even if the user switches back before the next command.
         let finish = read("finish");
@@ -291,6 +297,8 @@ impl<V: Render + 'static> Probe<V> {
             drop(observer);
             let (active, counts) = result.ok().flatten().unwrap_or((false, None));
             let mut line = record(counts);
+            #[cfg(feature = "idle-journal")]
+            let suffix = journal.finish(counts.is_some());
             // During handle.update GPUI only reports the window as updating.
             // Keep the root check and the snapshot in the same foreground turn.
             if counts.is_some()
@@ -299,6 +307,8 @@ impl<V: Render + 'static> Probe<V> {
             {
                 line.push_str(&read_frame_source(cx, only.window_id().as_u64()));
             }
+            #[cfg(feature = "idle-journal")]
+            line.push_str(&suffix);
             (active, line)
         });
         let throughout = start && !self.lost.get() && active;
@@ -329,7 +339,18 @@ mod tests {
 
     fn assert_record(records: Records, expected: &str) {
         // Exactly one stderr record, with only the begin reply sent so far.
-        assert_eq!(*records.lock().unwrap(), [(1, expected.to_owned())]);
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let (before, line) = &records[0];
+        assert_eq!(*before, 1);
+        #[cfg(feature = "idle-journal")]
+        let line = {
+            let (prefix, suffix) = line.split_once(" journal_complete=").unwrap();
+            let complete = !expected.ends_with(" unavailable");
+            assert!(suffix.starts_with(&format!("{complete} skip_coverage=retained_only ")));
+            prefix
+        };
+        assert_eq!(line, expected);
     }
 
     struct Sample {
@@ -433,6 +454,52 @@ mod tests {
             assert_eq!(self.records.lock().unwrap().len(), usize::from(success));
             std::mem::take(&mut *self.replies.lock().unwrap())
         }
+    }
+
+    #[cfg(feature = "idle-journal")]
+    #[gpui_kit::test]
+    async fn idle_journal_lifetime(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (target, _) = launcher(cx);
+        let (other, _) = launcher(cx);
+        activate(cx, target);
+        for abort in [&b""[..], b"bad\n"] {
+            let sample = Sample::start(cx, target, launcher_activity);
+            assert_eq!(journal::LIVE.get(), 1);
+            sample.end(abort, false).await;
+            assert_eq!(journal::LIVE.get(), 0);
+        }
+
+        redraw(cx, target);
+        let mut sample = Sample::start(cx, target, launcher_activity);
+        let polls = sample.polls.get();
+        cx.run_until_parked();
+        let dispatcher = cx.background_executor.dispatcher().as_test().unwrap();
+        assert!(!dispatcher.advance_clock_to_next_timer());
+        assert_eq!(sample.polls.get(), polls);
+        assert!(sample.records.lock().unwrap().is_empty());
+        assert_eq!(sample.replies.lock().unwrap().len(), 1);
+        target
+            .update(cx, |_, w, cx| {
+                assert_eq!(w.simulate_next_frame(cx), 0);
+                let root = cx.entity_id();
+                w.on_next_frame(move |_, cx| cx.notify(root));
+                assert_eq!(w.simulate_next_frame(cx), 1);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        redraw(cx, other);
+        sample.input.send(b"finish\n").unwrap();
+        cx.run_until_parked();
+        assert_eq!(sample.writing.try_recv().unwrap(), Some(()));
+        assert_eq!(journal::LIVE.get(), 0);
+        redraw(cx, target);
+        sample.release.send(()).unwrap();
+        sample.task.await.unwrap();
+        let records = sample.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1.contains(" journal_complete=true "));
+        assert!(records[0].1.ends_with(" draws=1 presents=0 lost=0"));
     }
 
     #[gpui_kit::test]

@@ -17,6 +17,12 @@ use crate::language::Language;
 use crate::theme::TokenKind;
 use crate::tree::{SyntaxError, TextSource};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QUERY_WINDOWS: std::cell::RefCell<Vec<(usize, Range<usize>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A highlighted byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HighlightSpan {
@@ -60,12 +66,16 @@ impl Highlights {
     fn compile(language: Language) -> Result<Highlights, String> {
         let query = Query::new(&language.grammar(), &query_source(language))
             .map_err(|error| format!("{}: {error}", language.name()))?;
-        let kinds = query
-            .capture_names()
-            .iter()
-            .map(|name| TokenKind::from_capture(name))
-            .collect();
-        Ok(Highlights { query, kinds })
+        Ok(Self::from_query(query, TokenKind::from_capture))
+    }
+
+    pub(crate) fn from_query(query: Query, map: fn(&str) -> Option<TokenKind>) -> Self {
+        let kinds = query.capture_names().iter().map(|name| map(name)).collect();
+        Highlights { query, kinds }
+    }
+
+    pub(crate) fn pattern_count(&self) -> usize {
+        self.query.pattern_count()
     }
 
     /// The compiled query for a language, built once per process and shared.
@@ -98,6 +108,19 @@ impl Highlights {
         if window.start >= window.end {
             return Vec::new();
         }
+        let mut items = Vec::new();
+        self.collect(tree, text, window.clone(), 0, &mut items);
+        flatten(items, &window)
+    }
+
+    pub(crate) fn collect<S: TextSource + ?Sized>(
+        &self,
+        tree: &Tree,
+        text: &S,
+        window: Range<usize>,
+        pattern_base: usize,
+        items: &mut Vec<Item>,
+    ) {
         let mut cursor = QueryCursor::new();
         let provider = |node: Node<'_>| NodeChunks {
             text,
@@ -105,9 +128,9 @@ impl Highlights {
             end: node.end_byte(),
         };
         let mut captures = cursor.captures(&self.query, tree.root_node(), provider);
-        captures.set_byte_range(window.clone());
-
-        let mut items = Vec::new();
+        #[cfg(test)]
+        QUERY_WINDOWS.with(|windows| windows.borrow_mut().push((pattern_base, window.clone())));
+        captures.set_byte_range(window);
         while let Some((matched, index)) = captures.next() {
             let capture = matched.captures()[*index];
             let Some(kind) = self.kinds[capture.index as usize] else {
@@ -116,11 +139,10 @@ impl Highlights {
             items.push(Item {
                 start: capture.node.start_byte(),
                 end: capture.node.end_byte(),
-                pattern: matched.pattern_index,
+                pattern: pattern_base + matched.pattern_index,
                 kind,
             });
         }
-        flatten(items, &window)
     }
 }
 
