@@ -387,6 +387,7 @@ class Controls(unittest.TestCase):
         base = replay(0)
         traced_rows(base)
         traced_rows(replay(28))
+        self.assertRaises(ValueError, traced_rows, dict(replay(28), before=[0, 37]))
         self.assertIsNone(reason(base, replay(28), "on"))
         for k in (3, 18, 23, 26, 27, 31):
             for lane in (0, 1):

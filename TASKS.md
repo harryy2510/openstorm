@@ -818,7 +818,7 @@ Start T130 and T131 together. Each reads T126's `scripts/perf/native-scroll` hel
   - `syntax_scroll_phases` splits [row CTLine creation](https://developer.apple.com/documentation/coretext/ctline), run extraction and UTF-16 to UTF-8 conversion with glyph emission in [GPUI's Apple backend](https://docs.rs/crate/gpui-pre-apple/0.3.16/source/src/text_system.rs#664-710). Keep attributed string preparation and the auxiliary space separate. Use run-level intervals without per-glyph clocks. Check actual hits and misses and reconcile nested elapsed and thread CPU before rounding with controlled clocks. Reject reversed or double-counted intervals. Report M minus P separately from M minus H against same-build spread and off controls.
 
 ### T131 Switch viewport reuse within one build of the original scroll candidate
-- status: todo
+- status: done
 - needs: T126
 - crates: scripts/perf/scroll-reuse, .github/workflows/scroll-reuse.yml
 - scope: [#126 had no matched AB steps and 687 BA matches](https://github.com/harryy2510/openstorm/pull/126#issuecomment-7798878775). In one disposable B [294326b](https://github.com/harryy2510/openstorm/commit/294326bbce595180d01e0ad97c4cfcf3101b7e6d) executable select reuse (R) or bypass (U) once per launch independently of tracing, with A `0955c401ab4ff67cc9bfe87458005a4f03621763` as a separate control.
