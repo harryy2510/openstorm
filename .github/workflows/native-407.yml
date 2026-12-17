@@ -1,0 +1,43 @@
+name: T119 native callback coverage 407
+on:
+  push:
+    branches: [diag/407-t119-native]
+permissions:
+  contents: read
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 47
+    env:
+      SOURCE_A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Build original A with temporary callback hooks
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          root="$RUNNER_TEMP/source-A"
+          git worktree add --detach "$root" "$SOURCE_A"
+          test "$(git -C "$root" rev-parse HEAD)" = "$SOURCE_A"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+          python3 -I scripts/native-build.py "$root"
+          (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm)
+      - name: Test accounting and observe one focused launch
+        timeout-minutes: 3
+        run: python3 -I scripts/native-407.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: native-t119-407-${{ github.run_id }}
+          path: ${{ runner.temp }}/native-407.json
+          retention-days: 7
+          if-no-files-found: warn
