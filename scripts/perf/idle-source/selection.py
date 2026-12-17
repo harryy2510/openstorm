@@ -63,6 +63,10 @@ def identity_name(value):
     }
 
 
+INTEGER = re.compile(r"(u?)int(8|16|32|64)?")
+RAW = {"kdebug-id", "debug-id", "address"}
+
+
 def columns(schema):
     fields, types = {}, []
     need(len(schema) and all(c.tag == "col" for c in schema), "invalid schema")
@@ -76,6 +80,8 @@ def columns(schema):
         need(not identity_name(kind) or kind == "thread", "ambiguous identity")
         need(not identity_name(name) or (kind == "thread" and name.lower() == "thread"),
              "ambiguous identity")
+        need(INTEGER.fullmatch(kind) or kind in RAW | {"thread", "sample-time", "string"},
+             "invalid scalar type")
         types.append(kind)
         key = re.sub("[-_ ]", "", name.lower())
         if key == "kdebugid":
@@ -89,7 +95,7 @@ def columns(schema):
         if key in FIELDS:
             need(key not in fields, "ambiguous fields")
             if key not in ("ns", "thread"):
-                need(re.fullmatch(r"u?int(8|16|32|64)?|kdebug-id|debug-id|address", kind),
+                need(INTEGER.fullmatch(kind) or kind in RAW,
                      "invalid scalar type")
             fields[key] = i
     return fields, types
@@ -119,10 +125,19 @@ def decode(path, name, missing):
 
     def integer(el):
         value = el.text or ""
-        need(not len(el) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}|[0-9]{1,20}", value),
+        need(not len(el) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}|-?[0-9]{1,20}", value),
              "invalid scalar")
         n = int(value, 16 if value.startswith("0x") else 10)
-        need(n < 2**64, "invalid scalar")
+        kind = INTEGER.fullmatch(el.tag)
+        if kind:
+            bits = int(kind[2] or 64)
+            signed = not kind[1]
+        else:
+            bits = 32 if el.tag in {"pid", "kdebug-id", "debug-id"} else 64
+            signed = False
+        end = 1 << (bits - signed)
+        need(((-end if signed else 0) <= n < end) and (signed or not value.startswith("-")),
+             "invalid scalar")
         return n
 
     def child(el, tag):
@@ -153,11 +168,14 @@ def decode(path, name, missing):
             need(fields is not None and len(el) == len(types), "invalid row")
             rows += 1
             need(rows <= MAX_ROWS, "row limit")
+            scalars = {}
             for i, cell in enumerate(el):
                 need(cell.tag == types[i], "invalid scalar type")
                 el[i] = resolve(cell)
-                if re.fullmatch(r"uint(8|16|32|64)?", types[i]):
-                    integer(el[i])
+                if types[i] == "string":
+                    need(not len(el[i]), "invalid scalar")
+                elif types[i] != "thread":
+                    scalars[i] = integer(el[i])
             values = {}
             for key, index in fields.items():
                 cell = el[index]
@@ -166,7 +184,8 @@ def decode(path, name, missing):
                     values[key] = (integer(child(child(cell, "process"), "pid")),
                                    integer(child(cell, "tid")))
                 else:
-                    values[key] = integer(cell)
+                    values[key] = scalars[index]
+                    need(values[key] >= 0, "invalid scalar")
             if "debugid" in values:
                 need(values["debugid"] < 2**32, "invalid debug ID")
             if not missing:

@@ -101,7 +101,7 @@ def join(stream, target, observer, anchors, coverage):
     """
     pid, tid = target
     marks, rows, calls, linked = [], [], {}, set()
-    active = Counter()
+    identities, ended = {}, set()
     last = -1
     live = running = blocked = waiting = False
     source = ("unknown", None, None, None)
@@ -111,14 +111,21 @@ def join(stream, target, observer, anchors, coverage):
         need(e.ns >= last and e.code not in (LOSS, RETRO), "lost or reordered events")
         last = e.ns
         who = e.pid, e.tid
+        # A source may predate recording. Once observed, its PID must
+        # stay fixed and exit is terminal, even between two callouts.
+        need(e.tid not in ended and identities.setdefault(e.tid, e.pid) == e.pid,
+             "reused thread ID")
         if e.tid == tid:
             need(who == target, "reused target identity")
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
-        if e.code in (NEW, EXIT):
-            # A call cannot span a lifetime boundary, including a timer
-            # interrupt on an otherwise unrelated source thread.
-            need(not active[e.a], "reused thread ID")
+        if e.code == NEW:
+            need(e.a not in ended and e.a not in identities, "reused thread ID")
+            identities[e.a] = e.b
+        if e.code == EXIT:
+            need(e.a not in ended and ((identities.get(e.a), e.a), TIMER) not in calls
+                 and ((identities.get(e.a), e.a), WRITE) not in calls, "reused thread ID")
+            ended.add(e.a)
         if e.code == NEW and e.a == tid:
             need(birth is None and e.b == pid, "reused thread ID")
             birth = e.ns
@@ -132,13 +139,8 @@ def join(stream, target, observer, anchors, coverage):
             if e.code & 3 == 1:
                 need(key not in calls, "ambiguous initiating event")
                 calls[key] = e
-                active[e.tid] += 1
             elif e.code & 3 == 2:
                 opened = calls.pop(key, None)
-                if opened is not None:
-                    active[e.tid] -= 1
-                    if not active[e.tid]:
-                        del active[e.tid]
                 if opened in linked:
                     need(e.ns > opened.ns and (key[1] != TIMER or e.a == opened.a),
                          "mismatched initiating event")

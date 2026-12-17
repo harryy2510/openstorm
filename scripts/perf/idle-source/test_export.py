@@ -114,10 +114,17 @@ class Export(unittest.TestCase):
             conflict = extra_column(xml(), key, cell)
             with self.subTest(key), self.assertRaisesRegex(Unsupported, "ambiguous identity"):
                 choose([("1", "main", conflict)], {})
-        for cell in ("<string/>", "<uint64>invalid</uint64>"):
-            malformed = extra_column(partial[2], "uint64", cell)
+        for kind, cell in [
+            ("uint64", "<string/>"), ("uint64", "<uint64>invalid</uint64>"),
+            ("int64", "<int64>invalid</int64>"), ("uint8", "<uint8>256</uint8>"),
+            ("int8", "<int8>-129</int8>"), ("int8", "<int8>128</int8>"),
+            ("debug-id", "<debug-id>0x100000000</debug-id>"), ("address", "<address/>"),
+        ]:
+            malformed = extra_column(partial[2], kind, cell)
             with self.subTest(cell), self.assertRaisesRegex(Unsupported, "invalid scalar"):
                 choose([full, ("1", "main", malformed)], {})
+        valid = extra_column(partial[2], "int8", "<int8>-128</int8>")
+        self.assertEqual(choose([full, ("1", "main", valid)], {}), ROWS)
         for entries, error in [
             ([partial, decoy], "no complete"),
             ([full, full], "unresolved table"),
@@ -160,6 +167,10 @@ class Export(unittest.TestCase):
                     check(sorted(ROWS + [bad], key=lambda e: e.ns))
             timer_source = [e._replace(pid=3, tid=30) if 50 <= e.ns <= 52 else e for e in ROWS]
             check(timer_source)
+            check(sorted(timer_source + [event(49, NEW, 30, 3)], key=lambda e: e.ns))
+            for bad in [event(49, EXIT, 30), event(49, NEW, 30, 4), event(49, BLOCK, who=(4, 30))]:
+                with self.subTest(bad), self.assertRaisesRegex(Unsupported, "reused thread ID"):
+                    check(sorted(timer_source + [bad], key=lambda e: e.ns))
             with self.assertRaisesRegex(Unsupported, "reused thread ID"):
                 check(sorted(timer_source + [event(50, EXIT, 30), event(50, NEW, 30, 3)],
                              key=lambda e: e.ns))
