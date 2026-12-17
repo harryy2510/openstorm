@@ -34,6 +34,8 @@ impl Record {
             "before": [self.before.start, self.before.end],
             "after": [self.after.start, self.after.end],
             "elapsed_ns": self.elapsed.map(|d| d.as_nanos()),
+            "cpu_ns": w.cpu.map(|d| d.as_nanos()), "canvas": w.canvas,
+            "evictions": w.evictions, "rebuilds": w.rebuilds, "gap_layouts": w.gap_layouts,
             "phases_ns": phases, "residual_ns": residual,
             "clock_reads": w.reads, "text": w.text, "gutter": w.gutter,
             "reused": w.reused, "jobs": w.jobs, "gap_jobs": w.gap,
@@ -58,7 +60,12 @@ impl Trace {
         }
         let path = std::env::var_os("OPENSTORM_SCROLL_OUTPUT")?;
         let enabled = std::env::var("OPENSTORM_SCROLL_WORK").ok()? == "on";
-        Some(Self::new(path.into(), enabled))
+        let trace = Self::new(path.into(), enabled);
+        trace.probe.use_cpu_clock(|| {
+            use rustix::time::{ClockId, clock_gettime};
+            Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap()
+        });
+        Some(trace)
     }
 
     fn new(path: PathBuf, enabled: bool) -> Self {

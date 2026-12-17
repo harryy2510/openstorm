@@ -416,3 +416,103 @@ mod comparison {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+// Temporary diagnostic only. Use the same source, reader, dispatch and movement
+// count as D14. Each pair starts two new processes on the same hosted Mac.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires four pinned release binaries from the diagnostic workflow"]
+fn t119_isolated_scroll() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use storm_perf::session::{Run, write_source};
+
+    let root = PathBuf::from(std::env::var_os("GITHUB_WORKSPACE").unwrap());
+    std::env::set_current_dir(&root).unwrap();
+    let dir = root.join("evidence");
+    let bin = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
+    let source = write_source(&dir, 10_000).unwrap();
+    let order = [
+        ("trace", "AB"),
+        ("ordinary", "BA"),
+        ("trace", "AA"),
+        ("ordinary", "BB"),
+        ("trace", "BB"),
+        ("ordinary", "AA"),
+        ("trace", "BA"),
+        ("ordinary", "AB"),
+        ("ordinary", "BA"),
+        ("trace", "BA"),
+        ("ordinary", "AA"),
+        ("trace", "BB"),
+        ("ordinary", "BB"),
+        ("trace", "AA"),
+        ("ordinary", "AB"),
+        ("trace", "AB"),
+    ];
+    fs::write(dir.join("order.json"), json!(order).to_string()).unwrap();
+    let mut failures = Vec::new();
+    for (pair, (mode, sides)) in order.into_iter().enumerate() {
+        for (slot, side) in sides.chars().enumerate() {
+            let tag = format!("{pair:02}-{slot}-{side}-{mode}");
+            // Retain every other slot even if one launch or reconciliation fails.
+            let result = std::panic::catch_unwind(|| {
+                let app = bin.join(format!("{side}-{mode}"));
+                let trace_path = dir.join(format!("{tag}.json"));
+                let mut env = Vec::new();
+                if mode == "trace" {
+                    env = vec![
+                        ("OPENSTORM_SCROLL_WORK".into(), "on".into()),
+                        (
+                            "OPENSTORM_SCROLL_OUTPUT".into(),
+                            trace_path.display().to_string(),
+                        ),
+                        ("T119_NATIVE_PANE".into(), "1".into()),
+                    ];
+                }
+                println!("{tag}");
+                let log = dir.join(format!("{tag}.log"));
+                let mut run = Run::start_with(&app, &env, "scroll", Some(&source), &log).unwrap();
+                let timeout = Duration::from_secs(120);
+                run.expect_event("first_highlight", timeout).unwrap();
+                let (samples, missed) = run.frames("scroll", timeout).unwrap();
+                drop(run);
+                let d14 = json!({
+                    "pair": pair, "slot": slot, "build": app.file_name().unwrap().to_str().unwrap(),
+                    "revision": std::env::var(side.to_string()).unwrap(),
+                    "samples_ms": samples, "missed": missed,
+                });
+                fs::write(dir.join(format!("{tag}.d14.json")), d14.to_string()).unwrap();
+                if mode == "ordinary" {
+                    assert!(!trace_path.exists());
+                    return;
+                }
+                let bytes = fs::read(trace_path).unwrap();
+                let trace: Trace = serde_json::from_slice(&bytes).unwrap();
+                assert!(trace.enabled && trace.valid(&samples, missed), "{tag}");
+                let raw: Value = serde_json::from_slice(&bytes).unwrap();
+                for (record, step) in raw["steps"].as_array().unwrap().iter().zip(&trace.steps) {
+                    if step.elapsed_ns.is_none() {
+                        continue;
+                    }
+                    let cpu = record["cpu_ns"].as_array().unwrap();
+                    assert_eq!(cpu.len(), 3);
+                    assert!(cpu.iter().all(Value::is_u64));
+                    assert!(record["canvas"][0].as_f64().unwrap() > 0.);
+                    assert!(record["canvas"][1].as_f64().unwrap() > 0.);
+                    if side == 'A' {
+                        assert_eq!(step.reused, 0);
+                        assert_eq!(record["evictions"], json!([0, 0]));
+                        assert_eq!(record["rebuilds"], json!([0, 0]));
+                    }
+                }
+            });
+            if result.is_err() {
+                failures.push(tag);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "incomplete slots: {failures:?}");
+}
