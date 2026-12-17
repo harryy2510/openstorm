@@ -49,7 +49,12 @@ fn scroll_isolation_slots() {
                         fs::write(out.join(format!("{tag}.frames")), serde_json::to_vec(
                             &json!([tag, pid, first.json, frames, digest(&trace)])).unwrap()).unwrap();
                     }));
-                    if attempt.is_err() { failures.push(tag); }
+                    if attempt.is_err() {
+                        if trace.metadata().is_ok_and(|m| m.len() <= 4_000_000) {
+                            fs::copy(&trace, out.join(format!("{tag}.json"))).unwrap();
+                        }
+                        failures.push(tag);
+                    }
                 }
             }
         }

@@ -58,6 +58,7 @@ def verify(row, trace, frame, digest):
     tag, side, pid = row[:3]
     need([trace["slot"], trace["revision"], trace["pid"]] == [tag, SOURCE[side], pid])
     need(trace["enabled"] is (tag.split("-")[1] == "on"))
+    need(trace["run"] == os.environ["GITHUB_RUN_ID"] and trace["head"] == os.environ["REVIEWED"])
     need(frame == [tag, pid, {"event": "first_highlight"}, frame[3], digest])
 
 
@@ -175,6 +176,9 @@ def report():
                     frame = json.loads((OUT / f"{tag}.frames").read_text())
                     verify(row, data, frame, sha256(raw).hexdigest())
                     steps = reconcile(data, frame[3], mode == "on")
+                    if mode == "on":
+                        for event in (0, 1):
+                            need(any(s["jobs"][event] + s["gap_jobs"][event] for s in steps))
                     if bounds is None:
                         bounds = steps[0]["bounds"]
                     need(data["terminal"][0] == bounds)
@@ -230,7 +234,8 @@ class Controls(unittest.TestCase):
             bad[i] = "wrong"
             self.assertRaises(ValueError, journal, [bad] + order[1:], binaries, "fixture")
         slot = order[0][0]
-        trace = dict(slot=slot, revision=SOURCE["P"], enabled=True, pid=1)
+        trace = dict(slot=slot, revision=SOURCE["P"], enabled=True, pid=1,
+                     run=os.environ["GITHUB_RUN_ID"], head=os.environ["REVIEWED"])
         frame = [slot, 1, {"event": "first_highlight"}, [], "hash"]
         verify(order[0], trace, frame, "hash")
         for key in trace:

@@ -47,6 +47,8 @@ impl Probe {""")
          "trace.bounds = editor.mounted(window.scale_factor()); trace.begin(editor.layout().visible_lines());")
     edit(app, "    start: u64,", "    start: u64,\n    pub(super) bounds: [f32; 5],")
     edit(app, "start: 0,", "start: 0, bounds: [0.; 5],")
+    edit(app, 'std::env::var("OPENSTORM_SCROLL_WORK").ok()? == "on"',
+         'match std::env::var("OPENSTORM_SCROLL_WORK").unwrap().as_str() { "on"=>true, "off"=>false, _=>panic!() }')
     edit(app, "struct Record {", """struct Record {
     bounds: [f32; 5],
     mounts: Vec<([f32; 5], [usize; 2])>,
@@ -62,6 +64,7 @@ impl Probe {""")
             path,""")
     edit(app, '"enabled": enabled,', f'''"revision": "{revision}",
                     "pid": std::process::id(), "terminal": terminal,
+                    "run": std::env::var("GITHUB_RUN_ID").unwrap(), "head": std::env::var("REVIEWED").unwrap(),
                     "slot": std::env::var("SYNTAX_SLOT").unwrap(), "enabled": enabled,''')
 
 
