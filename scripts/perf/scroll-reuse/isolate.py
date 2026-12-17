@@ -402,6 +402,70 @@ class Controls(unittest.TestCase):
         self.assertRaises(ValueError, traced_rows, dict(eof, reused=2))
         self.assertRaises(ValueError, traced_rows, dict(eof, reused=0))
 
+    def test_scroll_isolation_traced_pairs(self):
+        def series(scale):
+            def lane(platform, platform_cpu, raster, raster_cpu):
+                v = [0]*32
+                v[0:6] = [36, 110*scale, 55*scale, 1, platform*scale, platform_cpu*scale]
+                v[6] = v[12] = v[18] = v[23] = v[26] = 1
+                v[15:18] = [36, 180*scale, 90*scale]
+                v[19:21] = [raster*scale, raster_cpu*scale]
+                v[22] = 35
+                return v
+
+            rows = []
+            for i, ms in enumerate([4]*98 + [7, 10, 20]):
+                elapsed = (ms + scale)*1_000_000 + 999
+                if i == 0:  # Distinguish the median from a mean without changing the tail.
+                    elapsed -= 10_000*scale
+                rows.append(dict(
+                    before=[10*i, 10*i+36], after=[10*i+10, 10*i+46],
+                    overlap=[[0, 0], [26, 0]], events=[[], []], palettes=[[], [12]],
+                    state="late" if ms + scale >= 9 else "on_time",
+                    native=[lane(70, 30, 120, 60), lane(90, 50, 140, 80)],
+                    elapsed_ns=elapsed, phases_ns=[100*scale, 500*scale, 800*scale],
+                    residual_ns=elapsed - 1400*scale, cpu=1000*scale,
+                    phase_cpu=[40*scale, 250*scale, 360*scale], residual_cpu=350*scale))
+            return rows
+
+        low, mid, high = series(1), series(2), series(3)
+        slots = dict(UR=(low, mid), RU=(mid, low), AR=(high, mid), RA=(mid, high),
+                     UU=(low, high), AA=(high, low), RR=(series(2), series(1)))
+        # Both RR slots agree on the last color, but no other pair shares it.
+        for rows in slots["RR"]:
+            rows[100]["palettes"] = [[], [13]]
+        unit = dict(elapsed=1_000_000, cpu=1000, wall_sync=100, wall_preparation=340,
+                    wall_platform=160, wall_paint=540, wall_raster=260, wall_residual=998600,
+                    cpu_sync=40, cpu_preparation=170, cpu_platform=80, cpu_paint=220,
+                    cpu_raster=140, cpu_residual=350)
+        # Expected control and candidate scales in report order, independent of launch order.
+        expected = dict(UR=(1, 2), RU=(1, 2), AR=(3, 2), RA=(3, 2),
+                        UU=(1, 3), AA=(3, 1), RR=(2, 1))
+        for control, orders in [("U", ["UR", "RU", "UU", "RR"]), ("A", ["AR", "RA", "AA", "RR"])]:
+            traced = analyze(slots, "on", control, range(101))
+            off = analyze(slots, "off", control, range(101))
+            self.assertEqual(traced["common"], list(range(100)))
+            self.assertEqual(traced["excluded"], {"RR:palettes": [100]})
+            self.assertEqual(off["common"], list(range(101)))
+            for pair in orders:
+                left, right = expected[pair]
+                delta = {k: (right-left)*v for k, v in unit.items()}
+                self.assertEqual(traced["pairs"][pair]["matched"], list(range(101)))
+                for group, base, late in [("pairs", 10, 2), ("shared", 7, 1)]:
+                    result = traced[group][pair]
+                    self.assertEqual(result["median_delta_ns"], delta, pair)
+                    self.assertEqual(off[group][pair]["median_delta_ns"], {"elapsed": delta["elapsed"]})
+                    for side, scale in [("control", left), ("candidate", right)]:
+                        self.assertEqual(result[side], dict(p99_us=(base+scale)*1000,
+                                                           late=late + (scale > 1)), pair)
+                states = traced["shared"][pair]["states"]
+                self.assertEqual(states["on_time/on_time"], list(range(98)))
+                if left == 1 or right == 1:
+                    self.assertEqual(states["on_time/late" if left == 1 else "late/on_time"], [98])
+                    self.assertEqual(states["late/late"], [99])
+                else:
+                    self.assertEqual(states["late/late"], [98, 99])
+
     def test_scroll_isolation_pairs(self):
         def series(delta):
             return [dict(state="on_time", before=[0, 36], after=[10, 46],
