@@ -15,6 +15,7 @@ pub enum Phase {
 #[derive(Default, Debug, PartialEq)]
 pub struct Work {
     pub cpu: [Duration; 3],
+    pub native: [[usize; 5]; 3],
     pub canvas: [f32; 2],
     /// In the preceding gap, then during the measured step.
     pub evictions: [usize; 2],
@@ -136,18 +137,22 @@ impl Probe {
         assert!(!state.running);
         state.running = true;
         state.work.reads += 1;
-        Some(Timer(probe.clone(), phase, (state.clock)(), (state.cpu)()))
+        Some(Timer(probe.clone(), phase, (state.clock)(), (state.cpu)(), gpui_kit::t119_work()))
     }
 }
 
-pub struct Timer(Probe, Phase, Instant, Duration);
+pub struct Timer(Probe, Phase, Instant, Duration, [usize; 5]);
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let Self(probe, phase, start, cpu) = self;
+        let Self(probe, phase, start, cpu, before) = self;
+        let after = gpui_kit::t119_work();
         let mut state = probe.0.borrow_mut();
         let used = (state.cpu)() - *cpu;
         state.work.cpu[*phase as usize] += used;
+        for (i, end) in after.into_iter().enumerate() {
+            state.work.native[*phase as usize][i] += end - before[i];
+        }
         let elapsed = (state.clock)().checked_duration_since(*start).unwrap();
         state.work.reads += 1;
         state.work.durations[*phase as usize] += elapsed;

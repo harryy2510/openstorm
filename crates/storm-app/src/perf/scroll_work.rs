@@ -17,6 +17,22 @@ struct Record {
     after: Range<usize>,
     elapsed: Option<Duration>,
     work: Work,
+    witness: Option<(u128, u64)>,
+}
+
+// Timed only after the driver captured elapsed. Its CPU cost can affect the
+// next step. This serial arithmetic loop does not model memory or GPU stalls.
+#[inline(never)]
+fn witness() -> (u128, u64) {
+    use rustix::time::{ClockId, clock_gettime};
+    let now = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
+    let start = now();
+    let mut x = std::hint::black_box(123456789u64);
+    for _ in 0..8192 {
+        x = x.rotate_left(17).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1);
+    }
+    let checksum = std::hint::black_box(x);
+    ((now() - start).as_nanos(), checksum)
 }
 
 impl Record {
@@ -34,6 +50,7 @@ impl Record {
             "before": [self.before.start, self.before.end],
             "after": [self.after.start, self.after.end],
             "elapsed_ns": self.elapsed.map(|d| d.as_nanos()),
+            "native": w.native, "witness_ns_checksum": self.witness,
             "cpu_ns": w.cpu.map(|d| d.as_nanos()), "canvas": w.canvas,
             "evictions": w.evictions, "rebuilds": w.rebuilds, "gap_layouts": w.gap_layouts,
             "phases_ns": phases, "residual_ns": residual,
@@ -117,6 +134,7 @@ impl Trace {
             after,
             elapsed,
             work,
+            witness: (self.enabled && elapsed.is_some()).then(witness),
         });
     }
 
@@ -133,6 +151,10 @@ impl Trace {
             .spawn(async move {
                 let steps = records.into_iter().map(Record::json).collect::<Vec<_>>();
                 let data = json!({
+                    "thread_instructions": null, "thread_cycles": null,
+                    "hardware_status": "unavailable via supported public thread APIs",
+                    "native_columns": ["misses", "bytes", "runs", "glyphs", "primitives"],
+                    "phases": ["sync", "rows", "paint"],
                     "enabled": enabled, "overflow": overflow,
                     "clamp": clamp.map(|r| [r.start, r.end]), "steps": steps,
                 });

@@ -1,7 +1,7 @@
-name: T119 isolated scroll controls
+name: T119 native scroll work and throughput
 on:
   push:
-    branches: [agent/t119-scroll-407]
+    branches: [diag/407-t119-work]
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -29,10 +29,21 @@ jobs:
         run: |
           mkdir evidence
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = "$B"
+          test "$(git rev-parse HEAD^)" = a21f4adf185f751d93a6aebfd4d152814b77ed06
+          test "$(git rev-parse HEAD^^)" = "$B"
           test "$(git rev-parse "$B^1")" = "$A"
           test "$(git rev-parse "$B^2")" = "$PR_HEAD"
           printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$A" "$B" "$PR_HEAD" > evidence/source.txt
+          sdk="$(xcrun --show-sdk-path)"
+          xcrun --show-sdk-version > evidence/sdk.txt
+          for h in mach/thread_info.h sys/resource.h sys/proc_info.h; do
+            if test -f "$sdk/usr/include/$h"; then
+              cp "$sdk/usr/include/$h" evidence/
+            else
+              echo "$h absent" >> evidence/sdk.txt
+            fi
+          done
+          echo "thread instructions and cycles unavailable through public thread_info. Process counters excluded. No private APIs." >> evidence/sdk.txt
           rustc -Vv >> evidence/source.txt
           git diff "$B" "$GITHUB_SHA" > evidence/diagnostic.patch
       - name: Build each ordinary binary before applying its diagnostic probes
@@ -58,10 +69,12 @@ jobs:
           cargo test --locked -p storm-perf --test scroll_work t119_isolated_scroll -- --ignored --nocapture
           (cd "$RUNNER_TEMP" && shasum -a 256 -c "$GITHUB_WORKSPACE/evidence/builds.txt")
           shasum -a 256 evidence/10000.ts >> evidence/source.txt
+      - name: Match steps and locate sustained changes
+        run: python3 -I scripts/t119-transition.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: t119-scroll-${{ github.run_id }}
+          name: t119-work-${{ github.run_id }}
           path: evidence/
           retention-days: 7
           if-no-files-found: error
