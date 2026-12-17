@@ -758,7 +758,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
   - Mac `type_trace_pairs` runs AB, BA, AA and BB in fresh processes of one binary (A on, B off). Reject missing or switched slots and reused evidence. Upload raw D14 frames, misses, traces, stderr, order, modes, executable hashes, revision, run and attempt separately even on failure. Link all six ordinary T95 typing sessions alongside control p99s. Compare traced keys over 8 ms with on-time keys at the same ordinal by phase and both CPU deltas where available. Preserve default builds, published artifacts, ordinary workloads, protocol, timers, uploads, self-checks, D15 and SPEC budgets. Never subtract probe costs or infer a cause or clearance for [#120](https://github.com/harryy2510/openstorm/pull/120#issuecomment-7790428215).
 
 ### T125 Time typing through the focused editor's edited frame
-- status: todo
+- status: done
 - needs: T123
 - crates: storm-app (perf.rs, typing probes and tests), storm-editor (view probe and tests), docs/DECISIONS.md, .claude/skills/perf
 - scope: [214 of 1,000 D14 samples](https://github.com/harryy2510/openstorm/pull/120#issuecomment-7795317134) ended before key delivery in one instrumented main run. For Type and ToolType, keep the start before injected delay and stop only at the first successful paint of that key's actual edit in the same focused editor, using the frame's revision and visible caret.

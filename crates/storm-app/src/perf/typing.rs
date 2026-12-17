@@ -89,6 +89,7 @@ impl Driver {
         let Some(key) = &mut self.key else { return };
         if key.early.is_some()
             || !view.ready
+            || !view.current
             || !view.focused
             || !view.caret_visible
             || view.version != key.version
@@ -138,6 +139,7 @@ pub(super) fn frame(version: u64, caret: usize, c: char) -> PaintedView {
         caret,
         before_caret: Some(c),
         focused: true,
+        current: true,
         caret_visible: true,
         ready: true,
         ..Default::default()
@@ -147,7 +149,7 @@ pub(super) fn frame(version: u64, caret: usize, c: char) -> PaintedView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perf::{Session, Step, attach};
+    use crate::perf::{SNIPPET, Session, Step, attach};
     use gpui_kit::TestAppContext;
     use std::rc::Rc;
     use std::time::Duration;
@@ -166,9 +168,11 @@ mod tests {
             });
             window.run_until_parked();
             driver.borrow_mut().highlighted = true;
-            driver.borrow_mut().text = vec!['x', '\n'];
-            let cases = [('x', "xexport"), ('\n', "x\nexport")];
-            for (i, (c, text)) in cases.into_iter().enumerate() {
+            driver.borrow_mut().text.truncate(SNIPPET.chars().count());
+            let mut prefix = String::new();
+            for (i, c) in SNIPPET.chars().enumerate() {
+                prefix.push(c);
+                let text = format!("{prefix}export");
                 assert_eq!(driver.borrow_mut().next(), Step::Type(c));
                 window.update(|window, cx| {
                     driver.borrow_mut().views.clear();
@@ -181,7 +185,7 @@ mod tests {
                     let state = driver.borrow();
                     let stale = state.views.first().expect("dirty redraw before delivery");
                     assert_eq!((stale.version, stale.caret), (i as u64, i));
-                    assert!(stale.focused && stale.caret_visible);
+                    assert!(stale.focused && stale.current && stale.caret_visible);
                     assert!(state.pending.is_some());
                     assert_eq!(state.samples_us.len(), i);
                 });
@@ -190,7 +194,7 @@ mod tests {
                 let edited = state.views.last().unwrap();
                 assert_eq!((edited.version, edited.caret), (i as u64 + 1, i + 1));
                 assert_eq!(edited.before_caret, Some(c));
-                assert!(edited.focused && edited.caret_visible);
+                assert!(edited.focused && edited.current && edited.caret_visible);
                 assert!(state.pending.is_none());
                 assert_eq!(state.samples_us.len(), i + 1);
             }
@@ -217,6 +221,10 @@ mod tests {
                 frame(version + 2, i + 1, 'x'),
                 frame(version + 1, i, 'x'),
                 frame(version + 1, i + 1, 'z'),
+                PaintedView {
+                    current: false,
+                    ..edited
+                },
                 PaintedView {
                     focused: false,
                     ..edited

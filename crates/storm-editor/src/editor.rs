@@ -136,6 +136,8 @@ pub struct PaintedView {
     pub caret_visible: bool,
     /// Whether this editor still owned focus at the end of paint.
     pub focused: bool,
+    /// Whether the shaped revision and caret were still current at paint end.
+    pub current: bool,
     pub row: usize,
     pub left: usize,
     pub wrap: bool,
@@ -2489,6 +2491,7 @@ impl Editor {
                 let painted = PaintedView {
                     version: buffer.version(),
                     focused: false,
+                    current: false,
                     bytes: rope.len_bytes(),
                     lines: buffer.line_count(),
                     caret: self.head,
@@ -2708,7 +2711,10 @@ fn finish_view(
     window: &Window,
     cx: &App,
 ) {
-    painted.focused = entity.read(cx).focus_handle().is_focused(window);
+    let editor = entity.read(cx);
+    painted.focused = editor.focus_handle().is_focused(window);
+    let version = editor.buffer().version();
+    painted.current = version == painted.version && editor.caret() == painted.caret;
     probe(painted);
 }
 
@@ -5083,7 +5089,18 @@ mod tests {
             let view = frame.view.unwrap();
             assert!(view.1.caret_visible);
             finish_view(view.clone(), &editor, window, cx);
-            assert!(painted.take().unwrap().focused);
+            let initial = painted.take().unwrap();
+            assert!(initial.focused && initial.current);
+            editor.update(cx, |editor, cx| editor.set_caret(1, cx));
+            finish_view(view.clone(), &editor, window, cx);
+            assert!(!painted.take().unwrap().current);
+            editor.update(cx, |editor, cx| {
+                editor.insert_text("x", cx);
+                editor.set_caret(0, cx);
+            });
+            finish_view(view.clone(), &editor, window, cx);
+            let stale = painted.take().unwrap();
+            assert!(stale.focused && !stale.current);
             window.blur(cx);
             finish_view(view, &editor, window, cx);
             let blurred = painted.take().unwrap();

@@ -182,11 +182,11 @@ mod tests {
             })
         };
         driver.typing = Some(trace);
-        driver.text.truncate(6);
+        driver.text.truncate(7);
         let driver = RefCell::new(driver);
         assert_eq!(driver.borrow_mut().next(), Step::Wait);
         driver.borrow_mut().painted(Painted { highlighted: true });
-        for i in 0..6 {
+        for i in 0..7 {
             let Step::Type(c) = driver.borrow_mut().next() else {
                 panic!("expected key");
             };
@@ -203,7 +203,8 @@ mod tests {
                 assert!(NOW.get().is_none());
                 driver.borrow_mut().painted(Painted { highlighted: true });
                 driver.borrow_mut().view(frame(i, caret, c), Instant::now);
-                if i == 0 || i == 3 {
+                // Key five paints inside dispatch but is ultimately unhandled.
+                if matches!(i, 0 | 3 | 5) {
                     set(base + 950, base + 10, base + 2020);
                     paint();
                     paint();
@@ -214,7 +215,7 @@ mod tests {
             assert!(NOW.get().is_none());
             driver
                 .borrow_mut()
-                .confirm_key(true, Some((i + 1, caret + 1)));
+                .confirm_key(i != 5, Some((i + 1, caret + 1)));
             if i == 2 || i == 4 {
                 set(base + 2700, base + 810, base + 5020);
                 paint();
@@ -223,11 +224,11 @@ mod tests {
         }
         let mut driver = driver.into_inner();
         assert_eq!(driver.next(), Step::Done);
-        assert_eq!(driver.missed, 2);
+        assert_eq!(driver.missed, 3);
         assert_eq!(driver.samples_us, [0, 2, 0, 2]);
         let data = driver.typing.unwrap().data();
         let keys = data["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 7);
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(key["ordinal"], i);
             let delta = |a: &str, b: &str| {
