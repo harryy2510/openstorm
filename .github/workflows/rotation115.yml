@@ -1,0 +1,64 @@
+name: T115 fixed Find path rotation (407)
+on:
+  push:
+    branches: [diag/407-t115-rotation]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      ARCHIVE: '17082087211'
+      DIGEST: 1664f91dd5a6b21c2c778322807160a99ecbb9f3d22cb0ad98f78780a68e5f4f
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin prior trace and common Find code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$B"
+          test "$(git rev-parse HEAD^^2)" = "$A"
+          git diff --exit-code "$A" "$B" -- crates/storm-{search,perf,workspace,app}
+          git worktree add --detach "$RUNNER_TEMP/pinned" "$B"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARCHIVE" > evidence/artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARCHIVE/zip" > blocks.zip
+          echo "$DIGEST  blocks.zip" | shasum -a 256 -c -
+          {
+            echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $A $B $ARCHIVE $DIGEST"
+            sw_vers
+            uname -m
+            rustc -vV
+          } > evidence/source.txt
+          python3 -I .github/rotation115/prepare.py
+      - name: Build one disposable release executable
+        id: build
+        run: |
+          cd "$RUNNER_TEMP/pinned"
+          git add -N crates/visit-clock crates/storm-search/src/bin/rotate115.rs
+          git diff > "$GITHUB_WORKSPACE/evidence/instrument.patch"
+          cargo build --locked --release -p storm-search --bin rotate115
+          shasum -a 256 target/release/rotate115 > "$GITHUB_WORKSPACE/evidence/binary.sha256"
+      - name: Run balanced rotations once, then compare path and ordinal
+        run: |
+          "$RUNNER_TEMP/pinned/target/release/rotate115" "$RUNNER_TEMP/fixture115" > evidence/raw.txt
+          python3 -I .github/rotation115/compare.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cd "$RUNNER_TEMP/pinned" && shasum -a 256 -c "$GITHUB_WORKSPACE/evidence/binary.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: t115-rotation-407-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
