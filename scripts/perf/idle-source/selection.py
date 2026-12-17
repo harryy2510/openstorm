@@ -84,7 +84,9 @@ def columns(schema):
              "invalid scalar type")
         types.append(kind)
         key = re.sub("[-_ ]", "", name.lower())
-        if key == "kdebugid":
+        if key in ("time", "sampletime", "timestamp", "timens", "timestampns"):
+            key = "ns"
+        elif key == "kdebugid":
             key = "debugid"
         if kind in ("sample-time", "thread"):
             typed = "ns" if kind == "sample-time" else "thread"

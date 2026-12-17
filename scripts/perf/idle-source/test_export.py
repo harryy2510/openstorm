@@ -108,6 +108,10 @@ class Export(unittest.TestCase):
             self.assertEqual(choose(order, report), ROWS)
             self.assertEqual((report["inspected"], report["complete"], report["repeated_names"],
                               report["attribute_variants"], report["missing"]["arg3"]), (3, 1, 1, 1, 1))
+        for alias in ("time", "timestamp", "sample-time", "time_ns"):
+            conflict = extra_column(xml(), "uint64", "<uint64>99</uint64>").replace("metadata", alias)
+            with self.subTest(alias), self.assertRaisesRegex(Unsupported, "ambiguous fields"):
+                choose([("1", "main", conflict)], {})
         for key in ("process", "pid", "tid", "thread-id", "process-id"):
             # A second identity must never be treated as unrelated metadata.
             cell = "<process><pid>99</pid></process>" if key == "process" else f"<{key}>99</{key}>"
