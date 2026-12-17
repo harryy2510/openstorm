@@ -23,7 +23,7 @@
                 for (i, line, number) in v.lines.iter() {
                     let n = &number.as_ref().unwrap().text;
                     assert_eq!(n.as_str(), (i + 1).to_string());
-                    writeln!(output, "{i} {} {:?} {n}", line.text, line.colors).unwrap();
+                    writeln!(output, "{i} {} {:?} {}", line.text, line.colors, n.as_str()).unwrap();
                 }
                 v.lines.clone()
             })

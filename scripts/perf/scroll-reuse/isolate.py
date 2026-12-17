@@ -57,7 +57,10 @@ def check_slot(i, meta, pins, seen):
 
 def digest(path):
     with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+        return h.hexdigest()
 
 
 def unique(rows):
@@ -65,10 +68,21 @@ def unique(rows):
     return dict(rows)
 
 
-def read_frames(proc):
+def safe_event(event):
+    if not isinstance(event, dict):
+        return {}
+    name = event.get("event")
+    saved = {"event": name if name in ("first_highlight", "scroll", "end") else "unexpected"}
+    if type(event.get("missed")) is int:
+        saved["missed"] = event["missed"]
+    if isinstance(event.get("samples_us"), list):
+        saved["samples_us"] = [v if type(v) is int else None for v in event["samples_us"][:1001]]
+    return saved
+
+
+def read_frames(proc, events):
     deadline = time.monotonic() + 120
     data = b""
-    events = []
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
         while len(events) < 3:
@@ -80,12 +94,14 @@ def read_frames(proc):
                 line, data = data.split(b"\n", 1)
                 if line.startswith(b"openstorm-perf "):
                     events.append(json.loads(line.split(b" ", 1)[1], object_pairs_hook=unique))
+
+
+def validate_frames(events):
     first, frames, end = events
     need(first == {"event": "first_highlight"} and end == {"event": "end"})
     need(set(frames) == {"event", "samples_us", "missed"} and frames["event"] == "scroll")
     need(frames["samples_us"] and len(frames["samples_us"]) + frames["missed"] == 1000)
     need(all(type(v) is int and v >= 0 for v in frames["samples_us"] + [frames["missed"]]))
-    return events
 
 
 def launch(i, order, pins, seen):
@@ -101,15 +117,24 @@ def launch(i, order, pins, seen):
                OPENSTORM_SCROLL_WORK=order[2], OPENSTORM_SCROLL_OUTPUT=str(path), REUSE_SLOT=str(i))
     proc = subprocess.Popen([exe, fixture], env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    events = []
     try:
-        events = read_frames(proc)
+        read_frames(proc, events)
     finally:
         proc.kill()
         proc.wait()
-    meta.update(pid=proc.pid, frames=events)
-    dest.write_text(json.dumps(meta))
-    need(path.stat().st_size <= 4000000)
-    data = json.loads(path.read_bytes(), object_pairs_hook=unique)
+        proc.stdout.close()
+        meta.update(pid=proc.pid, frames=[safe_event(e) for e in events[:4]])
+        dest.write_text(json.dumps(meta))
+        # The producer emits a fixed numeric schema, revision and decimal slot.
+        # Keep its bounded records even if D14 is malformed or incomplete.
+        if path.exists() and path.stat().st_size <= 4000000:
+            data = json.loads(path.read_bytes(), object_pairs_hook=unique)
+            dest.write_text(json.dumps(dict(meta, trace=data), separators=(",", ":")))
+        else:
+            data = None
+    validate_frames(events)
+    need(data is not None)
     need(data["slot"] == str(i) and data["pid"] == proc.pid)
     meta.update({k: data[k] for k in ("enabled", "source", "selection")})
     dest.write_text(json.dumps(dict(meta, trace=data), separators=(",", ":")))
@@ -312,6 +337,11 @@ class Controls(unittest.TestCase):
                          exe="a", fixture="g", selection=[0, 28]).items():
             self.assertRaises(ValueError, check_slot, 0, dict(row, **{k: v}), pins, set())
         self.assertRaises(ValueError, check_slot, 1, row, pins, set())
+
+    def test_partial_frames(self):
+        bad = {"event": "scroll", "samples_us": [1]*1000, "missed": 1}
+        self.assertRaises(ValueError, validate_frames, [{"event": "first_highlight"}, bad, {"event": "end"}])
+        self.assertEqual(safe_event(dict(bad, path="/private")), bad)
 
     def test_scroll_isolation_canvas(self):
         canvas = [10, 20, 800, 550, 2]
