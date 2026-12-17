@@ -1,7 +1,7 @@
-name: T119 idle wake curves 407
+name: T119 main queue signposts and wake transitions 407
 on:
   push:
-    branches: [diag/407-t119-age]
+    branches: [diag/407-t119-wakes]
 
 permissions:
   contents: read
@@ -16,11 +16,13 @@ jobs:
       - name: Record diagnostic identity
         run: |
           mkdir "$RUNNER_TEMP/evidence"
+          /usr/bin/log help stream > "$RUNNER_TEMP/evidence/log-help.txt" 2>&1
+          grep -q signpost "$RUNNER_TEMP/evidence/log-help.txt"
           printf '%s %s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$RUNNER_TEMP/evidence/run.txt"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - name: Fetch and authenticate two immutable archives
         timeout-minutes: 5
         env:
@@ -65,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: age-t119-407-${{ github.run_id }}
+          name: wakes-t119-407-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 7
           if-no-files-found: error

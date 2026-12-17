@@ -10,6 +10,7 @@ struct Row {
     end: u64,
     end_cpu: i64,
     pthread: usize,
+    thread_id: u64,
     main: bool,
     named: i32,
 }
@@ -34,6 +35,11 @@ fn record(source: &'static str, site: Option<&'static Location<'static>>, start:
     let (tick, cpu) = start.unwrap_or((end, end_cpu));
     // SAFETY: both calls query the current thread without any pointer arguments.
     let (pthread, main) = unsafe { (libc::pthread_self() as usize, libc::pthread_main_np() != 0) };
+    let mut thread_id = 0;
+    // SAFETY: the current pthread is live and the output is a writable u64.
+    if unsafe { libc::pthread_threadid_np(libc::pthread_self(), &mut thread_id) } != 0 {
+        thread_id = 0;
+    }
     let named = if site.is_some() {
         let mut name = [0; 64];
         // SAFETY: the name buffer is writable for its whole length and the thread is live.
@@ -43,7 +49,7 @@ fn record(source: &'static str, site: Option<&'static Location<'static>>, start:
     if let Some(trace) = TRACE.get() {
         let mut rows = trace.lock().unwrap_or_else(|e| e.into_inner());
         if rows.0.len() < LIMIT {
-            rows.0.push(Row {source, site, tick, cpu, end, end_cpu, pthread, main, named});
+            rows.0.push(Row {source, site, tick, cpu, end, end_cpu, pthread, thread_id, main, named});
         } else {
             rows.1 += 1;
         }
@@ -107,8 +113,8 @@ pub fn dump() {
     };
     let mut out = std::io::BufWriter::new(std::io::stderr().lock());
     for r in &rows {
-        write!(out, "age {} {} {} {} {} {} {} {} ", r.source, r.tick, r.cpu, r.end, r.end_cpu,
-               r.pthread, r.main, r.named).unwrap();
+        write!(out, "age {} {} {} {} {} {} {} {} {} ", r.source, r.tick, r.cpu, r.end, r.end_cpu,
+               r.pthread, r.main, r.named, r.thread_id).unwrap();
         if let Some(site) = r.site { write!(out, "{site}").unwrap(); }
         writeln!(out).unwrap();
     }

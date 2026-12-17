@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import ExitStack
 
 TEMP = Path(os.environ["RUNNER_TEMP"])
 OUT = TEMP / "evidence"
@@ -157,12 +158,43 @@ def snapshot(pid):
     return row
 
 
+def finish_stream(log, stream, folder, role, pid, started):
+    # Only export structural metadata from the observed process. No messages,
+    # arguments or unrelated unified log records enter the artifact.
+    running = log.poll() is None
+    if running:
+        log.send_signal(signal.SIGINT)
+    try:
+        log.wait(timeout=2)
+    except sp.TimeoutExpired:
+        log.kill()
+        log.wait()
+    stream.seek(0)
+    rows = []
+    skipped = 0
+    for line in stream:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            skipped += 1
+            continue
+        if not isinstance(row, dict) or row.get("processID") != pid or not row.get("signpostName"):
+            skipped += 1
+            continue
+        fields = ("processID", "threadID", "machTimestamp", "timestamp", "signpostName",
+                  "signpostType", "signpostID", "subsystem", "category", "senderImagePath")
+        rows.append({k: row.get(k) for k in fields})
+    save(folder / f"{role}-signposts.json", dict(pid=pid, started=started, ended=time.monotonic_ns(),
+         running_at_stop=running, exit=log.returncode, skipped=skipped, rows=rows))
+    Path(stream.name).unlink()
+
+
 def monitor(child, work, folder, order, base):
     # The first line in each idle stderr file is written at Rust main.
     # No extra threads in either target, no reads of the harness socket.
     for slot, role in enumerate(("pr", "main")):
         path = work / role / "idle.log"
-        with (folder / f"{role}-samples.jsonl").open("w") as raw:
+        with ExitStack() as stack, (folder / f"{role}-samples.jsonl").open("w") as raw:
             pid = None
             while child.poll() is None:
                 if pid is None:
@@ -173,6 +205,16 @@ def monitor(child, work, folder, order, base):
                             pid = int(matches[0].split()[1])
                             if image(pid) != (BIN / order[slot] / "observed").resolve():
                                 raise ValueError("unexpected idle image")
+                            stream = stack.enter_context((TEMP / f"stream-{pid}.ndjson").open("w+b"))
+                            err = stack.enter_context((folder / f"{role}-log-stderr.txt").open("wb"))
+                            started = time.monotonic_ns()
+                            help_text = (OUT / "log-help.txt").read_text()
+                            flags = ["--signpost"] if "--signpost" in help_text else ["--type", "signpost"]
+                            log = sp.Popen(["/usr/bin/log", "stream", "--style", "ndjson",
+                                            "--level", "debug", *flags,
+                                            "--predicate", f"processID == {pid}"],
+                                           stdout=stream, stderr=err)
+                            stack.callback(finish_stream, log, stream, folder, role, pid, started)
                             continue
                     time.sleep(.01 if path.exists() else .05)
                     continue
@@ -200,10 +242,10 @@ def curve(folder, role, before, after, base):
     for line in lines:
         if not line.startswith("age "):
             continue
-        _, kind, start, cpu, end, stop, handle, main, named, *site = line.split()
+        _, kind, start, cpu, end, stop, handle, main, named, thread_id, *site = line.split()
         event = dict(kind=kind, start=scale(int(start), base)-zero,
                      end=scale(int(end), base)-zero, handle=handle, main=main == "true", named=int(named),
-                     site=" ".join(site), cpu=int(cpu), stop=int(stop))
+                     thread_id=int(thread_id), site=" ".join(site), cpu=int(cpu), stop=int(stop))
         events.append(event)
         if kind in ("main", "first_frame", "begin", "finish"):
             if kind in markers:
@@ -217,6 +259,30 @@ def curve(folder, role, before, after, base):
                                      "meter_start_end", "meter_stop", "meter_stop_end", "finish")]
     if sequence != sorted(sequence) or sequence[0] < 0:
         raise ValueError("clock or boundary order mismatch")
+    signs = json.loads((folder / f"{role}-signposts.json").read_text())
+    main_id, = {e["thread_id"] for e in events if e["main"]}
+    if not main_id or signs["pid"] != before["pid"]:
+        raise ValueError("unmatched signpost process or main thread")
+    active = []
+    wake = None
+    for e in events:
+        if e["kind"] == "awake":
+            wake = e
+        elif e["kind"] == "sleep" and wake is not None:
+            if markers["meter_start_end"] <= wake["start"] <= e["start"] <= markers["meter_stop"]:
+                active.append(dict(start=wake["start"], end=e["start"], cpu=e["cpu"]-wake["cpu"]))
+            wake = None
+    aligned = []
+    for r in signs["rows"]:
+        if not isinstance(r["machTimestamp"], int) or r["threadID"] != main_id:
+            continue
+        age = scale(r["machTimestamp"], base) - zero
+        if markers["meter_start_end"] <= age <= markers["meter_stop"]:
+            hits = [i for i, span in enumerate(active) if span["start"] <= age <= span["end"]]
+            aligned.append(dict(age=age, name=r["signpostName"], sender=r["senderImagePath"],
+                                subsystem=r["subsystem"], spans=hits))
+    save(folder / f"{role}-aligned.json", dict(main_id=main_id, active=active, aligned=aligned,
+         observed=bool(aligned) and signs["running_at_stop"]))
     points = []
     for line in (folder / f"{role}-samples.jsonl").read_text().splitlines():
         p = json.loads(line)
@@ -436,11 +502,14 @@ def measure():
         timebase_numer=base[0], timebase_denom=base[1],
         workload="A harness generates fresh fixtures per block. Three full rounds, five launches, 30 s idle.",
         contrast="B minus A within BA and AB, alongside second minus first within AA and BB.",
-        question="Do cumulative wakes converge at common age? Compare CPU, CF wake counts and GPUI sites separately.",
+        question="Which system main-thread signposts recur within early CF awake spans and disappear with the burst?",
         clock=time.get_clock_info("monotonic").implementation,
         fields="ns except raw ticks. prior/following bracket bin edge. Paired delta uses prior with age skew.",
         sources="Counts, thread CPU ns, unavailable CPU count, straddlers by completion bin and spawn site.",
         limitations=[
+            "Inspect main-queue idle signposts by sender and exact thread ID. No labels means unknown.",
+            "Live signpost streaming can change OS instrumentation. A temporal match does not prove a wake source.",
+            "Observer boundaries omit work outside common modes. An awake span is not a callback duration.",
             "Observed rebuilds only. Run IDs in harness refer to original pins, not diagnostic binaries.",
             "PID and four marker readings write to stderr. Early launch before first sample is cumulative only.",
             "CF common-mode wait transitions are not wake causes. Dispatch site is spawn, not reschedule.",
@@ -463,6 +532,10 @@ def measure():
         except (ValueError, KeyError) as error:
             save(f"incomplete-{i}.json", {"error": str(error)})
             incomplete = True
+        if i == 0:
+            streams = list((OUT / f"{i:02}-{order}").glob("*-aligned.json"))
+            if not any(json.loads(path.read_text())["observed"] for path in streams):
+                raise SystemExit("No aligned main-thread signposts in first pair. Stop without repeats.")
     if incomplete:
         raise SystemExit("Incomplete evidence. Inspect raw records.")
 
