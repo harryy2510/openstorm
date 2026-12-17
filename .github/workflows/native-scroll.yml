@@ -1,0 +1,80 @@
+name: Native scroll diagnostics
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/native-scroll/**']
+
+permissions:
+  contents: read
+
+jobs:
+  native-scroll:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T126-native-scroll' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 100
+    env:
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 294326bbce595180d01e0ad97c4cfcf3101b7e6d
+      C: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      DIAG: scripts/perf/native-scroll
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin both historical comparisons
+        run: |
+          mkdir evidence
+          {
+            git rev-parse HEAD
+            printf '%s\n' "$A" "$B" "$C" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH" "$ImageVersion"
+            sw_vers
+            rustc -Vv
+          } > evidence/source.txt
+          for side in A B C; do
+            git fetch --no-tags --depth=1 origin "${!side}"
+            git worktree add --detach "$RUNNER_TEMP/source-$side" "${!side}"
+            test "$(git -C "$RUNNER_TEMP/source-$side" rev-parse HEAD)" = "${!side}"
+          done
+          python3 -I "$DIAG/pairs.py" -v
+      - name: Build private release copies
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in A B C; do
+            root="$RUNNER_TEMP/source-$side"
+            (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+            python3 -I "$DIAG/patch.py" "$root" "$side"
+            git -C "$root" diff > "evidence/$side.patch"
+            (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm-scroll-work --features scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side"
+            (cd "$RUNNER_TEMP" && shasum -a 256 "$side") >> evidence/builds.txt
+          done
+      - name: native_row_costs
+        run: |
+          cp "$DIAG/sessions.rs" crates/storm-perf/tests/native_sessions.rs
+          cargo test --locked -p storm-perf --test native_sessions native_row_costs -- --exact
+          (cd "$RUNNER_TEMP" && shasum -a 256 10000.ts) >> evidence/builds.txt
+      - name: native_scroll_pairs
+        run: |
+          status=0
+          cargo test --locked -p storm-perf --test native_sessions native_scroll_pairs -- --exact || status=1
+          python3 -I "$DIAG/pairs.py" report || status=1
+          (cd "$RUNNER_TEMP" && shasum -a 256 -c "$GITHUB_WORKSPACE/evidence/builds.txt")
+          exit "$status"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: native-scroll-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
