@@ -309,3 +309,5 @@ fn markdown_limits() {
     let spans = doc.highlights(&text, row + 3..row + 5);
     assert_eq!(spans, one(row + 3..row + 5, TokenKind::Variable));
 }
+
+mod registered;

@@ -2919,6 +2919,8 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
+    mod markdown;
+
     use super::*;
 
     #[test]
