@@ -46,6 +46,9 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/source-$side" "${!side}"
             test "$(git -C "$RUNNER_TEMP/source-$side" rev-parse HEAD)" = "${!side}"
           done
+          export NESTED_SAMPLE="$RUNNER_TEMP/nested.json"
+          rustc --edition=2024 --test "$DIAG/counters.rs" -o "$RUNNER_TEMP/recorder"
+          "$RUNNER_TEMP/recorder"
           python3 -I "$DIAG/pairs.py" -v
       - name: Build private release copies
         run: |
