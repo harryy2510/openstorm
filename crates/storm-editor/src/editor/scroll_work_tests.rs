@@ -54,9 +54,11 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
         let work = &frames[0];
         assert_eq!(work.text, expected);
         assert_eq!(work.gutter, expected);
+        assert_eq!(work.reused, if step == 2 { overlap } else { 0 });
         assert_eq!(work.jobs, [usize::from(step != 2), 0]);
         assert_eq!(work.gap, [0, 0]);
         for extra in &frames[1..] {
+            assert_eq!(extra.reused, 0);
             assert_eq!(extra.jobs, [0, 0]);
             assert_eq!(extra.gap, [0, 0]);
         }
@@ -74,4 +76,33 @@ fn scroll_work_counts(cx: &mut TestAppContext) {
     let frames = frames.borrow();
     assert_eq!(frames.iter().map(|w| w.gap[1]).sum::<usize>(), 1);
     assert_eq!(frames.iter().map(|w| w.gap[0]).sum::<usize>(), 0);
+}
+
+#[gpui_kit::test]
+fn scroll_work_cached_final_row(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let (editor, cx) = super::tests::open(cx, &"row\n".repeat(10), None);
+    cx.run_until_parked();
+    let probe = Probe::new(std::time::Instant::now);
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    editor.update(cx, |e, cx| {
+        let before = e.layout().visible_lines();
+        assert_eq!(before, 0..11);
+        probe.begin(before);
+        e.work = Some(probe.clone());
+        let seen = frames.clone();
+        e.set_paint_probe(Some(Rc::new(move |_| {
+            seen.borrow_mut().push(probe.take());
+        })));
+        e.scroll_by(f64::from(e.layout().metrics.line_height) * 10., cx);
+    });
+    cx.run_until_parked();
+    let after = editor.read_with(cx, |e, _| e.layout().visible_lines());
+    assert_eq!(after, 10..11);
+    let frames = frames.borrow();
+    let work = &frames[0];
+    assert_eq!(work.text, [0, 0]);
+    assert_eq!(work.gutter, [0, 0]);
+    assert_eq!(work.reused, 1);
+    assert!(work.reads >= 6);
 }

@@ -2384,6 +2384,12 @@ impl Editor {
             let cached = previous.as_ref().filter(|v| v.visible.contains(&display));
             let (line, shaped, number, segment) = if let Some(old) = cached {
                 let (_, shaped, number) = &old.lines[display - old.visible.start];
+                #[cfg(feature = "scroll-work")]
+                if let Some(probe) = &self.work
+                    && number.is_some()
+                {
+                    probe.reused(display);
+                }
                 (display, shaped.clone(), number.clone(), None)
             } else {
                 let (line, styled, segment) = if wrapped {
