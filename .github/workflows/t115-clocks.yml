@@ -1,0 +1,64 @@
+name: T115 Find aggregate and split clocks (407)
+
+on:
+  push:
+    branches: [diag/407-t115-clocks]
+
+permissions:
+  contents: read
+
+jobs:
+  clocks:
+    if: github.repository == 'harryy2510/openstorm' && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      BASE: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      PATCHED: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin both sources before applying identical diagnostic edits
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD^)" = "$PATCHED"
+          test "$(git rev-parse HEAD^1^2)" = "$BASE"
+          test "$(git rev-parse "$PATCHED^{tree}")" = 792f4b34fdc978179aacceb0956931ddaca617d0
+          git diff --exit-code "$BASE" "$PATCHED" -- crates/storm-{app,perf,search,workspace}
+          {
+            echo "workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            git show -s --format='%H %T %s' HEAD "$BASE" "$PATCHED"
+            git diff --stat "$BASE" "$PATCHED"
+            sw_vers
+            uname -m
+            rustc -vV
+            cargo -V
+          } | tee evidence/source.txt
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/patch" "$PATCHED"
+          for side in base patch; do
+            python3 .github/t115_instrument.py "$RUNNER_TEMP/$side"
+            git -C "$RUNNER_TEMP/$side" diff > "evidence/$side.patch"
+          done
+          cmp evidence/{base,patch}.patch
+      - name: Build one dual-mode release app per revision and one shared harness
+        id: builds
+        run: |
+          (cd "$RUNNER_TEMP/base" && cargo build --locked --release --bin openstorm --bin storm-perf)
+          (cd "$RUNNER_TEMP/patch" && cargo build --locked --release --bin openstorm)
+          shasum -a 256 "$RUNNER_TEMP"/{base,patch}/target/release/openstorm "$RUNNER_TEMP/base/target/release/storm-perf" > evidence/binaries.sha256
+      - name: Run fresh picker and Find processes against one project in counterbalanced pairs
+        run: python3 .github/t115_clocks.py
+      - name: Confirm binary identities
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' }}
+        run: shasum -a 256 -c evidence/binaries.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t115-clocks-407-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
