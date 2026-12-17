@@ -43,13 +43,13 @@ def xml(rows=ROWS, fields=FIELDS):
         row = ET.SubElement(node, "row")
         for field in fields:
             if field == "thread":
-                key, pid = str(e.tid), str(e.pid)
+                key, pid = str((e.pid << 64) | e.tid), str(e.pid)
                 if key in threads:
                     ET.SubElement(row, "thread", ref=key)
                     continue
                 threads.add(key)
                 t = ET.SubElement(row, "thread", id=key, fmt=SECRET)
-                ET.SubElement(t, "tid").text = key
+                ET.SubElement(t, "tid").text = str(e.tid)
                 if pid in processes:
                     ET.SubElement(t, "process", ref=pid)
                 else:
@@ -131,10 +131,10 @@ class Export(unittest.TestCase):
             ([full, ("1", "main", xml([]))], "multiple complete"),
             ([full, ("1", "main", Unsupported("export failed"))], "export failed"),
             ([full, ("1", "main", xml(fields=FIELDS + ["arg1"]))], "ambiguous fields"),
-            ([full, ("1", "main", xml().replace('ref="10"', 'ref="999"'))], "unresolved reference"),
+            ([full, ("1", "main", xml().replace('<thread ref="', '<thread ref="999'))], "unresolved reference"),
             ([full, ("1", "main", xml().replace("</node>", "</node><node/>"))], "multiple tables"),
             ([full, ("1", "main", xml().replace("<pid>1</pid>", ""))], "invalid identity"),
-            ([full, ("1", "main", xml(fields=FIELDS[:-1]).replace('ref="10"', 'ref="999"'))],
+            ([full, ("1", "main", xml(fields=FIELDS[:-1]).replace('<thread ref="', '<thread ref="999'))],
              "unresolved reference"),
             ([full, ("1", "main", xml().replace("uint64>", "string>"))], "invalid scalar type"),
             ([full, ("1", "main", xml().replace("<row>", "<row><extra/>"))], "invalid row"),
