@@ -330,3 +330,42 @@ mod comparison {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+#[ignore = "isolated Actions diagnostic on pinned Mac builds"]
+fn async_highlights_407() {
+    use serde_json::json;
+    use std::{fs, path::PathBuf, time::Duration};
+    use storm_perf::session::{Run, write_source};
+
+    let dir = PathBuf::from(std::env::var_os("GITHUB_WORKSPACE").unwrap()).join("evidence");
+    let bin = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
+    let source = write_source(&dir, 10_000).unwrap();
+    let order = ["AB", "AA", "BB", "BA"];
+    fs::write(dir.join("order.json"), json!(order).to_string()).unwrap();
+    for (pair, sides) in order.into_iter().enumerate() {
+        for (slot, side) in sides.chars().enumerate() {
+            let tag = format!("{pair}-{slot}-{side}");
+            let path = dir.join(format!("{tag}.json"));
+            let env = [
+                ("OPENSTORM_SCROLL_WORK".into(), "on".into()),
+                ("OPENSTORM_SCROLL_OUTPUT".into(), path.display().to_string()),
+            ];
+            let app = bin.join(format!("{side}-scroll"));
+            let log = dir.join(format!("{tag}.log"));
+            let mut run = Run::start_with(&app, &env, "scroll", Some(&source), &log).unwrap();
+            let timeout = Duration::from_secs(120);
+            run.expect_event("first_highlight", timeout).unwrap();
+            let (samples, missed) = run.frames("scroll", timeout).unwrap();
+            drop(run);
+            let d14 = json!({
+                "pair": pair, "slot": slot, "build": side.to_string(),
+                "revision": std::env::var(side.to_string()).unwrap(),
+                "samples_ms": samples, "missed": missed,
+            });
+            fs::write(dir.join(format!("{tag}.d14.json")), d14.to_string()).unwrap();
+            let trace: Trace = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert!(trace.enabled && trace.valid(&samples, missed), "{tag}");
+        }
+    }
+}

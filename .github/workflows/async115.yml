@@ -1,0 +1,75 @@
+name: T115 asynchronous highlight delivery
+on:
+  push:
+    branches: [diag/407-t115-async]
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.created && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.B }}
+          path: pinned
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin both sources and exercise the offline join
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C pinned rev-parse HEAD)" = "$B"
+          test "$(git -C pinned rev-parse HEAD^2)" = "$A"
+          git -C pinned diff --exit-code "$A" "$B" -- crates/storm-app crates/storm-editor/src/scroll_work.rs crates/storm-perf
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$A" "$B" > evidence/source.txt
+          rustc -Vv >> evidence/source.txt
+          python3 -I scripts/async115/join.py --test
+          git -C pinned worktree add --detach "$RUNNER_TEMP/A" "$A"
+          git -C pinned worktree add --detach "$RUNNER_TEMP/B" "$B"
+          for side in A B; do
+            root="$RUNNER_TEMP/$side"
+            test "$(git -C "$root" rev-parse HEAD)" = "${!side}"
+            python3 -I scripts/async115/instrument.py "$root"
+            git -C "$root" add -N crates/storm-editor/src/events.rs
+            git -C "$root" diff > "evidence/$side.patch"
+          done
+          # Lockfile line offsets and file IDs differ between the source trees.
+          for side in A B; do
+            git -C "$RUNNER_TEMP/$side" diff -- crates | sed "/^index /d" > "$RUNNER_TEMP/$side.diff"
+          done
+          cmp "$RUNNER_TEMP/A.diff" "$RUNNER_TEMP/B.diff"
+      - name: Build pinned scroll controls
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in A B; do
+            (cd "$RUNNER_TEMP/$side" && cargo build --locked --release -p storm-app --features scroll-work --bin openstorm-scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side-scroll"
+          done
+          (cd "$RUNNER_TEMP" && shasum -a 256 A-scroll B-scroll) > evidence/builds.txt
+      - name: Record real GPUI dispatch, work and delivery
+        run: |
+          cargo test --locked -p storm-perf --test scroll_work async_highlights_407 -- --ignored --nocapture
+          (cd "$RUNNER_TEMP" && shasum -a 256 -c "$GITHUB_WORKSPACE/evidence/builds.txt")
+          shasum -a 256 evidence/10000.ts >> evidence/source.txt
+          python3 -I scripts/async115/join.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: t115-async-${{ github.run_id }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
