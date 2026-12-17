@@ -86,7 +86,8 @@ def child(cmd, **kwargs):
 def query(name, args, timeout):
     stage(name)
     with tempfile.TemporaryFile() as out:
-        with child(XC + args, stdin=sp.DEVNULL, stdout=out, stderr=sp.DEVNULL) as p:
+        errors = sp.STDOUT if name == "templates" else sp.DEVNULL
+        with child(XC + args, stdin=sp.DEVNULL, stdout=out, stderr=errors) as p:
             REPORT[name + "_exit"] = p.wait(timeout=timeout)
             require(p.returncode == 0)
         require(0 < out.tell() < 32 * 1024**2)
@@ -209,7 +210,12 @@ def export(trace):
     # Capture launch uncertainty, millisecond TOC rounding and observed clock drift.
     guard = 7_000_000
     REPORT.update(guard_ns=guard, main_running=0, early_running=0, rows=len(node.findall("row")))
+    handlers = {
+        "UC::MakeMethod<&UC::DriverCore::returnHandler()>::call(void*)": "UC_DriverCore_returnHandler",
+        "UC::LoopTapCFRunLoop::onEntry(__CFRunLoopObserver*, unsigned long, void*)": "UC_LoopTapCFRunLoop_onEntry",
+    }
     samples = []
+    redacted = []
     stage("rows")
     for row in node.findall("row"):
         if not matches(get(row, "process")) or get(row, "thread-state").text != "Running":
@@ -234,14 +240,17 @@ def export(trace):
             frame = resolve(frame)
             symbol = frame.get("name", "")
             image = get(frame, "binary").get("name", "")
+            if image == "UpdateCycle":
+                symbol = handlers.get(symbol, symbol)
             # Only symbol and image identifiers. No paths, addresses or formatted stacks.
             if (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.$]{0,255}|[-+]\[[A-Za-z0-9_(): ]{1,240}\]", symbol)
                     and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,90}", image)):
                 frames.append([index, image, symbol])
-        if frames and frames[0][0] == 0:
-            samples.append(dict(offset_ns=offset, age_bounds_ns=[low, high],
+        destination = samples if frames and frames[0][0] == 0 else redacted
+        destination.append(dict(offset_ns=offset, age_bounds_ns=[low, high],
                                 weight_ns=int(get(row, "weight").text), frames=frames))
-    REPORT.update(symbolized_leaves=len(samples), samples=samples[:128])
+    REPORT.update(symbolized_leaves=len(samples), samples=samples[:128],
+                  redacted_leaves=len(redacted), redacted_leaf_samples=redacted[:128])
     if samples:
         REPORT["attribution"] = "Running main thread samples only. Wake origin and cause unknown."
     stage("complete")
