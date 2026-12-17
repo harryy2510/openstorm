@@ -114,6 +114,22 @@ class Export(unittest.TestCase):
             conflict = extra_column(xml(), key, cell)
             with self.subTest(key), self.assertRaisesRegex(Unsupported, "ambiguous identity"):
                 choose([("1", "main", conflict)], {})
+        for fields in (FIELDS, FIELDS[:-1]):
+            base = xml(fields=fields)
+            with_metadata = base.replace("<tid>", "<name>reader</name><tid>")
+            tables = [] if fields == FIELDS else [full]
+            self.assertEqual(choose(tables + [("1", "main", with_metadata)], {}), ROWS)
+            for before, after in [
+                ("<tid>", "<pid>99</pid><tid>"),
+                ("<tid>", "<thread-id>99</thread-id><tid>"),
+                ("<pid>", "<process-id>99</process-id><pid>"),
+                ("<pid>", "<meta><pid>99</pid></meta><pid>"),
+                ("<thread id=", '<thread pid="99" id='),
+                ("<process id=", '<process process-id="99" id='),
+            ]:
+                bad = base.replace(before, after)
+                with self.subTest(after), self.assertRaisesRegex(Unsupported, "ambiguous identity"):
+                    choose(tables + [("1", "main", bad)], {})
         for kind, cell in [
             ("uint64", "<string/>"), ("uint64", "<uint64>invalid</uint64>"),
             ("int64", "<int64>invalid</int64>"), ("uint8", "<uint8>256</uint8>"),

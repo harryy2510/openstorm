@@ -57,7 +57,7 @@ def candidates(root, report):
 
 
 def identity_name(value):
-    return re.sub("[-_ ]", "", value.lower()) in {
+    return re.sub("[-_ ]", "", value.rsplit("}", 1)[-1].lower()) in {
         "process", "pid", "processid", "processidentifier", "processpid",
         "thread", "tid", "threadid", "threadidentifier", "threadtid",
     }
@@ -109,12 +109,18 @@ def decode(path, name, missing):
     nodes = rows = 0
 
     def resolve(el):
+        # Validate each definition once before interning it. Never traverse
+        # an expanded reference graph to check metadata or identity aliases.
+        need(not any(identity_name(key) for key in el.attrib), "ambiguous identity")
         if "ref" in el.attrib:
             key = el.tag, el.get("ref")
             need(key in refs and "id" not in el.attrib and not len(el) and not el.text,
                  "unresolved reference")
             return refs[key]
         for i, child in enumerate(el):
+            if identity_name(child.tag):
+                need((el.tag == "thread" and child.tag in ("tid", "process")) or
+                     (el.tag == "process" and child.tag == "pid"), "ambiguous identity")
             el[i] = resolve(child)
         if "id" in el.attrib:
             key = el.tag, el.get("id")
