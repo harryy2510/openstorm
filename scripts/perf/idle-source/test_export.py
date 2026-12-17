@@ -13,7 +13,7 @@ import measure
 import probe
 import selection
 from test_wake import ANCHORS, TARGET, TRACE, WRITER, event
-from wake import BLOCK, EXIT, LOSS, NEW, READY, RETRO, SWITCH, TIMER, WRITE, Unsupported
+from wake import BLOCK, EXIT, HANDOFF, LOSS, NEW, READY, RETRO, SWITCH, TIMER, WRITE, Unsupported
 
 OTHER = 2, 21
 ROWS = sorted(TRACE + [
@@ -209,18 +209,51 @@ class Export(unittest.TestCase):
                         event(12, READY, 20)]:
                 with self.subTest(bad), self.assertRaises(Unsupported):
                     check(sorted(ROWS + [bad], key=lambda e: e.ns))
-            with self.assertRaisesRegex(Unsupported, "blocked reader executing"):
+            with self.assertRaisesRegex(Unsupported, "off-CPU reader executing"):
                 check([e._replace(pid=2, tid=20) if 50 <= e.ns <= 52 else e for e in ROWS])
-            # Both readers remain off CPU after READY until the switch-in.
-            for reader, ready, dispatch in [(TARGET, 51, 55), (OTHER, 9, 11)]:
+            # OTHER switched out without blocking at 17. It can run the
+            # timer only after redispatch, which needs no further READY.
+            preempted = [e._replace(pid=2, tid=21) if 50 <= e.ns <= 52 else
+                         e._replace(ns=60) if e.ns == 19 else e for e in ROWS]
+            with self.assertRaisesRegex(Unsupported, "off-CPU reader executing"):
+                check(sorted(preempted, key=lambda e: e.ns))
+            for switch in (SWITCH, HANDOFF):
+                resumed = [event(49, switch, 0, 21), event(53, switch, 0, 10, who=OTHER)]
+                check(sorted(preempted + resumed, key=lambda e: e.ns))
+
+            # Stable sorting puts each added event after existing rows
+            # with the same timestamp, including the switch itself.
+            for reader, first, ready, dispatch, out, exit_ns in [
+                (TARGET, 4, 51, 55, 25, 69), (OTHER, 5, 9, 11, 17, 19)
+            ]:
                 def callout(ns):
                     return sorted(ROWS + [event(ns, TIMER + 1, 8, who=reader),
                                           event(ns + 1, TIMER + 2, 8, who=reader)],
                                   key=lambda e: e.ns)
 
-                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "blocked reader executing"):
-                    check(callout(ready))
+                for ns in (first - 1, ready, out):
+                    with self.subTest(reader=reader, ns=ns), self.assertRaisesRegex(
+                            Unsupported, "off-CPU reader executing"):
+                        check(callout(ns))
+                check(callout(first))
                 check(callout(dispatch))
+                check(sorted(ROWS + [event(first - 1, READY, reader[1]),
+                                     event(first, SWITCH, 0, reader[1], who=reader)],
+                             key=lambda e: e.ns))
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "ambiguous self switch"):
+                    check(sorted(ROWS + [event(dispatch + 1, HANDOFF, 0, reader[1], who=reader)],
+                                 key=lambda e: e.ns))
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "ambiguous wake"):
+                    check(sorted(ROWS + [event(out, READY, reader[1])], key=lambda e: e.ns))
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "off-CPU reader executing"):
+                    check(sorted(ROWS + [event(out, SWITCH, 0, reader[1], who=reader)],
+                                 key=lambda e: e.ns))
+                # The terminating reader is named in arg1 by a different thread.
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "off-CPU reader executing"):
+                    check([e._replace(pid=reader[0], tid=reader[1]) if e.ns == exit_ns else e
+                           for e in ROWS])
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "reused thread ID"):
+                    check(callout(exit_ns))
             timer_source = [e._replace(pid=3, tid=30) if 50 <= e.ns <= 52 else e for e in ROWS]
             check(timer_source)
             check(sorted(timer_source + [event(49, NEW, 30, 3)], key=lambda e: e.ns))

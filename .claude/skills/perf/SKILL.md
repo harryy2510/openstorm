@@ -199,7 +199,7 @@ Link all six T95 typing sessions by revision, CI run, round, p50, p99 and misses
 
 ## Private wake export (T129)
 
-[XNU records the current thread](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kdebug.c#L892-L899) separately from the runnable target. In `scripts/perf/idle-source/wake.py:118-122`, reject a reader as the executing thread from a blocked switch-out until switch-in, including after the runnable edge.
+[XNU records the current thread](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kdebug.c#L892-L899) separately from the runnable target. In `scripts/perf/idle-source/wake.py:118-123`, check each reader before applying the switch. Only dispatch starts execution. Startup can clear a wait (`osfmk/kern/thread_act.c:184-187`). [MACH_SCHED can select self](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/sched_prim.c#L3058-L3077) without leaving the CPU. Preemption requeues the outgoing thread without a new wake (`sched_prim.c:3548-3554`). Termination is enqueued after switching out (`sched_prim.c:3573-3626`), so the exiting thread is the argument, not the executing reader.
 
 In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-id` engineering types identify the same field regardless of mnemonic. Reject competing assignments before joining. [XNU debug ID masks](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/kdebug.h#L60-L78) include two function bits in the 32-bit ID. Ordinary CI runs the XML fixtures through `scripts/agent/test.sh:29-34` without a capture.
 

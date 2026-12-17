@@ -117,9 +117,10 @@ def join(stream, target, observer, anchors, coverage):
              "reused thread ID")
         if e.tid == tid:
             need(who == target, "reused target identity")
-            # The event thread is executing. READY names its destination
-            # separately and does not end the wait for a switch-in.
-            need(not waiting, "blocked reader executing")
+            # Check before applying this row. The outgoing thread emits
+            # the switch, and only subsequent rows can use the incoming
+            # thread. Neither NEW nor READY puts a reader on CPU.
+            need(running, "off-CPU reader executing")
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
         if e.code == NEW:
@@ -151,15 +152,17 @@ def join(stream, target, observer, anchors, coverage):
                          (e.a, e.b, e.c) == (opened.a, opened.b, opened.c)),
                          "mismatched initiating event")
                     linked.remove(opened)
-        if who == target or (e.code == READY and e.a == tid) or (e.code in (SWITCH, HANDOFF) and e.b == tid):
-            need(live or (e.code == EXIT and e.a == tid), "invalid target lifetime")
+        if (e.code == READY and e.a == tid) or (e.code in (SWITCH, HANDOFF) and e.b == tid):
+            need(live, "invalid target lifetime")
         if not live:
             continue
         if e.code == BLOCK and who == target:
             need(running and not blocked, "ambiguous block")
             blocked = True
         if e.code == READY and e.a == tid:
-            need(not running and ready is None, "ambiguous wake")
+            # Startup can make a new thread runnable. Preemption leaves
+            # it runnable, so a later wake needs a recorded block.
+            need(not running and ready is None and (start is None or waiting), "ambiguous wake")
             ready = e.ns
             timer = calls.get((who, TIMER))
             write = calls.get((who, WRITE))
@@ -172,8 +175,12 @@ def join(stream, target, observer, anchors, coverage):
                 source = ("write", who, write.ns, write.a)
                 linked.add(write)
         if e.code in (SWITCH, HANDOFF):
+            if who == target and e.b == tid:
+                # MACH_SCHED can resume self without thread_dispatch.
+                need(e.code == SWITCH and not blocked, "ambiguous self switch")
+                continue
             if who == target:
-                need(running and e.ns > start, "unpaired switch out")
+                need(e.ns > start, "unpaired switch out")
                 rows.append((start, e.ns, ready, source))
                 need(len(rows) <= 100_000, "excessive target events")
                 waiting, blocked, running, ready = blocked, False, False, None
