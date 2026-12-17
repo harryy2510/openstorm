@@ -448,4 +448,86 @@ mod mac {
         });
         fs::write(root.join("comparison.json"), comparison.to_string()).unwrap();
     }
+
+    // Diagnostic branch only. Each block contains a pair in all three modes.
+    // The second half mirrors the first, including its mode order.
+    #[test]
+    #[ignore = "requires pinned T120 and main Mac executables"]
+    fn t120_matched() {
+        std::env::set_current_dir(std::env::var_os("GITHUB_WORKSPACE").unwrap()).unwrap();
+        let root = Path::new("evidence").canonicalize().unwrap();
+        let source = write_source(&root, 5000).unwrap();
+        let hashes = fs::read_to_string(root.join("binaries.sha256")).unwrap();
+        let mut pids = HashSet::new();
+        let mut rows = Vec::new();
+        let mut traces = Vec::new();
+        let mut seen = Vec::new();
+        let mut plan = Vec::new();
+        for (pair, modes) in [
+            ("CM", "OAB"), ("MM", "ABO"), ("CC", "BOA"), ("MC", "OBA"),
+            ("MC", "ABO"), ("CC", "AOB"), ("MM", "OBA"), ("CM", "BAO"),
+        ] {
+            for mode in modes.chars() {
+                for role in pair.chars() {
+                    plan.push((role.to_string(), mode.to_string()));
+                }
+            }
+        }
+        fs::write(root.join("plan.json"), json!(plan).to_string()).unwrap();
+        for (slot, (role, mode)) in plan.iter().enumerate() {
+            let app_name = if mode == "O" { "openstorm" } else { "openstorm-type-trace" };
+            let app = Path::new("bin").join(role).join(app_name);
+            let hash = digest(&app);
+            assert!(hashes.lines().any(|line| line == hash.trim_end()));
+            let dir = root.join(format!("{slot:02}"));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("trace.json");
+            let output = if mode == "A" { path.display().to_string() } else { String::new() };
+            let env = [("OPENSTORM_TYPE_TRACE".into(), output)];
+            let log = dir.join("stderr.log");
+            let mut run = Run::start_with(&app, &env, "type", Some(&source), &log).unwrap();
+            let pid = run.pid();
+            let launch = json!({
+                "slot": slot, "role": role, "mode": mode, "pid": pid,
+                "revision": std::env::var(role).unwrap(), "binary": hash,
+                "run": std::env::var("GITHUB_RUN_ID").unwrap(),
+                "attempt": std::env::var("GITHUB_RUN_ATTEMPT").unwrap(),
+            });
+            fs::write(dir.join("launch.json"), launch.to_string()).unwrap();
+            assert!(pids.insert(pid));
+            let timeout = Duration::from_secs(120);
+            run.expect_event("first_highlight", timeout).unwrap();
+            let raw = run.expect_event("keystrokes", timeout).unwrap().json;
+            fs::write(dir.join("d14.json"), raw.to_string()).unwrap();
+            assert_eq!(run.expect_event("end", timeout).unwrap().json, json!({"event": "end"}));
+            drop(run);
+            assert_eq!(read(dir.join("launch.json")), launch);
+            assert_eq!(read(dir.join("d14.json")), raw);
+            assert!(log.is_file() && !seen.contains(&raw));
+            seen.push(raw.clone());
+            let frames: Frames = serde_json::from_value(raw).unwrap();
+            assert!(frames.valid());
+            assert_eq!(path.try_exists().unwrap(), mode == "A");
+            if mode == "A" {
+                let trace = read(&path);
+                assert_eq!(trace["pid"], pid);
+                assert_eq!(trace["path"], path.to_str().unwrap());
+                for key in trace["keys"].as_array().unwrap() {
+                    assert!(key.get("paint").is_some() && key.get("d14_ns").is_some());
+                }
+                let keys: Vec<Key> = serde_json::from_value(trace["keys"].clone()).unwrap();
+                traces.push((slot, reconcile(&keys, &frames).unwrap()));
+            }
+            let ms: Vec<_> = frames.samples_us.iter().map(|&us| us as f64 / 1000.).collect();
+            rows.push(json!({
+                "launch": launch, "p99_ms": percentile(&ms, 0.99), "missed": frames.missed,
+                "over_8ms": ms.iter().filter(|&&sample| sample > 8.).count(),
+            }));
+        }
+        assert_eq!(rows.len(), 48);
+        assert_eq!(traces.len(), 16);
+        assert_eq!(read(root.join("plan.json")), json!(plan));
+        let comparison = json!({"sessions": rows, "matched": comparisons(&traces)});
+        fs::write(root.join("comparison.json"), comparison.to_string()).unwrap();
+    }
 }

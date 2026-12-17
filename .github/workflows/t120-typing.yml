@@ -1,0 +1,70 @@
+name: T120 matched typing diagnostics
+on:
+  push:
+    branches: [diag/407-t120-type]
+permissions:
+  contents: read
+
+jobs:
+  typing:
+    if: github.repository == 'harryy2510/openstorm' && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      C: f06b87554ba8bf6a6a0105cd21c7b893163ae88b
+      M: c0ff8e4bb66737728cb0173cff477d0680f79aca
+      PR_HEAD: 308521823bf4449c3bf139a9d42da54295e4ac3b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin both sources before building
+        run: |
+          mkdir evidence bin
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$C"
+          test "$(git show -s --format=%P "$C")" = "$PR_HEAD $M"
+          {
+            echo "diagnostic=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "C=$C M=$M head=$PR_HEAD"
+            git diff --name-status "$M" "$C"
+            rustc -Vv
+            sw_vers
+          } > evidence/source.txt
+      - name: Build each revision at the same path and relink both app targets
+        shell: bash
+        run: |
+          for role in M C; do
+            git worktree add --detach "$RUNNER_TEMP/tree" "${!role}"
+            mkdir "bin/$role"
+            (
+              cd "$RUNNER_TEMP/tree"
+              test "$(git rev-parse HEAD)" = "${!role}"
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/build"
+              if [[ "$role" == C ]]; then
+                cargo clean --release -p storm-app
+              fi
+              cargo build --locked --release -p storm-app --bin openstorm
+              cargo build --locked --release -p storm-app --features type-trace --bin openstorm-type-trace
+              for app in openstorm openstorm-type-trace; do
+                cp "$CARGO_TARGET_DIR/release/$app" "$GITHUB_WORKSPACE/bin/$role/$app"
+              done
+            )
+            git worktree remove "$RUNNER_TEMP/tree"
+          done
+          shasum -a 256 bin/*/* > evidence/binaries.sha256
+      - name: Test phase and evidence reconciliation before launching
+        run: cargo test --locked -p storm-perf --test type_trace
+      - name: Run matched pairs and retain phase triples at each late ordinal
+        run: |
+          cargo test --locked -p storm-perf --test type_trace -- --ignored --exact mac::t120_matched
+          shasum -a 256 -c evidence/binaries.sha256
+          test -s evidence/comparison.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t120-typing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
