@@ -184,3 +184,7 @@ Repeat the restricted PATH test for Chrome (`debug_chrome_selection`). The pinne
 ## Idle protocol fixtures
 
 Keep distinct checked-in launchers for each role. The idle harness compares device and inode to decide whether a baseline can use the legacy protocol (`crates/storm-perf/src/main.rs:632-636`). Each launcher reads its generated commands with shell dot in the same process (`crates/storm-perf/src/idle_tests/pr.sh:4` and `main.sh:4`). Hold writable handles on both command files through ordinary and idle launches to reproduce the writer overlap without relying on fork timing (`idle_tests.rs:291-308`).
+
+## First paint after a delayed highlight
+
+In a mounted editor, hold the completed output, scroll back and let the view settle. Observe the editor with `Context::observe_self` (gpui-pre 0.3.16, `src/app/context.rs:79-90`). After releasing the output, inspect any immediate paints and force a canvas draw before draining the executor. Call `window.refresh()` then `window.draw(cx).clear(cx)` in one window update (`src/window.rs:2964,4119,490`). Compare all row color runs as in `crates/storm-editor/src/editor/highlight_return.rs`.
