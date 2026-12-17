@@ -934,7 +934,7 @@ For both PRs and T109, keep the 50,000-file fixture, 100 picker queries, NeedleT
   - `idle_journal_baseline_mismatch` covers [#117's failed comparison](https://github.com/harryy2510/openstorm/actions/runs/49890162500/artifacts/17041909145). Merge `6b7bf4d` on `f218467` used 0.06 CPU seconds against 0.01 on [`dc07029`](https://github.com/harryy2510/openstorm/actions/runs/49879643138). Both held focus with zero renders and paints. Require the older baseline to remain labelled unmatched and its absent T112 and T114 fields unknown, never zero. Also cover an exact base match and a conflicting artifact run. Keep profiling out of default builds, existing CI measurements, published binaries and reference runs. Preserve D15 failures and thresholds. These diagnostics cannot clear [#98](https://github.com/harryy2510/openstorm/pull/98#issuecomment-7764055043).
 
 ### T124 Collect public Run, Debug, lint and archive links for T66
-- status: todo
+- status: done
 - needs: T84, T94, T98, T106, T109
 - crates: scripts/reference/inputs
 - scope: Add a read-only helper beside resolve.py that reuses T84's snapshot and paginated API helpers to list job and step links for one full main SHA and its [exact CI attempt](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt). Keep this separate from private retrieval, measurement and candidate acceptance.

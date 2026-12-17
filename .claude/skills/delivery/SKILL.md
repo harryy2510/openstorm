@@ -103,3 +103,7 @@ git fetch origin && git show origin/main:TASKS.md
 The orchestrator is the OpenStorm agent on agentes.chat (D5), on the "Harryy.Co Server" Linux machine (28 cores, about 94 GB RAM), with `gh` signed in as the owner.
 
 Keep worktrees and downloads under scratch because `/tmp` is small. Check free capacity before heavy work. For CI waits, prefer a completion event. Otherwise schedule a return within three minutes. The watchdog is for recovery only.
+
+## Public candidate logs
+
+Run `python3 -B scripts/reference/inputs/candidate.py "$SHA"` for the published main commit. Compare the SHA, CI run ID and attempt with the measured manifest. The [attempt jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) accepts up to 100 jobs per page. Follow every page and use the returned step numbers, which can have gaps (`scripts/reference/inputs/candidate.py:26-53`). GitHub names the unnamed workspace steps `Run cargo test --locked --workspace` ([Linux](https://github.com/harryy2510/openstorm/actions/runs/49947158605/job/153949628763#step:9:1), [macOS](https://github.com/harryy2510/openstorm/actions/runs/49947158605/job/153949628451#step:6:1)). Inspect the individual results in those logs and the separate launches before T66 acceptance.
