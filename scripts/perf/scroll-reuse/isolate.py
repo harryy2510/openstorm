@@ -1,6 +1,5 @@
 """One Mac, fresh processes. No estimates of GPU or instrumentation overhead."""
-from collections import Counter, defaultdict
-from copy import deepcopy
+from collections import defaultdict
 import hashlib
 import json
 import math
@@ -285,3 +284,92 @@ def capture():
             (out / "failures.json").write_text(json.dumps(failures))
     need(not failures and len(seen) == 56)
     report(records)
+
+
+class Controls(unittest.TestCase):
+    def test_scroll_isolation_slots(self):
+        workflow = Path(".github/workflows/scroll-reuse.yml").read_text()
+        self.assertIn("on:\n  pull_request:\n    types: [opened]\n    branches: [main]", workflow)
+        self.assertIn("""    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T131-scroll-reuse' &&
+      github.run_attempt == 1
+""", workflow)
+        args = ["harryy2510/openstorm"] * 2 + ["agent/T131-scroll-reuse", "pull_request",
+                                            "opened", "main", "1"]
+        self.assertTrue(guard(*args))
+        for i in range(len(args)):
+            self.assertFalse(guard(*args[:i], "wrong", *args[i+1:]))
+        self.assertEqual(list(schedule()), [expected(i) for i in range(56)])
+        pins = {"A": "a", "B": "b", "10000.ts": "f"}
+        row = dict(order=expected(0), slot=0, source=sources["B"], selection=[28, 0],
+                   pid=1, enabled=True, exe="b", fixture="f")
+        seen = set()
+        check_slot(0, row, pins, seen)
+        self.assertRaises(ValueError, check_slot, 0, row, pins, seen)
+        for k, v in dict(order=expected(1), slot=1, source=sources["A"], enabled=False,
+                         exe="a", fixture="g", selection=[0, 28]).items():
+            self.assertRaises(ValueError, check_slot, 0, dict(row, **{k: v}), pins, set())
+        self.assertRaises(ValueError, check_slot, 1, row, pins, set())
+
+    def test_scroll_isolation_canvas(self):
+        canvas = [10, 20, 800, 550, 2]
+        geometry(canvas + [0, 36], [0, 36], canvas)
+        for bad in ([], [10, 20, 800, 576, 2], [10, 20, 800, 579, 2], [10, 20, 800, 550, 1]):
+            self.assertRaises(ValueError, geometry, bad + [0, 36], [0, 36], canvas)
+        self.assertRaises(ValueError, geometry, canvas + [0, 37], [0, 36], canvas)
+        # Reuse T126's real reconciliation mutations (off work, missing steps,
+        # explicit misses and zero-cost records).
+        native["Controls"]("test_native_scroll_pairs").test_native_scroll_pairs()
+
+    def test_reuse_scroll_work(self):
+        def replay(reused):
+            lane = [0]*32
+            lane[0], lane[3], lane[6], lane[12], lane[15], lane[22] = 38-reused, 10, 10, 10, 38, 28-reused
+            lane[23] = lane[26] = lane[31] = 100
+            native["exclusive"](lane)
+            return dict(reused=reused, native=[lane, lane.copy()], state="on_time",
+                        before=[0, 38], after=[10, 48], overlap=[[0, 0], [28, 0]],
+                        events=[[True, False], []], palettes=[[], [12]])
+        base = replay(0)
+        self.assertIsNone(reason(base, replay(28), "on"))
+        for k in (3, 18, 23, 26, 27, 31):
+            for lane in (0, 1):
+                changed = replay(0)
+                changed["native"][lane][k] += 1
+                self.assertIsNotNone(reason(base, changed, "on"))
+        for change in (dict(events=[[False, True], []]), dict(palettes=[[], [13]]), dict(state="miss")):
+            self.assertIsNotNone(reason(base, dict(base, **change), "on"))
+        eof = dict(base, before=[9990, 10001], after=[10000, 10001], overlap=[[0, 0], [1, 0]])
+        self.assertIsNone(reason(eof, dict(eof, reused=1), "on"))
+
+    def test_scroll_isolation_pairs(self):
+        def series(delta):
+            return [dict(state="on_time", before=[0, 36], after=[10, 46],
+                         elapsed_ns=1000 + (delta if i < 300 else 0)) for i in range(1000)]
+        a, b = series(0), series(500)
+        rows = {"UR": (a, b), "RU": (b, a), "UU": (a, a), "RR": (b, b)}
+        def block(stop=500):
+            return analyze(rows, "off", "U", range(stop))
+        def repeat(s):
+            return assess([s, s], "U")["repeats_beyond_spread"]
+        first = block()
+        self.assertTrue(repeat(first))
+        self.assertFalse(repeat(block(1000)))
+        rows["UU"] = (a, b)
+        self.assertFalse(repeat(block()))
+        rows["RU"] = (a, b)
+        self.assertTrue(assess([first, block()], "U")["reversal"])
+        rows["RR"] = (b, [dict(s, state="miss") for s in b])
+        empty = block()
+        self.assertTrue(assess([first, empty], "U")["inconclusive"])
+        self.assertEqual(empty["pairs"]["UR"]["matched"], list(range(500)))
+        self.assertEqual(empty["common"], [])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["capture"]:
+        capture()
+    else:
+        unittest.main()
