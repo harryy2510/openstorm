@@ -133,9 +133,12 @@ def join(stream, target, observer, anchors, coverage):
                     need(e.ns > opened.ns and (key[1] != TIMER or e.a == opened.a),
                          "mismatched initiating event")
                     linked.remove(opened)
+        if who == target or (e.code == READY and e.a == tid) or (e.code in (SWITCH, HANDOFF) and e.b == tid):
+            need(live or (e.code == EXIT and e.a == tid), "invalid target lifetime")
         if not live:
             continue
         if e.code == BLOCK and who == target:
+            need(running and not blocked, "ambiguous block")
             blocked = True
         if e.code == READY and e.a == tid:
             need(not running and ready is None, "ambiguous wake")
@@ -143,6 +146,7 @@ def join(stream, target, observer, anchors, coverage):
             timer = calls.get((who, TIMER))
             write = calls.get((who, WRITE))
             source = ("unknown", None, None, None)
+            need(not (timer and write), "ambiguous initiating event")
             if waiting and timer and timer.a and e.c == 1:
                 source = ("timeout", who, timer.ns, timer.a)
                 linked.add(timer)
