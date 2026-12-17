@@ -318,6 +318,9 @@ def main():
     need(os.uname().machine == "arm64", "requires Apple silicon")
     try:
         capture(control, None)
+        proof = data.get("control", {})
+        need(all(proof.get(k) is True for k in ("explicit", "timer", "unrelated", "native_id"))
+             and 0 <= proof.get("clock_error_ns", -1) <= 1_000_000, "incomplete control")
     except Unsupported as exc:
         data["reason"] = str(exc)
         save("unsupported, attribution open")

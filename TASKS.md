@@ -778,7 +778,7 @@ These independent tasks use separate hosted Mac Actions jobs and disposable rele
 - done when: Actions `native_row_costs` forces current and previous cache hits, a miss, tabs, repeated glyphs, blanks, clipping and another window. Require no native layout on hits, distinguish raster misses from repeated submissions and reconcile exclusive costs with controlled nested clocks. `native_scroll_pairs` rejects loss, duplicate steps, scope leakage and reversed clocks. Run the unchanged 10,000-line scroll in both orders, same-binary pairs and trace-off controls. Retain all 1,000 movements, misses and the terminal clamp. Compare late and on-time steps by ordinal, equal canvas and row ranges, overlap and accepted color changes. Show unmatched steps and residual CPU separately.
 
 ### T127 Identify the source waking the focused launcher's main thread
-- status: todo
+- status: done
 - needs: T101, T110, T112, T114, T118
 - crates: scripts/perf/idle-source, .github/workflows/idle-source.yml
 - scope: [A's early CPU](https://github.com/harryy2510/openstorm/pull/126#issuecomment-7795325946) spans [run-loop notifications](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/RunLoopManagement/RunLoopManagement.html) that identify no sender. First establish whether hosted [System Trace](https://developer.apple.com/videos/play/wwdc2025/308/?time=191) can export an identified wake mechanism and initiating event or stack linked to the target thread becoming runnable and its subsequent running intervals. Keep raw system traces private to the temporary runner. Stop before launching OpenStorm if the link, permissions or clock mapping are unavailable. Record the unsupported capability and leave attribution open.

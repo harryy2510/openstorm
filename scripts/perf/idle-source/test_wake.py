@@ -1,6 +1,8 @@
 from pathlib import Path
 import struct
 import unittest
+from unittest.mock import patch
+import measure
 from measure import cpu_window, native_thread
 from wake import (BLOCK, EXIT, LOSS, NEW, READY, SWITCH, TIMER, WRITE, Event, Unsupported,
                   join, prove, summarize)
@@ -36,6 +38,19 @@ class Wake(unittest.TestCase):
         workflow = Path(".github/workflows/idle-source.yml").read_text()
         self.assertIn("  pull_request:\n    types: [opened]\n", workflow)
         self.assertIn("github.run_attempt == 1", workflow)
+
+    def test_control_before_build(self):
+        full = dict(explicit=True, timer=True, unrelated=True, native_id=True, clock_error_ns=0)
+        for missing in full:
+            proof = {k: v for k, v in full.items() if k != missing}
+            with patch.dict(measure.data, {"control": proof}), patch.object(measure, "save") as save, \
+                    patch.object(measure, "capture") as capture, patch.object(measure, "builds") as builds, \
+                    patch.object(measure, "sample") as sample:
+                measure.main()
+                capture.assert_called_once_with(measure.control, None)
+                save.assert_called_with("unsupported, attribution open")
+                builds.assert_not_called()
+                sample.assert_not_called()
 
     def test_native_thread_identity(self):
         def info(pid, flavor, tid, out, length):
