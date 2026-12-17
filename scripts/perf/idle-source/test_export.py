@@ -24,7 +24,7 @@ ROWS = sorted(TRACE + [
 ], key=lambda e: e.ns)
 OBS = (ANCHORS, TARGET, (106, 166),
        [("write", 110, 117, WRITER, 24), ("timeout", 140, 160, None, None)],
-       (OTHER, (105, 117), [("write", 107, 114, WRITER, 25)]))
+       (OTHER, (106, 117), [("write", 107, 114, WRITER, 25)]))
 SECRET = "private-kdebug-8127364"
 FIELDS = ["time", "thread", "kdebug-id", "arg1", "arg2", "arg3"]
 
