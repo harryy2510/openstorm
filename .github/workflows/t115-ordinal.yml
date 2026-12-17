@@ -1,0 +1,71 @@
+name: T115 deterministic highlight delivery (407)
+on:
+  push:
+    branches: [diag/407-t115-ordinal]
+permissions:
+  contents: read
+jobs:
+  ordinal:
+    if: github.repository == 'harryy2510/openstorm' && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      BASE: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      PATCHED: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin both sources and instrument disposable copies
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD^)" = "$PATCHED"
+          test "$(git rev-parse "$PATCHED^2")" = "$BASE"
+          test "$(git rev-parse "$PATCHED^{tree}")" = 792f4b34fdc978179aacceb0956931ddaca617d0
+          git diff --exit-code "$BASE" "$PATCHED" -- crates/storm-perf/src/session.rs
+          # T115 adds editor tests. Compare the entire source preceding each test module.
+          for file in crates/storm-editor/src/{editor,highlight}.rs; do
+            for rev in "$BASE" "$PATCHED"; do
+              git show "$rev:$file" | sed '/^mod tests {$/,$d' > "$RUNNER_TEMP/$rev.rs"
+              test -s "$RUNNER_TEMP/$rev.rs"
+            done
+            cmp "$RUNNER_TEMP/$BASE.rs" "$RUNNER_TEMP/$PATCHED.rs"
+          done
+          {
+            echo "workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            git show -s --format='%H %T %s' "$BASE" "$PATCHED" HEAD
+            git diff --stat "$BASE" "$PATCHED"
+            sw_vers
+            uname -m
+            rustc -vV
+            cargo -V
+          } | tee evidence/source.txt
+          git worktree add --detach "$RUNNER_TEMP/main" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/patch" "$PATCHED"
+          for side in main patch; do
+            python3 .github/t115_ordinal.py prepare "$RUNNER_TEMP/$side"
+            git -C "$RUNNER_TEMP/$side" diff > "evidence/$side.diff"
+          done
+      - name: Replay immediate and held completions in separate processes
+        shell: bash
+        run: |
+          for side in main patch; do
+            for stride in 1 9; do
+              (
+                cd "$RUNNER_TEMP/$side"
+                STRIDE="$stride" cargo test --locked -p storm-editor --features scroll-work --lib highlight::t115_ordinal -- --exact --nocapture
+              ) > "evidence/$side-$stride.log" 2>&1 || { tail -80 "evidence/$side-$stride.log"; exit 1; }
+            done
+          done
+      - name: Check parse, compilation, windows, skips and accepts at each ordinal
+        shell: bash
+        run: python3 .github/t115_ordinal.py compare | tee evidence/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t115-ordinal-407-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
