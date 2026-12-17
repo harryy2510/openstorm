@@ -281,8 +281,17 @@ def curve(folder, role, before, after, base):
             hits = [i for i, span in enumerate(active) if span["start"] <= age <= span["end"]]
             aligned.append(dict(age=age, name=r["signpostName"], sender=r["senderImagePath"],
                                 subsystem=r["subsystem"], spans=hits))
+    # Require the same named source in distinct awake intervals, spread
+    # across at least two seconds of the early burst before running controls.
+    recurrent = {}
+    for item in aligned:
+        if item["age"] < 15_000_000_000 and item["sender"] and len(item["spans"]) == 1:
+            key = (item["sender"], item["subsystem"], item["name"])
+            recurrent.setdefault(key, set()).add(item["spans"][0])
+    signals = [dict(source=key, count=len(ids)) for key, ids in recurrent.items()
+               if len(ids) >= 10 and active[max(ids)]["start"] - active[min(ids)]["start"] >= 2_000_000_000]
     save(folder / f"{role}-aligned.json", dict(main_id=main_id, active=active, aligned=aligned,
-         observed=bool(aligned) and signs["running_at_stop"]))
+         signals=signals, observed=bool(signals) and signs["running_at_stop"]))
     points = []
     for line in (folder / f"{role}-samples.jsonl").read_text().splitlines():
         p = json.loads(line)
@@ -535,7 +544,7 @@ def measure():
         if i == 0:
             streams = list((OUT / f"{i:02}-{order}").glob("*-aligned.json"))
             if not any(json.loads(path.read_text())["observed"] for path in streams):
-                raise SystemExit("No aligned main-thread signposts in first pair. Stop without repeats.")
+                raise SystemExit("No sustained early main-thread signpost overlap in first pair. Stop without repeats.")
     if incomplete:
         raise SystemExit("Incomplete evidence. Inspect raw records.")
 
