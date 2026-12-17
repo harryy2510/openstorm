@@ -1,0 +1,75 @@
+name: Paired Find opens
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/find-opens.yml'
+      - 'scripts/perf/find-opens/**'
+
+permissions:
+  contents: read
+
+jobs:
+  paired_find_opens:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T128-find-opens' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      DIAG: scripts/perf/find-opens
+      REVIEWED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.REVIEWED_HEAD }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record head and run paired_open_records and paired_open_orders
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD"
+          {
+            echo "head=$REVIEWED_HEAD merge=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "runner=$RUNNER_OS arch=$RUNNER_ARCH image=$ImageOS version=$ImageVersion"
+            sw_vers
+            rustc -vV
+            cargo -V
+          } > evidence/source.txt
+          python3 -I "$DIAG/pairs.py" test
+      - name: Build four pinned disposable release apps and one frozen harness
+        run: |
+          while read -r role rev lock; do
+            git fetch --no-tags --depth=1 https://github.com/harryy2510/openstorm.git "$rev"
+            root="$RUNNER_TEMP/$role"
+            git worktree add --detach "$root" "$rev"
+            test "$(git -C "$root" rev-parse HEAD)" = "$rev"
+            test "$(git -C "$root" rev-parse HEAD:Cargo.lock)" = "$lock"
+            echo "$role $rev $lock" >> evidence/source.txt
+            shasum -a 256 < "$root/Cargo.lock" > "evidence/$role.lock.sha256"
+            python3 -I "$DIAG/inject.py" "$root" "$role"
+            git -C "$root" add -N crates/open-clock
+            git -C "$root" diff -- crates Cargo.lock > "evidence/$role.patch"
+            if [[ "$role" == historic-A ]]; then
+              (cd "$root" && cargo test --release --locked -p open-clock paired_open_records)
+              (cd "$root" && cargo build --release --locked --bin storm-perf)
+              cp "$root/target/release/storm-perf" "$RUNNER_TEMP/storm-perf"
+              shasum -a 256 < "$RUNNER_TEMP/storm-perf" > evidence/harness.sha256
+            fi
+            (cd "$root" && cargo build --release --locked --bin openstorm)
+            cp "$root/target/release/openstorm" "$root/openstorm"
+            shasum -a 256 < "$root/openstorm" > "evidence/$role.sha256"
+            (cd "$root" && cargo clean)
+          done < "$DIAG/pins.txt"
+          git diff --exit-code 0955c401ab4ff67cc9bfe87458005a4f03621763 3e2cd923849e655d262cca959c3dbd3fc9eb1949 -- crates/storm-search
+      - name: Compare original and matched revisions separately
+        run: python3 -I "$DIAG/pairs.py" collect
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: paired-opens-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
