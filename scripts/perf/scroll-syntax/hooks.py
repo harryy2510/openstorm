@@ -1,4 +1,5 @@
 """Instrument the T121 control and extend T126's checked interval stack."""
+from pathlib import Path
 from build import edit
 
 
@@ -75,9 +76,9 @@ def counters(file):
     Some(4), Some(4), Some(4), Some(2)
 ];
 // CTLine, extraction, conversion, attribution. Then input, runs and output.
-pub type Details = [[u64; 15]; 2];
+pub type Details = [[u64; 17]; 2];
 thread_local! {
-    static EXTRA: RefCell<Details> = const { RefCell::new([[0; 15]; 2]) };
+    static EXTRA: RefCell<Details> = const { RefCell::new([[0; 17]; 2]) };
 }
 pub fn details() -> Details { EXTRA.take() }
 pub fn active() -> bool { LANE.get().is_some() }
@@ -98,6 +99,8 @@ fn record(kind: usize, offset: usize, n: u64) {
         EXTRA.with_borrow_mut(|v| v[LANE.get().unwrap()][(kind - 7) * 3 + offset] += n);
     }
 }""")
+    anchor = "pub type Details = [[u64; 17]; 2];"
+    edit(file, anchor, anchor + "\n" + Path(__file__).with_name("identity.rs").read_text())
     for old, new in (("count(kind * 3, 1)", "record(kind, 0, 1)"),
                      ("count(self.0 * 3 + 1,", "record(self.0, 1,"),
                      ("count(self.0 * 3 + 2,", "record(self.0, 2,")):
@@ -129,8 +132,27 @@ fn record(kind: usize, offset: usize, n: u64) {
     };
     let a = sample("e\\u{301}\\t😀");
     let b = sample("😀\\te\\u{301}");
-    assert!(a.iter().zip(&b).all(|(x, y)| x != y));
-    std::fs::write(std::env::var_os("IDENTITY").unwrap(), format!("{a:?} {b:?}")).unwrap();""")
+    assert!(a[..3].iter().zip(&b).all(|(x, y)| x != y));
+    let swapped = |reverse: bool| {
+        let mut parts = [runs[0].clone(), runs[0].clone(), runs[0].clone()];
+        for part in &mut parts { part.len = 2; }
+        parts[1].font = font("Menlo");
+        parts[2].font = font("Helvetica");
+        if reverse { parts.swap(1, 2); }
+        begin(|| 0);
+        {
+            let _scope = row(true, 0, 0);
+            let line = system.layout_line("AABBBB", size, &parts, None);
+            assert_eq!(line.runs.len(), 3);
+        }
+        finish();
+        details()[0][12..].to_vec()
+    };
+    let (c, d) = (swapped(false), swapped(true));
+    assert_eq!((c[0], c[4]), (d[0], d[4]));
+    assert_ne!(c[3], d[3]);
+    assert_ne!(c[1], d[1]);
+    std::fs::write(std::env::var_os("IDENTITY").unwrap(), format!("{a:?} {b:?} {c:?} {d:?}")).unwrap();""")
 
 
 def instrument(ctx):
@@ -140,7 +162,7 @@ def instrument(ctx):
     edit(apple, "                    })\n                });\n            unsafe {\n                string.set_attribute(",
          """                    }, interval.to_bits())
                 });
-            gpui::native::mark(12, ("tabs", paragraph_style.1, 0usize));
+            gpui::native::tabs(paragraph_style.1);
             unsafe {
                 string.set_attribute(""")
     edit(apple, "let _inner = gpui::native::start(2);", """let _inner = gpui::native::start(2);
@@ -149,8 +171,8 @@ def instrument(ctx):
     edit(apple, "&self.sized_font(run.font_id, font_size),", """&{
                             let sized = self.sized_font(run.font_id, font_size);
                             if gpui::native::active() {
-                                gpui::native::mark(12, (text_run, utf16_start, utf16_end,
-                                    sized.postscript_name(), sized.pt_size().to_bits()));
+                                gpui::native::attributed(text_run, utf16_start, utf16_end,
+                                    &sized.postscript_name(), sized.pt_size().to_bits());
                             }
                             sized
                         },""")
@@ -162,7 +184,7 @@ def instrument(ctx):
         let glyph_runs = line.glyph_runs();
         gpui::native::mark(13, ("runs", glyph_runs.len()));""")
     edit(apple, "let font_id = self.id_for_native_font(font);", """if gpui::native::active() {
-                gpui::native::mark(13, (font.postscript_name(), font.pt_size().to_bits(), run.glyph_count()));
+                gpui::native::resolved(&font.postscript_name(), font.pt_size().to_bits(), run.glyph_count());
             }
             let font_id = self.id_for_native_font(font);""")
     start = "for ((&glyph_id, position), &glyph_utf16_ix) in run"
@@ -175,9 +197,9 @@ def instrument(ctx):
             let convert = gpui::native::start(9);
             for ((&glyph_id, position), &glyph_utf16_ix) in ids.iter().zip(positions.iter()).zip(indices.iter()) {
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();""")
-    edit(apple, "glyphs.push(ShapedGlyph {", """gpui::native::mark(14, (glyph_id,
+    edit(apple, "glyphs.push(ShapedGlyph {", """gpui::native::emitted(glyph_id,
                     (position.x as f32).to_bits(), (position.y as f32).to_bits(),
-                    glyph_utf16_ix, ix_converter.utf8_ix, self.is_emoji(font_id)));
+                    glyph_utf16_ix, ix_converter.utf8_ix, self.is_emoji(font_id));
                 glyphs.push(ShapedGlyph {""")
     edit(apple, "            }\n        }\n        drop(native);", """            }
             drop(convert);

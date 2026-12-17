@@ -13,7 +13,7 @@ D14 samples in ms, explicit miss count and trace digest to that process.
 Use the ordinal's null elapsed time for a miss. Bounds list x, y, width, height
 and scale. Raw native fields follow the T126 README. Details add triples of
 count, elapsed ns and thread CPU ns for row CTLine, extraction, conversion
-and attribution, then ordered input, resolved run and emitted glyph hashes.
+and attribution, then hashes for ordered row inputs, resolved runs, emitted glyphs, attributed runs and tab settings.
 GPUI 0.3.16 Apple src/text_system.rs:567-710 applies a separate space width,
 sets effective font sizes and restarts conversion on descending indices.
 core-text 21.0.0 src/font.rs:345,405 supplies the PostScript name and point size.

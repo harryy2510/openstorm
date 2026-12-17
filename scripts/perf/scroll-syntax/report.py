@@ -75,7 +75,7 @@ def canvas(step, bounds):
 
 
 def phases(v, d):
-    need(len(d) == 15 and all(type(n) is int and n >= 0 for n in d))
+    need(len(d) == 17 and all(type(n) is int and n >= 0 for n in d))
     need(d[0] == d[9] == v[3] and d[3] == d[6] + d[0])
     need(bool(v[3]) == bool(d[12]) == bool(d[13]) and bool(d[14]) == bool(v[31]))
     for j in range(0, 12, 3):
@@ -99,7 +99,7 @@ def enrich(step, enabled):
                 rows=[step["text"], step["gutter"]])
     for lane, v, d in zip(("body", "gutter"), step["native"], step["details"], strict=True):
         phases(v, d)
-        for key, value in zip(("input", "runs", "glyphs"), d[12:]):
+        for key, value in zip(("input", "runs", "glyphs", "attributed", "tabs"), d[12:]):
             work[lane + "_" + key] = value
         work[lane + "_work"] = [v[3], v[9], v[18], *v[21:]]
         for k, unit in enumerate(("wall", "cpu"), 1):
@@ -253,15 +253,28 @@ class Controls(unittest.TestCase):
 
     def test_syntax_scroll_phases(self):
         v = [1, 99, 90, 1, 85, 82, 1, 80, 75, 1, 5, 4, 1, 40, 30] + [0]*16 + [4]
-        d = [1, 10, 7, 2, 10, 7, 1, 15, 11, 1, 20, 12, 42, 4, 1]
+        d = [1, 10, 7, 2, 10, 7, 1, 15, 11, 1, 20, 12, 42, 4, 1, 9, 8]
         phases(v, d)
         for i, n in ((0, 0), (1, 16), (2, 13), (4, -1), (10, 41), (11, 3)):
             self.assertRaises(ValueError, phases, v, d[:i] + [n] + d[i+1:])
 
     def test_syntax_scroll_identity(self):
-        for key in ("body_input", "gutter_runs", "body_glyphs", "colors", "events", "body_work"):
-            left, right = [({key: [1, 2]}, {}, "late")], [({key: [2, 1]}, {}, "late")]
-            self.assertEqual(eligible([left, right])["excluded"], {key: [0]})
+        lane = [1, 99, 90, 1, 85, 82, 1, 80, 75, 1, 5, 4, 1, 40, 30] + [0]*16 + [4]
+        d = [1, 10, 7, 2, 10, 7, 1, 15, 11, 1, 20, 12, 42, 4, 1, 9, 8]
+        step = dict(native=[lane, lane], details=[d, d], events=[[], [False, True]], gap_jobs=[0,0],
+                    jobs=[1,1], palette=[1,2], canvas=[800,550], overlap=[], text=[1,0], gutter=[1,0],
+                    phases_ns=[0,200,0], phase_cpu=[0,200,0], residual_ns=1, residual_cpu=1,
+                    state="on_time", elapsed_ns=201)
+        def excluded(change, reason):
+            pair = [[enrich(s, True)] for s in (step, step | change)]
+            self.assertEqual(eligible(pair)["excluded"], {reason: [0]})
+        for j, name in enumerate(("body", "gutter")):
+            for k, key in enumerate(("input", "runs", "glyphs", "attributed", "tabs"), 12):
+                details = [d.copy(), d.copy()]
+                details[j][k] += 1
+                excluded(dict(details=details), name + "_" + key)
+        excluded(dict(palette=[2,1]), "colors")
+        excluded(dict(events=[[], [True, False]]), "events")
 
     def test_scroll_isolation_pairs(self):
         a = [({}, {"elapsed": 1}, "on_time"), ({}, {}, "miss")]
