@@ -1,0 +1,39 @@
+name: T119 focused idle crossover 407
+on:
+  push:
+    branches: [diag/407-t119-idle]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  idle:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 92
+    steps:
+      - name: Record diagnostic identity
+        run: |
+          mkdir "$RUNNER_TEMP/evidence"
+          printf '%s %s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$RUNNER_TEMP/evidence/run.txt"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Fetch and authenticate two immutable archives
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GODEBUG: netdns=go
+          RES_OPTIONS: "timeout:1 attempts:2"
+        run: python3 -I scripts/idle-407.py fetch
+      - name: Compare both orders and same-build controls after full paired workloads
+        timeout-minutes: 82
+        run: python3 -I scripts/idle-407.py measure
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: idle-t119-407-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 7
+          if-no-files-found: error
