@@ -9,7 +9,7 @@ native = runpy.run_path(str(here.parent / "native-scroll/patch.py"))
 edit, editor, app, probe = (native[k] for k in ("edit", "editor", "app", "probe"))
 revision = subprocess.check_output(["git", "-C", sys.argv[1], "rev-parse", "HEAD"], text=True).strip()
 edit(editor, "self.scroll_control = false;", "self.scroll_control = true;")
-edit(editor, "editor.update_bounds(bounds, cx);", """editor.update_bounds(bounds, cx);
+edit(editor, "                            editor.update_bounds(bounds, cx);", """                            editor.update_bounds(bounds, cx);
                             if editor.scroll_control {
                                 let v = editor.layout().visible_lines();
                                 crate::scroll_work::mounted([
