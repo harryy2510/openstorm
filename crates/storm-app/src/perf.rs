@@ -28,8 +28,12 @@ mod idle;
 pub(crate) mod isolation;
 mod large;
 mod projects;
+#[cfg(feature = "scroll-work")]
+mod scroll_work;
 mod search;
 mod tool_workload;
+#[cfg(feature = "type-trace")]
+mod type_trace;
 
 pub use crate::problems::packaged::run_packaged_lint;
 pub(crate) use idle::Startup;
@@ -124,12 +128,15 @@ pub enum Session {
     ToolScroll,
     /// Type or scroll in a large plain-text fixture.
     Large,
+    /// Exercise the debugger in the extracted Mac release.
+    PackagedDebug,
 }
 
 impl Session {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "large" => Some(Self::Large),
+            "packaged_debug" => Some(Self::PackagedDebug),
             "startup" => Some(Self::Startup),
             "open" => Some(Self::Open),
             "type" => Some(Self::Type),
@@ -275,6 +282,7 @@ pub fn run(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App) {
     match session {
         Session::Startup => return,
         Session::Large => return large::run(handle, cx),
+        Session::PackagedDebug => return crate::debug_panel::packaged::run(handle, cx),
         Session::Search | Session::FindInFiles => return search::run(session, handle, cx),
         Session::ToolType | Session::ToolScroll => return tool_workload::run(session, handle, cx),
         _ => {}
@@ -294,6 +302,10 @@ fn start_editor(session: Session, handle: WindowHandle<MainWindow>, cx: &mut App
     let driver = Rc::new(RefCell::new(Driver::new(session)));
     let probe = driver.clone();
     editor.update(cx, |editor, cx| {
+        #[cfg(feature = "scroll-work")]
+        if let Some(trace) = &driver.borrow().trace {
+            trace.attach(editor);
+        }
         editor.set_paint_probe(Some(Rc::new(move |painted| {
             probe.borrow_mut().painted(painted);
         })));
@@ -319,6 +331,12 @@ enum Step {
 
 /// The state of a session between frames.
 struct Driver {
+    #[cfg(feature = "type-trace")]
+    typing: Option<type_trace::Trace>,
+    #[cfg(feature = "scroll-work")]
+    trace: Option<scroll_work::Trace>,
+    #[cfg(all(feature = "scroll-work", test))]
+    paint_time: Option<Instant>,
     session: Session,
     highlighted: bool,
     text: Vec<char>,
@@ -334,6 +352,12 @@ struct Driver {
 impl Driver {
     fn new(session: Session) -> Self {
         Self {
+            #[cfg(feature = "scroll-work")]
+            trace: scroll_work::Trace::from_env(session),
+            #[cfg(feature = "type-trace")]
+            typing: type_trace::Trace::from_env(session),
+            #[cfg(all(feature = "scroll-work", test))]
+            paint_time: None,
             session,
             highlighted: false,
             text: typed_text().collect(),
@@ -352,7 +376,22 @@ impl Driver {
             emit(r#"{"event":"first_highlight"}"#);
         }
         if let Some(start) = self.pending.take() {
-            let us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            #[cfg(feature = "type-trace")]
+            if let Some(trace) = &mut self.typing {
+                let elapsed = trace.paint(start);
+                self.samples_us
+                    .push(elapsed.as_micros().try_into().unwrap());
+                return;
+            }
+            #[cfg(all(feature = "scroll-work", test))]
+            let elapsed = self.paint_time.unwrap_or_else(Instant::now) - start;
+            #[cfg(not(all(feature = "scroll-work", test)))]
+            let elapsed = start.elapsed();
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = &mut self.trace {
+                trace.finish(Some(elapsed));
+            }
+            let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
             self.samples_us.push(us);
         }
     }
@@ -362,11 +401,15 @@ impl Driver {
             return Step::Wait;
         }
         if self.pending.take().is_some() {
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = &mut self.trace {
+                trace.finish(None);
+            }
             self.missed += 1;
         }
         match self.session {
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => Step::Done,
-            Session::Large => Step::Done,
+            Session::Large | Session::PackagedDebug => Step::Done,
             Session::Type | Session::ToolType => match self.text.get(self.typed) {
                 Some(&c) => {
                     self.typed += 1;
@@ -381,7 +424,7 @@ impl Driver {
 
     fn report(&self) -> String {
         let event = match self.session {
-            Session::Large => "done",
+            Session::Large | Session::PackagedDebug => "done",
             Session::Type | Session::ToolType => "keystrokes",
             Session::Scroll | Session::ToolScroll => "scroll",
             Session::Startup | Session::Open | Session::Search | Session::FindInFiles => "done",
@@ -402,17 +445,36 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
     match next {
         Step::Wait => {}
         Step::Type(c) => {
-            driver.borrow_mut().pending = Some(Instant::now());
-            std::thread::sleep(injected_delay());
-            window.dispatch_keystroke(keystroke(c), cx);
+            #[cfg(not(feature = "type-trace"))]
+            {
+                driver.borrow_mut().pending = Some(Instant::now());
+                std::thread::sleep(injected_delay());
+                window.dispatch_keystroke(keystroke(c), cx);
+            }
+            #[cfg(feature = "type-trace")]
+            type_trace::dispatch(&driver, || {
+                std::thread::sleep(injected_delay());
+                window.dispatch_keystroke(keystroke(c), cx);
+            });
         }
         Step::Scroll => {
             let start = Instant::now();
             std::thread::sleep(injected_delay());
             let moved = editor.update(cx, |editor, cx| {
                 let before = editor.scroll_top();
+                #[cfg(feature = "scroll-work")]
+                if let Some(trace) = &mut driver.borrow_mut().trace {
+                    trace.begin(editor.layout().visible_lines());
+                }
                 let delta = f64::from(editor.layout().metrics.line_height) * SCROLL_LINES;
                 editor.scroll_by(delta, cx);
+                #[cfg(feature = "scroll-work")]
+                if let Some(trace) = &mut driver.borrow_mut().trace {
+                    trace.moved(
+                        editor.layout().visible_lines(),
+                        editor.scroll_top() != before,
+                    );
+                }
                 editor.scroll_top() != before
             });
             let mut driver = driver.borrow_mut();
@@ -423,6 +485,19 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             }
         }
         Step::Done => {
+            #[cfg(feature = "type-trace")]
+            if type_trace::write(&mut driver.borrow_mut(), cx) {
+                return;
+            }
+            #[cfg(feature = "scroll-work")]
+            let trace = driver.borrow_mut().trace.take();
+            #[cfg(feature = "scroll-work")]
+            if let Some(trace) = trace {
+                let report = driver.borrow().report();
+                trace.write(cx, report);
+                // The writer sends the terminal events after persisting the evidence.
+                return;
+            }
             let driver = driver.borrow();
             if driver.session != Session::Open {
                 emit(&driver.report());

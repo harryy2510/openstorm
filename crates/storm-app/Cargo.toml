@@ -3,10 +3,26 @@ name = "storm-app"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "openstorm"
+
+[features]
+type-trace = []
+idle-journal = ["gpui-kit/profiler"]
+scroll-work = ["storm-editor/scroll-work"]
 
 [[bin]]
 name = "openstorm"
 path = "src/main.rs"
+
+[[bin]]
+name = "openstorm-scroll-work"
+path = "src/scroll_work_main.rs"
+required-features = ["scroll-work"]
+
+[[bin]]
+name = "openstorm-type-trace"
+path = "src/type_trace_main.rs"
+required-features = ["type-trace"]
 
 [dependencies]
 futures = "0.3"

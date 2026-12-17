@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+scroll-work = []
 test-support = []
 
 [dependencies]
