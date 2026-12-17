@@ -119,10 +119,10 @@ pub struct Painted {
 }
 
 /// Called at the end of every paint of an editor, inside the window's draw. The perf harness
-/// uses it to time a keystroke or a scroll step to the frame that shows it.
+/// uses it for first highlight and scroll timing. Typing also requires a matching [`ViewProbe`].
 pub type PaintProbe = Rc<dyn Fn(Painted)>;
 
-/// State captured with the shaped rows, never read back from a later editor update.
+/// Content captured with the shaped rows. Focus is checked again after drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaintedView {
     pub version: u64,
@@ -134,6 +134,10 @@ pub struct PaintedView {
     pub last_problem: Option<(usize, bool)>,
     pub before_caret: Option<char>,
     pub caret_visible: bool,
+    /// Whether this editor still owned focus at the end of paint.
+    pub focused: bool,
+    /// Whether the shaped revision and caret were still current at paint end.
+    pub current: bool,
     pub row: usize,
     pub left: usize,
     pub wrap: bool,
@@ -141,7 +145,7 @@ pub struct PaintedView {
     pub ready: bool,
 }
 
-/// The large-file harness installs a separate callback for each input attempt.
+/// Successful editor paint evidence for typing and large-file probes.
 pub type ViewProbe = Rc<dyn Fn(PaintedView)>;
 
 /// Editor colors of the JetBrains light and dark themes.
@@ -2486,6 +2490,8 @@ impl Editor {
             view: self.view_probe.clone().map(|probe| {
                 let painted = PaintedView {
                     version: buffer.version(),
+                    focused: false,
+                    current: false,
                     bytes: rope.len_bytes(),
                     lines: buffer.line_count(),
                     caret: self.head,
@@ -2694,9 +2700,22 @@ fn paint(
     if let Some((probe, painted)) = probe {
         probe(painted);
     }
-    if let Some((probe, painted)) = view {
-        probe(painted);
+    if let Some(view) = view {
+        finish_view(view, entity, window, cx);
     }
+}
+
+fn finish_view(
+    (probe, mut painted): (ViewProbe, PaintedView),
+    entity: &Entity<Editor>,
+    window: &Window,
+    cx: &App,
+) {
+    let editor = entity.read(cx);
+    painted.focused = editor.focus_handle().is_focused(window);
+    let version = editor.buffer().version();
+    painted.current = version == painted.version && editor.caret() == painted.caret;
+    probe(painted);
 }
 
 /// Paints `line` glyph by glyph in the color of the run each glyph starts in, as GPUI's
@@ -5051,6 +5070,43 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
         })
+    }
+
+    #[gpui_kit::test]
+    fn d14_focus_after_prepaint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "export", None);
+        let painted = Rc::new(std::cell::Cell::new(None));
+        let seen = painted.clone();
+        editor.update(cx, |editor, _| {
+            editor.set_view_probe(Rc::new(move |frame| seen.set(Some(frame))));
+        });
+        cx.update(|window, cx| {
+            let target = editor.read(cx);
+            let origin = point(px(0.), px(0.));
+            let focused = target.focus_handle().is_focused(window);
+            let frame = target.frame(origin, WindowAppearance::Light, focused, window);
+            let view = frame.view.unwrap();
+            assert!(view.1.caret_visible);
+            finish_view(view.clone(), &editor, window, cx);
+            let initial = painted.take().unwrap();
+            assert!(initial.focused && initial.current);
+            editor.update(cx, |editor, cx| editor.set_caret(1, cx));
+            finish_view(view.clone(), &editor, window, cx);
+            assert!(!painted.take().unwrap().current);
+            editor.update(cx, |editor, cx| {
+                editor.insert_text("x", cx);
+                editor.set_caret(0, cx);
+            });
+            finish_view(view.clone(), &editor, window, cx);
+            let stale = painted.take().unwrap();
+            assert!(stale.focused && !stale.current);
+            window.blur(cx);
+            finish_view(view, &editor, window, cx);
+            let blurred = painted.take().unwrap();
+            assert!(blurred.caret_visible);
+            assert!(!blurred.focused);
+        });
     }
 
     #[gpui_kit::test]

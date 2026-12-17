@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::{Driver, KEYSTROKES, Session, emit};
 
 #[derive(Clone, Copy)]
-struct Stamp {
-    wall: Instant,
+pub(super) struct Stamp {
+    pub(super) wall: Instant,
     thread: Duration,
     process: Duration,
 }
@@ -71,13 +71,14 @@ impl Trace {
         })
     }
 
-    pub(super) fn paint(&mut self, start: Instant) -> Duration {
-        let stamp = (self.clock)();
-        let elapsed = stamp.wall.checked_duration_since(start).unwrap();
+    pub(super) fn stamp(&self) -> Stamp {
+        (self.clock)()
+    }
+
+    pub(super) fn paint(&mut self, stamp: Stamp, elapsed: Duration, before_return: bool) {
         let key = self.keys.last_mut().unwrap();
-        key.paint_before_return = key.returned.is_none();
+        key.paint_before_return = before_return;
         key.paint = Some((stamp, elapsed));
-        elapsed
     }
 
     fn data(&self) -> Value {
@@ -101,7 +102,7 @@ impl Trace {
 }
 
 // Release the driver borrow before calling GPUI.
-pub(super) fn dispatch(driver: &RefCell<Driver>, send: impl FnOnce()) {
+pub(super) fn dispatch<T>(driver: &RefCell<Driver>, send: impl FnOnce() -> T) -> T {
     let recording = {
         let mut driver = driver.borrow_mut();
         let typed = driver.typed;
@@ -123,11 +124,12 @@ pub(super) fn dispatch(driver: &RefCell<Driver>, send: impl FnOnce()) {
             None
         }
     };
-    send();
+    let result = send();
     if let Some((index, read)) = recording {
         let returned = read();
         driver.borrow_mut().typing.as_mut().unwrap().keys[index].returned = Some(returned);
     }
+    result
 }
 
 pub(super) fn write(driver: &mut Driver, cx: &App) -> bool {
@@ -153,7 +155,7 @@ pub(super) fn write(driver: &mut Driver, cx: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perf::{Painted, Step};
+    use crate::perf::{Painted, Step, typing::frame};
     use gpui_kit::TestAppContext;
     use std::cell::Cell;
 
@@ -180,18 +182,29 @@ mod tests {
             })
         };
         driver.typing = Some(trace);
-        driver.text.truncate(6);
+        driver.text.truncate(7);
         let driver = RefCell::new(driver);
-        let paint = || driver.borrow_mut().painted(Painted { highlighted: true });
         assert_eq!(driver.borrow_mut().next(), Step::Wait);
-        paint();
-        for i in 0..6 {
-            assert!(matches!(driver.borrow_mut().next(), Step::Type(_)));
+        driver.borrow_mut().painted(Painted { highlighted: true });
+        for i in 0..7 {
+            let Step::Type(c) = driver.borrow_mut().next() else {
+                panic!("expected key");
+            };
+            let caret = i as usize;
+            driver.borrow_mut().expect_key(Some((i, caret)), c);
+            let paint = || {
+                driver
+                    .borrow_mut()
+                    .view(frame(i + 1, caret + 1, c), || panic!("ordinary clock"));
+            };
             let base = i * 100_000;
             set(base, base + 10, base + 20);
             dispatch(&driver, || {
                 assert!(NOW.get().is_none());
-                if i == 0 || i == 3 {
+                driver.borrow_mut().painted(Painted { highlighted: true });
+                driver.borrow_mut().view(frame(i, caret, c), Instant::now);
+                // Key five paints inside dispatch but is ultimately unhandled.
+                if matches!(i, 0 | 3 | 5) {
                     set(base + 950, base + 10, base + 2020);
                     paint();
                     paint();
@@ -200,6 +213,9 @@ mod tests {
                 set(base + 1500, base + 10, base + 3020);
             });
             assert!(NOW.get().is_none());
+            driver
+                .borrow_mut()
+                .confirm_key(i != 5, Some((i + 1, caret + 1)));
             if i == 2 || i == 4 {
                 set(base + 2700, base + 810, base + 5020);
                 paint();
@@ -208,11 +224,11 @@ mod tests {
         }
         let mut driver = driver.into_inner();
         assert_eq!(driver.next(), Step::Done);
-        assert_eq!(driver.missed, 2);
+        assert_eq!(driver.missed, 3);
         assert_eq!(driver.samples_us, [0, 2, 0, 2]);
         let data = driver.typing.unwrap().data();
         let keys = data["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 7);
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(key["ordinal"], i);
             let delta = |a: &str, b: &str| {
@@ -240,10 +256,15 @@ mod tests {
                 assert_eq!(session, Session::Type);
                 Some(PathBuf::new())
             });
+            if session != Session::Scroll {
+                off.expect_key(Some((0, 0)), 'x');
+            }
             let off = RefCell::new(off);
             dispatch(&off, || {});
             let mut off = off.into_inner();
             off.painted(Painted { highlighted: true });
+            off.confirm_key(true, Some((1, 1)));
+            off.view(frame(1, 1, 'x'), Instant::now);
             assert!(off.typing.is_none());
             assert!(!cx.update(|cx| write(&mut off, cx)));
             assert_eq!(off.samples_us.len(), 1);
