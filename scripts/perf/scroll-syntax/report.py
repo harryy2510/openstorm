@@ -155,6 +155,31 @@ def conclusion(rows):
     return "no consistent excess beyond controls"
 
 
+def compare_block(slots):
+    common = eligible([s for pair in slots.values() for s in pair])
+    result = {"common": common}
+    for pair, launches in slots.items():
+        sides = launches[::-1] if pair in ("MP", "MH") else launches
+        matches = eligible(sides)
+        result[pair] = dict(matches, paired=summarize(*sides, matches["ordinals"]),
+                            shared=summarize(*sides, common["ordinals"]))
+    return result
+
+
+def verdicts(comparisons):
+    summary = {}
+    for base in ("P", "H"):
+        rows = {"on": [], "off": []}
+        for block in (0, 1):
+            for mode in rows:
+                result = comparisons[block, mode]
+                rows[mode].append([result[p]["shared"].get("delta_ns", {}).get("elapsed")
+                                   for p in (base+"M", "M"+base, base*2, "MM")])
+        summary["M-"+base] = dict(on=conclusion(rows["on"]), off=conclusion(rows["off"]),
+                                  both=conclusion(rows["on"] + rows["off"]))
+    return summary
+
+
 def report():
     binaries = {name: digest for digest, name in map(str.split, (OUT / "builds.txt").read_text().splitlines())}
     fixture = (OUT / "fixture.sha256").read_text()
@@ -162,7 +187,7 @@ def report():
     order = json.loads((OUT / "order.json").read_text())
     journal(order, binaries, fixture)
     bounds = None
-    effects = {"P": [], "H": []}
+    comparisons = {}
     for block in range(2):
         for mode in MODES[block]:
             slots = {}
@@ -187,20 +212,11 @@ def report():
                     for step in steps:
                         canvas(step, bounds)
                     sides.append([enrich(s, mode == "on") for s in steps])
-                slots[pair] = sides[::-1] if pair.startswith("M") and pair != "MM" else sides
-            common = eligible([s for pair in slots.values() for s in pair])
-            result = {"common": common}
-            for pair, sides in slots.items():
-                matches = eligible(sides)
-                result[pair] = dict(matches, paired=summarize(*sides, matches["ordinals"]),
-                                    shared=summarize(*sides, common["ordinals"]))
+                slots[pair] = sides
+            result = compare_block(slots)
+            comparisons[block, mode] = result
             (OUT / f"{block}-{mode}.comparison").write_text(json.dumps(result))
-            for base in effects:
-                effects[base].append([result[p]["shared"].get("delta_ns", {}).get("elapsed")
-                                      for p in (base+"M", "M"+base, base*2, "MM")])
-    summary = {f"M-{base}": dict(on=conclusion([rows[0], rows[3]]),
-                                 off=conclusion(rows[1:3]), both=conclusion(rows))
-               for base, rows in effects.items()}
+    summary = verdicts(comparisons)
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
 
 
@@ -286,6 +302,41 @@ class Controls(unittest.TestCase):
         self.assertEqual(conclusion([[5, -2, 1, 1]]), "reversal")
         self.assertEqual(conclusion([[5, 2, -3, 1]]), "no consistent excess beyond controls")
         self.assertEqual(conclusion([[5, 2, 1, 1], [None]*4]), "inconclusive")
+
+    def test_scroll_isolation_pairs_launch_order(self):
+        def launch(ns):
+            return [({}, {"elapsed": ns}, "on_time")]
+
+        times = {"P": 10, "H": 10, "M": 15}
+        drift = {"PP": -1, "HH": 2, "MM": -3}
+        comparisons = {}
+        launches = {}
+        for block in (0, 1):
+            for mode in MODES[block]:
+                slots = {pair: [launch(times[pair[0]]), launch(times[pair[1]] + drift.get(pair, 0))]
+                         for pair in ORDERS[block].split()}
+                launches[block, mode] = slots
+                result = compare_block(slots)
+                comparisons[block, mode] = result
+                for pair, delta in dict(PM=5, MP=5, HM=5, MH=5, **drift).items():
+                    for group in ("paired", "shared"):
+                        with self.subTest(block=block, mode=mode, pair=pair, group=group):
+                            self.assertEqual(result[pair][group]["delta_ns"]["elapsed"], delta)
+
+        positive = "positive excess beyond controls"
+        stable = dict(on=positive, off=positive, both=positive)
+        self.assertEqual(verdicts(comparisons), {"M-P": stable, "M-H": stable})
+        for key, slots in launches.items():
+            block, mode = key
+            for pair in ("PM", "MP", "HM", "MH"):
+                with self.subTest(block=block, mode=mode, pair=pair):
+                    reversed_pair = slots[pair].copy()
+                    reversed_pair[pair.index("M")] = launch(5)
+                    changed_block = compare_block(slots | {pair: reversed_pair})
+                    changed = verdicts(comparisons | {key: changed_block})
+                    expected = {"M-P": stable, "M-H": stable}
+                    expected["M-" + pair.replace("M", "")] = stable | {mode: "reversal", "both": "reversal"}
+                    self.assertEqual(changed, expected)
 
 
 if __name__ == "__main__":
