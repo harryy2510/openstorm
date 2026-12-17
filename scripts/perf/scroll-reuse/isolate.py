@@ -149,6 +149,14 @@ def geometry(row, span, canvas):
     need([width, height] == [800, 550] and row[:5] == canvas and [start, end] == span)
 
 
+def traced_rows(s):
+    need(s["text"] == s["gutter"])
+    n = s["after"][1] - s["after"][0]
+    need(0 <= s["reused"] <= max(0, s["before"][1] - s["after"][0]))
+    for lane in s["native"]:
+        need(lane[0] == sum(s["text"]) == n - s["reused"])
+
+
 def reconcile(data, frames, side, canvas):
     enabled = data["enabled"]
     steps = native["reconcile"](data, [[v / 1000 for v in frames["samples_us"]], frames["missed"]], enabled)
@@ -172,8 +180,7 @@ def reconcile(data, frames, side, canvas):
             need(s["palettes"] == [[], []])
         elif s["state"] != "miss":
             need(s["canvas"] == [800, 550] and len(s["palettes"][1]) == 1)
-            need(s["text"] == s["gutter"])
-            need(s["reused"] <= max(0, s["before"][1] - s["after"][0]))
+            traced_rows(s)
         need(side == "R" or not s["reused"])
     if side == "R" and enabled:
         need(any(s["reused"] for s in steps))
@@ -352,6 +359,20 @@ class Controls(unittest.TestCase):
         # Reuse T126's real reconciliation mutations (off work, missing steps,
         # explicit misses and zero-cost records).
         native["Controls"]("test_native_scroll_pairs").test_native_scroll_pairs()
+        span = lambda i: [10*i, min(10*i + 36, 10001)]
+        steps = [dict(index=i, before=span(i), after=span(i+1), actual=[canvas + span(i+1)],
+                      native=[[0]*32, [0]*32], canvas=[0, 0], overlap=[[0, 0], [0, 0]],
+                      phases_ns=[0]*3, phase_cpu=[0]*3, gap_jobs=[0]*2, jobs=[0]*2,
+                      events=[[], []], palettes=[[], []], text=[0]*2, gutter=[0]*2,
+                      cpu=0, clock_reads=0, reused=0, elapsed_ns=1000, residual_ns=1000)
+                 for i in range(1000)]
+        data = dict(enabled=False, overflow=False, initial=[canvas + span(0)], terminal=[],
+                    steps=steps, clamp=span(1000))
+        frames = dict(samples_us=[1]*1000, missed=0)
+        reconcile(data, frames, "U", canvas)
+        for actual in ([], [canvas + [10, 47]], [[10, 20, 800, 579, 2, 10, 46]]):
+            steps[0]["actual"] = actual
+            self.assertRaises((ValueError, IndexError), reconcile, data, frames, "U", canvas)
 
     def test_reuse_scroll_work(self):
         def replay(reused):
@@ -360,9 +381,12 @@ class Controls(unittest.TestCase):
             lane[23] = lane[26] = lane[31] = 100
             native["exclusive"](lane)
             return dict(reused=reused, native=[lane, lane.copy()], state="on_time",
+                        text=[10, 28-reused], gutter=[10, 28-reused],
                         before=[0, 38], after=[10, 48], overlap=[[0, 0], [28, 0]],
                         events=[[True, False], []], palettes=[[], [12]])
         base = replay(0)
+        traced_rows(base)
+        traced_rows(replay(28))
         self.assertIsNone(reason(base, replay(28), "on"))
         for k in (3, 18, 23, 26, 27, 31):
             for lane in (0, 1):
@@ -372,7 +396,10 @@ class Controls(unittest.TestCase):
         for change in (dict(events=[[False, True], []]), dict(palettes=[[], [13]]), dict(state="miss")):
             self.assertIsNotNone(reason(base, dict(base, **change), "on"))
         eof = dict(base, before=[9990, 10001], after=[10000, 10001], overlap=[[0, 0], [1, 0]])
-        self.assertIsNone(reason(eof, dict(eof, reused=1), "on"))
+        eof.update(native=[[0]*32, [0]*32], text=[0, 0], gutter=[0, 0], reused=1)
+        traced_rows(eof)
+        self.assertRaises(ValueError, traced_rows, dict(eof, reused=2))
+        self.assertRaises(ValueError, traced_rows, dict(eof, reused=0))
 
     def test_scroll_isolation_pairs(self):
         def series(delta):
