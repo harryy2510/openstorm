@@ -155,6 +155,12 @@ Only the first PR sample exceeded main's slowest by both 5% and 10 ms. Worker CP
 
 In `idle_search_isolation` (`crates/storm-app/src/perf/isolation.rs:51-125`), both Search Everywhere and Find in Files reach index readiness, redraw and lose focus with no idle hooks. Reading the idle flag fails immediately (`perf.rs:245-247`). The enabled launcher exercises the observer, activation, render, marker and paint hooks as a positive control. This test stops at search inputs and window events. It cannot measure worker CPU or explain either slowdown. The [matched callbacks](https://github.com/harryy2510/openstorm/pull/105#issuecomment-7779915029) do not establish a cause.
 
+## Focused wake sources (T127)
+
+[Apple's System Trace discussion](https://developer.apple.com/videos/play/wwdc2025/308/?time=229) describes blocking analysis. Hosted export remains unproven. In `scripts/perf/idle-source/measure.py:128-145,316-335`, require both reader identities, the writer and descriptor, the timeout and bounded clock error before building. An unsupported report leaves attribution open. Keep the trace and XML in the temporary directory. Only `wake-report/report.json` is uploaded (`.github/workflows/idle-source.yml:28-34`).
+
+Count switch-in to switch-out time separately from wake counts. A preemption can split execution without another wake. Generic writer contexts stay unknown outside the control (`scripts/perf/idle-source/wake.py:152-169,183-198`). Check each age window's `coverage_ns` separately from `cpu_coverage_ns`, which excludes the endpoint reads (`measure.py:211-240`).
+
 ## Idle frame requests
 
 Only the separate hosted Mac diagnostic builds B with `idle-journal` (`gpui-kit` 0.13.0 Cargo.toml:75-78). GPUI 0.3.16 `src/app.rs:2662-2666` exposes the foreground journal. Start a fresh collector after begin. Its cursor excludes earlier entries. Drain once before the finish snapshot. The 4 MiB ring reports aggregate loss including discontinuity markers, so count loss once (`src/profiler/journal.rs:65,1323-1379`).

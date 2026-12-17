@@ -1,0 +1,34 @@
+name: Focused wake sources
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/idle-source.yml'
+      - 'scripts/perf/idle-source/**'
+permissions:
+  contents: read
+jobs:
+  wake_source:
+    if: github.repository == 'harryy2510/openstorm' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/T127-idle-source' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 100
+    env:
+      REVIEWED_SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: |
+          mkdir -m 700 "$RUNNER_TEMP/wake-report"
+          python3 scripts/perf/idle-source/test_wake.py -v
+      - name: Prove System Trace linkage before building or starting either app
+        run: python3 scripts/perf/idle-source/measure.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: wake-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wake-report/report.json
+          retention-days: 7
+          if-no-files-found: warn
