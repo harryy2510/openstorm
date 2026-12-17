@@ -1,4 +1,7 @@
+from pathlib import Path
+import struct
 import unittest
+from measure import cpu_window, native_thread
 from wake import (BLOCK, EXIT, LOSS, NEW, READY, SWITCH, TIMER, WRITE, Event, Unsupported,
                   join, prove, summarize)
 
@@ -24,11 +27,49 @@ TRACE = [
 ]
 
 
-def read(trace=TRACE, anchors=ANCHORS):
-    return join(trace, TARGET, WRITER, anchors, (103, 180))
+def read(trace=TRACE, anchors=ANCHORS, coverage=(106, 166)):
+    return join(trace, TARGET, WRITER, anchors, coverage)
 
 
 class Wake(unittest.TestCase):
+    def test_one_launch(self):
+        workflow = Path(".github/workflows/idle-source.yml").read_text()
+        self.assertIn("  pull_request:\n    types: [opened]\n", workflow)
+        self.assertIn("github.run_attempt == 1", workflow)
+
+    def test_native_thread_identity(self):
+        def info(pid, flavor, tid, out, length):
+            if flavor in (6, 28):
+                out[0] = 0xFFFF if flavor == 6 else 20
+                return 8
+            self.assertEqual((pid, flavor, tid), (2, 15, 20))
+            out.raw = struct.pack("=QQ8i64s", 80, 90, *([0] * 8), b"main")
+            return length
+
+        for expected in (20, None):
+            self.assertEqual(native_thread(info, 2, expected), ((20, 80, 90), 0))
+        with self.assertRaises(Unsupported):
+            native_thread(info, 2, 0xFFFF)
+        with self.assertRaises(Unsupported):
+            native_thread(lambda *args: 0, 2, 20)
+
+    def test_process_age_endpoints(self):
+        def point(ms, cpu):
+            t = ms * 1_000_000
+            return dict(start=t, end=t + 1_000_000, birth=0, process_ns=[cpu, 1],
+                        main=(20, cpu, 0))
+        first, last = point(5500, 1), point(35501, 20)
+        reads = [dict(window=4, point=point(t, u)) for t, u in
+                 [(5501, 2), (5700, 1), (7900, 3), (7999.5, 4), (8000, 5)]]
+        result = cpu_window(first, last, 4, reads)
+        self.assertEqual(result["coverage_ns"], 2_499_000_000)
+        self.assertEqual(result["accepted"], [0, 2])
+        self.assertEqual(result["cpu_coverage_ns"], 2_398_000_000)
+        self.assertEqual([r.get("rejected") for r in reads],
+                         [None, "clock regression", None, "boundary", "late"])
+        self.assertEqual(cpu_window(first, last, 12, reads)["cpu_coverage_ns"], 0)
+        self.assertEqual(cpu_window(point(8500, 2), last, 4, [])["coverage_ns"], 0)
+
     def test_wake_source_control(self):
         rows, _ = read()
         prove(rows, [("write", 110, 117, WRITER, 24), ("timeout", 140, 160, None, None)])
@@ -56,6 +97,11 @@ class Wake(unittest.TestCase):
             read(TRACE[:7] + TRACE[8:])
         with self.assertRaises(Unsupported):
             read(anchors=[ANCHORS[0], (194, 205, 206)])
+        with self.assertRaisesRegex(Unsupported, "invalid target lifetime"):
+            read([e for e in TRACE if e.ns not in (55, 67)])
+        for interval in ((102, 166), (106, 180)):
+            with self.assertRaisesRegex(Unsupported, "outside target lifetime"):
+                read(coverage=interval)
 
 
 if __name__ == "__main__":

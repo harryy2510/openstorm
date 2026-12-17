@@ -1,6 +1,7 @@
 name: Focused wake sources
 on:
   pull_request:
+    types: [opened]
     branches: [main]
     paths:
       - '.github/workflows/idle-source.yml'

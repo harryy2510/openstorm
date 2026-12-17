@@ -55,9 +55,13 @@ def control():
 import os, sys, threading, time
 r, unrelated = map(int, sys.argv[1:])
 def noise():
-    print(threading.get_native_id(), flush=True)
+    span.append(threading.get_native_id())
+    span.append(time.monotonic_ns())
     ready.set()
     os.read(unrelated, 1)
+    span.append(time.monotonic_ns())
+    time.sleep(.02)
+span = []
 ready = threading.Event()
 t = threading.Thread(target=noise)
 t.start()
@@ -66,22 +70,25 @@ print(threading.get_native_id(), time.monotonic_ns(), flush=True)
 os.read(r, 1)
 a = time.monotonic_ns()
 time.sleep(.35)
-print(a, time.monotonic_ns(), flush=True)
+end = time.monotonic_ns()
 t.join()
-""", str(one), str(two)], pass_fds=(one, two), stdout=sp.PIPE)
+print(a, end, *span, flush=True)
+time.sleep(.02)
+""", str(one), str(two)], pass_fds=(one, two), stdout=sp.PIPE, bufsize=0)
     try:
-        sleep(.45)
+        need(select.select([child.stdout], [], [], 3)[0], "control not ready")
+        tid, begin = map(int, child.stdout.readline(128).split())
+        snapshot(child.pid, tid)
+        sleep(.25)
         os.write(other, b"x")
         sleep(.25)
         os.write(out, b"x")
-        lines = [list(map(int, line.split())) for line in child.communicate(timeout=5)[0].splitlines()]
-        need(child.returncode == 0 and len(lines) == 3, "control process failed")
-        unrelated, = next(line for line in lines if len(line) == 1)
-        (tid, begin), (timer, end) = [line for line in lines if len(line) == 2]
+        timer, end, unrelated, lo, hi = map(int, child.communicate(timeout=5)[0].split())
+        need(child.returncode == 0 and tid != unrelated, "control process failed")
         sender = (os.getpid(), threading.get_native_id())
         return (child.pid, tid), (begin, end), [
             ("write", begin, timer, sender, out), ("timeout", timer, end, None, None)
-        ], ((child.pid, unrelated), [("write", begin, timer, sender, other)])
+        ], ((child.pid, unrelated), (lo, hi), [("write", lo, hi, sender, other)])
     finally:
         if child.poll() is None:
             child.kill()
@@ -131,10 +138,11 @@ def capture(work, slot):
         rows, error = join(events(xml), target, observer, [a, b], interval)
         if slot is None:
             prove(rows, expected)
-            unrelated, other = noise
-            alternate, _ = join(events(xml), unrelated, observer, [a, b], interval)
+            unrelated, span, other = noise
+            alternate, _ = join(events(xml), unrelated, observer, [a, b], span)
             prove(alternate, other)
-            data["control"] = dict(explicit=True, timer=True, unrelated=True, clock_error_ns=error)
+            data["control"] = dict(explicit=True, timer=True, unrelated=True, native_id=True,
+                                   clock_error_ns=error)
         else:
             slot["clock_error_ns"] = error
             slot["whole"] = summarize(rows, *interval, error)
@@ -143,34 +151,41 @@ def capture(work, slot):
                     window.update(summarize(rows, window["start"], window["end"], error))
 
 
-def snapshot(pid):
-    # XNU bsd/sys/resource.h rusage_info_v0, bsd/sys/proc_info.h
-    # PROC_PIDLISTTHREADS / PROC_PIDTHREADINFO. Do not retain thread names.
+def snapshot(pid, expected=None):
+    # XNU bsd/sys/resource.h rusage_info_v0.
     lib = ct.CDLL("/usr/lib/libproc.dylib")
     info = lib.proc_pidinfo
     info.argtypes = [ct.c_int, ct.c_int, ct.c_uint64, ct.c_void_p, ct.c_int]
     usage = (ct.c_uint64 * 12)()
     base = (ct.c_uint32 * 2)()
-    ids = (ct.c_uint64 * 512)()
     start = now()
     need(lib.proc_pid_rusage(pid, 0, ct.byref(usage)) == 0 and
          ct.CDLL(None).mach_timebase_info(ct.byref(base)) == 0, "process endpoint failed")
-    size = info(pid, 6, 0, ids, ct.sizeof(ids))
+    main, rejected = native_thread(info, pid, expected)
+    return dict(start=start, end=now(), birth=usage[10] * base[0] // base[1],
+                process_ns=[v * base[0] // base[1] for v in usage[2:4]],
+                main=main, rejected_threads=rejected)
+
+
+def native_thread(info, pid, expected):
+    # XNU bsd/sys/proc_info_private.h PROC_PIDLISTTHREADIDS and proc_info.h
+    # PROC_PIDTHREADID64INFO select thread_id in osfmk/kern/bsd_kern.c.
+    # Do not fall back to pthread addresses if enumeration is unsupported.
+    ids = (ct.c_uint64 * 512)()
+    size = info(pid, 28, 0, ids, ct.sizeof(ids))
     need(0 < size < ct.sizeof(ids) and size % 8 == 0, "thread enumeration failed")
     layout = struct.Struct("=QQ8i64s")
     buf = ct.create_string_buffer(layout.size)
     mains, rejected = [], 0
     for tid in ids[:size // 8]:
-        if info(pid, 5, tid, buf, layout.size) != layout.size:
+        if info(pid, 15, tid, buf, layout.size) != layout.size:
             rejected += 1
             continue
         user, system, *_, name = layout.unpack(buf.raw)
-        if name.split(b"\0")[0] == b"main":
+        if (tid == expected if expected is not None else name.split(b"\0")[0] == b"main"):
             mains.append((tid, user, system))
     need(len(mains) == 1, "ambiguous main thread")
-    return dict(start=start, end=now(), birth=usage[10] * base[0] // base[1],
-                process_ns=[v * base[0] // base[1] for v in usage[2:4]],
-                main=mains[0], rejected_threads=rejected)
+    return mains[0], rejected
 
 
 def reply(child, command=None):
@@ -189,6 +204,42 @@ def reply(child, command=None):
             return message
 
 
+def counters(point):
+    return point["process_ns"] + list(point["main"][1:])
+
+
+def cpu_window(first, last, age, reads):
+    lo = max(first["end"], first["birth"] + age * SECOND)
+    hi = min(last["start"], first["birth"] + (age + 4) * SECOND)
+    result = dict(age=age, start=lo, end=hi, coverage_ns=max(0, hi - lo),
+                  cpu_coverage_ns=0, accepted=[])
+    prior = first
+    points = []
+    for index, read in enumerate(reads):
+        if read["window"] != age or "point" not in read:
+            continue
+        point = read["point"]
+        if point["birth"] != first["birth"] or point["main"][0] != first["main"][0]:
+            read["rejected"] = "identity changed"
+        elif point["start"] >= hi:
+            read["rejected"] = "late"
+        elif point["start"] < lo or point["end"] > hi:
+            read["rejected"] = "boundary"
+        elif point["start"] < prior["end"] or point["end"] < point["start"] or not all(
+                a <= b <= c for a, b, c in zip(counters(prior), counters(point), counters(last))):
+            read["rejected"] = "clock regression"
+        else:
+            result["accepted"].append(index)
+            points.append(point)
+            prior = point
+    if len(points) >= 2:
+        a, b = points[0], points[-1]
+        # The interval entirely between reads is a lower bound on coverage.
+        result.update(cpu_start=a["end"], cpu_end=b["start"],
+                      cpu_coverage_ns=b["start"] - a["end"])
+    return result
+
+
 def sample(app, slot):
     with tempfile.TemporaryDirectory(dir=ROOT) as home, tempfile.TemporaryFile(dir=ROOT) as log:
         env = dict(os.environ, HOME=home, OPENSTORM_PERF="startup", OPENSTORM_PERF_IDLE_FOCUS="1")
@@ -204,20 +255,23 @@ def sample(app, slot):
             slot["before"] = first
             deadline = first["end"] + 30 * SECOND
             reads = []
-            for age in (4, 6, 8, 12, 14, 16):
-                delay = first["birth"] + age * SECOND - now()
-                if delay <= 0:
-                    reads.append(dict(age=age, rejected="already elapsed"))
-                    continue
-                sleep(delay / SECOND)
-                try:
-                    point = snapshot(child.pid)
-                    need(point["birth"] == first["birth"] and point["main"][0] == first["main"][0],
-                         "identity changed")
-                    reads.append(dict(age=age, point=point))
-                except Unsupported as exc:
-                    reads.append(dict(age=age, rejected=str(exc)))
             slot["reads"] = reads
+            for age in (4, 12):
+                lo = first["birth"] + age * SECOND
+                for due in (max(first["end"], lo), lo + 2 * SECOND, lo + 3_900_000_000):
+                    read = dict(window=age, due=due)
+                    reads.append(read)
+                    if due >= lo + 4 * SECOND or due < first["end"]:
+                        read["rejected"] = "already elapsed"
+                        continue
+                    sleep(max(0, due - now()) / SECOND)
+                    read["start"] = now()
+                    try:
+                        read["point"] = snapshot(child.pid)
+                    except Unsupported as exc:
+                        read["rejected"] = str(exc)
+                    finally:
+                        read["end"] = now()
             sleep(max(0, deadline - now()) / SECOND)
             last = snapshot(child.pid)
             slot["after"] = last
@@ -233,13 +287,8 @@ def sample(app, slot):
             need(slot["active_at_start"] and slot["active_throughout"], "focus lost")
             need(last["birth"] == first["birth"] and last["main"][0] == first["main"][0]
                  and last["start"] >= deadline, "invalid session endpoints")
-            slot["windows"] = []
-            need(all(a <= b for a, b in zip(first["process_ns"] + list(first["main"][1:]),
-                 last["process_ns"] + list(last["main"][1:]))), "CPU counter regression")
-            for age in (4, 12):
-                lo = max(first["end"], first["birth"] + age * SECOND)
-                hi = min(last["start"], first["birth"] + (age + 4) * SECOND)
-                slot["windows"].append(dict(age=age, start=lo, end=hi, coverage_ns=max(0, hi - lo)))
+            need(all(a <= b for a, b in zip(counters(first), counters(last))), "CPU counter regression")
+            slot["windows"] = [cpu_window(first, last, age, reads) for age in (4, 12)]
             return (child.pid, first["main"][0]), (first["end"], last["start"]), None, None
         finally:
             child.kill()

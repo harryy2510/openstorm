@@ -105,6 +105,7 @@ def join(stream, target, observer, anchors, coverage):
     live = running = blocked = waiting = False
     source = ("unknown", None, None, None)
     ready = start = None
+    birth = death = None
     for e in stream:
         need(e.ns >= last and e.code not in (LOSS, RETRO), "lost or reordered events")
         last = e.ns
@@ -114,10 +115,12 @@ def join(stream, target, observer, anchors, coverage):
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
         if e.code == NEW and e.a == tid:
-            need(not live and not rows and e.b == pid, "reused thread ID")
+            need(birth is None and e.b == pid, "reused thread ID")
+            birth = e.ns
             live = True
         if e.code == EXIT and e.a == tid:
-            need(live and not running, "invalid target lifetime")
+            need(live and not running and ready is None, "invalid target lifetime")
+            death = e.ns
             live = False
         if e.code & ~3 in (WRITE, TIMER):
             key = who, e.code & ~3
@@ -160,6 +163,8 @@ def join(stream, target, observer, anchors, coverage):
     delta, error = offset(anchors, marks)
     need(rows and not live and not running and anchors[0][2] <= coverage[0] <
          coverage[1] <= anchors[1][1], "incomplete lifetime or coverage")
+    need(birth + delta + error <= coverage[0] and coverage[1] <= death + delta - error,
+         "coverage outside target lifetime")
     return [(a + delta, b + delta, None if r is None else r + delta,
              (kind, who, None if t is None else t + delta, arg))
             for a, b, r, (kind, who, t, arg) in rows], error
