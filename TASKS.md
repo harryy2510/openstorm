@@ -760,7 +760,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 ### T125 Time typing through the focused editor's edited frame
 - status: todo
 - needs: T123
-- crates: storm-app (perf.rs, typing probes and tests), docs/DECISIONS.md, .claude/skills/perf
+- crates: storm-app (perf.rs, typing probes and tests), storm-editor (view probe and tests), docs/DECISIONS.md, .claude/skills/perf
 - scope: [214 of 1,000 D14 samples](https://github.com/harryy2510/openstorm/pull/120#issuecomment-7795317134) ended before key delivery in one instrumented main run. For Type and ToolType, keep the start before injected delay and stop only at the first successful paint of that key's actual edit in the same focused editor, using the frame's revision and visible caret.
 - done when: In Actions, mounted `d14_focused_paint` forces [GPUI's dirty redraw](https://docs.rs/crate/gpui-pre/0.3.16/source/src/window.rs#6972-6978) before delivery. Check text and Enter in both modes, the resulting buffer and caret, no early sample and exactly one matching paint. Cover valid paint both inside and after dispatch with controlled timestamps, preserving the paint time through dispatch return.
   - `d14_misses` rejects unhandled or unchanged input, wrong focus, stale and superseded revisions, wrong caret and duplicate or late frames. Count unresolved middle and final keys once at the existing next step. Keep 1,000 attempts, timeouts, workloads, reporting, scroll, D23 and slowdown checks unchanged. Retain T123 phase and miss reconciliation with no added work outside probes.
