@@ -1,0 +1,67 @@
+name: T115 recorded scroll cross-feed
+on:
+  push:
+    branches: [diag/407-t115-crossfeed]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    if: github.repository == 'harryy2510/openstorm' && github.event.created && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      CROSS_ROOT: ${{ github.workspace }}/evidence
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the original eight sessions and fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir evidence
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17081621935/zip" > recording.zip
+          echo '70eea8bcd6be9fdab2b8c687606d0cfc726be965c84e0e31452c7df7c0dcfaa9  recording.zip' | shasum -a 256 -c -
+          shasum -a 256 recording.zip > evidence/source.txt
+          python3 -I scripts/cross115/feed.py prepare recording.zip
+      - name: Append the same probe to both disposable source trees
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$B^2")" = "$A"
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$A" "$B" >> evidence/source.txt
+          rustc -Vv >> evidence/source.txt
+          for side in A B; do
+            root="$RUNNER_TEMP/$side"
+            git worktree add --detach "$root" "${!side}"
+            test "$(git -C "$root" rev-parse HEAD)" = "${!side}"
+            cat scripts/cross115/state.rs >> "$root/crates/storm-editor/src/highlight.rs"
+            cat scripts/cross115/replay.rs >> "$root/crates/storm-editor/src/editor.rs"
+            git -C "$root" diff > "evidence/$side.patch"
+          done
+      - name: Replay each session in a fresh process for each revision
+        shell: bash
+        run: |
+          for side in A B; do
+            export CROSS_SIDE="$side"
+            for tag in $(cat evidence/tags); do
+              log="evidence/$tag.$side.log"
+              (cd "$RUNNER_TEMP/$side" && CROSS_TAG="$tag" cargo test --locked -p storm-editor --features scroll-work --lib replay_recorded_scroll -- --nocapture) > "$log" 2>&1 || { tail -100 "$log"; exit 1; }
+              test -s "evidence/$tag.$side.out"
+            done
+          done
+      - name: Compare exact coverage, spans, text, gutter and token runs
+        run: python3 -I scripts/cross115/feed.py compare
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: t115-crossfeed-${{ github.run_id }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
