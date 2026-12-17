@@ -794,7 +794,7 @@ These independent tasks use separate hosted Mac Actions jobs and disposable rele
   - `wake_export_report` checks the saved report and logs on success and failure. Distinguish repeated names, attribute variants, missing fields, export errors, limits, absent lifetime, block, runnable, switch, write or timer events, clock and source failures using capped counts, flags and fixed reasons. Keep traces, XML, raw identifiers and arbitrary strings private to runner scratch. Verify the same-repo T129 branch, PR opening and first-attempt guards and zero app builds or launches in either outcome. Link the reviewed head, run, attempt and sanitized report. Report unsupported capabilities explicitly. Neither outcome explains #126.
 
 ### T128 Compare individual Find opens on matched revisions
-- status: todo
+- status: done
 - needs: T113, T108
 - crates: scripts/perf/find-opens, .github/workflows/find-opens.yml
 - scope: [Paired blocks](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7795659534) lack per-open CPU and [adjacent probes](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7796750212) used B alone. Bracket only the worker's existing `fs::File::open(&path)` closure with elapsed and worker user and system CPU clocks. Compare dc07029 with [34f33c3](https://github.com/harryy2510/openstorm/commit/34f33c3cb494039d8cb5540dfd20314e9075aac1), then independently compare 0955c40 with 3e2cd92 where search sources match. Preserve each revision's own stage clocks. No extra opens, path rotation or replacement traversal. Keep observer costs visible. The [older pair](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7783761750) predates comparable instrumentation.
