@@ -64,6 +64,11 @@ def xml(rows=ROWS, fields=FIELDS):
     return ET.tostring(root, encoding="unicode")
 
 
+def extra_column(data, kind, cell):
+    col = f"<col><mnemonic>metadata</mnemonic><engineering-type>{kind}</engineering-type></col>"
+    return data.replace("</schema>", col + "</schema>").replace("</row>", cell + "</row>")
+
+
 def writer(entries):
     # Evaluate the actual XPath against the TOC, including run and attributes.
     toc = ET.Element("trace-toc")
@@ -103,6 +108,16 @@ class Export(unittest.TestCase):
             self.assertEqual(choose(order, report), ROWS)
             self.assertEqual((report["inspected"], report["complete"], report["repeated_names"],
                               report["attribute_variants"], report["missing"]["arg3"]), (3, 1, 1, 1, 1))
+        for key in ("process", "pid", "tid", "thread-id", "process-id"):
+            # A second identity must never be treated as unrelated metadata.
+            cell = "<process><pid>99</pid></process>" if key == "process" else f"<{key}>99</{key}>"
+            conflict = extra_column(xml(), key, cell)
+            with self.subTest(key), self.assertRaisesRegex(Unsupported, "ambiguous identity"):
+                choose([("1", "main", conflict)], {})
+        for cell in ("<string/>", "<uint64>invalid</uint64>"):
+            malformed = extra_column(partial[2], "uint64", cell)
+            with self.subTest(cell), self.assertRaisesRegex(Unsupported, "invalid scalar"):
+                choose([full, ("1", "main", malformed)], {})
         for entries, error in [
             ([partial, decoy], "no complete"),
             ([full, full], "unresolved table"),
@@ -143,6 +158,11 @@ class Export(unittest.TestCase):
                         event(12, READY, 20)]:
                 with self.subTest(bad), self.assertRaises(Unsupported):
                     check(sorted(ROWS + [bad], key=lambda e: e.ns))
+            timer_source = [e._replace(pid=3, tid=30) if 50 <= e.ns <= 52 else e for e in ROWS]
+            check(timer_source)
+            with self.assertRaisesRegex(Unsupported, "reused thread ID"):
+                check(sorted(timer_source + [event(50, EXIT, 30), event(50, NEW, 30, 3)],
+                             key=lambda e: e.ns))
             for bad in [
                 [e._replace(a=49-e.a) if e.code == WRITE + 1 and e.a in (24, 25) else e for e in ROWS],
                 [e._replace(a=41-e.a) if e.code == READY and e.c == 0 else e for e in ROWS],

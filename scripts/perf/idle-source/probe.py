@@ -18,7 +18,7 @@ DISCOVERY = {
     "table limit", "candidate limit", "attribute limit", "byte limit", "row limit",
     "reference limit", "depth limit", "export failed", "invalid toc", "unresolved run",
     "unresolved attributes", "unresolved table", "unresolved schema", "multiple tables",
-    "missing schema", "invalid export", "invalid schema", "invalid row", "invalid identity",
+    "missing schema", "invalid export", "invalid schema", "invalid row", "invalid identity", "ambiguous identity",
     "invalid scalar type", "invalid scalar", "invalid debug ID", "ambiguous fields",
     "ambiguous reference", "unresolved reference", "no complete stream", "multiple complete streams",
 }

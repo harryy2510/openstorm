@@ -56,14 +56,27 @@ def candidates(root, report):
     return queries
 
 
+def identity_name(value):
+    return re.sub("[-_ ]", "", value.lower()) in {
+        "process", "pid", "processid", "processidentifier", "processpid",
+        "thread", "tid", "threadid", "threadidentifier", "threadtid",
+    }
+
+
 def columns(schema):
-    fields = {}
+    fields, types = {}, []
     need(len(schema) and all(c.tag == "col" for c in schema), "invalid schema")
     for i, col in enumerate(schema):
         need(len(col.findall("mnemonic")) == len(col.findall("engineering-type")) == 1,
              "invalid schema")
         name, kind = col.findtext("mnemonic"), col.findtext("engineering-type")
         need(name and kind, "invalid schema")
+        # Only the nested thread -> process -> PID and thread -> TID
+        # projection is supported. Never silently prefer it over a peer.
+        need(not identity_name(kind) or kind == "thread", "ambiguous identity")
+        need(not identity_name(name) or (kind == "thread" and name.lower() == "thread"),
+             "ambiguous identity")
+        types.append(kind)
         key = re.sub("[-_ ]", "", name.lower())
         if key == "kdebugid":
             key = "debugid"
@@ -78,8 +91,8 @@ def columns(schema):
             if key not in ("ns", "thread"):
                 need(re.fullmatch(r"u?int(8|16|32|64)?|kdebug-id|debug-id|address", kind),
                      "invalid scalar type")
-            fields[key] = i, kind
-    return fields
+            fields[key] = i
+    return fields, types
 
 
 def decode(path, name, missing):
@@ -134,24 +147,25 @@ def decode(path, name, missing):
         stack.pop()
         if el.tag == "schema":
             need(fields is None and el.get("name") == name, "unresolved schema")
-            fields = columns(el)
-            width = len(el)
+            fields, types = columns(el)
             missing.update(set(FIELDS) - fields.keys())
         elif el.tag == "row":
-            need(fields is not None and len(el) == width, "invalid row")
+            need(fields is not None and len(el) == len(types), "invalid row")
             rows += 1
             need(rows <= MAX_ROWS, "row limit")
             for i, cell in enumerate(el):
+                need(cell.tag == types[i], "invalid scalar type")
                 el[i] = resolve(cell)
+                if re.fullmatch(r"uint(8|16|32|64)?", types[i]):
+                    integer(el[i])
             values = {}
-            for key, (index, kind) in fields.items():
+            for key, index in fields.items():
                 cell = el[index]
                 if key == "thread":
                     need(cell.tag == "thread", "invalid identity")
                     values[key] = (integer(child(child(cell, "process"), "pid")),
                                    integer(child(cell, "tid")))
                 else:
-                    need(cell.tag == kind, "invalid scalar type")
                     values[key] = integer(cell)
             if "debugid" in values:
                 need(values["debugid"] < 2**32, "invalid debug ID")

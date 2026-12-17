@@ -101,6 +101,7 @@ def join(stream, target, observer, anchors, coverage):
     """
     pid, tid = target
     marks, rows, calls, linked = [], [], {}, set()
+    active = Counter()
     last = -1
     live = running = blocked = waiting = False
     source = ("unknown", None, None, None)
@@ -114,6 +115,10 @@ def join(stream, target, observer, anchors, coverage):
             need(who == target, "reused target identity")
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
+        if e.code in (NEW, EXIT):
+            # A call cannot span a lifetime boundary, including a timer
+            # interrupt on an otherwise unrelated source thread.
+            need(not active[e.a], "reused thread ID")
         if e.code == NEW and e.a == tid:
             need(birth is None and e.b == pid, "reused thread ID")
             birth = e.ns
@@ -127,8 +132,13 @@ def join(stream, target, observer, anchors, coverage):
             if e.code & 3 == 1:
                 need(key not in calls, "ambiguous initiating event")
                 calls[key] = e
+                active[e.tid] += 1
             elif e.code & 3 == 2:
                 opened = calls.pop(key, None)
+                if opened is not None:
+                    active[e.tid] -= 1
+                    if not active[e.tid]:
+                        del active[e.tid]
                 if opened in linked:
                     need(e.ns > opened.ns and (key[1] != TIMER or e.a == opened.a),
                          "mismatched initiating event")
