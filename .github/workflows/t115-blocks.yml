@@ -1,0 +1,82 @@
+name: T115 Find worker visit blocks (407)
+on:
+  push:
+    branches: [diag/407-t115-blocks]
+permissions:
+  contents: read
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 100
+    env:
+      BASE: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      PATCHED: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.PATCHED }}
+          path: pinned
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin both sources and instrument only disposable worktrees
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C pinned rev-parse HEAD)" = "$PATCHED"
+          test "$(git -C pinned rev-parse HEAD^2)" = "$BASE"
+          git -C pinned diff --exit-code "$BASE" "$PATCHED" -- crates/storm-{app,perf,search,workspace}
+          {
+            echo "workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            git -C pinned show -s --format='%H %T %s' "$BASE" "$PATCHED"
+            sw_vers
+            uname -m
+            rustc -vV
+            cargo -V
+          } | tee evidence/source.txt
+          git -C pinned worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          git -C pinned worktree add --detach "$RUNNER_TEMP/patch" "$PATCHED"
+          for side in base patch; do
+            root="$RUNNER_TEMP/$side"
+            python3 -I .github/t115_blocks_inject.py "$root"
+            git -C "$root" add -N crates/visit-clock
+            git -C "$root" diff -- crates > "evidence/$side.patch"
+            git -C "$root" diff -- Cargo.lock > "evidence/$side.lock.patch"
+          done
+          cmp evidence/{base,patch}.patch
+      - name: Build once per source with one shared harness
+        id: builds
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in base patch; do
+            root="$RUNNER_TEMP/$side"
+            if [[ "$side" == base ]]; then
+              (cd "$root" && cargo build --locked --release --bin storm-perf --bin openstorm)
+              cp target/release/storm-perf "$RUNNER_TEMP/storm-perf"
+            else
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/patch-target"
+              (cd "$root" && cargo build --locked --release --bin openstorm)
+            fi
+            cp "$CARGO_TARGET_DIR/release/openstorm" "$root/openstorm"
+          done
+          shasum -a 256 "$RUNNER_TEMP"/{base/openstorm,patch/openstorm,storm-perf} > evidence/binaries.sha256
+      - name: Collect fixed visit blocks with matched and observer controls
+        run: python3 -I .github/t115_blocks.py
+      - name: Confirm executable identities
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' }}
+        run: shasum -a 256 -c evidence/binaries.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: t115-blocks-407-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
