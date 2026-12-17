@@ -112,6 +112,27 @@ class Export(unittest.TestCase):
             conflict = extra_column(xml(), "uint64", "<uint64>99</uint64>").replace("metadata", alias)
             with self.subTest(alias), self.assertRaisesRegex(Unsupported, "ambiguous fields"):
                 choose([("1", "main", conflict)], {})
+        for kind in ("debug-id", "kdebug-id"):
+            cell = f"<{kind}>0</{kind}>"
+            duplicate = extra_column(xml(), kind, cell)
+            with self.subTest(kind), self.assertRaisesRegex(Unsupported, "ambiguous fields"):
+                choose([("1", "main", duplicate)], {})
+            # A different mnemonic cannot hide a second stream, even if its
+            # debug IDs would fail every control.
+            without_id = xml(fields=[f for f in FIELDS if f != "kdebug-id"])
+            typed = extra_column(without_id, kind, cell)
+            second = ("1", "main", typed)
+            self.assertEqual(choose([second], {}), [e._replace(code=0) for e in ROWS])
+            with self.subTest(kind), self.assertRaisesRegex(Unsupported, "multiple complete"):
+                choose([full, second], {})
+            missing = xml(fields=[f for f in FIELDS if f not in ("kdebug-id", "arg1")])
+            conflict = extra_column(missing, kind, cell)
+            with self.subTest(kind), self.assertRaisesRegex(Unsupported, "ambiguous fields"):
+                choose([full, ("1", "main", conflict.replace("metadata", "arg1"))], {})
+            for bad, reason in [(f'<{kind} ref="999"/>', "unresolved reference"),
+                                (f"<{kind}>0x100000000</{kind}>", "invalid scalar")]:
+                with self.subTest(bad), self.assertRaisesRegex(Unsupported, reason):
+                    choose([full, ("1", "main", extra_column(missing, kind, bad))], {})
         for key in ("process", "pid", "tid", "thread-id", "process-id"):
             # A second identity must never be treated as unrelated metadata.
             cell = "<process><pid>99</pid></process>" if key == "process" else f"<{key}>99</{key}>"
@@ -138,7 +159,7 @@ class Export(unittest.TestCase):
             ("uint64", "<string/>"), ("uint64", "<uint64>invalid</uint64>"),
             ("int64", "<int64>invalid</int64>"), ("uint8", "<uint8>256</uint8>"),
             ("int8", "<int8>-129</int8>"), ("int8", "<int8>128</int8>"),
-            ("debug-id", "<debug-id>0x100000000</debug-id>"), ("address", "<address/>"),
+            ("address", "<address/>"),
         ]:
             malformed = extra_column(partial[2], kind, cell)
             with self.subTest(cell), self.assertRaisesRegex(Unsupported, "invalid scalar"):
@@ -238,6 +259,7 @@ class Export(unittest.TestCase):
                 report = Path(temp) / "report.json"
                 supply = writer([("1", "main", data)])
                 with patch.dict(os.environ, env), patch.object(measure, "REPORT", report), \
+                        patch.object(os, "uname") as uname, \
                         patch.object(measure, "record", side_effect=lambda f, *_: (f/"trace", *OBS)) as record, \
                         patch.object(measure, "builds") as builds, patch.object(measure, "sample") as sample, \
                         patch.object(probe, "select", side_effect=lambda t, r: selection.select(t, r, supply)), \
@@ -245,6 +267,7 @@ class Export(unittest.TestCase):
                         patch.object(probe.threading, "get_native_id", return_value=WRITER[1]), \
                         patch.object(probe.signal, "alarm") as alarm, \
                         redirect_stderr(logs), redirect_stdout(logs):
+                    uname.return_value.machine = "arm64"
                     probe.main()
                     self.assertEqual([c.args[0] for c in alarm.call_args_list], [900, 0])
                     record.assert_called_once()

@@ -64,7 +64,8 @@ def identity_name(value):
 
 
 INTEGER = re.compile(r"(u?)int(8|16|32|64)?")
-RAW = {"kdebug-id", "debug-id", "address"}
+TYPED_FIELDS = {"sample-time": "ns", "thread": "thread",
+                "debug-id": "debugid", "kdebug-id": "debugid"}
 
 
 def columns(schema):
@@ -80,7 +81,7 @@ def columns(schema):
         need(not identity_name(kind) or kind == "thread", "ambiguous identity")
         need(not identity_name(name) or (kind == "thread" and name.lower() == "thread"),
              "ambiguous identity")
-        need(INTEGER.fullmatch(kind) or kind in RAW | {"thread", "sample-time", "string"},
+        need(INTEGER.fullmatch(kind) or kind in TYPED_FIELDS or kind in ("address", "string"),
              "invalid scalar type")
         types.append(kind)
         key = re.sub("[-_ ]", "", name.lower())
@@ -88,8 +89,8 @@ def columns(schema):
             key = "ns"
         elif key == "kdebugid":
             key = "debugid"
-        if kind in ("sample-time", "thread"):
-            typed = "ns" if kind == "sample-time" else "thread"
+        if kind in TYPED_FIELDS:
+            typed = TYPED_FIELDS[kind]
             need(key not in FIELDS or key == typed, "ambiguous fields")
             key = typed
         elif key in ("ns", "thread"):
@@ -97,8 +98,7 @@ def columns(schema):
         if key in FIELDS:
             need(key not in fields, "ambiguous fields")
             if key not in ("ns", "thread"):
-                need(INTEGER.fullmatch(kind) or kind in RAW,
-                     "invalid scalar type")
+                need(kind != "string", "invalid scalar type")
             fields[key] = i
     return fields, types
 
