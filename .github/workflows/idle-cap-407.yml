@@ -1,0 +1,35 @@
+name: T119 single launcher CPU capability 407
+on:
+  push:
+    branches: [diag/407-t119-cap]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  probe:
+    if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Authenticate original main A
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GODEBUG: netdns=go
+          RES_OPTIONS: "timeout:1 attempts:2"
+        run: python3 -I scripts/idle-cap-407.py fetch
+      - name: Try one PID attachment and export only running main thread samples
+        timeout-minutes: 5
+        run: python3 -I scripts/idle-cap-407.py probe
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v4
+        if: always()
+        with:
+          name: idle-cap-407-${{ github.run_id }}
+          path: ${{ runner.temp }}/idle-cap-407.json
+          retention-days: 7
+          if-no-files-found: error
