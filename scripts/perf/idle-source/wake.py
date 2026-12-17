@@ -101,6 +101,7 @@ def join(stream, target, observer, anchors, coverage):
     """
     pid, tid = target
     marks, rows, calls, linked = [], [], {}, set()
+    identities, ended = {}, set()
     last = -1
     live = running = blocked = waiting = False
     source = ("unknown", None, None, None)
@@ -110,10 +111,25 @@ def join(stream, target, observer, anchors, coverage):
         need(e.ns >= last and e.code not in (LOSS, RETRO), "lost or reordered events")
         last = e.ns
         who = e.pid, e.tid
+        # A source may predate recording. Once observed, its PID must
+        # stay fixed and exit is terminal, even between two callouts.
+        need(e.tid not in ended and identities.setdefault(e.tid, e.pid) == e.pid,
+             "reused thread ID")
         if e.tid == tid:
             need(who == target, "reused target identity")
+            # Check before applying this row. The outgoing thread emits
+            # the switch, and only subsequent rows can use the incoming
+            # thread. Neither NEW nor READY puts a reader on CPU.
+            need(running, "off-CPU reader executing")
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
+        if e.code == NEW:
+            need(e.a not in ended and e.a not in identities, "reused thread ID")
+            identities[e.a] = e.b
+        if e.code == EXIT:
+            need(e.a not in ended and ((identities.get(e.a), e.a), TIMER) not in calls
+                 and ((identities.get(e.a), e.a), WRITE) not in calls, "reused thread ID")
+            ended.add(e.a)
         if e.code == NEW and e.a == tid:
             need(birth is None and e.b == pid, "reused thread ID")
             birth = e.ns
@@ -130,19 +146,28 @@ def join(stream, target, observer, anchors, coverage):
             elif e.code & 3 == 2:
                 opened = calls.pop(key, None)
                 if opened in linked:
-                    need(e.ns > opened.ns and (key[1] != TIMER or e.a == opened.a),
+                    # XNU timer_call.c:1014-1043 emits the same call,
+                    # function and first parameter on both edges.
+                    need(e.ns > opened.ns and (key[1] != TIMER or
+                         (e.a, e.b, e.c) == (opened.a, opened.b, opened.c)),
                          "mismatched initiating event")
                     linked.remove(opened)
+        if (e.code == READY and e.a == tid) or (e.code in (SWITCH, HANDOFF) and e.b == tid):
+            need(live, "invalid target lifetime")
         if not live:
             continue
         if e.code == BLOCK and who == target:
+            need(running and not blocked, "ambiguous block")
             blocked = True
         if e.code == READY and e.a == tid:
-            need(not running and ready is None, "ambiguous wake")
+            # Startup can make a new thread runnable. Preemption leaves
+            # it runnable, so a later wake needs a recorded block.
+            need(not running and ready is None and (start is None or waiting), "ambiguous wake")
             ready = e.ns
             timer = calls.get((who, TIMER))
             write = calls.get((who, WRITE))
             source = ("unknown", None, None, None)
+            need(not (timer and write), "ambiguous initiating event")
             if waiting and timer and timer.a and e.c == 1:
                 source = ("timeout", who, timer.ns, timer.a)
                 linked.add(timer)
@@ -150,8 +175,12 @@ def join(stream, target, observer, anchors, coverage):
                 source = ("write", who, write.ns, write.a)
                 linked.add(write)
         if e.code in (SWITCH, HANDOFF):
+            if who == target and e.b == tid:
+                # MACH_SCHED can resume self without thread_dispatch.
+                need(e.code == SWITCH and not blocked, "ambiguous self switch")
+                continue
             if who == target:
-                need(running and e.ns > start, "unpaired switch out")
+                need(e.ns > start, "unpaired switch out")
                 rows.append((start, e.ns, ready, source))
                 need(len(rows) <= 100_000, "excessive target events")
                 waiting, blocked, running, ready = blocked, False, False, None

@@ -785,7 +785,7 @@ These independent tasks use separate hosted Mac Actions jobs and disposable rele
 - done when: Actions `wake_source_control` distinguishes a known explicit wake from a timer and an unrelated thread, requiring the correct source and target. `wake_source_join` rejects ambiguous links, reused IDs, lost events and clock drift. Only after the control succeeds, compare 0955c40 and 294326b in AB, BA, AA and BB order with untraced controls and the original focused 30 s handshake. Use actual process-age intersections with 4–8 and 12–16 s. Retain focus, launcher counts, independent process and main CPU endpoints, rejected reads and coverage. Report source counts and disjoint running time, unknown and boundary intervals separately. Neither cadence nor a later callback identifies a source.
 
 ### T129 Check System Trace exports against known wake sources
-- status: todo
+- status: done
 - needs: T127
 - crates: scripts/perf/idle-source, .github/workflows/idle-source.yml
 - scope: [T127 found 20 name matches among 53 tables](https://github.com/harryy2510/openstorm/pull/136#issuecomment-7797902203) before inspecting fields. On one independently reviewed T129 head, use one hosted Mac control trace to inspect each plausible table by run and distinguishing attributes, then test a unique complete stream against T127's known wakes without building or launching OpenStorm.

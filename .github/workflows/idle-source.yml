@@ -10,9 +10,9 @@ permissions:
   contents: read
 jobs:
   wake_source:
-    if: github.repository == 'harryy2510/openstorm' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/T127-idle-source' && github.run_attempt == 1
+    if: github.repository == 'harryy2510/openstorm' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/T129-wake-export' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 100
+    timeout-minutes: 20
     env:
       REVIEWED_SOURCE: ${{ github.event.pull_request.head.sha }}
     steps:
@@ -23,12 +23,19 @@ jobs:
       - run: |
           mkdir -m 700 "$RUNNER_TEMP/wake-report"
           python3 scripts/perf/idle-source/test_wake.py -v
-      - name: Prove System Trace linkage before building or starting either app
-        run: python3 scripts/perf/idle-source/measure.py
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+          python3 scripts/perf/idle-source/test_export.py -v
+      - name: Inspect one private System Trace against known controls
+        run: python3 scripts/perf/idle-source/probe.py
+      - id: report
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: wake-source-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/wake-report/report.json
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: error
+      - if: always() && steps.report.outputs.artifact-url
+        env:
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
+        run: |
+          echo "[Reviewed head]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$REVIEWED_SOURCE) · [Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT) · [Sanitized report]($REPORT_URL)" >> "$GITHUB_STEP_SUMMARY"

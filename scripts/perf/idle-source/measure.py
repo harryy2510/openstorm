@@ -74,7 +74,7 @@ end = time.monotonic_ns()
 t.join()
 print(a, end, *span, flush=True)
 time.sleep(.02)
-""", str(one), str(two)], pass_fds=(one, two), stdout=sp.PIPE, bufsize=0)
+""", str(one), str(two)], pass_fds=(one, two), stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0)
     try:
         need(select.select([child.stdout], [], [], 3)[0], "control not ready")
         tid, begin = map(int, child.stdout.readline(128).split())
@@ -107,24 +107,29 @@ def export(trace, folder, *args):
     return xml
 
 
+def record(folder, work, slot):
+    trace = folder / "private.trace"
+    proc = sp.Popen(["xcrun", "xctrace", "record", "--template", "System Trace",
+                     "--all-processes", "--time-limit", "12s" if slot is None else "50s",
+                     "--output", trace], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        sleep(5)
+        need(proc.poll() is None, "System Trace unavailable")
+        a = mark(193)
+        target, interval, expected, noise = work()
+        b = mark(194)
+        need(proc.wait(timeout=100) == 0, "capture unavailable")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return trace, [a, b], target, interval, expected, noise
+
+
 def capture(work, slot):
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         folder = Path(temp)
-        trace = folder / "private.trace"
-        proc = sp.Popen(["xcrun", "xctrace", "record", "--template", "System Trace",
-                         "--all-processes", "--time-limit", "12s" if slot is None else "50s",
-                         "--output", trace], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        try:
-            sleep(5)
-            need(proc.poll() is None, "System Trace unavailable")
-            a = mark(193)
-            target, interval, expected, noise = work()
-            b = mark(194)
-            need(proc.wait(timeout=100) == 0, "capture unavailable")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        trace, (a, b), target, interval, expected, noise = record(folder, work, slot)
         toc = ET.parse(export(trace, folder, "--toc"))
         tables = [t.get("schema", "") for t in toc.findall("./run/data/table")]
         candidates = [s for s in tables if re.fullmatch("[a-zA-Z0-9._-]{1,80}", s)
