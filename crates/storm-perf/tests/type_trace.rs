@@ -141,8 +141,9 @@ struct Slot {
 
 fn ordered(slots: &[Slot]) -> bool {
     let mut seen = HashSet::new();
-    let pairs = slots
-        .chunks_exact(2)
+    let (slot_pairs, _) = slots.as_chunks::<2>();
+    let pairs = slot_pairs
+        .iter()
         .map(|pair| [pair[0].mode, pair[1].mode].concat());
     slots.len() == 8
         && pairs.eq(["AB", "BA", "AA", "BB"])
