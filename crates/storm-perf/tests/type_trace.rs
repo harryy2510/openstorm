@@ -6,7 +6,15 @@ use serde_json::{Value, json};
 
 const ORDER: [&str; 8] = ["A", "B", "B", "A", "A", "A", "B", "B"];
 type Stamp = [u64; 3];
-type Phases = Vec<Option<[Stamp; 2]>>;
+type Phases = Vec<Option<PhasesForKey>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PhasesForKey {
+    Reentrant(Stamp, Stamp),
+    Deferred(Stamp, Stamp),
+}
+
+use PhasesForKey::{Deferred, Reentrant};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +22,7 @@ struct Key {
     ordinal: usize,
     start: Stamp,
     returned: Stamp,
+    paint_before_return: bool,
     paint: Option<Stamp>,
     d14_ns: Option<u64>,
 }
@@ -59,14 +68,27 @@ fn reconcile(keys: &[Key], frames: &Frames) -> Option<Phases> {
         previous = key.returned;
         match (key.paint, key.d14_ns) {
             (Some(paint), Some(ns)) => {
-                let draw = delta(key.returned, paint)?;
-                if dispatch[0].checked_add(draw[0])? != ns || *samples.next()? != ns / 1000 {
+                let phases_for_key = if key.paint_before_return {
+                    let to_paint = delta(key.start, paint)?;
+                    let to_return = delta(paint, key.returned)?;
+                    if dispatch[0].checked_sub(to_return[0])? != ns {
+                        return None;
+                    }
+                    Reentrant(to_paint, to_return)
+                } else {
+                    let to_paint = delta(key.returned, paint)?;
+                    if dispatch[0].checked_add(to_paint[0])? != ns {
+                        return None;
+                    }
+                    previous = paint;
+                    Deferred(dispatch, to_paint)
+                };
+                if *samples.next()? != ns / 1000 {
                     return None;
                 }
-                previous = paint;
-                phases.push(Some([dispatch, draw]));
+                phases.push(Some(phases_for_key));
             }
-            (None, None) => {
+            (None, None) if !key.paint_before_return => {
                 missed += 1;
                 phases.push(None);
             }
@@ -94,6 +116,7 @@ fn type_trace_reconcile() {
             ordinal,
             start: [base; 3],
             returned: [base + 950, base, base + 3000],
+            paint_before_return: false,
             paint: ns.map(|n| [base + n, base + 500, base + 6000]),
             d14_ns: ns,
         });
@@ -101,9 +124,9 @@ fn type_trace_reconcile() {
     assert_eq!(&frames.samples_us[..2], &[1, 2]);
     let valid = |keys: &[Key]| reconcile(keys, &frames).is_some();
     let phases = reconcile(&keys, &frames).unwrap();
-    assert_eq!(phases[0], Some([[950, 0, 3000], [1048, 500, 3000]]));
+    assert_eq!(phases[0], Some(Deferred([950, 0, 3000], [1048, 500, 3000])));
     assert_eq!(phases[1], None);
-    assert_eq!(phases[2], Some([[950, 0, 3000], [1052, 500, 3000]]));
+    assert_eq!(phases[2], Some(Deferred([950, 0, 3000], [1052, 500, 3000])));
     assert_eq!(phases[999], None);
     assert!(!valid(&keys[1..]));
     let reject = |change: fn(&mut Vec<Key>)| {
@@ -121,6 +144,26 @@ fn type_trace_reconcile() {
     reject(|k| k[2].paint.as_mut().unwrap()[2] = 0);
     reject(|k| k[2].returned[0] = u64::MAX);
     reject(|k| k[2].paint.as_mut().unwrap()[0] = 0);
+    reject(|k| k[1].paint_before_return = true);
+    reject(|k| k[2].paint_before_return = true);
+
+    let mut sync = keys.clone();
+    sync[0].paint_before_return = true;
+    sync[0].returned = [3000, 700, 8000];
+    assert_eq!(
+        reconcile(&sync, &frames).unwrap()[0],
+        Some(Reentrant([1998, 500, 6000], [1002, 200, 2000]))
+    );
+    for (clock, paint) in sync[0].paint.unwrap().into_iter().enumerate() {
+        let mut bad = sync.clone();
+        bad[0].returned[clock] = paint - 1;
+        assert!(!valid(&bad));
+        let mut bad = sync.clone();
+        bad[1].start[clock] = sync[0].returned[clock] - 1;
+        assert!(!valid(&bad));
+    }
+    sync[0].d14_ns = Some(1999);
+    assert!(!valid(&sync));
     let mut altered = frames.clone();
     altered.missed = usize::MAX;
     assert!(reconcile(&keys, &altered).is_none());
@@ -169,9 +212,21 @@ fn comparisons(traces: &[(usize, Phases)]) -> Vec<Value> {
         let mut late = Vec::new();
         let mut on_time = Vec::new();
         for (slot, keys) in traces {
-            if let Some([dispatch, draw]) = keys[ordinal] {
-                let row = json!({"slot": slot, "dispatch_ns": dispatch, "to_paint_ns": draw});
-                if dispatch[0] + draw[0] > 8_000_000 {
+            if let Some(phases) = keys[ordinal] {
+                let (elapsed, row) = match phases {
+                    Reentrant(to_paint, to_return) => (
+                        to_paint[0],
+                        json!({
+                            "slot": slot, "start_to_paint_ns": to_paint,
+                            "paint_to_return_ns": to_return,
+                        }),
+                    ),
+                    Deferred(dispatch, to_paint) => (
+                        dispatch[0] + to_paint[0],
+                        json!({"slot": slot, "dispatch_ns": dispatch, "to_paint_ns": to_paint}),
+                    ),
+                };
+                if elapsed > 8_000_000 {
                     late.push(row);
                 } else {
                     on_time.push(row);
@@ -227,14 +282,19 @@ fn type_trace_evidence() {
 
     let mut a = vec![None; 1000];
     let mut b = a.clone();
-    a[2] = Some([[7_000_001, 1, 2], [1_000_000, 3, 4]]);
-    b[2] = Some([[7_000_000, 5, 6], [1_000_000, 7, 8]]);
+    a[2] = Some(Deferred([7_000_001, 1, 2], [1_000_000, 3, 4]));
+    b[2] = Some(Deferred([7_000_000, 5, 6], [1_000_000, 7, 8]));
     b[1] = b[2];
-    let rows = comparisons(&[(0, a), (4, b)]);
+    let mut c = vec![None; 1000];
+    c[2] = Some(Reentrant([8_000_000, 9, 10], [500, 11, 12]));
+    let rows = comparisons(&[(0, a), (4, b), (5, c)]);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["ordinal"], 2);
     assert_eq!(rows[0]["late"][0]["slot"], 0);
     assert_eq!(rows[0]["on_time"][0]["slot"], 4);
+    let sync = &rows[0]["on_time"][1];
+    assert_eq!(sync["start_to_paint_ns"], json!([8_000_000, 9, 10]));
+    assert_eq!(sync["paint_to_return_ns"], json!([500, 11, 12]));
     let draw = &rows[0]["on_time"][0]["to_paint_ns"];
     assert_eq!(*draw, json!([1000000, 7, 8]));
 }
