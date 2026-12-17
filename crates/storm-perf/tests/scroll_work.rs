@@ -436,20 +436,12 @@ fn t119_isolated_scroll() {
     let source = write_source(&dir, 10_000).unwrap();
     let order = [
         ("trace", "AB"),
-        ("ordinary", "BA"),
         ("trace", "AA"),
-        ("ordinary", "BB"),
         ("trace", "BB"),
-        ("ordinary", "AA"),
         ("trace", "BA"),
-        ("ordinary", "AB"),
-        ("ordinary", "BA"),
         ("trace", "BA"),
-        ("ordinary", "AA"),
         ("trace", "BB"),
-        ("ordinary", "BB"),
         ("trace", "AA"),
-        ("ordinary", "AB"),
         ("trace", "AB"),
     ];
     fs::write(dir.join("order.json"), json!(order).to_string()).unwrap();

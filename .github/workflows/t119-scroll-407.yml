@@ -1,7 +1,7 @@
-name: T119 native scroll work and throughput
+name: T119 delivered colors and rebuild work
 on:
   push:
-    branches: [diag/407-t119-work]
+    branches: [diag/407-t119-colors]
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -29,8 +29,8 @@ jobs:
         run: |
           mkdir evidence
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = a21f4adf185f751d93a6aebfd4d152814b77ed06
-          test "$(git rev-parse HEAD^^)" = "$B"
+          test "$(git rev-parse HEAD^^)" = a21f4adf185f751d93a6aebfd4d152814b77ed06
+          test "$(git rev-parse HEAD^^^)" = "$B"
           test "$(git rev-parse "$B^1")" = "$A"
           test "$(git rev-parse "$B^2")" = "$PR_HEAD"
           printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$A" "$B" "$PR_HEAD" > evidence/source.txt
@@ -74,7 +74,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: t119-work-${{ github.run_id }}
+          name: t119-colors-${{ github.run_id }}
           path: evidence/
           retention-days: 7
           if-no-files-found: error

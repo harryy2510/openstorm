@@ -102,3 +102,51 @@ accepted = """self.paint_operations
         true"""
 replace(accepted, "crate::T119_SCENE.set(crate::T119_SCENE.get() + 1);\n        " + accepted)
 save_patch(file, before, text)
+
+# No timing changes to the ordinary executable. Charge delivery outside
+# the step separately. Preserve the actual eviction and all shaping calls.
+text = editor.read_text()
+begin = text.index("    fn finish_highlight(")
+end = text.index("    fn styled_rows", begin)
+prefix, text, suffix = text[:begin], text[begin:end], text[end:]
+replace("        let changed = self", """        let stamp = |p: &Probe| p.stamp();
+        let observer = self.work.clone();
+        let now = || observer.as_ref().map(stamp).unwrap_or_default();
+        let t0 = now();
+        let changed = self""")
+replace("        self.sync_highlights(cx);", """        let t1 = now();
+        self.sync_highlights(cx);
+        let t2 = now();""")
+replace("            cx.notify();\n        }", """            cx.notify();
+        }
+        if let Some(p) = &observer {
+            p.delivery([t0, t1, t2, now()]);
+        }""")
+text = prefix + text + suffix
+if side == "B":
+    replace("    viewport: RefCell<Option<PreparedViewport>>,", """    viewport: RefCell<Option<PreparedViewport>>,
+    displaced: RefCell<Option<PreparedViewport>>,""")
+    replace("            viewport: RefCell::default(),", """            viewport: RefCell::default(),
+            displaced: RefCell::default(),""")
+    replace("let removed = self.viewport.take().is_some();", """let prior = self.viewport.take();
+            let removed = prior.is_some();
+            if removed && self.work.is_some() {
+                self.displaced.replace(prior);
+            }""")
+    replace("        let lines = Rc::new(lines);\n        if reusable {", """        let lines = Rc::new(lines);
+        if let Some(old) = self.displaced.take()
+            && let Some(probe) = &self.work
+        {
+            let mut counts = [0; 3];
+            for (display, line, _) in lines.iter() {
+                if old.visible.contains(display) {
+                    let prior = &old.lines[*display - old.visible.start].1;
+                    let group = if !reusable || old.style != style { 2 }
+                        else { usize::from(prior.colors != line.colors) };
+                    counts[group] += 1;
+                }
+            }
+            probe.colors(counts);
+        }
+        if reusable {""")
+editor.write_text(text)

@@ -109,3 +109,23 @@ for i, (mode, sides) in enumerate(read("order.json")):
                     for cut in sorted({700} | {c[1] for c in changes if c})}
 assert len(checksums) == 1
 (root / "transitions.json").write_text(json.dumps(report, indent=2))
+
+# A gap rebuild is not part of D14. Only label complete, single measured
+# rebuilds with a compatible viewport and exactly the expected overlap.
+rows = []
+for path in sorted(root.glob("*-trace.json")):
+    steps = read(path.name)["steps"]
+    for s in steps:
+        same, changed, incompatible = s["same_changed_incompatible"][1]
+        overlap = max(0, min(s["before"][1], s["after"][1]) - s["after"][0])
+        label = "other"
+        if (s["rebuilds"] == [0, 1] and s["evictions"] == [1, 0]
+                and s["gap_jobs"][1] == 1 and not s["gap_layouts"] and not s["jobs"][1]
+                and s["elapsed_ns"] is not None and overlap):
+            assert same + changed + incompatible == s["text"][1] == overlap
+            label = "incompatible" if incompatible else "changed" if changed else "identical"
+        rows.append(dict(file=path.name, index=s["index"], group=label,
+                         same=same, changed=changed, incompatible=incompatible,
+                         delivery_cpu_ns=s["delivery_cpu_ns"], phase_cpu_ns=s["cpu_ns"],
+                         elapsed_ns=s["elapsed_ns"]))
+(root / "colors.json").write_text(json.dumps(rows))

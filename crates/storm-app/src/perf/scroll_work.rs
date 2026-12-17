@@ -50,6 +50,7 @@ impl Record {
             "before": [self.before.start, self.before.end],
             "after": [self.after.start, self.after.end],
             "elapsed_ns": self.elapsed.map(|d| d.as_nanos()),
+            "delivery_cpu_ns": w.delivery, "same_changed_incompatible": w.colors,
             "native": w.native, "witness_ns_checksum": self.witness,
             "cpu_ns": w.cpu.map(|d| d.as_nanos()), "canvas": w.canvas,
             "evictions": w.evictions, "rebuilds": w.rebuilds, "gap_layouts": w.gap_layouts,

@@ -15,6 +15,8 @@ pub enum Phase {
 #[derive(Default, Debug, PartialEq)]
 pub struct Work {
     pub cpu: [Duration; 3],
+    pub delivery: [[u128; 3]; 2],
+    pub colors: [[usize; 3]; 2],
     pub native: [[usize; 5]; 3],
     pub canvas: [f32; 2],
     /// In the preceding gap, then during the measured step.
@@ -232,4 +234,46 @@ mod tests {
         drop(Probe::time(&probe, Phase::Paint));
         assert_eq!(observer.take(), Work::default());
     }
+}
+
+impl Probe {
+    pub(crate) fn stamp(&self) -> Duration {
+        (self.0.borrow().cpu)()
+    }
+
+    // Separate CPU for finish, follow-up sync and invalidation/notification.
+    pub(crate) fn delivery(&self, marks: [Duration; 4]) {
+        let mut state = self.0.borrow_mut();
+        if state.started {
+            let slot = usize::from(state.previous.is_some());
+            for (i, pair) in marks.windows(2).enumerate() {
+                state.work.delivery[slot][i] += (pair[1] - pair[0]).as_nanos();
+            }
+        }
+    }
+
+    pub(crate) fn colors(&self, counts: [usize; 3]) {
+        let mut state = self.0.borrow_mut();
+        if state.started {
+            let slot = usize::from(state.previous.is_some());
+            for (dest, count) in state.work.colors[slot].iter_mut().zip(counts) {
+                *dest += count;
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_work_delivery_cpu() {
+    let probe = Probe::new(Instant::now);
+    probe.begin(0..38);
+    probe.take();
+    probe.delivery([1, 3, 7, 8].map(Duration::from_nanos));
+    probe.begin(10..48);
+    probe.delivery([2, 5, 6, 8].map(Duration::from_nanos));
+    probe.colors([7, 21, 0]);
+    let work = probe.take();
+    assert_eq!(work.delivery, [[2, 4, 1], [3, 1, 2]]);
+    assert_eq!(work.colors, [[0; 3], [7, 21, 0]]);
+    assert_eq!(probe.take().delivery, [[0; 3]; 2]);
 }
