@@ -102,6 +102,8 @@ For the ordinary reference report, require literal `true` for both `idle.active_
 
 ## Find in Files worker evidence
 
+For the one-shot T128 comparison, keep the historical pair separate from the pair with identical search sources. The disposable observer wraps the original open once and stores its result code alongside the inner elapsed and worker CPU endpoints. The T113 outer clock includes the observer. Reconcile its unrounded sum before comparing individual files (`scripts/perf/find-opens/clock.rs:70-112`, `pairs.py:29-73`). Compare B minus A in both orders against the larger absolute AA or BB difference at that same ordinal and file (`pairs.py:76-110`). The disabled slots retain the branch and recover IDs from the snapshot after timing (`inject.py:58-70`). Neither clock identifies the cause of an excess.
+
 In the macOS `perf-report` artifact, check one `find_worker` line in each `target/perf/pr/find-in-files-{round}.log` for rounds 0, 1 and 2. Match `pr` to `perf-report.json` (candidate) and `main` to `perf-main.json` (baseline). Use `samples.find_in_files_first_ms[round]` within that report even when main runs first. The reports preserve each role's order (`crates/storm-perf/src/main.rs:150-167,259-268,333-345,540-548`). A missing legacy record means unknown.
 
 Check each report's `idle.role`, `idle.revision` and `idle.run_id` as in Ordinary editor evidence above. Match the candidate to the PR workflow and the tested merge's two parents. Check the baseline against its own successful main push run. Both roles share the source in a self-comparison. Keep injected runs under `target/perf-search-self` separate (`.github/workflows/ci.yml:208-210,239,273-281`).

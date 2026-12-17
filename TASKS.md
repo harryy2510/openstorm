@@ -785,7 +785,7 @@ These independent tasks use separate hosted Mac Actions jobs and disposable rele
 - done when: Actions `wake_source_control` distinguishes a known explicit wake from a timer and an unrelated thread, requiring the correct source and target. `wake_source_join` rejects ambiguous links, reused IDs, lost events and clock drift. Only after the control succeeds, compare 0955c40 and 294326b in AB, BA, AA and BB order with untraced controls and the original focused 30 s handshake. Use actual process-age intersections with 4–8 and 12–16 s. Retain focus, launcher counts, independent process and main CPU endpoints, rejected reads and coverage. Report source counts and disjoint running time, unknown and boundary intervals separately. Neither cadence nor a later callback identifies a source.
 
 ### T128 Compare individual Find opens on matched revisions
-- status: todo
+- status: done
 - needs: T113, T108
 - crates: scripts/perf/find-opens, .github/workflows/find-opens.yml
 - scope: [Paired blocks](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7795659534) lack per-open CPU and [adjacent probes](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7796750212) used B alone. Bracket only the worker's existing `fs::File::open(&path)` closure with elapsed and worker user and system CPU clocks. Compare dc07029 with [34f33c3](https://github.com/harryy2510/openstorm/commit/34f33c3cb494039d8cb5540dfd20314e9075aac1), then independently compare 0955c40 with 3e2cd92 where search sources match. Preserve each revision's own stage clocks. No extra opens, path rotation or replacement traversal. Keep observer costs visible. The [older pair](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7783761750) predates comparable instrumentation.
