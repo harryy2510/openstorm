@@ -64,3 +64,30 @@ edit(app / "src/main.rs", "fn main() {", "fn main() {\n    age_apple::native::in
 idle = app / "src/perf/idle.rs"
 for anchor, probe in [('write(&begin)?;', 'mark(10)'), ('let (active, line) = cx.update(|cx| {', 'dump()')]:
     edit(idle, '        ' + anchor, '        age_apple::native::' + probe + ';\n        ' + anchor)
+
+# Distinguish application event dispatch from window delivery and update passes.
+# No event properties, objects or addresses are retained.
+platform = mac / "src/platform.rs"
+anchor = '            decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);\n            decl.register()'
+edit(platform, anchor, """
+            // SAFETY: GPUIApplication directly subclasses NSApplication. The IMPs
+            // match the inherited void selectors, with one NSEvent for sendEvent:.
+            decl.add_method(sel!(sendEvent:), app_event as extern "C-unwind" fn(_, Sel, *mut AnyObject));
+            decl.add_method(sel!(updateWindows), app_update as extern "C-unwind" fn(_, Sel));
+""" + anchor)
+with platform.open("a") as out:
+    out.write("""
+extern "C-unwind" fn app_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
+    let _event = gpui_apple::native::span(13);
+    // SAFETY: forward the same receiver and NSEvent to the immediate superclass.
+    unsafe { let _: () = msg_send![super(this, class!(NSApplication)), sendEvent: event]; }
+}
+
+extern "C-unwind" fn app_update(this: &AnyObject, _: Sel) {
+    let _update = gpui_apple::native::span(14);
+    // SAFETY: forward the unmodified zero-argument method to NSApplication.
+    unsafe { let _: () = msg_send![super(this, class!(NSApplication)), updateWindows]; }
+}
+""")
+anchor = 'extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {'
+edit(mac / "src/window/native_views.rs", anchor, anchor + "\n    let _window = gpui_apple::native::span(15);")

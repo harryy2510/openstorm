@@ -22,7 +22,8 @@ REPORT = dict(run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_AT
               head=os.environ["GITHUB_SHA"], source=os.environ["SOURCE_A"],
               attribution="unknown", sites=["unused", "display_layer", "CV_step",
               "CA_frame", "draw_after_input", "view_event", "CV_output",
-              "activation_request", "runnable", "idle_command_197"],
+              "activation_request", "runnable", "idle_command_197", "begin", "finish", "init",
+              "app_send_event", "app_update_windows", "window_send_event"],
               columns="signed_site depth tick_before tick_after cpu_ns tid main",
               markers="10 begin 11 finish 12 init 100+CFRunLoopActivity phase only")
 lib = ct.CDLL(None)
@@ -58,28 +59,47 @@ def observe(pid, tid):
     lo = tick()
     size = info(pid, 15, tid, buf, len(buf))
     hi = tick()
+    if size != len(buf) or not 0 <= ns(hi-lo) < LIMIT:
+        REPORT["invalid_read"] = dict(ticks=[lo, hi], size=size)
+        stage("invalid_read")
     require(size == len(buf) and 0 <= ns(hi-lo) < LIMIT)
     return [lo, hi, sum(struct.unpack_from("=QQ", buf.raw))]
 
 
+def bounded(reads, start, end):
+    inside = [r for r in reads if start * NS <= ns(r[0]-REPORT["zero"])
+              and ns(r[1]-REPORT["zero"]) <= end * NS]
+    if len(inside) < 2:
+        return None
+    left, right = inside[0], inside[-1]
+    require(left[1] < right[0] and right[2] >= left[2])
+    return dict(bounds=[left, right],
+                covered_age_ns=[ns(left[1]-REPORT["zero"]), ns(right[0]-REPORT["zero"])],
+                observed_main_ns=right[2]-left[2])
+
+
 def exposures(pid, tid):
     windows = {}
+    REPORT["observations"] = {}
     for name, start, end in (("early", 4, 8), ("quiet", 12, 16)):
-        if age() >= end * NS - 50_000_000:
-            windows[name] = None
-            continue
-        time.sleep(max(0, start - age() / NS))
-        left = observe(pid, tid)
-        time.sleep(max(0, end - 0.020 - age() / NS))
-        right = observe(pid, tid)
-        # Discard overshoot. Never extrapolate to nominal four-second windows.
-        lo, hi = ns(left[1]-REPORT["zero"]), ns(right[0]-REPORT["zero"])
-        if not (start*NS <= lo < hi and ns(right[1]-REPORT["zero"]) <= end*NS):
-            windows[name] = None
-            continue
-        require(right[2] >= left[2])
-        windows[name] = dict(bounds=[left, right], covered_age_ns=[lo, hi],
-                             observed_main_ns=right[2]-left[2])
+        # Predetermined interior readings. Keep a complete subinterval when a
+        # later wake overshoots, without clipping any CPU delta to fit.
+        reads = []
+        record = dict(entry_age_ns=age(), reads=reads, schedule=[])
+        REPORT["observations"][name] = record
+        for target in (start + 0.15, end - 0.65, end - 0.15):
+            if age() >= end * NS:
+                record["schedule"].append([target, "past_end"])
+                continue
+            time.sleep(max(0, target - age() / NS))
+            read = observe(pid, tid)
+            reads.append(read)
+            record["schedule"].append([target, "before" if ns(read[0]-REPORT["zero"]) < start*NS
+                                       else "after" if ns(read[1]-REPORT["zero"]) > end*NS
+                                       else "inside"])
+        windows[name] = bounded(reads, start, end)
+        record["usable"] = windows[name] is not None
+        stage("observations")
     return windows
 
 
@@ -100,7 +120,7 @@ def parse(rows, main):
             require(s == -site and depth == level)
             spans.append((tid, s, start, hi, cpu-initial, level))
         require(depth == len(stack))
-        if 1 <= site <= 9:
+        if 1 <= site <= 9 or 13 <= site <= 15:
             stack.append((site, lo, cpu, depth))
         elif site >= 100:
             require(flag and site in (101, 102, 104, 132, 164, 228))
@@ -146,7 +166,7 @@ def price(window, main, spans, phases):
         until = -1
         total = 0
         for start, _, end, site, cpu in sorted(complete):
-            if (native and site > 7) or start < until:
+            if (native and site in (8, 9)) or start < until:
                 continue
             total += cpu
             until = end
@@ -218,6 +238,17 @@ def record():
     accounting_test()
     require(lib.mach_timebase_info(ct.byref(base)) == 0 and all(base))
     REPORT.update(timebase=list(base), binary_sha256=hashlib.sha256(APP.read_bytes()).hexdigest())
+    REPORT["zero"] = 0
+    ticks = lambda seconds: seconds * NS * base[1] // base[0]
+    reads = [[ticks(i), ticks(i)+1, i*100] for i in (3, 5, 7, 9)]
+    require(bounded(reads, 4, 8)["bounds"] == reads[1:3])
+    require(bounded(reads[2:], 4, 8) is None)
+    sample = dict(bounds=[[9, 10, 0], [30, 31, 100]], observed_main_ns=100)
+    price(sample, 1, [(1, 13, 11, 22, 50, 0), (1, 15, 12, 15, 20, 1),
+                      (1, 14, 23, None, None, 0)], [])
+    require(sample["native_main_union_ns"] == sample["main_union_ns"] == 50
+            and sample["boundary_or_open"] == {"main_14": 1})
+    del REPORT["zero"]
     stage("launch")
     env = dict(os.environ, OPENSTORM_PERF="startup", OPENSTORM_PERF_IDLE_FOCUS="1")
     with tempfile.TemporaryFile() as err:

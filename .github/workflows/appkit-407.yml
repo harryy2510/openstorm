@@ -1,7 +1,7 @@
-name: T119 native callback coverage 407
+name: T119 AppKit event and window update coverage 407
 on:
   push:
-    branches: [diag/407-t119-native]
+    branches: [diag/407-t119-appkit]
 permissions:
   contents: read
 jobs:
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          fetch-depth: 6
+          fetch-depth: 8
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: native-t119-407-${{ github.run_id }}
+          name: appkit-t119-407-${{ github.run_id }}
           path: ${{ runner.temp }}/native-407.json
           retention-days: 7
           if-no-files-found: warn

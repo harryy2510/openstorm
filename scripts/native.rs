@@ -58,7 +58,7 @@ pub fn mark(id: i32) {
     if id < 0 { lane.depth = lane.depth.saturating_sub(1); }
     let depth = lane.depth;
     lane.rows.push(Edge {id, depth, before, after, cpu, tid, main});
-    if (1..=9).contains(&id) { lane.depth += 1; }
+    if matches!(id, 1..=9 | 13..=15) { lane.depth += 1; }
 }
 
 pub struct Span(i32);
