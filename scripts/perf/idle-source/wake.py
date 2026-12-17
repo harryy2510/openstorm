@@ -117,6 +117,9 @@ def join(stream, target, observer, anchors, coverage):
              "reused thread ID")
         if e.tid == tid:
             need(who == target, "reused target identity")
+            # The event thread is executing. READY names its destination
+            # separately and does not end the wait for a switch-in.
+            need(not waiting, "blocked reader executing")
         if e.code == WRITE + 1 and who == observer and e.a in (193, 194):
             marks.append(e)
         if e.code == NEW:

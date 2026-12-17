@@ -199,6 +199,8 @@ Link all six T95 typing sessions by revision, CI run, round, p50, p99 and misses
 
 ## Private wake export (T129)
 
+[XNU records the current thread](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kdebug.c#L892-L899) separately from the runnable target. In `scripts/perf/idle-source/wake.py:118-122`, reject a reader as the executing thread from a blocked switch-out until switch-in, including after the runnable edge.
+
 In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-id` engineering types identify the same field regardless of mnemonic. Reject competing assignments before joining. [XNU debug ID masks](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/kdebug.h#L60-L78) include two function bits in the 32-bit ID. Ordinary CI runs the XML fixtures through `scripts/agent/test.sh:29-34` without a capture.
 
 [System Trace](https://developer.apple.com/videos/play/wwdc2025/308/?time=229) supports blocking analysis. That does not establish a raw XML contract. The [T127 report](https://github.com/harryy2510/openstorm/pull/136#issuecomment-7797902203) counted 20 plausible tables among 53. In `scripts/perf/idle-source/selection.py` compare the run and all table attributes and decode every candidate before checking any controls. A second complete projection fails even if empty. Only the workflow summary links the reviewed head, run attempt and sanitized report. Neither outcome explains #126.

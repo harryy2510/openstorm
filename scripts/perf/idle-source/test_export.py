@@ -209,6 +209,18 @@ class Export(unittest.TestCase):
                         event(12, READY, 20)]:
                 with self.subTest(bad), self.assertRaises(Unsupported):
                     check(sorted(ROWS + [bad], key=lambda e: e.ns))
+            with self.assertRaisesRegex(Unsupported, "blocked reader executing"):
+                check([e._replace(pid=2, tid=20) if 50 <= e.ns <= 52 else e for e in ROWS])
+            # Both readers remain off CPU after READY until the switch-in.
+            for reader, ready, dispatch in [(TARGET, 51, 55), (OTHER, 9, 11)]:
+                def callout(ns):
+                    return sorted(ROWS + [event(ns, TIMER + 1, 8, who=reader),
+                                          event(ns + 1, TIMER + 2, 8, who=reader)],
+                                  key=lambda e: e.ns)
+
+                with self.subTest(reader), self.assertRaisesRegex(Unsupported, "blocked reader executing"):
+                    check(callout(ready))
+                check(callout(dispatch))
             timer_source = [e._replace(pid=3, tid=30) if 50 <= e.ns <= 52 else e for e in ROWS]
             check(timer_source)
             check(sorted(timer_source + [event(49, NEW, 30, 3)], key=lambda e: e.ns))
