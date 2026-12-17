@@ -49,11 +49,12 @@ jobs:
         shell: bash
         run: |
           for side in A B; do
+            (cd "$RUNNER_TEMP/$side" && cargo test --locked -p storm-editor --features scroll-work --lib --no-run)
             export CROSS_SIDE="$side"
             for tag in $(cat evidence/tags); do
               log="evidence/$tag.$side.log"
-              (cd "$RUNNER_TEMP/$side" && CROSS_TAG="$tag" cargo test --locked -p storm-editor --features scroll-work --lib replay_recorded_scroll -- --nocapture) > "$log" 2>&1 || { tail -100 "$log"; exit 1; }
-              test -s "evidence/$tag.$side.out"
+              (cd "$RUNNER_TEMP/$side" && CROSS_TAG="$tag" cargo test --locked -p storm-editor --features scroll-work --lib replay_recorded_scroll -- --nocapture) > "$log" 2>&1 || { tail -100 "$log"; echo "$tag.$side" >> evidence/incomplete; continue; }
+              test -s "evidence/$tag.$side.out" || echo "$tag.$side" >> evidence/incomplete
             done
           done
       - name: Compare exact coverage, spans, text, gutter and token runs

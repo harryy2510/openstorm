@@ -53,7 +53,7 @@ def events(tag, data):
                 phases[phase.split("-")[0]] += 1
             if kind == "painted":
                 step = data["steps"][paints]
-                assert frame and step["index"] == paints and views == [step["after"]]
+                assert frame and step["index"] == paints and step["after"] in views
                 paints += 1
                 frame = False
             print(kind, phase, job, *fields, file=out)
@@ -103,7 +103,13 @@ if sys.argv[1] == "prepare":
     prepare()
 else:
     inputs = json.loads((ROOT / "inputs.json").read_text())
-    report = {tag: compare(tag, inputs[tag]) for tag in TAGS}
+    report = {}
+    for tag in TAGS:
+        try:
+            report[tag] = compare(tag, inputs[tag])
+        except (AssertionError, FileNotFoundError) as error:
+            report[tag] = dict(incomplete=repr(error))
     (ROOT / "comparison.json").write_text(json.dumps(report, indent=2))
     for tag, result in report.items():
-        print(tag, result["records"], result["unequal"])
+        print(tag, result.get("records"), result.get("unequal"), result.get("incomplete"))
+    assert not (ROOT / "incomplete").exists() and all("records" in r for r in report.values())

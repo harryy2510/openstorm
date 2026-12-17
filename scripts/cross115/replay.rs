@@ -40,10 +40,12 @@ mod cross115 {
                         let visible = f[0]..f[1];
                         let before = h.cross_coverage();
                         writeln!(out, "coverage {index} {phase} {visible:?} {before:?} {last_accepted}").unwrap();
+                        out.flush().unwrap();
                         assert_eq!(&before[..], &f[2..]);
                         assert!(visible.start <= visible.end && visible.end <= rope.len_lines());
                         let incoming = h.request(&rope, visible.clone());
                         writeln!(out, "launch {index} {}", incoming.is_some()).unwrap();
+                        out.flush().unwrap();
                         if let Some(next) = incoming {
                             assert!(pending.is_none() && held.is_none() && active == 0);
                             pending = Some(next);
@@ -68,6 +70,7 @@ mod cross115 {
                     "enqueue" => {
                         let query = pending.as_ref().unwrap().cross_query();
                         writeln!(out, "query {index} {job} {query:?}").unwrap();
+                        out.flush().unwrap();
                         assert_eq!(&query[..], &f[..]);
                         assert_eq!(active, 0);
                         active = job;
