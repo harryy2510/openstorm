@@ -59,7 +59,11 @@ jobs:
           "$RUNNER_TEMP/phases"
           python3 -I scripts/perf/native-scroll/pairs.py -v
           sed 's/dir.join("A")/dir.join("M")/' scripts/perf/native-scroll/sessions.rs > crates/storm-perf/tests/identity.rs
-          cargo test --locked -p storm-perf --test identity native_row_costs -- --exact
+          for i in 1 2; do
+            IDENTITY="$RUNNER_TEMP/control-$i" cargo test --locked -p storm-perf --test identity native_row_costs -- --exact
+          done
+          cmp "$RUNNER_TEMP/control-1" "$RUNNER_TEMP/control-2"
+          cp "$RUNNER_TEMP/control-1" evidence/identity.txt
       - name: scroll_isolation_slots, scroll_isolation_canvas and scroll_isolation_pairs
         run: |
           cp "$DIAG/sessions.rs" crates/storm-perf/tests/syntax_slots.rs

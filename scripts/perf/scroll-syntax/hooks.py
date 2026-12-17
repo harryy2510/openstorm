@@ -126,7 +126,8 @@ fn record(kind: usize, offset: usize, n: u64) {
     };
     let a = sample("e\\u{301}\\t😀");
     let b = sample("😀\\te\\u{301}");
-    assert!(a.iter().zip(b).all(|(x, y)| *x != y));""")
+    assert!(a.iter().zip(&b).all(|(x, y)| x != y));
+    std::fs::write(std::env::var_os("IDENTITY").unwrap(), format!("{a:?} {b:?}")).unwrap();""")
 
 
 def instrument(ctx):

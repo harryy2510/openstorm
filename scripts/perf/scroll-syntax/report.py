@@ -198,3 +198,82 @@ def report():
                                  off=conclusion(rows[1:3]), both=conclusion(rows))
                for base, rows in effects.items()}
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
+
+
+class Controls(unittest.TestCase):
+    def test_syntax_scroll_sources(self):
+        parents(git("show", "-s", "--format=%P", SOURCE["M"]).split())
+        for wrong in ([SOURCE["H"], SOURCE["P"]], [SOURCE["H"], git("rev-parse", SOURCE["M"]+"^2").strip()],
+                      [SOURCE["P"], SOURCE["H"]]):
+            self.assertRaises(ValueError, parents, wrong)
+        path = Path(os.environ["RUNNER_TEMP"]) / "syntax-sites"
+        path.write_text("aa")
+        for token in ("x", "a"):
+            self.assertRaises(ValueError, edit, path, token, "")
+
+    def test_scroll_isolation_slots(self):
+        guard(GUARD)
+        for i in range(len(GUARD)):
+            self.assertRaises(ValueError, guard, GUARD[:i] + ["wrong"] + GUARD[i+1:])
+        workflow = (HERE.parents[2] / ".github/workflows/scroll-syntax.yml").read_text()
+        for rule in ("types: [opened]", "branches: [main]", f"github.repository == '{REPO}'",
+                     "github.event.pull_request.head.repo.full_name == github.repository",
+                     "github.head_ref == 'agent/T130-scroll-syntax'", "github.run_attempt == 1"):
+            self.assertIn(rule, workflow)
+        order = [[t, s, i+1, s, "fixture"] for i, (t, s) in enumerate(plan())]
+        binaries = {s: s for s in SOURCE}
+        journal(order, binaries, "fixture")
+        for bad in (order[:-1], order[::-1], [order[1]] + order[1:]):
+            self.assertRaises(ValueError, journal, bad, binaries, "fixture")
+        for i in (0, 1, 3, 4):
+            bad = order[0].copy()
+            bad[i] = "wrong"
+            self.assertRaises(ValueError, journal, [bad] + order[1:], binaries, "fixture")
+        slot = order[0][0]
+        trace = dict(slot=slot, revision=SOURCE["P"], enabled=True, pid=1)
+        frame = [slot, 1, {"event": "first_highlight"}, [], "hash"]
+        verify(order[0], trace, frame, "hash")
+        for key in trace:
+            self.assertRaises(ValueError, verify, order[0], trace | {key: False}, frame, "hash")
+        self.assertRaises(ValueError, verify, order[0], trace, frame, "wrong")
+
+    def test_scroll_isolation_canvas(self):
+        b = [0, 24, 800, 550, 2]
+        s = dict(bounds=b, before=[0, 36], after=[10, 46], mounts=[[b, [10, 46]]], state="late")
+        canvas(s, b)
+        for change in (dict(mounts=[]), dict(after=[10, 47]), dict(bounds=b[:4]+[1]),
+                       dict(mounts=[[b, [10, 45]]]), dict(bounds=b[:3]+[576, 2]),
+                       dict(bounds=b[:3]+[579, 2])):
+            self.assertRaises(ValueError, canvas, s | change, b)
+
+    def test_syntax_scroll_phases(self):
+        v = [1, 99, 90, 1, 85, 82, 1, 80, 75, 1, 5, 4, 1, 40, 30] + [0]*16 + [4]
+        d = [1, 10, 7, 2, 10, 7, 1, 15, 11, 1, 20, 12, 42, 4, 1]
+        phases(v, d)
+        for i, n in ((0, 0), (1, 16), (2, 13), (4, -1), (10, 41), (11, 3)):
+            self.assertRaises(ValueError, phases, v, d[:i] + [n] + d[i+1:])
+
+    def test_syntax_scroll_identity(self):
+        for key in ("body_input", "gutter_runs", "body_glyphs", "colors", "events", "body_work"):
+            left, right = [({key: [1, 2]}, {}, "late")], [({key: [2, 1]}, {}, "late")]
+            self.assertEqual(eligible([left, right])["excluded"], {key: [0]})
+
+    def test_scroll_isolation_pairs(self):
+        a = [({}, {"elapsed": 1}, "on_time"), ({}, {}, "miss")]
+        b = [({}, {"elapsed": 8}, "late"), ({}, {}, "miss")]
+        ids = eligible([a, b])["ordinals"]
+        self.assertEqual(ids, [0])
+        self.assertEqual(summarize(b, a, ids)["delta_ns"]["elapsed"], -7)
+        self.assertTrue(eligible([a[1:], b[1:]])["inconclusive"])
+        self.assertEqual(conclusion([[5, -2, 1, 1]]), "reversal")
+        self.assertEqual(conclusion([[5, 2, -3, 1]]), "no consistent excess beyond controls")
+        self.assertEqual(conclusion([[5, 2, 1, 1], [None]*4]), "inconclusive")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["guard"]:
+        opening()
+    elif sys.argv[1:] == ["report"]:
+        report()
+    else:
+        unittest.main()
