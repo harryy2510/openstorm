@@ -50,10 +50,10 @@ jobs:
             echo "$role $rev $lock" >> evidence/source.txt
             shasum -a 256 < "$root/Cargo.lock" > "evidence/$role.lock.sha256"
             python3 -I "$DIAG/inject.py" "$root" "$role"
-            git -C "$root" add -N crates/open-clock
+            git -C "$root" add -N crates/storm-open-clock
             git -C "$root" diff -- crates Cargo.lock > "evidence/$role.patch"
             if [[ "$role" == historic-A ]]; then
-              (cd "$root" && cargo test --release --locked -p open-clock paired_open_records)
+              (cd "$root" && cargo test --release --locked -p storm-open-clock paired_open_records)
               (cd "$root" && cargo build --release --locked --bin storm-perf)
               cp "$root/target/release/storm-perf" "$RUNNER_TEMP/storm-perf"
               shasum -a 256 < "$RUNNER_TEMP/storm-perf" > evidence/harness.sha256

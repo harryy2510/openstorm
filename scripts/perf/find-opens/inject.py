@@ -6,10 +6,10 @@ import sys
 root = Path(sys.argv[1])
 legacy = sys.argv[2] == "historic-A"
 crates = root / "crates"
-clock = crates / "open-clock"
+clock = crates / "storm-open-clock"
 (clock / "src").mkdir(parents=True)
 (clock / "Cargo.toml").write_text("""[package]
-name = "open-clock"
+name = "storm-open-clock"
 version = "0.0.1"
 edition = "2024"
 publish = false
@@ -28,14 +28,14 @@ def replace(file, anchor, new):
 
 search = crates / "storm-search"
 replace(search / "Cargo.toml", "[dependencies]\n",
-        '[dependencies]\nopen-clock = { path = "../open-clock" }\n')
+        '[dependencies]\nstorm-open-clock = { path = "../storm-open-clock" }\n')
 lock = root / "Cargo.lock"
 replace(lock, ' "nucleo-matcher",\n "storm-workspace",',
-        ' "nucleo-matcher",\n "open-clock",\n "storm-workspace",')
+        ' "nucleo-matcher",\n "storm-open-clock",\n "storm-workspace",')
 with lock.open("a") as out:
     out.write("""
 [[package]]
-name = "open-clock"
+name = "storm-open-clock"
 version = "0.0.1"
 dependencies = [
  "libc",
@@ -43,13 +43,13 @@ dependencies = [
 """)
 
 with (search / "src/lib.rs").open("a") as lib:
-    lib.write("\npub use open_clock as paired;\n")
+    lib.write("\npub use storm_open_clock as paired;\n")
 engine = search / "src/find.rs"
 replace(engine, "|| fs::File::open(&path),",
-        "|| open_clock::observe(&path, || fs::File::open(&path)),")
+        "|| storm_open_clock::observe(&path, || fs::File::open(&path)),")
 if not legacy:
     replace(engine, "s.open.record(s.visited, cost);",
-            "s.open.record(s.visited, cost); open_clock::outer(s.visited, cost);")
+            "s.open.record(s.visited, cost); storm_open_clock::outer(s.visited, cost);")
 
 app = crates / "storm-app/src/perf/search.rs"
 replace(app, "        |_| {\n            if !delay", "        |hit| {\n            if !delay")

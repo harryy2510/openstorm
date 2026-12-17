@@ -30,6 +30,7 @@ def records(row):
     enabled = row["mode"] == "on"
     legacy = row["role"] == "historic-A"
     stage, summary, clock = row["find_stages"], row["paired_summary"], row["paired_clock"]
+    assert clock["overflow"] == 0
     assert row["paired_ids"] == IDS and IDS[-1] == clock["first"] == 10250
     assert clock["hits"] == summary["results"] == summary["cancelled"] == 1
     assert summary["truncated"] == 0
@@ -87,11 +88,11 @@ def orders(group, slots):
         records(slot)
 
 
-def compare(group, slots):
+def compare(group, slots, write=save):
     orders(group, slots)
     summary = [{k: v for k, v in slot.items() if k not in ("paired_rows", "paired_ids")}
                for slot in slots]
-    save(group + "-controls.json", summary)
+    write(group + "-controls.json", summary)
     pairs = {a["order"]: (a["paired_rows"], b["paired_rows"])
              for a, b in zip(slots[::2], slots[1::2]) if a["mode"] == "on"}
     report = []
@@ -106,7 +107,7 @@ def compare(group, slots):
                                      recurring_B_excess=min(delta["AB"], -delta["BA"]) > spread,
                                      recurring_A_excess=max(delta["AB"], -delta["BA"]) < -spread)
         report.append(point)
-    save(group + "-matched.json", report)
+    write(group + "-matched.json", report)
 
 
 def read_log(path, slot):
@@ -200,7 +201,7 @@ def synthetic(index):
         io[key+"_total_us"] = totals[key+"_ns"] // 1000
     return dict(mode=mode, order=order, position=pos, role=role, revision=PINS[role],
                 snapshot=[123], binary=side, hit_ms=20, paired_rows=raw, paired_ids=IDS.copy(),
-                paired_clock=dict(first=10250, hits=1, resolution_ns=1, cpu_quantum_ns=1000,
+                paired_clock=dict(first=10250, hits=1, overflow=0, resolution_ns=1, cpu_quantum_ns=1000,
                                   pid=index+1, tid=int(mode == "on")),
                 paired_summary=dict(cancelled=1, truncated=0, results=1, open_read_ns=sum(totals.values())),
                 find_stages=dict(first_hit_us=20000, visited=2501, searched=2501, skipped=0,
@@ -226,6 +227,8 @@ class Paired(unittest.TestCase):
                 records(dict(slot, paired_rows=[first, *rows[1:]]))
         with self.assertRaises(AssertionError):
             records(dict(synthetic(8), paired_rows=rows))
+        with self.assertRaises(AssertionError):
+            records(dict(slot, paired_clock=dict(slot["paired_clock"], overflow=1)))
         slot["role"] = "historic-A"
         del slot["find_io"], slot["paired_totals"]
         for row in rows:
@@ -234,7 +237,35 @@ class Paired(unittest.TestCase):
 
     def test_paired_open_orders(self):
         slots = [synthetic(i) for i in range(len(PLAN))]
-        orders("matched", slots)
+        # Slot order AB, AA, BB, BA. CPU baselines vary independently.
+        elapsed = [10, 18, 12, 10, 10, 13, 17, 10]
+        user = [18, 10, 10, 15, 11, 10, 10, 16]
+        system = [10, 15, 10, 11, 15, 10, 16, 10]
+        for i, slot in enumerate(slots[:8]):
+            rows = slot["paired_rows"]
+            rows[0][3] = elapsed[i]
+            rows[-1][3] = 18 if i in (1, 7) else 10
+            last = rows[-1]
+            last[4], last[5] = i * 1000, i * 2000
+            last[7], last[8] = last[4] + user[i]*1000, last[5] + system[i]*1000
+        out = {}
+        compare("matched", slots, out.__setitem__)
+        report = out["matched-matched.json"]
+        self.assertEqual([(p["visit"], p["id"]) for p in report], list(enumerate(IDS, 1)))
+        self.assertEqual(report[0]["elapsed_ns"], dict(
+            AB_B_minus_A=8, BA_B_minus_A=7, AA=-2, BB=3, spread=3,
+            recurring_B_excess=True, recurring_A_excess=False))
+        self.assertEqual(report[-1]["user_ns"], dict(
+            AB_B_minus_A=-8000, BA_B_minus_A=-6000, AA=5000, BB=-1000, spread=5000,
+            recurring_B_excess=False, recurring_A_excess=True))
+        # Equal to control spread in AB, above it in BA. No recurring excess.
+        self.assertEqual(report[-1]["system_ns"], dict(
+            AB_B_minus_A=5000, BA_B_minus_A=6000, AA=1000, BB=-5000, spread=5000,
+            recurring_B_excess=False, recurring_A_excess=False))
+        self.assertEqual(report[-1]["elapsed_ns"], dict(
+            AB_B_minus_A=8, BA_B_minus_A=-8, AA=0, BB=0, spread=0,
+            recurring_B_excess=False, recurring_A_excess=False))
+        self.assertEqual([s["mode"] for s in out["matched-controls.json"]], ["on"]*8 + ["off"]*8)
         for invalid in (slots[:-1], slots[:8], slots[::-1], [slots[0], *slots[:-1]]):
             with self.assertRaises(AssertionError):
                 orders("matched", invalid)

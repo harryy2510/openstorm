@@ -1,12 +1,15 @@
 // Only in the disposable macOS builds. XNU bsd/sys/proc_info.h:766
 // and osfmk/kern/bsd_kern.c:1135-1156. CPU values have microsecond
 // granularity, expressed in ns. Preserve ties and failed reads.
-use std::{cell::RefCell, io, path::Path, time::Instant};
+use std::{cell::RefCell, io::{self, Write}, path::Path, time::Instant};
+
+const LIMIT: usize = 2501;
 
 #[derive(Default)]
 struct Buffer {
     tid: u64,
     rows: Vec<[i128; 11]>,
+    overflow: bool,
     hit: Option<(usize, usize)>,
 }
 
@@ -21,7 +24,7 @@ pub fn prepare(on: bool) {
         let rc = unsafe { libc::pthread_threadid_np(libc::pthread_self(), &mut buffer.tid) };
         assert_eq!(rc, 0);
         assert_ne!(buffer.tid, 0);
-        buffer.rows = Vec::with_capacity(2501);
+        buffer.rows = Vec::with_capacity(LIMIT);
     }
     DATA.set(buffer);
 }
@@ -67,7 +70,10 @@ pub fn hit(path: &Path, count: usize) {
 pub fn observe<T>(path: &Path, open: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     DATA.with_borrow_mut(|b| {
         if b.tid == 0 { return open(); }
-        assert!(b.rows.len() < 2501);
+        if b.rows.len() == LIMIT {
+            b.overflow = true;
+            return open();
+        }
         let [u0, s0, e0] = cpu(b.tid);
         let start = Instant::now();
         let result = open();
@@ -83,9 +89,10 @@ pub fn observe<T>(path: &Path, open: impl FnOnce() -> io::Result<T>) -> io::Resu
 
 pub fn outer(visit: usize, duration: std::time::Duration) {
     DATA.with_borrow_mut(|b| {
-        if b.tid != 0 {
-            assert_eq!(visit, b.rows.len());
+        if b.tid != 0 && !b.overflow {
             let row = b.rows.last_mut().unwrap();
+            // T113 counts metadata skips as visits. Preserve any gap for rejection.
+            row[0] = visit as i128;
             assert_eq!(row[10], -1);
             row[10] = duration.as_nanos() as i128;
         }
@@ -94,11 +101,42 @@ pub fn outer(visit: usize, duration: std::time::Duration) {
 
 
 pub fn finish() {
+    emit(io::stderr().lock()).unwrap();
+}
+
+fn emit(mut out: impl Write) -> io::Result<()> {
     let b = DATA.take();
     let (first, hits) = b.hit.unwrap_or((usize::MAX, 0));
-    eprintln!("paired_clock pid={} tid={} resolution_ns={} cpu_quantum_ns=1000 first={first} hits={hits}",
-              std::process::id(), b.tid, resolution());
-    eprintln!("paired_rows {:?}", b.rows);
+    writeln!(out, "paired_clock pid={} tid={} resolution_ns={} cpu_quantum_ns=1000 first={first} hits={hits} overflow={}",
+             std::process::id(), b.tid, resolution(), u8::from(b.overflow))?;
+    writeln!(out, "paired_rows {:?}", b.rows)
+}
+
+#[test]
+fn paired_open_records_overflow() {
+    prepare(true);
+    DATA.with_borrow_mut(|b| b.rows.resize(LIMIT - 1, [0; 11]));
+    let mut calls = 0;
+    let error = observe(Path::new("Component10250.tsx"), || {
+        calls += 1;
+        Err::<(), _>(io::Error::from_raw_os_error(libc::ENOENT))
+    }).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    outer(LIMIT, std::time::Duration::from_nanos(739));
+    assert_eq!(observe(Path::new("Component10251.tsx"), || {
+        calls += 1;
+        Ok(42)
+    }).unwrap(), 42);
+    outer(LIMIT + 1, std::time::Duration::from_nanos(999));
+    assert_eq!(calls, 2);
+    let mut bytes = Vec::new();
+    emit(&mut bytes).unwrap();
+    let log = String::from_utf8(bytes).unwrap();
+    let (clock, rows) = log.split_once('\n').unwrap();
+    assert!(clock.ends_with("overflow=1"));
+    assert_eq!(rows.matches("], [").count(), LIMIT - 1);
+    assert!(rows.contains(&format!("[2501, 10250, {}, ", libc::ENOENT)));
+    assert!(rows.ends_with(", 739]]\n"));
 }
 
 #[test]
