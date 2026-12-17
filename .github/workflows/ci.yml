@@ -55,6 +55,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
+      - run: cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
       - name: Capture the native workspace in both themes
         if: github.event_name == 'pull_request'
         id: workspace
@@ -277,6 +278,22 @@ jobs:
         with:
           name: scroll-work
           path: target/scroll-work/
+          if-no-files-found: warn
+      - name: Type trace controls after ordinary sessions
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir -p target/type-trace
+          printf 'revision=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > target/type-trace/source.txt
+          cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
+          cargo build --locked --release -p storm-app --features type-trace --bin openstorm-type-trace
+          shasum -a 256 target/release/openstorm-type-trace > target/type-trace/binary.sha256
+          cargo test --locked -p storm-perf --test type_trace type_trace_pairs -- --ignored
+          shasum -a 256 -c target/type-trace/binary.sha256
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: type-trace
+          path: target/type-trace/
           if-no-files-found: warn
       - name: packaged_debug and packaged_debug_stop
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}

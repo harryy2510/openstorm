@@ -32,6 +32,8 @@ mod projects;
 mod scroll_work;
 mod search;
 mod tool_workload;
+#[cfg(feature = "type-trace")]
+mod type_trace;
 
 pub use crate::problems::packaged::run_packaged_lint;
 pub(crate) use idle::Startup;
@@ -329,6 +331,8 @@ enum Step {
 
 /// The state of a session between frames.
 struct Driver {
+    #[cfg(feature = "type-trace")]
+    typing: Option<type_trace::Trace>,
     #[cfg(feature = "scroll-work")]
     trace: Option<scroll_work::Trace>,
     #[cfg(all(feature = "scroll-work", test))]
@@ -350,6 +354,8 @@ impl Driver {
         Self {
             #[cfg(feature = "scroll-work")]
             trace: scroll_work::Trace::from_env(session),
+            #[cfg(feature = "type-trace")]
+            typing: type_trace::Trace::from_env(session),
             #[cfg(all(feature = "scroll-work", test))]
             paint_time: None,
             session,
@@ -370,6 +376,12 @@ impl Driver {
             emit(r#"{"event":"first_highlight"}"#);
         }
         if let Some(start) = self.pending.take() {
+            #[cfg(feature = "type-trace")]
+            if let Some(trace) = &mut self.typing {
+                let elapsed = trace.paint(start);
+                self.samples_us.push(elapsed.as_micros().try_into().unwrap());
+                return;
+            }
             #[cfg(all(feature = "scroll-work", test))]
             let elapsed = self.paint_time.unwrap_or_else(Instant::now) - start;
             #[cfg(not(all(feature = "scroll-work", test)))]
@@ -432,9 +444,17 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
     match next {
         Step::Wait => {}
         Step::Type(c) => {
-            driver.borrow_mut().pending = Some(Instant::now());
-            std::thread::sleep(injected_delay());
-            window.dispatch_keystroke(keystroke(c), cx);
+            #[cfg(not(feature = "type-trace"))]
+            {
+                driver.borrow_mut().pending = Some(Instant::now());
+                std::thread::sleep(injected_delay());
+                window.dispatch_keystroke(keystroke(c), cx);
+            }
+            #[cfg(feature = "type-trace")]
+            type_trace::dispatch(&driver, || {
+                std::thread::sleep(injected_delay());
+                window.dispatch_keystroke(keystroke(c), cx);
+            });
         }
         Step::Scroll => {
             let start = Instant::now();
@@ -464,6 +484,10 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
             }
         }
         Step::Done => {
+            #[cfg(feature = "type-trace")]
+            if type_trace::write(&mut driver.borrow_mut(), cx) {
+                return;
+            }
             #[cfg(feature = "scroll-work")]
             let trace = driver.borrow_mut().trace.take();
             #[cfg(feature = "scroll-work")]
