@@ -32,6 +32,12 @@ python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
   REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
 ) || exit 1
 
+# Run the viewport reuse controls without launching a capture.
+(
+  cd "$here/../.." || exit 1
+  python3 -I -B scripts/perf/scroll-reuse/isolate.py -v
+) || exit 1
+
 # ---------------------------------------------------------------- gate.jq
 
 base="$here/testdata/pr4.json"
