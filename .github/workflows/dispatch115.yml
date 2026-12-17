@@ -1,0 +1,103 @@
+name: T115 continuation dispatch and adjacent open controls
+on:
+  push:
+    branches: [diag/407-t115-dispatch]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  macos:
+    if: github.repository == 'harryy2510/openstorm' && github.event.created && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [scroll, find]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 3e2cd923849e655d262cca959c3dbd3fc9eb1949
+      HELPER: ${{ matrix.probe == 'scroll' && '5be3eed6ec41c2a76ea8bfad29193365a3510d33' || '8de77ff317f426b29698098050bb76e25faf2ad1' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.HELPER }}
+          path: prior
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.probe == 'scroll'
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin both sources and helper code
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$B"
+          test "$(git rev-parse HEAD^^2)" = "$A"
+          test "$(git -C prior rev-parse HEAD)" = "$HELPER"
+          git diff --exit-code "$A" "$B" -- crates/storm-{app,perf,search,workspace} crates/storm-editor/src/scroll_work.rs
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$A" "$B" "$HELPER" > evidence/source.txt
+          rustc -Vv >> evidence/source.txt
+          sw_vers >> evidence/source.txt
+          git worktree add --detach "$RUNNER_TEMP/B" "$B"
+      - name: Trace schedule, wake and foreground poll separately
+        if: matrix.probe == 'scroll'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/A" "$A"
+          cp -R prior/scripts/async115 scripts/
+          cp prior/crates/storm-perf/tests/scroll_work.rs crates/storm-perf/tests/
+          python3 -I .github/dispatch115/scroll.py
+          python3 -I .github/dispatch115/join.py --test
+          for side in A B; do
+            root="$RUNNER_TEMP/$side"
+            python3 -I scripts/async115/instrument.py "$root"
+            git -C "$root" add -N crates/storm-editor/src/events.rs
+            git -C "$root" diff > "evidence/$side.patch"
+            git -C "$root" diff -- crates | sed '/^index /d' > "$RUNNER_TEMP/$side.diff"
+          done
+          cmp "$RUNNER_TEMP/A.diff" "$RUNNER_TEMP/B.diff"
+          git diff -- crates/storm-perf > evidence/driver.patch
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in A B; do
+            (cd "$RUNNER_TEMP/$side" && cargo build --locked --release -p storm-app --features scroll-work --bin openstorm-scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side-scroll"
+          done
+          shasum -a 256 "$RUNNER_TEMP"/{A,B}-scroll > evidence/builds.txt
+          cargo test --locked -p storm-perf --test scroll_work async_highlights_407 -- --ignored --nocapture
+          shasum -a 256 -c evidence/builds.txt
+          shasum -a 256 evidence/10000.ts >> evidence/source.txt
+          python3 -I .github/dispatch115/join.py
+      - name: Recover original ordered path identifiers
+        if: matrix.probe == 'find'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17083007731/zip" > rotation.zip
+          echo 'd007b30b439b232d7c7646ce5b7ab9ebb724ad635ba81a4d17f02322f52d7f2e  rotation.zip' | shasum -a 256 -c -
+          unzip -p rotation.zip paths.txt > evidence/paths.txt
+      - name: Measure adjacent reference opens and unprobed controls
+        if: matrix.probe == 'find'
+        run: |
+          python3 -I .github/dispatch115/find.py
+          root="$RUNNER_TEMP/B"
+          git -C "$root" add -N crates/visit-clock crates/storm-search/src/bin/adjacent.rs
+          git -C "$root" diff > evidence/B.patch
+          (cd "$root" && cargo build --locked --release -p storm-search --bin adjacent)
+          exe="$root/target/release/adjacent"
+          shasum -a 256 "$exe" > evidence/builds.txt
+          "$exe" "$RUNNER_TEMP/project" > evidence/raw.txt
+          shasum -a 256 -c evidence/builds.txt
+          python3 -I .github/dispatch115/compare.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: t115-${{ matrix.probe }}-dispatch-${{ github.run_id }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
