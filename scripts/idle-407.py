@@ -86,21 +86,21 @@ def unique(pairs):
     return obj
 
 
-# Apple XNU bsd/sys/{proc_info,proc_info_private,resource}.h and
+# Apple XNU bsd/sys/{proc_info,resource}.h and
 # osfmk/kern/bsd_kern.c. Query the running kernel, without task ports.
 def thread_times(pid):
     proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     info = proc.proc_pidinfo
     info.argtypes = [ct.c_int, ct.c_int, ct.c_uint64, ct.c_void_p, ct.c_int]
     ids = (ct.c_uint64 * 512)()
-    size = info(pid, 28, 0, ids, ct.sizeof(ids))  # PROC_PIDLISTTHREADIDS
+    size = info(pid, 6, 0, ids, ct.sizeof(ids))  # PROC_PIDLISTTHREADS
     if size <= 0 or size % 8 or size >= ct.sizeof(ids):
         raise OSError(ct.get_errno(), f"thread list bytes {size}")
     threads = {}
     layout = struct.Struct("=QQ8i64s")  # proc_threadinfo
     buf = ct.create_string_buffer(layout.size)
     for tid in ids[:size // 8]:
-        if info(pid, 15, tid, buf, layout.size) != layout.size:  # PROC_PIDTHREADID64INFO
+        if info(pid, 5, tid, buf, layout.size) != layout.size:  # PROC_PIDTHREADINFO
             threads[str(tid)] = {"errno": ct.get_errno()}
             continue
         user, system, _, _, state, *_, name = layout.unpack(buf.raw)
@@ -133,20 +133,160 @@ def observe():
 
 def endpoint(pid, parent):
     app = image(pid)
-    key, = [k for k in SOURCES if app == (BIN / k / "openstorm").resolve()]
-    row = dict(pid=pid, source=key, image=str(app), parent=parent, start_ns=time.monotonic_ns())
-    # XNU osfmk/kern/bsd_kern.c fill_taskthreadinfo and fill_task_rusage.
-    # Thread times are ns. Preserve raw process ticks and the host timebase.
-    row["threads"] = thread_times(pid)
+    key, = [k for k in SOURCES if app == (BIN / k / "observed").resolve()]
+    row = snapshot(pid)
+    row.update(source=key, image=str(app), parent=parent, ps_start_ns=time.monotonic_ns())
+    result = sp.run(["/bin/ps", "-o", "time=", "-p", str(pid)], stdout=sp.PIPE, timeout=5)
+    row.update(end_ns=time.monotonic_ns(), raw=result.stdout.decode("ascii"), status=result.returncode)
+    return row
+
+
+def snapshot(pid):
+    row = dict(pid=pid, start_ns=time.monotonic_ns())
     proc = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     usage = (ct.c_uint64 * 12)()  # bsd/sys/resource.h rusage_info_v0
     if proc.proc_pid_rusage(pid, 0, ct.byref(usage)) != 0:
         raise OSError(ct.get_errno(), "proc_pid_rusage")
     row.update(user_ticks=usage[2], system_ticks=usage[3], package_idle=usage[4],
-               interrupt=usage[5], process_start=usage[10], ps_start_ns=time.monotonic_ns())
-    result = sp.run(["/bin/ps", "-o", "time=", "-p", str(pid)], stdout=sp.PIPE, timeout=5)
-    row.update(end_ns=time.monotonic_ns(), raw=result.stdout.decode("ascii"), status=result.returncode)
+               interrupt=usage[5], process_start=usage[10], read_ns=time.monotonic_ns())
+    try:
+        row["threads"] = thread_times(pid)
+    except OSError as exc:
+        row.update(threads={}, error=str(exc))
+    row["ps_start_ns"] = time.monotonic_ns()
     return row
+
+
+def monitor(child, work, folder, order, base):
+    # The first line in each idle stderr file is written at Rust main.
+    # No extra threads in either target, no reads of the harness socket.
+    for slot, role in enumerate(("pr", "main")):
+        path = work / role / "idle.log"
+        with (folder / f"{role}-samples.jsonl").open("w") as raw:
+            pid = None
+            while child.poll() is None:
+                if pid is None:
+                    if path.exists():
+                        lines = path.read_text(errors="replace").splitlines()
+                        matches = [l for l in lines if l.startswith("age_pid ")]
+                        if matches and matches[0].split()[-1].isdigit():
+                            pid = int(matches[0].split()[1])
+                            if image(pid) != (BIN / order[slot] / "observed").resolve():
+                                raise ValueError("unexpected idle image")
+                            continue
+                    time.sleep(.01 if path.exists() else .05)
+                    continue
+                try:
+                    row = snapshot(pid)
+                except OSError as err:
+                    print(json.dumps(dict(pid=pid, error=str(err), at=time.monotonic_ns())), file=raw)
+                    break
+                print(json.dumps(row), file=raw)
+                age = row["read_ns"] - scale(row["process_start"], base)
+                time.sleep(.025 if age < 4_000_000_000 else .1)
+    return child.wait()
+
+
+def scale(ticks, base):
+    return ticks * base[0] // base[1]
+
+
+def curve(folder, role, before, after, base):
+    from bisect import bisect_right
+    zero = scale(before["process_start"], base)
+    lines = (folder / role / "idle.log").read_text().splitlines()
+    events = []
+    markers = {}
+    for line in lines:
+        if not line.startswith("age "):
+            continue
+        _, kind, start, cpu, end, stop, handle, main, named, *site = line.split()
+        event = dict(kind=kind, start=scale(int(start), base)-zero,
+                     end=scale(int(end), base)-zero, handle=handle, main=main == "true", named=int(named),
+                     site=" ".join(site), cpu=int(cpu), stop=int(stop))
+        events.append(event)
+        if kind in ("main", "first_frame", "begin", "finish"):
+            if kind in markers:
+                raise ValueError("duplicate marker")
+            markers[kind] = event["start"]
+    if f"age_end {len(events)} 0" not in lines:
+        raise ValueError("incomplete callback trace")
+    markers.update(meter_start=before["ps_start_ns"]-zero, meter_start_end=before["end_ns"]-zero,
+                   meter_stop=after["ps_start_ns"]-zero, meter_stop_end=after["end_ns"]-zero)
+    sequence = [markers[k] for k in ("main", "first_frame", "begin", "meter_start",
+                                     "meter_start_end", "meter_stop", "meter_stop_end", "finish")]
+    if sequence != sorted(sequence) or sequence[0] < 0:
+        raise ValueError("clock or boundary order mismatch")
+    points = []
+    for line in (folder / f"{role}-samples.jsonl").read_text().splitlines():
+        p = json.loads(line)
+        if "read_ns" not in p:
+            continue
+        if p["pid"] != before["pid"] or p["process_start"] != before["process_start"]:
+            raise ValueError("PID reuse")
+        if p["read_ns"] - zero <= markers["finish"]:
+            points.append(p)
+    points = sorted([*points, before, after], key=lambda p: p["read_ns"])
+    ages = [p["read_ns"] - zero for p in points]
+    if ages[0] >= markers["begin"] or max(b-a for a,b in zip(ages, ages[1:])) > 750_000_000:
+        raise ValueError("incomplete age sampling")
+    intervals = []
+    for i, p in enumerate(points):
+        intervals.append(dict(age=ages[i], irq=p["interrupt"], pkg=p["package_idle"],
+                              cpu=scale(p["user_ticks"] + p["system_ticks"], base)))
+    bins = []
+    for right in range(250_000_000, markers["meter_stop"]+1, 250_000_000):
+        left = right - 250_000_000
+        j = bisect_right(ages, right) - 1
+        h = bisect_right(ages, left) - 1
+        if j < 0:
+            continue
+        row = dict(right=right, prior=intervals[j], following=intervals[j+1] if j+1 < len(ages) else None)
+        if h >= 0 and j > h:
+            a, b = points[h]["threads"], points[j]["threads"]
+            classes = dict(main=0, unnamed=0, named=0)
+            missing = set(a) ^ set(b)
+            for tid in a.keys() & b.keys():
+                if "errno" in a[tid] or "errno" in b[tid] or a[tid]["name"] != b[tid]["name"]:
+                    missing.add(tid)
+                    continue
+                cpu = sum(b[tid][k]-a[tid][k] for k in ("user_ns", "system_ns"))
+                if cpu < 0:
+                    missing.add(tid)
+                    continue
+                name = a[tid]["name"]
+                classes["main" if name == "main" else "named" if name else "unnamed"] += cpu
+            row.update(span=[ages[h], ages[j]], matched_ns=classes, churn=sorted(missing),
+                       residual=intervals[j]["cpu"]-intervals[h]["cpu"]-sum(classes.values()))
+        sources = {}
+        for e in events:
+            if not left <= e["end"] < right:
+                continue
+            key = ("main " if e["main"] else {0:"unnamed ",1:"named ",-1:"unknown "}[e["named"]]) + e["kind"] + " " + e["site"]
+            counts = sources.setdefault(key, [0, 0, 0, 0])
+            counts[0] += 1
+            if e["cpu"] >= 0 and e["stop"] >= e["cpu"]:
+                counts[1] += e["stop"] - e["cpu"]
+            else:
+                counts[2] += 1
+            counts[3] += int(e["start"] < left)
+        row["sources"] = sources
+        bins.append(row)
+    result = dict(zero=zero, markers=markers, events=events, bins=bins)
+    (folder / f"{role}-curve.json").write_text(json.dumps(result))
+    return result
+
+
+def compare(folder, order, curves):
+    a, b = curves if order != "BA" else curves[::-1]
+    result = []
+    for x, y in zip(a["bins"], b["bins"]):
+        if x["right"] != y["right"]:
+            raise ValueError("age mismatch")
+        result.append(dict(right=x["right"], delta={k:y["prior"][k]-x["prior"][k]
+                                                  for k in ("irq","pkg","cpu","age")},
+                           slots=[x,y]))
+    (folder / "paired-age.json").write_text(json.dumps(result))
 
 
 def centiseconds(raw):
@@ -171,17 +311,22 @@ def window(before, after, key, parent, base):
            for tid in common if "errno" not in start[tid] and "errno" not in end[tid]}
     diff = {k: after[k] - before[k] for k in
             ("interrupt", "package_idle", "user_ticks", "system_ticks")}
-    if any(v < 0 for v in [*cpu.values(), *diff.values()]):
+    if any(v < 0 for v in diff.values()):
         raise ValueError("counter regression")
+    ambiguous = [tid for tid, ns in cpu.items() if ns < 0 or start[tid]["name"] != end[tid]["name"]]
+    for tid in ambiguous:
+        del cpu[tid]
     # Prior raw records identify the main thread as "main". Do not infer it
     # from TID order. Process time includes work by threads that disappeared.
     mains = [{tid for tid, data in point.items() if data.get("name") == "main"}
              for point in (start, end)]
     main = next(iter(mains[0])) if mains[0] == mains[1] and len(mains[0]) == 1 else None
+    if main not in cpu:
+        main = None
     process_ns = (diff["user_ticks"] + diff["system_ticks"]) * base[0] / base[1]
     return dict(source=key, pid=before["pid"], process_start=before["process_start"],
                 elapsed_ns=elapsed, ps_centiseconds=delta, process_cpu_ns=process_ns, **diff,
-                thread_cpu_ns=cpu, main_tid=main, main_cpu_ns=cpu.get(main),
+                thread_cpu_ns=cpu, ambiguous=ambiguous, main_tid=main, main_cpu_ns=cpu.get(main),
                 matched_worker_cpu_ns=sum(cpu.values()) - cpu[main] if main else None,
                 process_minus_matched_ns=process_ns - sum(cpu.values()),
                 exited=sorted(start.keys() - end.keys()), new=sorted(end.keys() - start.keys()),
@@ -190,7 +335,7 @@ def window(before, after, key, parent, base):
 
 
 def complete(rows):
-    return all(row["focused"] and row["main_tid"] and not row["unreadable"] for row in rows)
+    return all(row["focused"] for row in rows)
 
 
 def summarize(folder, order, harness_pid, base):
@@ -199,6 +344,7 @@ def summarize(folder, order, harness_pid, base):
     if len(points) != 4 or points[0]["pid"] == points[2]["pid"]:
         raise ValueError("missing or ambiguous endpoint pair")
     summary = []
+    curves = []
     for slot, key in enumerate(order):
         role = ("candidate", "baseline")[slot]
         report = json.loads((folder / f"{role}.json").read_text(), object_pairs_hook=unique)
@@ -209,6 +355,7 @@ def summarize(folder, order, harness_pid, base):
                     "cold_start_ms", "open_to_highlight_ms") else 3):
                 raise ValueError(f"incomplete {metric}")
         before, after = points[2 * slot:2 * slot + 2]
+        curves.append(curve(folder, ("pr", "main")[slot], before, after, base))
         idle = report["idle"]
         row = window(before, after, key, harness_pid, base)
         if (row["ps_centiseconds"] / 100 != idle["process_cpu_seconds"]
@@ -221,6 +368,8 @@ def summarize(folder, order, harness_pid, base):
         summary.append(dict(**row, idle=idle, activity=activity,
                             focused=idle["active_at_start"] is True and idle["active_throughout"] is True))
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if complete(summary):
+        compare(folder, order, curves)
     return complete(summary)
 
 
@@ -236,7 +385,7 @@ def block(i, order, observer, base):
     # source. No restored cache or downloaded project. Keep only the logs.
     first, second = order
     cmd = [BIN / "storm-perf", "run", "--runs", "3", "--launches", "5", "--idle-secs", "30",
-           "--app", BIN / first / "openstorm", "--base", BIN / second / "openstorm",
+           "--app", BIN / first / "observed", "--base", BIN / second / "observed",
            "--revision", SOURCES[first][2], "--run-id", str(SOURCES[first][0]),
            "--base-revision", SOURCES[second][2], "--base-run-id", str(SOURCES[second][0]),
            "--out", folder / "candidate.json", "--base-out", folder / "baseline.json",
@@ -249,10 +398,11 @@ def block(i, order, observer, base):
         with sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, env=workload_env, start_new_session=True) as child:
             try:
                 signal.alarm(600)
-                if child.wait() != 0:
+                if monitor(child, work, folder, order, base) != 0:
                     raise RuntimeError(f"workload exited {child.returncode}")
-            except TimeoutError:
-                os.killpg(child.pid, 9)
+            except BaseException:
+                if child.poll() is None:
+                    os.killpg(child.pid, 9)
                 raise
             finally:
                 signal.alarm(0)
@@ -285,9 +435,19 @@ def measure():
         image=os.getenv("ImageVersion"), cores=os.cpu_count(),
         timebase_numer=base[0], timebase_denom=base[1],
         workload="A harness generates fresh fixtures per block. Three full rounds, five launches, 30 s idle.",
-        contrast="B minus A within BA and AB, alongside first minus second within AA and BB.",
-        question="Does excess CPU follow the tested merge across orders and exceed self differences?",
+        contrast="B minus A within BA and AB, alongside second minus first within AA and BB.",
+        question="Do cumulative wakes converge at common age? Compare CPU, CF wake counts and GPUI sites separately.",
+        clock=time.get_clock_info("monotonic").implementation,
+        fields="ns except raw ticks. prior/following bracket bin edge. Paired delta uses prior with age skew.",
+        sources="Counts, thread CPU ns, unavailable CPU count, straddlers by completion bin and spawn site.",
         limitations=[
+            "Observed rebuilds only. Run IDs in harness refer to original pins, not diagnostic binaries.",
+            "PID and four marker readings write to stderr. Early launch before first sample is cumulative only.",
+            "CF common-mode wait transitions are not wake causes. Dispatch site is spawn, not reschedule.",
+            "Main and worker GPUI callbacks exclude OS code outside them. Do not equate dispatch and IRQ.",
+            "Blocking callbacks can straddle bins. CPU posted in completion bin. Finish dump after both ps.",
+            "Public pthread handles may be reused. Unnamed threads are not necessarily dispatch workers.",
+            "Observer polls every 25/100 ms, changes scheduling. CPU clocks and mutex add in-process cost.",
             "A common A harness runs each pair. The preceding workload follows the same build order.",
             "Only complete focused pairs. Compare thread IDs within a PID. Report churn and residuals.",
             "Raw ps endpoints are quantized. Observer startup adds delay. Read elapsed and endpoint spans.",
@@ -297,7 +457,11 @@ def measure():
     incomplete = False
     for i, order in enumerate(PLAN):
         print(i, order, flush=True)
-        if not block(i, order, observer, base):
+        try:
+            if not block(i, order, observer, base):
+                incomplete = True
+        except (ValueError, KeyError) as error:
+            save(f"incomplete-{i}.json", {"error": str(error)})
             incomplete = True
     if incomplete:
         raise SystemExit("Incomplete evidence. Inspect raw records.")

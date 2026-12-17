@@ -19,6 +19,8 @@ pub struct Work {
     /// Each pair is exposed, overlapping.
     pub text: [usize; 2],
     pub gutter: [usize; 2],
+    /// Overlapping rows served from the viewport with both text and number.
+    pub reused: usize,
     /// Launches and accepted deliveries during dispatch to paint.
     pub jobs: [usize; 2],
     /// Same counts in the gap since the preceding sample.
@@ -78,6 +80,15 @@ impl Probe {
             } else {
                 state.work.text[index] += 1;
             }
+        }
+    }
+
+    pub(crate) fn reused(&self, display: usize) {
+        let mut state = self.0.borrow_mut();
+        if let Some(previous) = &state.previous
+            && previous.contains(&display)
+        {
+            state.work.reused += 1;
         }
     }
 

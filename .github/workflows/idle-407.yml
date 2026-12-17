@@ -1,7 +1,7 @@
-name: T119 focused idle crossover 407
+name: T119 idle wake curves 407
 on:
   push:
-    branches: [diag/407-t119-idle]
+    branches: [diag/407-t119-age]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
   idle:
     if: github.repository == 'harryy2510/openstorm' && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 92
+    timeout-minutes: 130
     steps:
       - name: Record diagnostic identity
         run: |
@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 5
       - name: Fetch and authenticate two immutable archives
         timeout-minutes: 5
         env:
@@ -27,13 +28,44 @@ jobs:
           GODEBUG: netdns=go
           RES_OPTIONS: "timeout:1 attempts:2"
         run: python3 -I scripts/idle-407.py fetch
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Instrument identical GPUI dispatch and run loop sites on the original source pins
+        timeout-minutes: 38
+        run: |
+          A=0955c401ab4ff67cc9bfe87458005a4f03621763
+          B=294326bbce595180d01e0ad97c4cfcf3101b7e6d
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$B^1")" = "$A"
+          test "$(git rev-parse "$B^2")" = 1f3c3a30454a85fc4578566dbc47c8fe388ae87e
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          out="$RUNNER_TEMP/evidence"
+          rustc -Vv > "$out/compiler.txt"
+          for side in A B; do
+            root="$RUNNER_TEMP/src-$side"
+            git worktree add --detach "$root" "${!side}"
+            (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+            python3 -I scripts/age-build.py "$root"
+            git -C "$root" diff > "$out/$side.patch"
+            (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm)
+            cp target/release/openstorm "$RUNNER_TEMP/idle-binaries/$side/observed"
+          done
+          cd "$RUNNER_TEMP/idle-binaries"
+          shasum -a 256 A/observed B/observed > "$out/observed.sha256"
+          if cmp -s A/observed B/observed; then exit 1; fi
       - name: Compare both orders and same-build controls after full paired workloads
         timeout-minutes: 82
-        run: python3 -I scripts/idle-407.py measure
+        run: |
+          python3 -I scripts/idle-407.py measure
+          cd "$RUNNER_TEMP/idle-binaries"
+          shasum -a 256 -c "$RUNNER_TEMP/evidence/observed.sha256"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: idle-t119-407-${{ github.run_id }}
+          name: age-t119-407-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 7
           if-no-files-found: error
