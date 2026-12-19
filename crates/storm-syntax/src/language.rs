@@ -19,17 +19,21 @@ pub enum Language {
     JavaScript,
     Json,
     Css,
+    Html,
+    Scss,
     Markdown,
 }
 
 impl Language {
     /// Every supported language.
-    pub const ALL: [Language; 6] = [
+    pub const ALL: [Language; 8] = [
         Language::TypeScript,
         Language::Tsx,
         Language::JavaScript,
         Language::Json,
         Language::Css,
+        Language::Html,
+        Language::Scss,
         Language::Markdown,
     ];
 
@@ -41,6 +45,8 @@ impl Language {
             Language::JavaScript => "javascript",
             Language::Json => "json",
             Language::Css => "css",
+            Language::Html => "html",
+            Language::Scss => "scss",
             Language::Markdown => "markdown",
         }
     }
@@ -54,6 +60,8 @@ impl Language {
             "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "json" => Some(Language::Json),
             "css" => Some(Language::Css),
+            "html" | "htm" => Some(Language::Html),
+            "scss" => Some(Language::Scss),
             "md" | "markdown" => Some(Language::Markdown),
             _ => None,
         }
@@ -69,9 +77,11 @@ impl Language {
     /// The comment style of a language. JSON has no comments, so Cmd+/ does nothing there.
     pub fn comment_style(self) -> Option<CommentStyle> {
         match self {
-            Self::TypeScript | Self::Tsx | Self::JavaScript => Some(CommentStyle::Line("//")),
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Scss => {
+                Some(CommentStyle::Line("//"))
+            }
             Self::Css => Some(CommentStyle::Block("/*", "*/")),
-            Self::Markdown => Some(CommentStyle::Block("<!--", "-->")),
+            Self::Html | Self::Markdown => Some(CommentStyle::Block("<!--", "-->")),
             Self::Json => None,
         }
     }
@@ -84,6 +94,8 @@ impl Language {
             Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Language::Json => tree_sitter_json::LANGUAGE.into(),
             Language::Css => tree_sitter_css::LANGUAGE.into(),
+            Language::Html => tree_sitter_html::LANGUAGE.into(),
+            Language::Scss => tree_sitter_scss::language(),
             Language::Markdown => tree_sitter_md::LANGUAGE.into(),
         }
     }
@@ -116,7 +128,7 @@ mod tests {
         let names = Language::ALL.map(Language::name);
         assert_eq!(
             names.join(" "),
-            "typescript tsx javascript json css markdown"
+            "typescript tsx javascript json css html scss markdown"
         );
         assert_eq!(
             Language::Markdown.comment_style(),

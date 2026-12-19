@@ -5415,6 +5415,134 @@ mod tests {
         });
     }
 
+    struct ExpectedRun {
+        text: &'static str,
+        bytes: Range<usize>,
+        kind: TokenKind,
+        light: u32,
+        dark: u32,
+    }
+
+    fn assert_syntax_run(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        row: usize,
+        expected: &ExpectedRun,
+    ) {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let line = editor.styled_line(row, 200);
+            assert_eq!(line.text, expected.text);
+            assert_eq!(line.kind_at(expected.bytes.start), Some(expected.kind));
+            for (appearance, hex) in [
+                (WindowAppearance::Light, expected.light),
+                (WindowAppearance::Dark, expected.dark),
+            ] {
+                let frame = editor.frame(editor.bounds.origin, appearance, true, window);
+                let (_, line, _) = frame.lines.iter().find(|(n, _, _)| *n == row).unwrap();
+                let mut start = 0;
+                let mut runs = line.colors.iter().map(|&(len, color)| {
+                    let bytes = start..start + len;
+                    start += len;
+                    (bytes, color)
+                });
+                assert!(runs.any(|run| run == (expected.bytes.clone(), rgb(hex).into())));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn syntax_editor_paint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (path, original, comment, edited) in [
+            (
+                "index.Htm",
+                ExpectedRun {
+                    text: "<br/>",
+                    bytes: 1..3,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+                "<!--old-->",
+                ExpectedRun {
+                    text: "<img/>",
+                    bytes: 1..4,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+            ),
+            (
+                "main.ScSs",
+                ExpectedRun {
+                    text: ".box {}",
+                    bytes: 1..4,
+                    kind: TokenKind::Property,
+                    light: 0x0550ae,
+                    dark: 0x82aaff,
+                },
+                "/*old*/",
+                ExpectedRun {
+                    text: "@include box;",
+                    bytes: 0..8,
+                    kind: TokenKind::Keyword,
+                    light: 0x8250df,
+                    dark: 0xc678dd,
+                },
+            ),
+        ] {
+            let text = format!("{}\n", original.text).repeat(600);
+            let (editor, window) = open(cx, &text, Some(path.into()));
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &original);
+
+            // Hold a successful result until the next edit, so cancellation
+            // cannot mask a missing version check.
+            let work = editor.update(window, |editor, cx| {
+                editor.replace(0..original.text.len(), comment, cx);
+                let rope = editor.buffer().rope().clone();
+                let highlighter = editor.highlighter.as_mut().unwrap();
+                let job = highlighter.request(&rope, 0..1).unwrap();
+                cx.background_executor().spawn(async move { job.run() })
+            });
+            let output = work.await;
+            let before = dropped_results(&editor, window);
+            editor.update(window, |editor, cx| {
+                editor.replace(0..comment.len(), edited.text, cx);
+                let spans = editor.highlighter.as_ref().unwrap().spans().to_vec();
+                editor.finish_highlight(output, cx);
+                let highlighter = editor.highlighter.as_ref().unwrap();
+                assert_eq!(highlighter.dropped(), before + 1);
+                assert_eq!(highlighter.cancelled(), 0);
+                assert_eq!(highlighter.spans(), spans);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+            window.simulate_keystrokes("cmd-z");
+            run_highlights(&editor, window);
+            let old = ExpectedRun {
+                text: comment,
+                bytes: 0..comment.len(),
+                kind: TokenKind::Comment,
+                light: 0x6a737d,
+                dark: 0x8b93a1,
+            };
+            assert_syntax_run(&editor, window, 0, &old);
+            window.simulate_keystrokes("shift-cmd-z");
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+
+            let token = &original.text[original.bytes.clone()];
+            assert_eq!(kind_in(&editor, window, 400, token), None);
+            editor.update(window, |editor, cx| {
+                editor.scroll_by(400. * f64::from(editor.metrics.line_height), cx);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 400, &original);
+        }
+    }
+
     #[gpui_kit::test]
     fn visible_lines_get_keyword_and_string_colors(cx: &mut TestAppContext) {
         cx.update(crate::init);
