@@ -167,6 +167,8 @@ Record the adapter's PATH as bytes and capture a separate `/usr/bin/env node` in
 
 ## Find in Files stage costs
 
+A [read error](https://doc.rust-lang.org/std/io/trait.Read.html#errors) consumes no bytes. Inject two interruptions on the same handle at either the initial request or the one-byte EOF check. Record the request size and clock inside each attempt, then cancel on the second interruption to catch an extra read or a false skip (`crates/storm-search/src/find.rs:286-318,1012-1035`).
+
 A [short read](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) can leave a tail. Split a match between chained byte slices and check the whole hit, with the replayed prefix counted once (`crates/storm-search/src/find.rs:263,867`). Use the production searcher for this test. grep-regex 0.1.15 sets a CRLF terminator in `src/matcher.rs:322-329` and grep-searcher 0.1.18 checks it in `src/searcher/mod.rs:859-875`.
 
 For large files, grep-searcher 0.1.18 defaults to no mmap and no multiline search (`src/searcher/mmap.rs:22-23`, `src/searcher/mod.rs:199-201`). Its `search_path` opens the file and delegates to `search_reader` under those settings (`src/searcher/mod.rs:658-671,704-742,785-817`). Count file reads below that reader. Report its combined read and match time separately from the initial open/read and from `search_slice`. The app uses one temporary project (tempfile 3.27.0 `src/dir/mod.rs:64,379`) to check the single-use stderr record in `crates/storm-app/src/perf/search.rs:138`.
