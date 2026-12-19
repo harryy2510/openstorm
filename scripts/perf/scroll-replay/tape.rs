@@ -11,6 +11,7 @@ pub mod tape {
 
     #[derive(Default)]
     struct State {
+        installed: bool,
         input: Option<VecDeque<Prepared>>,
         pending: Option<Request>,
         ready: Option<(usize, JobOutput)>,
@@ -52,11 +53,12 @@ pub mod tape {
                     window: Windows::One(start..end), result: Ok(result) })
             }).collect()
         });
-        STATE.with_borrow_mut(|s| *s = State { input, ..State::default() });
+        STATE.with_borrow_mut(|s| *s = State { installed: true, input, ..State::default() });
     }
 
     pub(crate) fn request(job: &Job) -> Option<usize> {
         STATE.with_borrow_mut(|s| {
+            assert!(s.installed, "dispatch before tape installation");
             let [w] = job.window.ranges() else { panic!("ambiguous window") };
             let id = s.accepted.len() + 1;
             let r = [id, s.gap, s.releasing as usize, job.version as usize, w.start, w.end];
@@ -129,6 +131,15 @@ pub mod tape {
                 s.paints.push(sample);
             }
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "dispatch before tape installation")]
+    fn replay_scroll_delivery_requires_installation() {
+        let rope = Rope::from_str("let a = 1;");
+        let mut h = Highlighter::new(Language::TypeScript);
+        let job = h.request(&rope, 0..1).unwrap();
+        request(&job);
     }
 
     #[test]

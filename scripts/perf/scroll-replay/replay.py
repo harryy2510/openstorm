@@ -1,6 +1,7 @@
 """One P capture, then one immutable input for every diagnostic launch."""
 from hashlib import sha256
 import json
+from math import ceil
 import os
 from pathlib import Path
 import subprocess
@@ -209,17 +210,35 @@ def classify(rows):
     return "positive" if signs.pop() else "negative"
 
 
+WINDOWS = (("first", 0, 500), ("second", 500, 1000), ("all", 0, 1000))
+
+
+def slot_stats(slot):
+    # reconcile keeps the terminal clamp outside the 1,000 movements.
+    need(len(slot) == 1000)
+    result = {}
+    for name, lo, hi in WINDOWS:
+        frames = slot[lo:hi]
+        times = sorted(m["elapsed"] for _, m, state in frames if state != "miss")
+        result[name] = dict(painted=len(times), missed=len(frames)-len(times),
+                            late=sum(state == "late" for _, _, state in frames),
+                            p99_ns=times[ceil(.99*len(times))-1] if times else None)
+    return result
+
+
 def replay_scroll_pairs(slots, contrast):
     a, b = contrast
     pairs = [a+b, b+a, a+a, b+b]
     common = syntax.eligible([side for pair in pairs for side in slots[pair]])
-    result = {"common": common, "pairs": {}}
+    # Keep raw launch positions even when matched deltas reverse the order.
+    result = {"common": common, "pairs": {},
+              "slots": {pair: [slot_stats(s) for s in slots[pair]] for pair in pairs}}
     for pair in pairs:
         sides = slots[pair][::-1] if pair == b+a else slots[pair]
         eligible = syntax.eligible(sides)
         result["pairs"][pair] = dict(eligible, paired=syntax.summarize(*sides, eligible["ordinals"]))
     effects = []
-    for name, lo, hi in (("first", 0, 500), ("second", 500, 1000), ("all", 0, 1000)):
+    for name, lo, hi in WINDOWS:
         ids = [i for i in common["ordinals"] if lo <= i < hi]
         group = {}
         for pair in pairs:

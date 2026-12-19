@@ -80,7 +80,11 @@ class Controls(unittest.TestCase):
                     borrowed=0, paints=[[i] for i in range(1002)])
         def inspect():
             return r.inspect(data, dict(samples_us=[1]*1000, missed=0), "U", bounds, False, self.rows)
-        self.assertEqual(inspect()[0][1], {"elapsed": 1000})
+        movements = inspect()
+        self.assertEqual(movements[0][1], {"elapsed": 1000})
+        self.assertEqual(r.slot_stats(movements)["all"],
+                         dict(painted=1000, missed=0, p99_ns=1000, late=0))
+        self.assertRaises(ValueError, r.slot_stats, movements + [movements[-1]])
         for change in (dict(mounts=[]), dict(after=[10, 47]), dict(bounds=[12,24,800,576,2]),
                        dict(bounds=[12,24,800,579,2]), dict(details=[[1]*17]*2), dict(clock_reads=1)):
             original = steps[1]
@@ -127,6 +131,26 @@ class Controls(unittest.TestCase):
                     else:
                         self.assertEqual(delta, {"elapsed": 2000000})
                 self.assertEqual(report["verdict"], "positive")
+                if enabled:
+                    candidate = high.copy()
+                    candidate[500] = (high[500][0], {}, "miss")
+                    for i in range(980, 1000):
+                        work, metrics, state = high[i]
+                        candidate[i] = (work | {"body_runs": 99}, metrics, state)
+                    changed, _ = r.replay_scroll_pairs(slots | {b+a: [candidate, low]}, a+b)
+                    full, partner = changed["slots"][b+a]
+                    self.assertEqual(full, {
+                        "first": dict(painted=500, missed=0, late=10, p99_ns=10000000),
+                        "second": dict(painted=499, missed=1, late=20, p99_ns=12000000),
+                        "all": dict(painted=999, missed=1, late=30, p99_ns=12000000)})
+                    self.assertEqual(partner["all"], dict(painted=1000, missed=0, late=20, p99_ns=10000000))
+                    for match in (changed["common"], changed["pairs"][b+a]):
+                        self.assertEqual(match["excluded"], {"body_runs": list(range(980, 1000)), "miss": [500]})
+                        self.assertEqual(len(match["ordinals"]), 979)
+                    self.assertEqual(changed["second"][b+a]["candidate"], dict(late=0, p99_ns=7000000))
+                    self.assertEqual(changed["all"][b+a]["candidate"], dict(late=10, p99_ns=10000000))
+                    self.assertEqual(changed["pairs"][b+a]["paired"], changed["all"][b+a])
+                    self.assertEqual(changed["pairs"][a+b]["paired"]["candidate"]["late"], 30)
                 slots[b+a] = [low, high]
                 self.assertIn("reversal", r.replay_scroll_pairs(slots, a+b)[0]["verdict"])
                 slots[b+a] = [high, low]
@@ -135,6 +159,8 @@ class Controls(unittest.TestCase):
                 slots[a+a] = [low, [(low[0][0], {}, "miss")]*500 + low[500:]]
                 empty, _ = r.replay_scroll_pairs(slots, a+b)
                 self.assertIn("empty", empty["verdict"])
+                self.assertEqual(empty["slots"][a+a][1]["first"],
+                                 dict(painted=0, missed=500, late=0, p99_ns=None))
                 self.assertEqual(empty["common"]["excluded"]["miss"], list(range(500)))
 
 

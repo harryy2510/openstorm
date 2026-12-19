@@ -5,6 +5,8 @@ import sys
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / "scroll-syntax"))
 import build
+sys.path.insert(0, str(here))
+from startup import install
 from build import edit, git
 
 root, side = Path(sys.argv[1]), sys.argv[2]
@@ -31,8 +33,7 @@ else:
     with probe.open("a") as out:
         print("pub fn selection() -> [usize; 2] { [0, 0] }", file=out)
 
-with editor.with_name("highlight.rs").open("a") as out:
-    print((here / "tape.rs").read_text(), file=out)
+install(root)
 edit(editor, "fn sync_highlights(&mut self, cx: &mut Context<Self>) {", """
     pub fn release_gap(&mut self, started: bool, cx: &mut Context<Self>) {
         if let Some(output) = crate::highlight::tape::advance(started) {
@@ -68,17 +69,6 @@ edit(driver, "let next = driver.borrow_mut().next();", """
 # Paint the separate unmoved clamp as well, without starting another D14 sample.
 edit(driver, "editor.scroll_by(delta, cx);", """editor.scroll_by(delta, cx);
                 if editor.scroll_top() == before { cx.notify(); }""")
-edit(app, "Some(Self::new(path.into(), enabled))", """
-        if std::env::var_os("NATIVE_ROW_CONTROL").is_some() {
-            return Some(Self::new(path.into(), enabled));
-        }
-        let entries = std::env::var_os("REPLAY_FILE").map(|file| {
-            assert!(std::fs::metadata(&file).unwrap().len() <= 32_000_000);
-            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
-        });
-        storm_editor::highlight::tape::preload(entries,
-            std::env::var("FIXTURE_BYTES").unwrap().parse().unwrap());
-        Some(Self::new(path.into(), enabled))""")
 edit(app, "let terminal = (self.bounds,", """
         let (accepted, paints, borrowed) = storm_editor::highlight::tape::finish();
         let selection = storm_editor::scroll_work::selection();
