@@ -700,7 +700,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 ### M4 Highlight delivery and Find reliability
 
 ### T132 Keep visible colors when a distant highlight job returns
-- status: todo
+- status: done
 - needs: T116, T121
 - crates: storm-editor (highlight.rs, editor.rs, scroll-work hooks and TypeScript tests)
 - scope: [finish](https://github.com/harryy2510/openstorm/blob/7919932fcfa7de6f81207eb0363623bf7c60089b/crates/storm-editor/src/highlight.rs#L505-L528) replaces coverage on any current success before [the editor checks visibility again](https://github.com/harryy2510/openstorm/blob/7919932fcfa7de6f81207eb0363623bf7c60089b/crates/storm-editor/src/editor.rs#L1533-L1555). When the user scrolls away and back without editing, retain already current spans covering the returned view instead of evicting them for a disjoint result, while recovering its tree for incremental use.

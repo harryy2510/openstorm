@@ -213,6 +213,12 @@ pub struct JobOutput {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(super) fn incremental_edit(&self) -> bool {
+        let parsed = self.tree.as_ref().is_some_and(SyntaxTree::has_tree);
+        parsed && !self.full && !self.edits.is_empty()
+    }
+
     /// Applies the edits, reparses and reads the spans of the window. This is the slow part:
     /// run it off the UI thread.
     pub fn run(self) -> JobOutput {
@@ -274,6 +280,14 @@ impl Job {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Accepted,
+    Retained,
+    Stale,
+    Disabled,
+}
+
 /// The highlight state of one buffer.
 pub struct Highlighter {
     language: Language,
@@ -293,6 +307,8 @@ pub struct Highlighter {
     spans: Vec<HighlightSpan>,
     /// The bytes `spans` is complete for.
     covered: Windows,
+    /// Edits shift old spans for paint, but only a successful query makes them current.
+    spans_current: bool,
     /// Results thrown away because the text changed while they were computed.
     dropped: usize,
     /// Parses stopped early through the cancel flag (they count in `dropped` too).
@@ -322,6 +338,7 @@ impl Highlighter {
             full: true,
             spans: Vec::new(),
             covered: Windows::One(0..0),
+            spans_current: false,
             dropped: 0,
             cancelled: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -394,6 +411,7 @@ impl Highlighter {
         self.version += 1;
         // The job that is out is stale now: stop it.
         self.cancel.store(true, Ordering::Relaxed);
+        self.spans_current = false;
         shift_spans(&mut self.spans, &edit);
         self.covered.edit(&edit);
         if self.full {
@@ -417,6 +435,7 @@ impl Highlighter {
     fn invalidate(&mut self) {
         self.pending.clear();
         self.full = true;
+        self.spans_current = false;
         self.spans.clear();
         self.covered = Windows::One(0..0);
     }
@@ -497,14 +516,33 @@ impl Highlighter {
         })
     }
 
-    #[cfg(feature = "scroll-work")]
-    pub(crate) fn accepts(&self, output: &JobOutput) -> bool {
-        output.result.is_ok() && !self.full && output.version == self.version
+    /// If the view returned to current colors, recover just the tree. Check every
+    /// source region, including the rows on the far side of a fold.
+    pub(super) fn finish_visible(
+        &mut self,
+        output: JobOutput,
+        rope: &Rope,
+        visible: &[Range<usize>],
+    ) -> Delivery {
+        let retain = self.spans_current
+            && rope.len_bytes() <= MAX_HIGHLIGHT_BYTES
+            && !visible.is_empty()
+            && visible
+                .iter()
+                .all(|range| self.covered.covers(&visible_bytes(rope, range)));
+        self.apply(output, retain)
     }
 
     /// Keep a stale tree for incremental edits unless the edit history was invalidated.
     /// Returns whether the spans held changed.
     pub fn finish(&mut self, output: JobOutput) -> bool {
+        matches!(
+            self.apply(output, false),
+            Delivery::Accepted | Delivery::Disabled
+        )
+    }
+
+    fn apply(&mut self, output: JobOutput, retain: bool) -> Delivery {
         self.running = false;
         // Crossing the buffer limit discards edits, even if the buffer shrinks again
         // before delivery. Only the next full parse can supply a usable tree.
@@ -515,24 +553,28 @@ impl Highlighter {
         }
         match output.result {
             Ok(spans) if !self.full && output.version == self.version => {
+                if retain {
+                    return Delivery::Retained;
+                }
+                self.spans_current = true;
                 self.spans = spans;
                 self.covered = output.window;
-                true
+                Delivery::Accepted
             }
             Ok(_) => {
                 self.dropped += 1;
-                false
+                Delivery::Stale
             }
             Err(SyntaxError::Cancelled) => {
                 self.dropped += 1;
                 self.cancelled += 1;
-                false
+                Delivery::Stale
             }
             Err(error) => {
                 eprintln!("openstorm: highlighting stopped: {error}");
                 self.disabled = true;
                 self.invalidate();
-                true
+                Delivery::Disabled
             }
         }
     }
@@ -1323,6 +1365,49 @@ mod tests {
                 assert!(styled.runs.windows(2).all(|pair| pair[0].1 != pair[1].1));
             }
         }
+    }
+
+    #[test]
+    fn highlight_return_guards_partial_and_cancelled_windows() {
+        let mut rope = Rope::from_str(&big_source());
+        let mut h = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut h, &rope, 0..10));
+        let output = h.request(&rope, 3000..3010).unwrap().run();
+        // Only the first region of the new folded view is covered.
+        let visible = [0..5, 800..805];
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
+        let job = h.request_regions(&rope, &visible).unwrap();
+        assert!(h.request_regions(&rope, &visible).is_none());
+        let output = job.run();
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
+        for row in [0, 800] {
+            let line = line_at(&h, &rope, row);
+            assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
+        }
+
+        // A scroll-only job checks cancellation before each disjoint query.
+        let job = h.request_regions(&rope, &[1000..1010, 2000..2010]).unwrap();
+        h.record_edit(text_edit(&rope, 0..0, "x"));
+        rope.insert(0, "x");
+        let output = job.run();
+        assert_eq!(output.result, Err(SyntaxError::Cancelled));
+        assert_eq!(h.finish_visible(output, &rope, &visible), Delivery::Stale);
+        assert_eq!((h.dropped(), h.cancelled()), (1, 1));
+        let job = h.request_regions(&rope, &visible).unwrap();
+        assert!(job.incremental_edit());
+        let output = job.run();
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
+        assert_ne!(line_at(&h, &rope, 0).kind_at(1), Some(TokenKind::Keyword));
+        assert!(h.request_regions(&rope, &visible).is_none());
     }
 
     #[test]
