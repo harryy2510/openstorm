@@ -314,6 +314,28 @@ fn editor_evidence_upload() {
         .find(|step| step.contains("name: perf-report\n"))
         .unwrap();
     assert!(upload.starts_with("uses: actions/upload-artifact@v4\n        if: always()\n"));
+    assert!(upload.contains("if-no-files-found: ignore\n        id: ordinary"));
+    let (before, after) = mac.split_once(upload).unwrap();
+    for output in [
+        "--base-out perf-main.json",
+        "--out perf-report.json",
+        "--out perf-tools.json",
+        "--out perf-large.json",
+        "--base-out perf-self-main.json",
+        "--out perf-self.json",
+        "--base-out perf-search-self-main.json",
+        "--out perf-search-self.json",
+        "--base-out perf-analysis-self-main.json",
+        "--out perf-analysis-self.json",
+        "--out perf-projects.json",
+    ] {
+        assert!(before.contains(output), "{output}");
+    }
+    assert!(after.contains("name: Scroll work controls after ordinary sessions"));
+    assert!(after.contains("name: Type trace controls after ordinary sessions"));
+    let (_, find) = after.split_once("name: Link Find evidence").unwrap();
+    assert!(find.contains("ORDINARY: ${{ steps.ordinary.outputs.artifact-url }}"));
+
     let paths = upload.split_once("path: |\n").unwrap().1;
     let paths: Vec<_> = paths
         .lines()
