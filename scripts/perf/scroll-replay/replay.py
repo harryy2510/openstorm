@@ -86,13 +86,19 @@ def record_scroll_delivery(rows, size):
     need(rows[-1][0][-1] == size)
 
 
-def replay_scroll_delivery(rows, paints, expected, reference):
-    need(rows == expected and paints == reference)
+def replay_scroll_delivery(rows, paints, expected, reference, misses):
+    need(rows == expected)
+    # Both traces have independently reconciled movement gaps. The initial
+    # paint and clamp are mandatory even when an adjacent movement missed.
+    need({p[0] for p in paints} == set(range(1002)) - misses)
+    by_step = {p[0]: p for p in reference}
     need(paints and paints[0][0] == 0 and paints[-1][0] == 1001)
     previous = -1
     cursor = 0
     for step, job, start, end, palette in paints:
-        need(previous < step <= 1001 and type(palette) is int and palette > 0)
+        need(type(step) is int and previous < step <= 1001 and type(palette) is int and palette > 0)
+        if step in by_step:
+            need(by_step[step] == [step, job, start, end, palette])
         while cursor + 1 < len(rows) and rows[cursor+1][1] <= step:
             cursor += 1
         need([job, start, end] == [cursor+1, *rows[cursor][0][-2:]])
@@ -107,8 +113,7 @@ def events_by_step(rows):
     return expected
 
 
-def inspect(data, frames, side, bounds, enabled, rows):
-    steps = reconcile(data, [[x/1000 for x in frames["samples_us"]], frames["missed"]], enabled)
+def inspect(data, steps, side, bounds, enabled, rows):
     need(data["terminal"][0] == bounds and data["terminal"][1])
     need(steps[0]["mounts"] and steps[0]["mounts"][0] == [bounds, [0, 36]])
     for seen, visible in data["terminal"][1]:
@@ -118,7 +123,6 @@ def inspect(data, frames, side, bounds, enabled, rows):
     need(data["borrowed"] == r)
     if enabled and side == "R":
         need(any(s["reused"] for s in steps))
-    painted = {p[0] for p in data["paints"]}
     expected = events_by_step(rows)
     result = []
     for i, s in enumerate(steps):
@@ -127,7 +131,6 @@ def inspect(data, frames, side, bounds, enabled, rows):
             need(s["events"] == expected[i])
         else:
             need(s["details"] == [[0]*17]*2)
-        need((i+1 in painted) == (s["state"] != "miss"))
         need(side == "R" or not s["reused"])
         if enabled and s["state"] != "miss":
             reuse.traced_rows(s)
@@ -193,13 +196,23 @@ def launch(tag, side, mode, hashes, seen, capture=None):
         hashes["tape"] = reuse.digest(TAPE)
         (OUT / "binding.json").write_text(json.dumps(dict(hashes=hashes, sources=SOURCES,
             canvas=capture[2], paints=capture[1], pid=proc.pid)))
+    return capture, data, events[1], rows
+
+
+def validate_slot(tag, side, enabled, capture, data, frames, rows, hashes, stats):
+    steps = reconcile(data, [[x/1000 for x in frames["samples_us"]], frames["missed"]], enabled)
+    # Save the complete timing population before checking replay equivalence.
+    stats[tag] = slot_stats([(None, {"elapsed": s["elapsed_ns"]}, s["state"]) for s in steps])
+    (OUT / (tag + ".timing")).write_text(json.dumps(stats[tag]))
     need(hashes["tape"] == data["delivery_sha256"] == reuse.digest(TAPE))
-    replay_scroll_delivery(rows, data["paints"], *capture[:2])
-    sample = inspect(data, events[1], side, capture[2], mode == "on", rows)
-    return capture, sample
+    misses = {s["index"] + 1 for s in steps if s["state"] == "miss"}
+    replay_scroll_delivery(rows, data["paints"], *capture[:2], misses)
+    return inspect(data, steps, side, capture[2], enabled, rows)
 
 
 def classify(rows):
+    if None in rows:
+        return "inconclusive: invalid replay"
     if not rows or any(None in row for row in rows):
         return "inconclusive: empty intersection"
     signs = {v > 0 for row in rows for v in row[:2]}
@@ -226,16 +239,24 @@ def slot_stats(slot):
     return result
 
 
-def replay_scroll_pairs(slots, contrast):
+def replay_scroll_pairs(slots, contrast, capture_misses=()):
+    def matched(sides):
+        result = syntax.eligible(sides)
+        if capture_misses:
+            ids = [i for i in result["ordinals"] if i not in capture_misses]
+            result["excluded"]["capture_miss"] = sorted(capture_misses)
+            result.update(ordinals=ids, inconclusive=not ids)
+        return result
+
     a, b = contrast
     pairs = [a+b, b+a, a+a, b+b]
-    common = syntax.eligible([side for pair in pairs for side in slots[pair]])
+    common = matched([side for pair in pairs for side in slots[pair]])
     # Keep raw launch positions even when matched deltas reverse the order.
     result = {"common": common, "pairs": {},
               "slots": {pair: [slot_stats(s) for s in slots[pair]] for pair in pairs}}
     for pair in pairs:
         sides = slots[pair][::-1] if pair == b+a else slots[pair]
-        eligible = syntax.eligible(sides)
+        eligible = matched(sides)
         result["pairs"][pair] = dict(eligible, paired=syntax.summarize(*sides, eligible["ordinals"]))
     effects = []
     for name, lo, hi in WINDOWS:
@@ -256,14 +277,18 @@ def run():
     hashes["fixture"] = reuse.digest(FIXTURE)
     need(hashes["fixture"] == (OUT / "fixture.sha256").read_text().split()[0])
     seen = set()
-    capture, _ = launch("capture", "P", "on", hashes, seen)
+    stats = {}
+    capture, data, frames, rows = launch("capture", "P", "on", hashes, seen)
+    first = validate_slot("capture", "P", True, capture, data, frames, rows, hashes, stats)
+    capture_misses = {i for i, (_, _, state) in enumerate(first) if state == "miss"}
     failures = []
     slots = {}
     summaries = {c: {"on": [], "off": []} for c in ("PM", "UR")}
     for tag, side in plan():
         block, mode, pair, pos = tag.split("-")
         try:
-            _, sample = launch(tag, side, mode, hashes, seen, capture)
+            _, data, frames, rows = launch(tag, side, mode, hashes, seen, capture)
+            sample = validate_slot(tag, side, mode == "on", capture, data, frames, rows, hashes, stats)
             slots.setdefault(pair, []).append(sample)
         except Exception as error:
             failures.append(tag)
@@ -271,17 +296,28 @@ def run():
             (OUT / "failures.json").write_text(json.dumps(failures))
         if pair == ("RR" if block == "0" else "PM") and pos == "1":
             for contrast in summaries:
-                if all(len(slots.get(p, [])) == 2 for p in PAIRS if p[0] in contrast):
-                    result, effects = replay_scroll_pairs(slots, contrast)
-                    (OUT / f"{block}-{mode}-{contrast}.comparison").write_text(json.dumps(result))
-                    summaries[contrast][mode].extend(effects)
+                pairs = [p for p in PAIRS if p[0] in contrast]
+                if all(len(slots.get(p, [])) == 2 for p in pairs):
+                    result, effects = replay_scroll_pairs(slots, contrast, capture_misses)
+                else:
+                    prefix = f"{block}-{mode}-"
+                    timings = {p: [stats.get(prefix + p + "-" + i) for i in "01"] for p in pairs}
+                    result = dict(slots=timings, verdict="inconclusive: invalid replay")
+                    effects = [None]
+                (OUT / f"{block}-{mode}-{contrast}.comparison").write_text(json.dumps(result))
+                summaries[contrast][mode].extend(effects)
             slots = {}
     order = [json.loads(row) for row in (OUT / "order.jsonl").read_text().splitlines()]
-    journal(order, hashes)
-    need(not failures and len(seen) == 65)
+    try:
+        journal(order, hashes)
+        need(len(seen) == 65)
+    except ValueError:
+        (OUT / "summary.json").write_text(json.dumps({"verdict": "inconclusive: invalid journal"}))
+        raise
     verdicts = {c: dict(on=classify(v["on"]), off=classify(v["off"]),
                         both=classify(v["on"] + v["off"])) for c, v in summaries.items()}
     (OUT / "summary.json").write_text(json.dumps(verdicts, indent=2))
+    need(not failures)
 
 
 if __name__ == "__main__":

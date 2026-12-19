@@ -1,6 +1,9 @@
 """Negative controls use the same acceptance and comparison paths as Mac slots."""
 from copy import deepcopy
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import sys
 import unittest
 
@@ -27,9 +30,17 @@ class Controls(unittest.TestCase):
             self.assertRaises(ValueError, r.record_scroll_delivery, bad, 90)
 
     def test_replay_scroll_delivery(self):
+        misses = set(range(1002)) - {p[0] for p in self.paints}
         def replay(rows, paints):
-            r.replay_scroll_delivery(rows, paints, self.rows, self.paints)
+            r.replay_scroll_delivery(rows, paints, self.rows, self.paints, misses)
         replay(self.rows, self.paints)
+        for bad in (self.paints[1:], self.paints[:-1], self.paints[:2]+self.paints[1:],
+                    self.paints[:1]+self.paints[2:]):
+            self.assertRaises(ValueError, replay, self.rows, bad)
+        for index in (0, -1):
+            bad = deepcopy(self.paints)
+            bad[index][-1] += 1
+            self.assertRaises(ValueError, replay, self.rows, bad)
         shifted = deepcopy(self.rows)
         shifted[1][1] -= 1
         for rows in (shifted, self.rows[:-1], self.rows*2, self.rows[::-1]):
@@ -39,7 +50,7 @@ class Controls(unittest.TestCase):
             paints[2][i] += 1
             self.assertRaises(ValueError, replay, self.rows, paints)
             if i in (1, 2, 3):
-                self.assertRaises(ValueError, r.replay_scroll_delivery, self.rows, paints, self.rows, paints)
+                self.assertRaises(ValueError, r.replay_scroll_delivery, self.rows, paints, self.rows, paints, misses)
         events = r.events_by_step(self.rows)
         self.assertEqual(events[3:8], [[[], [False]], [[], []], [[], []], [[], []], [[True, False], []]])
         self.assertEqual(events[-1], [[True], []])
@@ -79,7 +90,8 @@ class Controls(unittest.TestCase):
                     terminal=[bounds, [[bounds, span(1000)]]], selection=[23,0],
                     borrowed=0, paints=[[i] for i in range(1002)])
         def inspect():
-            return r.inspect(data, dict(samples_us=[1]*1000, missed=0), "U", bounds, False, self.rows)
+            steps = r.reconcile(data, [[.001]*1000, 0], False)
+            return r.inspect(data, steps, "U", bounds, False, self.rows)
         movements = inspect()
         self.assertEqual(movements[0][1], {"elapsed": 1000})
         self.assertEqual(r.slot_stats(movements)["all"],
@@ -93,6 +105,93 @@ class Controls(unittest.TestCase):
             steps[1] = original
         data["borrowed"] = 1
         self.assertRaises(ValueError, inspect)
+
+    def test_replay_report_reconciles_before_matching(self):
+        bounds = [12, 24, 800, 550, 2]
+        events = r.events_by_step(self.rows)
+        paints = [[i, 1, 0, 50, i+1] if i < 8 else [i, 2, 20, 70, i+1] for i in range(1001)]
+        paints.append([1001, 3, 50, 90, 1002])
+
+        def launch(tag, side, mode, hashes, seen, capture=None):
+            pid = len(seen)+1
+            seen.add(pid)
+            with (r.OUT / "order.jsonl").open("a") as out:
+                print(json.dumps(dict(tag=tag, side=side, mode=mode, hashes=hashes, pid=pid)), file=out)
+            if capture is None:
+                capture = self.rows, paints, bounds
+                hashes["tape"] = r.reuse.digest(r.TAPE)
+            enabled = mode == "on"
+            candidate = tag == "0-on-MP-0"
+            actual = paints.copy()
+            steps, samples = [], []
+            before = [0, 36]
+            for i in range(1000):
+                after = [(i+1)*10, min((i+1)*10+36, 10001)]
+                n = after[1]-after[0]
+                reused = int(enabled and side == "R" and i == 0)
+                count = n-reused if enabled else 0
+                lane, detail = [0]*32, [0]*17
+                if enabled:
+                    lane[0], lane[15], lane[21] = count, n, count-1
+                    lane[3] = lane[6] = lane[12] = 1
+                    detail[0] = detail[3] = detail[9] = detail[12] = detail[13] = 1
+                body = detail.copy()
+                if candidate and i >= 980:
+                    body[13] = 99
+                gap, jobs = events[i] if enabled else [[], []]
+                def counts(flags):
+                    return [flags.count(False), flags.count(True)]
+                elapsed = 12000000 if i >= 980 else 4000000
+                if candidate and i == 500:
+                    elapsed = None
+                    actual.pop(501)
+                else:
+                    samples.append(elapsed//1000)
+                steps.append(dict(index=i, before=before, after=after, bounds=bounds,
+                    mounts=[[bounds, before], [bounds, after]], native=[lane]*2, details=[body, detail],
+                    events=[gap, jobs], gap_jobs=counts(gap), jobs=counts(jobs), clock_reads=6*enabled,
+                    palette=[0, int(enabled)], canvas=[800,550] if enabled else [0,0],
+                    phase_cpu=[0]*3, phases_ns=[0]*3, cpu=0, elapsed_ns=elapsed, residual_ns=elapsed,
+                    text=[count,0], gutter=[count,0], overlap=[[0,0]]*2, reused=reused))
+                before = after
+            if tag == "1-on-MP-0":
+                actual.pop(501)  # No D14 miss.
+            if tag == "1-off-UR-0":
+                actual[502] = actual[502][:-1] + [42]
+            data = dict(enabled=enabled, overflow=False, steps=steps, clamp=before,
+                        terminal=[bounds, [[bounds, before]]], selection=[int(side=="U"), int(side=="R")],
+                        borrowed=int(side=="R"), paints=actual, delivery_sha256=hashes["tape"])
+            return capture, data, dict(samples_us=samples, missed=1000-len(samples)), self.rows
+
+        with TemporaryDirectory() as tmp, patch.object(r, "launch", launch), \
+                patch.multiple(r, OUT=Path(tmp), FIXTURE=Path(tmp)/"fixture", TAPE=Path(tmp)/"tape"):
+            r.FIXTURE.write_bytes(b"x"*90)
+            r.TAPE.write_text(json.dumps(self.rows))
+            (r.OUT / "builds.txt").write_text("a P\nb M\nc B")
+            (r.OUT / "fixture.sha256").write_text(r.reuse.digest(r.FIXTURE))
+            self.assertRaises(ValueError, r.run)
+            def read(name):
+                return json.loads((r.OUT / name).read_text())
+            self.assertEqual(set(read("failures.json")), {"1-on-MP-0", "1-off-UR-0"})
+            report = read("0-on-PM.comparison")
+            full = report["slots"]["MP"][0]
+            self.assertEqual(full, read("0-on-MP-0.timing"))
+            self.assertEqual(full["all"], dict(painted=999, missed=1, late=20, p99_ns=12000000))
+            self.assertEqual(full["second"], dict(painted=499, missed=1, late=20, p99_ns=12000000))
+            self.assertEqual(report["common"]["excluded"], {"body_runs": list(range(980, 1000)), "miss": [500]})
+            self.assertEqual(len(report["common"]["ordinals"]), 979)
+            self.assertEqual(report["all"]["MP"]["candidate"], dict(late=0, p99_ns=4000000))
+            for mode, contrast in (("on", "PM"), ("off", "UR")):
+                bad = read(f"1-{mode}-{contrast}.comparison")
+                self.assertIn("inconclusive", bad["verdict"])
+                self.assertNotIn("common", bad)
+                self.assertEqual(len(bad["slots"]), 4)
+                for pair, launches in bad["slots"].items():
+                    self.assertEqual(len(launches), 2)
+                    for i, stats in enumerate(launches):
+                        self.assertEqual(stats, read(f"1-{mode}-{pair}-{i}.timing"))
+                        self.assertEqual(stats["all"], dict(painted=1000, missed=0, late=20, p99_ns=12000000))
+                self.assertIn("inconclusive", read("summary.json")[contrast]["both"])
 
     def test_replay_scroll_pairs(self):
         def series(scale, enabled):
@@ -131,6 +230,10 @@ class Controls(unittest.TestCase):
                     else:
                         self.assertEqual(delta, {"elapsed": 2000000})
                 self.assertEqual(report["verdict"], "positive")
+                no_reference, _ = r.replay_scroll_pairs(slots, a+b, {500})
+                self.assertEqual(no_reference["common"]["excluded"], {"capture_miss": [500]})
+                self.assertNotIn(500, no_reference["pairs"][a+b]["ordinals"])
+                self.assertEqual(no_reference["slots"][a+b][0]["all"]["painted"], 1000)
                 if enabled:
                     candidate = high.copy()
                     candidate[500] = (high[500][0], {}, "miss")
