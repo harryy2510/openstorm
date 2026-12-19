@@ -25,7 +25,11 @@ fn spans(source: &'static str, expected: &[(Range<usize>, TokenKind)]) {
     assert_eq!(doc.highlights(&text, 0..source.len()), expected, "{source}");
     let mut tree = SyntaxTree::new(Language::Markdown).unwrap();
     tree.parse(&text).unwrap();
-    assert_eq!(tree.highlights(&text, 0..source.len()), expected, "{source}");
+    assert_eq!(
+        tree.highlights(&text, 0..source.len()),
+        expected,
+        "{source}"
+    );
 }
 
 #[test]

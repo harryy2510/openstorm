@@ -157,6 +157,9 @@ fn markdown_window_registered() {
         assert_eq!(PARSES.get(), parses);
     }
     assert!(tree.highlights(&text, 4..4).is_empty());
-    assert!(tree.highlights(&text, text.len()..text.len() + 1).is_empty());
+    assert!(
+        tree.highlights(&text, text.len()..text.len() + 1)
+            .is_empty()
+    );
     assert!(QUERY_WINDOWS.take().is_empty());
 }

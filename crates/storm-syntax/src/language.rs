@@ -108,10 +108,16 @@ mod tests {
     #[test]
     fn syntax_paths() {
         for path in ["README.MD", "guide.markdown", "notes.MarkDown"] {
-            assert_eq!(Language::from_path(Path::new(path)), Some(Language::Markdown));
+            assert_eq!(
+                Language::from_path(Path::new(path)),
+                Some(Language::Markdown)
+            );
         }
         let names = Language::ALL.map(Language::name);
-        assert_eq!(names.join(" "), "typescript tsx javascript json css markdown");
+        assert_eq!(
+            names.join(" "),
+            "typescript tsx javascript json css markdown"
+        );
         assert_eq!(
             Language::Markdown.comment_style(),
             Some(CommentStyle::Block("<!--", "-->"))
