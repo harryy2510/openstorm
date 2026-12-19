@@ -253,7 +253,11 @@ mod tests {
         let (mut pty, _close) = open("read ignored");
         let poll = Arc::new(Poller::new().unwrap());
         register(&mut pty, &poll);
-        assert!(Command::new("/bin/true").status().unwrap().success());
+        let status = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .status()
+            .unwrap();
+        assert!(status.success());
         await_key(&poll, CHILD, "another child to wake the reader");
         assert_eq!(pty.next_child_event(), None);
         assert!(pty.probe().unwrap().is_none());
