@@ -183,6 +183,14 @@ In `comparison.json`, read all six ordinary sessions by role, round and position
 
 Keep raw nanoseconds through reconciliation before D14 truncation. Serde JSON 1.0.157 serializes u128 within u64 range (`src/value/ser.rs:134`). Compare counts and durations without subtracting probe costs. These CPU-side intervals cannot attribute GPU time, replace D15 or clear #116.
 
+## Overlapping editor rows (T119)
+
+GPUI 0.3.16 builds decoration runs in `src/text_system.rs:685-714` and resolves font runs before the layout cache lookup at `:865-881`. Share the clipped text layout and shaped gutter number for one viewport in the same window (`src/window.rs:2959,8486`). Recompute markers every frame. Sync highlights before preparing rows so crossing 8 MiB clears shifted spans. A returned syntax window can recolor unchanged text. See `crates/storm-editor/src/editor.rs:1556-1562,2352-2436`.
+
+In `scroll_work_counts`, the first step starts cold, the second keeps the held job and reuses the overlap, and the third edits the source. Expect ten exposed layout and gutter calls per step and zero overlapping calls only on step two. Compare the six indexed ordinary scroll sessions separately.
+
+In raw steps and on-time and late totals, `reused` counts overlapping rows served with both cached objects (`crates/storm-editor/src/editor.rs:2384-2393`). For each enabled paint, exposed text and gutter calls must each cover every new row. For each kind of call, overlapping calls plus reuse must cover the overlap exactly. At EOF steps 997 through 999 can have zero calls only with 21, 11 and 1 hits respectively. Disabled controls must report zero hits.
+
 ## Typing controls (T123)
 
 Read the separate Mac PR `type-trace` artifact. Match `source.txt` to the merge revision, run and attempt. Check `binary.sha256` against each launch in `order.json` order (AB, BA, AA, BB). A records the trace. B runs the same executable with an empty output path. Each numbered directory keeps its PID, mode, stderr and original D14 event. Use `comparison.json` for control p99s and the six ordinary T95 sources in `perf-report`. Follow their log paths, roles, rounds, positions and frame ranges as in Ordinary editor evidence.

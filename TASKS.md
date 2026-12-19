@@ -667,7 +667,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: Use TypeScript in `typescript_shrinking_before_delivery_requires_a_fresh_tree` and `oversized_pending_job`. Hold a reparse at exactly 8 MiB, add one byte and require no new job, colors or retained state. Deliver stale success and cancellation before and after shrinking. Require a full parse with no tree or queued edits on recovery and spans equal to a fresh parse. Retain ordinary stale incremental reuse and T72's giant-row checks.
 
 ### T119 Reuse overlapping rows on plain vertical scroll
-- status: todo
+- status: done
 - needs: T116, T95
 - crates: storm-editor (editor.rs and TypeScript tests), .claude/skills/perf (viewport notes)
 - scope: Recover [#74's single clipped viewport](https://github.com/harryy2510/openstorm/blob/7741636cccae2de6b77c3170e566ae76112a58c1/crates/storm-editor/src/editor.rs#L2290-L2356) without retaining a rope snapshot. Sync highlights before preparing rows, shape only exposed strips on a compatible overlap and recompute gutter markers each frame.
