@@ -637,6 +637,8 @@ pub(crate) fn style_line_from(
 
 #[cfg(test)]
 mod tests {
+    mod markdown;
+
     use super::*;
     use crate::layout::clip_line;
     use gpui_kit::TestAppContext;

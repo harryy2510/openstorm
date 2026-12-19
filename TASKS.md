@@ -691,7 +691,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
   - `markdown_window` counts parses, inline queries and actual inline tree visits across distant scrolls among thousands of paragraphs. Seek directly to intersecting trees, restrict both queries to the window and return sorted disjoint clipped spans without reparsing. Check empty text, empty and past-end windows, and no spans before parsing or while edits await reparse. `markdown_limits` accepts exactly 8 MiB of input and a 256 KiB window, returns no highlights for larger requests before parsing oversized input or querying oversized windows, drops the tree on oversized input and preserves it on an oversized window. Check a 100 MiB source and a 5 MiB row followed by a short visible row.
 
 ### T89 Highlight Markdown blocks and inline content
-- status: todo
+- status: done
 - needs: T116, T122
 - crates: storm-syntax, storm-editor (Markdown tests and module declaration only), .claude/skills/syntax
 - scope: Register .md and .markdown through the existing language table and delegate SyntaxTree parsing, edits, cancellation and highlighting to T122 in tree.rs. Forward changed ranges, wire both themes through the D11 editor path and document the verified syntax pattern.
