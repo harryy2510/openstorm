@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import candidate
 from resolve import resolve
 
 
@@ -19,6 +20,7 @@ ZIP = 'OpenStorm-macos-arm64.zip'
 CI = f'actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={SHA}'
 NIGHTLY = f'actions/workflows/nightly.yml/runs?event=push&branch=main&head_sha={SHA}'
 JOBS = 'actions/runs/22/attempts/2/jobs'
+CI_JOBS = 'actions/runs/11/attempts/2/jobs?per_page=100'
 ARTIFACTS = 'actions/runs/11/artifacts'
 ASSETS = 'releases/44/assets'
 RELEASE = 'releases/tags/nightly'
@@ -91,8 +93,130 @@ class FakeGitHub:
                 self.move()
             return subprocess.CompletedProcess(args, 0)
         data = self.data[path]
+        if path == CI_JOBS:
+            self.move()
         assert args[7:] == (['--paginate', '--slurp'] if isinstance(data, list) else [])
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(data).encode())
+
+
+def candidate_api():
+    api = FakeGitHub()
+
+    def job(name, number, steps):
+        return dict(name=name, id=number, head_sha=SHA, run_id=11, run_attempt=2,
+                    status='completed', conclusion='success',
+                    steps=[dict(name=label, number=index, status='completed', conclusion='success')
+                           for index, label in steps])
+
+    api.linux = job('linux', 101, [
+        (9, 'Run cargo test --locked --workspace'),
+        (17, 'JavaScript debug adapter stdio smoke test'),
+    ])
+    api.mac = job('macos', 202, [
+        (6, 'Run cargo test --locked --workspace'),
+        (9, 'Verify the Mac Nightly bundle'),
+        (25, 'packaged_debug and packaged_debug_stop'),
+        (26, 'tsgolint_archive and reject_tsgolint_package'),
+        (27, 'packaged_lint and packaged_lint_failure'),
+    ])
+    api.mac['steps'].append(dict(name="Main's binaries", number=10,
+                                 status='completed', conclusion='skipped'))
+    api.other = job('agent-scripts', 303, [])
+    api.data[CI_JOBS] = [dict(total_count=3, jobs=[api.mac, api.other]),
+                         dict(total_count=3, jobs=[api.linux])]
+    return api
+
+
+class Candidate(unittest.TestCase):
+    def invoke(self, api, output, sha=SHA):
+        with patch('subprocess.run', side_effect=api.request), patch('sys.stdout', output):
+            candidate.main(sha)
+
+    def rejected(self, api, sha=SHA):
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as failure:
+            self.invoke(api, output, sha)
+        self.assertTrue(failure.exception.code)
+        self.assertEqual(output.getvalue(), '')
+
+    def test_candidate_steps(self):
+        api = candidate_api()
+        output = io.StringIO()
+        self.invoke(api, output)
+        linux = 'https://github.com/harryy2510/openstorm/actions/runs/11/job/101'
+        mac = 'https://github.com/harryy2510/openstorm/actions/runs/11/job/202'
+        self.assertEqual(json.loads(output.getvalue()), {
+            'sha': SHA, 'ci_run_id': 11, 'ci_attempt': 2,
+            'jobs': {
+                'linux': {'url': linux, 'steps': {
+                    'Run cargo test --locked --workspace': linux + '#step:9:1',
+                    'JavaScript debug adapter stdio smoke test': linux + '#step:17:1',
+                }},
+                'macos': {'url': mac, 'steps': {
+                    'Run cargo test --locked --workspace': mac + '#step:6:1',
+                    'Verify the Mac Nightly bundle': mac + '#step:9:1',
+                    'packaged_debug and packaged_debug_stop': mac + '#step:25:1',
+                    'tsgolint_archive and reject_tsgolint_package': mac + '#step:26:1',
+                    'packaged_lint and packaged_lint_failure': mac + '#step:27:1',
+                }},
+            },
+        })
+        self.assertEqual(api.calls.count(CI_JOBS), 1)
+        self.assertEqual(api.download_flags, {})
+
+    def test_candidate_stale(self):
+        for change in (lambda a: a.ci.update(run_attempt=3),
+                       lambda a: a.asset.update(id=56),
+                       lambda a: a.data[MAIN]['object'].update(sha='b' * 40),
+                       lambda a: setattr(a, 'fail', TAG)):
+            api = candidate_api()
+            api.move = lambda: change(api)
+            self.rejected(api)
+            self.assertIn(CI_JOBS, api.calls)
+
+    def test_candidate_mixed(self):
+        for sha in ('main', SHA[:7], SHA + '&page=2'):
+            api = candidate_api()
+            self.rejected(api, sha)
+            self.assertEqual(api.calls, [])
+        for field, value in [('head_sha', 'b' * 40), ('run_id', 22), ('run_attempt', 1)]:
+            for job in ('linux', 'mac', 'other'):
+                with self.subTest(field=field, job=job):
+                    api = candidate_api()
+                    getattr(api, job)[field] = value
+                    self.rejected(api)
+        for change in (lambda a: a.data[CI_JOBS][1].update(total_count=4),
+                       lambda a: a.mac.update(id=101),
+                       lambda a: a.linux['steps'][0].update(number=17),
+                       lambda a: a.mac['steps'][1].update(number=False),
+                       lambda a: setattr(a, 'fail', CI_JOBS)):
+            api = candidate_api()
+            change(api)
+            self.rejected(api)
+
+    def test_candidate_skipped(self):
+        for platform, count in [('linux', 2), ('mac', 5)]:
+            for index in [None, *range(count)]:
+                for case in ('missing', 'duplicate', 'skipped', 'failure', 'in_progress'):
+                    with self.subTest(platform=platform, step=index, case=case):
+                        api = candidate_api()
+                        job = getattr(api, platform)
+                        row = job if index is None else job['steps'][index]
+                        if case == 'missing':
+                            row['name'] += ' extra'
+                        elif case == 'duplicate':
+                            if index is None:
+                                pages = api.data[CI_JOBS]
+                                pages[1]['jobs'].append(dict(row, id=404))
+                                for page in pages:
+                                    page['total_count'] = 4
+                            else:
+                                job['steps'].append(dict(row, number=99))
+                        elif case == 'in_progress':
+                            row['status'] = case
+                        else:
+                            row['conclusion'] = case
+                        self.rejected(api)
 
 
 class Inputs(unittest.TestCase):

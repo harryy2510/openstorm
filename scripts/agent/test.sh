@@ -25,6 +25,19 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
+python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1
+
+# Exercise the XML fixtures on every revision without recording a trace.
+(
+  cd "$here/../.." || exit 1
+  REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
+) || exit 1
+
+# Run the viewport reuse controls without launching a capture.
+(
+  cd "$here/../.." || exit 1
+  python3 -I -B scripts/perf/scroll-reuse/isolate.py -v
+) || exit 1
 
 # ---------------------------------------------------------------- gate.jq
 

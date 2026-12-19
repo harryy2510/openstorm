@@ -58,6 +58,7 @@ fn query_source(language: Language) -> String {
         ],
         Language::Json => vec![tree_sitter_json::HIGHLIGHTS_QUERY, JSON_KEYS_LAST],
         Language::Css => vec![tree_sitter_css::HIGHLIGHTS_QUERY],
+        Language::Markdown => unreachable!("MarkdownDocument owns both queries"),
     };
     parts.join("\n")
 }
@@ -91,6 +92,7 @@ impl Highlights {
             Language::JavaScript => &JAVASCRIPT,
             Language::Json => &JSON,
             Language::Css => &CSS,
+            Language::Markdown => unreachable!("MarkdownDocument owns both queries"),
         };
         cell.get_or_init(|| Highlights::compile(language))
             .as_ref()
