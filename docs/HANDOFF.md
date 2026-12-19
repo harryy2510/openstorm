@@ -10,6 +10,8 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 
 ## State
 
+- **Main 0c5aba7.** [macOS CI](https://github.com/harryy2510/openstorm/actions/runs/50541310164/job/155949644818) timed out after eight seconds in `dropping_the_session_releases_the_reader`. The HUP trap test passed. The log does not locate the stall. Unix session close now wakes the poller through socket EOF as well as the shutdown message. The opening worker detaches the reader, and child exit keeps the PID reserved until the PTY reaps it. Confirm recovery on main before resuming the queue.
+
 - **Main 57d1727.** [Linux CI](https://github.com/harryy2510/openstorm/actions/runs/49967382377/job/154017041615) failed at launch in `run_path_cleanup` with `Text file busy`. The Run PATH tests now link the npm wrapper and all three Node interpreters to checked-in scripts. `run_path_uses_checked_in_executables` checks their targets and repeated wrapper setup. Confirm recovery on main before resuming the queue.
 
 - **Main 7b507f2.** [Linux CI](https://github.com/harryy2510/openstorm/actions/runs/49895147877/job/153766278254) failed in `idle_gate_parity` with `Text file busy`. The idle tests now launch separate checked-in scripts for the candidate and baseline. Confirm the fix on main before resuming the queue.

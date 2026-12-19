@@ -8971,6 +8971,7 @@ dependencies = [
  "gpui-kit",
  "polling",
  "rustix",
+ "signal-hook",
  "storm-editor",
  "storm-ui",
 ]
