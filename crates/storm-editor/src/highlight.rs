@@ -1373,11 +1373,17 @@ mod tests {
         let output = h.request(&rope, 3000..3010).unwrap().run();
         // Only the first region of the new folded view is covered.
         let visible = [0..5, 800..805];
-        assert_eq!(h.finish_visible(output, &rope, &visible), Delivery::Accepted);
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
         let job = h.request_regions(&rope, &visible).unwrap();
         assert!(h.request_regions(&rope, &visible).is_none());
         let output = job.run();
-        assert_eq!(h.finish_visible(output, &rope, &visible), Delivery::Accepted);
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
         for row in [0, 800] {
             let line = line_at(&h, &rope, row);
             assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
@@ -1394,7 +1400,10 @@ mod tests {
         let job = h.request_regions(&rope, &visible).unwrap();
         assert!(job.incremental_edit());
         let output = job.run();
-        assert_eq!(h.finish_visible(output, &rope, &visible), Delivery::Accepted);
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
         assert_ne!(line_at(&h, &rope, 0).kind_at(1), Some(TokenKind::Keyword));
         assert!(h.request_regions(&rope, &visible).is_none());
     }
