@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tree_sitter::{InputEdit, Node, ParseOptions, ParseState, Parser, Tree};
 
+use crate::MarkdownDocument;
 use crate::highlight::{HighlightSpan, Highlights};
 use crate::language::Language;
 
@@ -134,13 +135,22 @@ impl TextEdit {
 /// The syntax tree of one document, kept in step with its edits.
 ///
 /// Per edit, call [`SyntaxTree::edit`] for each change in order, then [`SyntaxTree::reparse`]
-/// once with the new text. The parser reuses every subtree the edits did not touch, so the
-/// work follows the size of the change, not of the file.
+/// once with the new text. Markdown uses two layers and can visit every inline tree
+/// during an edit. Structural delimiter and fold queries apply to single grammars.
 ///
 /// Nothing here runs on the UI thread. A `SyntaxTree` is `Send`: parse and query it on a
 /// background executor, and hand the spans for the visible lines back to the UI.
 pub struct SyntaxTree {
     language: Language,
+    document: Document,
+}
+
+enum Document {
+    Single(Single),
+    Markdown(Box<MarkdownDocument>),
+}
+
+struct Single {
     parser: Parser,
     tree: Option<Tree>,
     /// New-text byte ranges of the edits applied since the last parse.
@@ -302,6 +312,12 @@ impl SyntaxTree {
     /// An empty tree for a language. The first [`reparse`](SyntaxTree::reparse) or
     /// [`parse`](SyntaxTree::parse) fills it.
     pub fn new(language: Language) -> Result<SyntaxTree, SyntaxError> {
+        if language == Language::Markdown {
+            return Ok(Self {
+                language,
+                document: Document::Markdown(Box::new(MarkdownDocument::new()?)),
+            });
+        }
         let highlights = Highlights::get(language)?;
         let mut parser = Parser::new();
         parser
@@ -309,10 +325,12 @@ impl SyntaxTree {
             .map_err(|error| SyntaxError::Language(error.to_string()))?;
         Ok(SyntaxTree {
             language,
-            parser,
-            tree: None,
-            edited: Vec::new(),
-            highlights,
+            document: Document::Single(Single {
+                parser,
+                tree: None,
+                edited: Vec::new(),
+                highlights,
+            }),
         })
     }
 
@@ -322,46 +340,75 @@ impl SyntaxTree {
 
     /// Whether a parse has completed.
     pub fn has_tree(&self) -> bool {
-        self.tree.is_some()
+        match &self.document {
+            Document::Single(doc) => doc.tree.is_some(),
+            Document::Markdown(doc) => doc.has_tree(),
+        }
+    }
+
+    fn single_tree(&self) -> Option<&Tree> {
+        match &self.document {
+            Document::Single(doc) => doc.tree.as_ref(),
+            Document::Markdown(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown(&self) -> &MarkdownDocument {
+        match &self.document {
+            Document::Markdown(doc) => doc,
+            Document::Single(_) => panic!("expected Markdown"),
+        }
     }
 
     pub fn structure(&self) -> Option<SyntaxStructure> {
-        self.tree.clone().map(SyntaxStructure)
+        self.single_tree().cloned().map(SyntaxStructure)
     }
 
     /// Whether the tree has a syntax error somewhere. Highlighting still works.
     pub fn has_errors(&self) -> bool {
-        self.tree
-            .as_ref()
-            .is_some_and(|tree| tree.root_node().has_error())
+        match &self.document {
+            Document::Single(doc) => doc.tree.as_ref().is_some_and(|t| t.root_node().has_error()),
+            Document::Markdown(doc) => doc.has_errors(),
+        }
     }
 
     /// Finds a structural delimiter immediately at or before the caret. String text,
     /// comments, and regular expressions are never punctuation nodes.
     pub fn matching_delimiter(&self, caret: usize) -> Option<DelimiterPair> {
-        matching_delimiter(self.tree.as_ref()?.root_node(), caret)
+        matching_delimiter(self.single_tree()?.root_node(), caret)
     }
 
     /// The innermost foldable scope at `caret` as a range of hidden lines. The
     /// opening and closing lines remain visible and an empty fold is skipped.
     pub fn fold_region(&self, caret: usize) -> Option<Range<usize>> {
-        fold_region(self.tree.as_ref()?.root_node(), caret)
+        fold_region(self.single_tree()?.root_node(), caret)
     }
 
     /// Parses `text` from scratch and drops the old tree.
     pub fn parse<S: TextSource + ?Sized>(&mut self, text: &S) -> Result<(), SyntaxError> {
-        self.tree = None;
-        self.edited.clear();
-        self.reparse(text).map(|_| ())
+        match &mut self.document {
+            Document::Single(doc) => {
+                doc.tree = None;
+                doc.edited.clear();
+                doc.run(text, None).map(|_| ())
+            }
+            Document::Markdown(doc) => doc.parse(text),
+        }
     }
 
     /// Records an edit in the tree. Call it for every change, in order, before the next
     /// reparse. It does not read the text. Without a tree it does nothing.
     pub fn edit(&mut self, edit: &TextEdit) {
-        if let Some(tree) = &mut self.tree {
-            tree.edit(&edit.to_input_edit());
-            shift_ranges(&mut self.edited, edit);
-            self.edited.push(edit.start_byte..edit.new_end_byte);
+        match &mut self.document {
+            Document::Single(doc) => {
+                if let Some(tree) = &mut doc.tree {
+                    tree.edit(&edit.to_input_edit());
+                    shift_ranges(&mut doc.edited, edit);
+                    doc.edited.push(edit.start_byte..edit.new_end_byte);
+                }
+            }
+            Document::Markdown(doc) => doc.edit(edit),
         }
     }
 
@@ -371,7 +418,10 @@ impl SyntaxTree {
         &mut self,
         text: &S,
     ) -> Result<Vec<Range<usize>>, SyntaxError> {
-        self.run(text, None)
+        match &mut self.document {
+            Document::Single(doc) => doc.run(text, None),
+            Document::Markdown(doc) => doc.reparse(text),
+        }
     }
 
     /// Like [`reparse`](SyntaxTree::reparse), but stops with [`SyntaxError::Cancelled`] soon
@@ -382,9 +432,31 @@ impl SyntaxTree {
         text: &S,
         cancel: &AtomicBool,
     ) -> Result<Vec<Range<usize>>, SyntaxError> {
-        self.run(text, Some(cancel))
+        match &mut self.document {
+            Document::Single(doc) => doc.run(text, Some(cancel)),
+            Document::Markdown(doc) => doc.reparse_cancellable(text, cancel),
+        }
     }
 
+    /// The highlight spans that intersect the byte range `window`, in order, without overlap and
+    /// clipped to the window. `text` must be the text the tree was last parsed from.
+    /// Returns nothing before the first parse.
+    pub fn highlights<S: TextSource + ?Sized>(
+        &self,
+        text: &S,
+        window: Range<usize>,
+    ) -> Vec<HighlightSpan> {
+        match &self.document {
+            Document::Single(doc) => match &doc.tree {
+                Some(tree) => doc.highlights.spans(tree, text, window),
+                None => Vec::new(),
+            },
+            Document::Markdown(doc) => doc.highlights(text, window),
+        }
+    }
+}
+
+impl Single {
     fn run<S: TextSource + ?Sized>(
         &mut self,
         text: &S,
@@ -439,20 +511,6 @@ impl SyntaxTree {
         self.edited.clear();
         self.tree = Some(new_tree);
         Ok(changed)
-    }
-
-    /// The highlight spans that intersect the byte range `window`, in order, without overlap and
-    /// clipped to the window. `text` must be the text the tree was last parsed from.
-    /// Returns nothing before the first parse.
-    pub fn highlights<S: TextSource + ?Sized>(
-        &self,
-        text: &S,
-        window: Range<usize>,
-    ) -> Vec<HighlightSpan> {
-        match &self.tree {
-            Some(tree) => self.highlights.spans(tree, text, window),
-            None => Vec::new(),
-        }
     }
 }
 
@@ -632,13 +690,13 @@ mod syntax_edits {
                     replacement,
                 );
                 tree.edit(&edit);
-                let old = tree.tree.clone().unwrap();
+                let old = tree.single_tree().unwrap().clone();
                 assert!(old.root_node().has_changes());
                 text.replace_range(range, replacement);
                 let chunks = Chunks(&text);
                 let changed = tree.reparse(&chunks).unwrap();
                 // Keep the old tree alive so a fresh parse cannot recycle its addresses.
-                assert_eq!(first_name(&old), first_name(tree.tree.as_ref().unwrap()));
+                assert_eq!(first_name(&old), first_name(tree.single_tree().unwrap()));
                 if step == 0 {
                     assert_eq!(changed.len(), 1);
                     assert_eq!(changed[0], token + 1..token + 2);

@@ -1,0 +1,87 @@
+name: Syntax scroll isolation
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/scroll-syntax/**']
+permissions:
+  contents: read
+
+jobs:
+  scroll-syntax:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T130-scroll-syntax' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      DIAG: scripts/perf/scroll-syntax
+      REVIEWED: ${{ github.event.pull_request.head.sha }}
+      P: ba6a1ebdb4ee1a5004bdf2d34a7d1157adb37705
+      M: 34f33c3cb494039d8cb5540dfd20314e9075aac1
+      H: dc070298ef759d744902606b2671004c9004d664
+      HOOK: 6ea4b3538e4041d5409cf198e4e5f64a5b773cfe
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Check opening, sources and negative controls
+        run: |
+          mkdir evidence
+          python3 -I "$DIAG/report.py" guard
+          git fetch --no-tags --depth=2 origin "$M" "$HOOK"
+          git fetch --no-tags --depth=1 origin "$H"
+          python3 -I "$DIAG/report.py" -v
+      - name: Build private locked targets with pinned GPUI
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in M P H; do
+            root="$RUNNER_TEMP/source-$side"
+            git worktree add --detach "$root" "${!side}"
+            (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+            python3 -I "$DIAG/build.py" "$root" "$side"
+            (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm-scroll-work --features scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side"
+            (cd "$RUNNER_TEMP" && shasum -a 256 "$side") >> evidence/builds.txt
+          done
+      - name: syntax_scroll_identity and syntax_scroll_phases
+        run: |
+          export NESTED_SAMPLE="$RUNNER_TEMP/nested.json"
+          rustc --edition=2024 --test "$RUNNER_TEMP/phases.rs" -o "$RUNNER_TEMP/phases"
+          "$RUNNER_TEMP/phases"
+          python3 -I scripts/perf/native-scroll/pairs.py -v
+          sed 's/dir.join("A")/dir.join("M")/' scripts/perf/native-scroll/sessions.rs > crates/storm-perf/tests/identity.rs
+          for i in 1 2; do
+            IDENTITY="$RUNNER_TEMP/control-$i" cargo test --locked -p storm-perf --test identity native_row_costs -- --exact
+          done
+          cmp "$RUNNER_TEMP/control-1" "$RUNNER_TEMP/control-2"
+          cp "$RUNNER_TEMP/control-1" evidence/identity.txt
+      - name: scroll_isolation_slots, scroll_isolation_canvas and scroll_isolation_pairs
+        run: |
+          cp "$DIAG/sessions.rs" crates/storm-perf/tests/syntax_slots.rs
+          status=0
+          cargo test --locked -p storm-perf --test syntax_slots || status=1
+          python3 -I "$DIAG/report.py" report || status=1
+          (cd "$RUNNER_TEMP" && shasum -a 256 -c "$GITHUB_WORKSPACE/evidence/builds.txt")
+          exit "$status"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        id: evidence
+        with:
+          name: scroll-syntax-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        env:
+          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "[Reviewed head](https://github.com/$GITHUB_REPOSITORY/commit/$REVIEWED) [Run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) [Evidence]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"

@@ -24,7 +24,7 @@ use storm_syntax::{Appearance, Language, TextEdit, Theme, TokenKind};
 use crate::actions::{self, Command};
 use crate::edit::{self, Change};
 use crate::highlight::{
-    Highlighter, JobOutput, StyledLine, history_text_edit, style_line_from, text_edit,
+    Delivery, Highlighter, JobOutput, StyledLine, history_text_edit, style_line_from, text_edit,
 };
 use crate::layout::wrap::{Row, WrapMap};
 use crate::layout::{Layout, Metrics, display_column, window_start};
@@ -36,6 +36,8 @@ use crate::scroll_work::{Phase, Probe};
 mod cursors;
 mod find_bar;
 mod fold;
+#[cfg(test)]
+mod highlight_return;
 mod horizontal;
 mod ink;
 mod reformat;
@@ -119,10 +121,10 @@ pub struct Painted {
 }
 
 /// Called at the end of every paint of an editor, inside the window's draw. The perf harness
-/// uses it to time a keystroke or a scroll step to the frame that shows it.
+/// uses it for first highlight and scroll timing. Typing also requires a matching [`ViewProbe`].
 pub type PaintProbe = Rc<dyn Fn(Painted)>;
 
-/// State captured with the shaped rows, never read back from a later editor update.
+/// Content captured with the shaped rows. Focus is checked again after drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaintedView {
     pub version: u64,
@@ -134,6 +136,10 @@ pub struct PaintedView {
     pub last_problem: Option<(usize, bool)>,
     pub before_caret: Option<char>,
     pub caret_visible: bool,
+    /// Whether this editor still owned focus at the end of paint.
+    pub focused: bool,
+    /// Whether the shaped revision and caret were still current at paint end.
+    pub current: bool,
     pub row: usize,
     pub left: usize,
     pub wrap: bool,
@@ -141,7 +147,7 @@ pub struct PaintedView {
     pub ready: bool,
 }
 
-/// The large-file harness installs a separate callback for each input attempt.
+/// Successful editor paint evidence for typing and large-file probes.
 pub type ViewProbe = Rc<dyn Fn(PaintedView)>;
 
 /// Editor colors of the JetBrains light and dark themes.
@@ -377,7 +383,9 @@ pub struct Editor {
     scroll_control: bool,
     #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
-    #[cfg(all(feature = "scroll-work", test))]
+    #[cfg(test)]
+    palettes: Option<highlight_return::Palettes>,
+    #[cfg(test)]
     held: Option<Option<JobOutput>>,
     paint_probe: Option<PaintProbe>,
     view_probe: Option<ViewProbe>,
@@ -496,7 +504,9 @@ impl Editor {
             scroll_control: false,
             #[cfg(feature = "scroll-work")]
             work: None,
-            #[cfg(all(feature = "scroll-work", test))]
+            #[cfg(test)]
+            palettes: None,
+            #[cfg(test)]
             held: None,
             paint_probe: None,
             view_probe: None,
@@ -1493,6 +1503,10 @@ impl Editor {
     /// after an edit, or when the visible lines have no colors yet. Cheap when there is
     /// nothing to do, so the paint step calls it on every frame.
     fn sync_highlights(&mut self, cx: &mut Context<Self>) {
+        self.update_highlights(None, cx);
+    }
+
+    fn update_highlights(&mut self, output: Option<JobOutput>, cx: &mut Context<Self>) {
         #[cfg(feature = "scroll-work")]
         let _sync = Probe::time(&self.work, Phase::Sync);
         let visible = self.layout().visible_lines();
@@ -1503,15 +1517,37 @@ impl Editor {
         let Some(highlighter) = &mut self.highlighter else {
             return;
         };
-        let job = if let Some(regions) = regions {
-            highlighter.request_regions(buffer.rope(), &regions)
-        } else {
-            highlighter.request(buffer.rope(), visible)
-        };
+        let regions = regions.as_deref().unwrap_or(std::slice::from_ref(&visible));
+        if let Some(output) = output {
+            match highlighter.finish_visible(output, buffer.rope(), regions) {
+                Delivery::Accepted => {
+                    #[cfg(feature = "scroll-work")]
+                    if let Some(probe) = &self.work {
+                        probe.job(true);
+                    }
+                    cx.notify();
+                }
+                Delivery::Retained => {
+                    // There will be no redraw to restart queries waiting for the tree.
+                    drop(buffer);
+                    self.sync_brackets(false, cx);
+                    self.sync_fold(cx);
+                    return;
+                }
+                Delivery::Disabled => cx.notify(),
+                Delivery::Stale => {}
+            }
+        }
+        let job = highlighter.request_regions(buffer.rope(), regions);
         let Some(job) = job else {
             return;
         };
         drop(buffer);
+        #[cfg(test)]
+        if let Some(palettes) = &self.palettes {
+            let incremental = job.incremental_edit();
+            palettes.incremental.borrow_mut().push(incremental);
+        }
         let work = cx.background_executor().spawn(async move { job.run() });
         #[cfg(feature = "scroll-work")]
         if let Some(probe) = &self.work {
@@ -1527,28 +1563,12 @@ impl Editor {
     /// A job came back. It is dropped if the text changed since it started, and then the
     /// edits that came in meanwhile start the next one.
     fn finish_highlight(&mut self, output: JobOutput, cx: &mut Context<Self>) {
-        #[cfg(all(feature = "scroll-work", test))]
+        #[cfg(test)]
         if let Some(slot) = &mut self.held {
             *slot = Some(output);
             return;
         }
-        #[cfg(feature = "scroll-work")]
-        if let Some(probe) = &self.work
-            && self
-                .highlighter
-                .as_ref()
-                .is_some_and(|h| h.accepts(&output))
-        {
-            probe.job(true);
-        }
-        let changed = self
-            .highlighter
-            .as_mut()
-            .is_some_and(|highlighter| highlighter.finish(output));
-        self.sync_highlights(cx);
-        if changed {
-            cx.notify();
-        }
+        self.update_highlights(Some(output), cx);
     }
 
     /// Look up the first byte once. Adjacent rows share a byte boundary, even
@@ -2486,6 +2506,8 @@ impl Editor {
             view: self.view_probe.clone().map(|probe| {
                 let painted = PaintedView {
                     version: buffer.version(),
+                    focused: false,
+                    current: false,
                     bytes: rope.len_bytes(),
                     lines: buffer.line_count(),
                     caret: self.head,
@@ -2538,6 +2560,10 @@ fn paint(
 ) {
     #[cfg(feature = "scroll-work")]
     let painting = Probe::time(&frame.work, Phase::Paint);
+    #[cfg(test)]
+    if let Some(palettes) = &entity.read(cx).palettes {
+        palettes.record(&frame);
+    }
     // Window-level listeners, so a drag goes on after the pointer leaves the
     // editor. The capture phase runs wherever the pointer is.
     let editor = entity.clone();
@@ -2694,9 +2720,22 @@ fn paint(
     if let Some((probe, painted)) = probe {
         probe(painted);
     }
-    if let Some((probe, painted)) = view {
-        probe(painted);
+    if let Some(view) = view {
+        finish_view(view, entity, window, cx);
     }
+}
+
+fn finish_view(
+    (probe, mut painted): (ViewProbe, PaintedView),
+    entity: &Entity<Editor>,
+    window: &Window,
+    cx: &App,
+) {
+    let editor = entity.read(cx);
+    painted.focused = editor.focus_handle().is_focused(window);
+    let version = editor.buffer().version();
+    painted.current = version == painted.version && editor.caret() == painted.caret;
+    probe(painted);
 }
 
 /// Paints `line` glyph by glyph in the color of the run each glyph starts in, as GPUI's
@@ -2900,6 +2939,8 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
+    mod markdown;
+
     use super::*;
 
     #[test]
@@ -5051,6 +5092,43 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             editor.highlighter.as_ref().map_or(0, Highlighter::dropped)
         })
+    }
+
+    #[gpui_kit::test]
+    fn d14_focus_after_prepaint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, cx) = open(cx, "export", None);
+        let painted = Rc::new(std::cell::Cell::new(None));
+        let seen = painted.clone();
+        editor.update(cx, |editor, _| {
+            editor.set_view_probe(Rc::new(move |frame| seen.set(Some(frame))));
+        });
+        cx.update(|window, cx| {
+            let target = editor.read(cx);
+            let origin = point(px(0.), px(0.));
+            let focused = target.focus_handle().is_focused(window);
+            let frame = target.frame(origin, WindowAppearance::Light, focused, window);
+            let view = frame.view.unwrap();
+            assert!(view.1.caret_visible);
+            finish_view(view.clone(), &editor, window, cx);
+            let initial = painted.take().unwrap();
+            assert!(initial.focused && initial.current);
+            editor.update(cx, |editor, cx| editor.set_caret(1, cx));
+            finish_view(view.clone(), &editor, window, cx);
+            assert!(!painted.take().unwrap().current);
+            editor.update(cx, |editor, cx| {
+                editor.insert_text("x", cx);
+                editor.set_caret(0, cx);
+            });
+            finish_view(view.clone(), &editor, window, cx);
+            let stale = painted.take().unwrap();
+            assert!(stale.focused && !stale.current);
+            window.blur(cx);
+            finish_view(view, &editor, window, cx);
+            let blurred = painted.take().unwrap();
+            assert!(blurred.caret_visible);
+            assert!(!blurred.focused);
+        });
     }
 
     #[gpui_kit::test]

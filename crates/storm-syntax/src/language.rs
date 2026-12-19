@@ -21,11 +21,12 @@ pub enum Language {
     Css,
     Html,
     Scss,
+    Markdown,
 }
 
 impl Language {
     /// Every supported language.
-    pub const ALL: [Language; 7] = [
+    pub const ALL: [Language; 8] = [
         Language::TypeScript,
         Language::Tsx,
         Language::JavaScript,
@@ -33,6 +34,7 @@ impl Language {
         Language::Css,
         Language::Html,
         Language::Scss,
+        Language::Markdown,
     ];
 
     /// A short lowercase name, stable enough for logs and settings.
@@ -45,6 +47,7 @@ impl Language {
             Language::Css => "css",
             Language::Html => "html",
             Language::Scss => "scss",
+            Language::Markdown => "markdown",
         }
     }
 
@@ -59,6 +62,7 @@ impl Language {
             "css" => Some(Language::Css),
             "html" | "htm" => Some(Language::Html),
             "scss" => Some(Language::Scss),
+            "md" | "markdown" => Some(Language::Markdown),
             _ => None,
         }
     }
@@ -76,8 +80,8 @@ impl Language {
             Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Scss => {
                 Some(CommentStyle::Line("//"))
             }
-            Self::Html => Some(CommentStyle::Block("<!--", "-->")),
             Self::Css => Some(CommentStyle::Block("/*", "*/")),
+            Self::Html | Self::Markdown => Some(CommentStyle::Block("<!--", "-->")),
             Self::Json => None,
         }
     }
@@ -92,6 +96,7 @@ impl Language {
             Language::Css => tree_sitter_css::LANGUAGE.into(),
             Language::Html => tree_sitter_html::LANGUAGE.into(),
             Language::Scss => tree_sitter_scss::language(),
+            Language::Markdown => tree_sitter_md::LANGUAGE.into(),
         }
     }
 }
@@ -110,6 +115,33 @@ mod tests {
         assert_eq!(Language::from_extension("css"), Some(Language::Css));
         assert_eq!(Language::from_extension("rs"), None);
         assert_eq!(Language::from_extension(""), None);
+    }
+
+    #[test]
+    fn syntax_paths() {
+        for path in ["README.MD", "guide.markdown", "notes.MarkDown"] {
+            assert_eq!(
+                Language::from_path(Path::new(path)),
+                Some(Language::Markdown)
+            );
+        }
+        let names = Language::ALL.map(Language::name);
+        assert_eq!(
+            names.join(" "),
+            "typescript tsx javascript json css html scss markdown"
+        );
+        assert_eq!(
+            Language::Markdown.comment_style(),
+            Some(CommentStyle::Block("<!--", "-->"))
+        );
+        assert_eq!(Language::from_path(Path::new("source.mdx")), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"file.md\xff"));
+            assert_eq!(Language::from_path(path), None);
+        }
     }
 
     #[test]

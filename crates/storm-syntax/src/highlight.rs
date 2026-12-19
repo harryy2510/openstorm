@@ -74,6 +74,7 @@ fn query_source(language: Language) -> String {
         Language::Css => vec![tree_sitter_css::HIGHLIGHTS_QUERY],
         Language::Html => vec![tree_sitter_html::HIGHLIGHTS_QUERY],
         Language::Scss => vec![tree_sitter_scss::HIGHLIGHTS_QUERY, SCSS_RULES],
+        Language::Markdown => unreachable!("MarkdownDocument owns both queries"),
     };
     parts.join("\n")
 }
@@ -111,6 +112,7 @@ impl Highlights {
             Language::Css => &CSS,
             Language::Html => &HTML,
             Language::Scss => &SCSS,
+            Language::Markdown => unreachable!("MarkdownDocument owns both queries"),
         };
         cell.get_or_init(|| Highlights::compile(language))
             .as_ref()

@@ -1,0 +1,84 @@
+name: Viewport reuse isolation
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/scroll-reuse/**']
+
+permissions:
+  contents: read
+
+jobs:
+  scroll-reuse:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T131-scroll-reuse' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      DIAG: scripts/perf/scroll-reuse
+      A: 0955c401ab4ff67cc9bfe87458005a4f03621763
+      B: 294326bbce595180d01e0ad97c4cfcf3101b7e6d
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Pin source and test isolation controls
+        run: |
+          mkdir evidence
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          printf '%s\n' "$HEAD_SHA" "$A" "$B" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "$ImageVersion" > evidence/source.txt
+          python3 -I "$DIAG/isolate.py" -v
+      - name: Build private locked executables
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in A B; do
+            root="$RUNNER_TEMP/source-$side"
+            git fetch --no-tags --depth=1 origin "${!side}"
+            git worktree add --detach "$root" "${!side}"
+            test "$(git -C "$root" rev-parse HEAD)" = "${!side}"
+            (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+            python3 -I "$DIAG/patch.py" "$root" "$side"
+            git -C "$root" diff > "evidence/$side.patch"
+            (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm-scroll-work --features scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side"
+            (cd "$RUNNER_TEMP" && shasum -a 256 "$side") >> evidence/builds.txt
+          done
+      - name: reuse_scroll_switch
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for mode in R U; do
+            export REUSE_PATH="$mode" SWITCH_OUTPUT="$RUNNER_TEMP/$mode.snapshot"
+            (cd "$RUNNER_TEMP/source-B" && cargo test --locked --release -p storm-editor --features scroll-work --lib reuse_scroll_switch)
+            test -s "$SWITCH_OUTPUT"
+          done
+          (cd "$RUNNER_TEMP" && shasum -a 256 R.snapshot U.snapshot) > evidence/mounted.txt
+          cmp "$RUNNER_TEMP/R.snapshot" "$RUNNER_TEMP/U.snapshot"
+      - name: Exercise both GPUI cache paths and generate the fixture
+        run: |
+          cp scripts/perf/native-scroll/sessions.rs crates/storm-perf/tests/native_sessions.rs
+          cargo test --locked -p storm-perf --test native_sessions native_row_costs -- --exact
+          (cd "$RUNNER_TEMP" && shasum -a 256 10000.ts) >> evidence/builds.txt
+      - name: Capture two counterbalanced blocks
+        run: python3 -I "$DIAG/isolate.py" capture
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: upload
+        if: always()
+        with:
+          name: scroll-reuse-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        run: |
+          echo "[Reviewed head]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$HEAD_SHA) · [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) · [Evidence](${{ steps.upload.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
