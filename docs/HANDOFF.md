@@ -10,6 +10,8 @@ Written 2026-12-13. Delivery moved from hourly Claude Code cloud runs to one con
 
 ## State
 
+- **T136 blocked.** [PR #152](https://github.com/harryy2510/openstorm/pull/152#issuecomment-7881850919) reached four rounds at [7cea859](https://github.com/harryy2510/openstorm/tree/7cea859f1d6340afa17274ff2e6f9cd525e90d1b). [Review](https://github.com/harryy2510/openstorm/pull/152#issuecomment-7881841277) confirmed six fixes. The journal still accepts cancellation during immutable row preparation and replay can shift delivery across preparation undetected. Keep #152 open with its branch, worktree and tests intact. T140 checks phase order and duration-independent identity alongside T141's report controls. T142 must prove the full offline contract before T139 can capture.
+
 - **Main 0c5aba7.** [macOS CI](https://github.com/harryy2510/openstorm/actions/runs/50541310164/job/155949644818) timed out after eight seconds in `dropping_the_session_releases_the_reader`. The HUP trap test passed. The log does not locate the stall. Unix session close now wakes the poller through socket EOF as well as the shutdown message. The opening worker detaches the reader, and child exit keeps the PID reserved until the PTY reaps it. Confirm recovery on main before resuming the queue.
 
 - **Main 57d1727.** [Linux CI](https://github.com/harryy2510/openstorm/actions/runs/49967382377/job/154017041615) failed at launch in `run_path_cleanup` with `Text file busy`. The Run PATH tests now link the npm wrapper and all three Node interpreters to checked-in scripts. `run_path_uses_checked_in_executables` checks their targets and repeated wrapper setup. Confirm recovery on main before resuming the queue.
