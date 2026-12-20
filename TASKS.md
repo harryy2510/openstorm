@@ -1426,7 +1426,7 @@ Use one fixed [paired invocation](https://github.com/harryy2510/openstorm/blob/c
   - `typing_pair_outputs` binds each raw keystrokes event to invocation, round, position, role, executable, PID and a fresh private destination. Set OPENSTORM_TYPE_TRACE only for the six Type children when on. Test distinct and identical targets, leaked settings, stale paths and bounded failure output. Keep timers and workloads intact. Supply a mounted Actions preflight.
 
 ### T171 Bind both revisions' typing traces to their own frames
-- status: todo
+- status: done
 - needs: T125, T165
 - crates: scripts/perf/typing-pairs (decoder and tests), scripts/agent/test.sh
 - scope: Join synthetic T170 records to T165 sessions and T95 slices. Reuse [T123 reconciliation](https://github.com/harryy2510/openstorm/blob/c9894ca/crates/storm-perf/tests/type_trace.rs#L48-L95) and the [T125 focused edit endpoint](https://github.com/harryy2510/openstorm/blob/c9894ca/crates/storm-app/src/perf/typing.rs#L34-L112) unchanged.
