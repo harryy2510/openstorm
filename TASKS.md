@@ -708,7 +708,8 @@ T115 and T89 run these checks in Actions for each new language with literal expe
   - `highlight_return_guards` moves on to uncovered C and requires one coalesced request for C. Edit A while B runs and prove shifted old coverage cannot suppress reparsing. Check partial coverage, undo, cancellation, reload, stale success and T116 eviction. Preserve one job, one bounded coverage set and off-thread disposal. Link six T95 Mac scroll sessions with frame ranges, p99, late counts and T121 controls. This return trip differs from the forward-only scroll finding.
 
 ### T133 Keep Find matches across interrupted reads
-- status: todo
+- status: blocked
+- reason: [#146](https://github.com/harryy2510/openstorm/pull/146#issuecomment-7891653813) remains open after two failed attempts. [Review](https://github.com/harryy2510/openstorm/pull/146#issuecomment-7891419691) confirmed the observer fix at `94dbc80`. The original 20 late paints in round three remain unexplained. The [Mac Find comparison](https://github.com/harryy2510/openstorm/actions/runs/50657954491/artifacts/17379168691) also failed without extra read attempts. Preserve the branch, worktree, tests, evidence and thresholds.
 - needs: T111, T113, T120
 - crates: storm-search (find.rs and tests)
 - scope: Both [small-file reads](https://github.com/harryy2510/openstorm/blob/7919932fcfa7de6f81207eb0363623bf7c60089b/crates/storm-search/src/find.rs#L294-L326) propagate [Interrupted](https://doc.rust-lang.org/std/io/trait.Read.html#errors), so run can count a transient interruption as a skipped file. Retry that read on the same handle with cancellation in both ordinary and staged Find, preserving the prefix, one-byte EOF check and traversal order.
