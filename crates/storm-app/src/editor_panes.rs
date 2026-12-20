@@ -33,6 +33,7 @@ impl MainWindow {
         let from = &movement.from;
         let to = &movement.to;
         self.close_language_document(from, cx);
+        self.close_history_for_move(from, cx);
         self.close_problems(from, cx);
         self.observers.remove(from);
         let owner = self
