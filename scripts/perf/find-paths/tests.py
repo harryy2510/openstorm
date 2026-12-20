@@ -194,6 +194,46 @@ class Controls(unittest.TestCase):
         with self.assertRaises(Invalid):
             m.snapshot(root/"cache")
 
+    def test_find_path_work_rejects_first_git_overlap(self):
+        a.retrieve(self.root, self.api.__getitem__)
+        report, clean = inputs(606427)
+        log = clean.replace(b"git_jobs=0 git_overlap_us=0", b"git_jobs=1 git_overlap_us=815")
+        calls = []
+
+        def record(argv, cwd, **kwargs):
+            calls.append(cwd)
+            (cwd/"report.json").write_bytes(report)
+            (cwd/"pr").mkdir()
+            (cwd/"pr/find-in-files-0.log").write_bytes(log)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with self.assertRaises(SystemExit) as stopped:
+            m.collect(self.root, record)
+        self.assertNotIn(stopped.exception.code, (None, 0))
+        self.assertEqual(calls, [self.root/"slot-0"])
+        rejected = a.decode((a.OUT/"slot-0.json").read_bytes())
+        self.assertEqual((rejected["app"], rejected["location"]), ("A", "X"))
+        self.assertEqual(rejected["samples"][m.HIT], [606.427])
+        self.assertEqual(rejected["report_hash"], a.digest(report))
+        self.assertEqual(rejected["log_hash"], a.digest(log))
+        self.assertEqual(rejected["logs"]["find_worker"]["git_jobs"], 1)
+        self.assertEqual(rejected["logs"]["find_worker"]["git_overlap_us"], 815)
+        self.assertNotIn("costs", rejected)
+        for name in ("contrasts.json", "dm.json", "slot-1.json"):
+            self.assertFalse((a.OUT/name).exists())
+        failure = a.decode((a.OUT/"failure.json").read_bytes())
+        self.assertEqual(failure["outcome"], "inconclusive")
+        self.assertIn("slot-0", failure["reason"])
+        self.assertIn("git_jobs=1 git_overlap_us=815 index_jobs=0 index_overlap_us=0", failure["reason"])
+
+        logs = rejected["logs"]
+        logs["find_worker"]["index_jobs"] = 1
+        with self.assertRaisesRegex(m.BackgroundWork, "git_overlap_us=815 index_jobs=1"):
+            m.costs(rejected["samples"], logs)
+        logs["find_io"]["open_count"] -= 1
+        with self.assertRaisesRegex(Invalid, "invalid operation counts"):
+            m.costs(rejected["samples"], logs)
+
     def test_find_path_work(self):
         def work(report, log):
             records = {}

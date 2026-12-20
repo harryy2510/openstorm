@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from archives import HERE, OUT, PLAN, decode, digest, failure, fresh, read, require, save
+from sources import Invalid
 sys.path.insert(0, str(HERE.parent/"find-reads"))
 from pairs import body, FIELDS, OPS
 
@@ -92,14 +93,16 @@ def records(raw, result):
     require(tuple(result) == LOGS, "missing or reordered Find records")
 
 
+class BackgroundWork(Invalid):
+    pass
+
+
 def costs(values, logs):
     worker, stage, io = (logs[k] for k in LOGS)
     hit = stage["first_hit_us"]
     require(0 < hit == io["first_hit_us"] and hit/1000 == values[HIT][0]
             and stage["visited"] == stage["searched"] == 2501 and stage["bytes_read"] == 114494
-            and stage["skipped"] == stage["streams"] == stage["mixed_stream_us"] == 0
-            and worker["git_jobs"] == worker["index_jobs"] == worker["git_overlap_us"]
-            == worker["index_overlap_us"] == 0, "unequal Find work")
+            and stage["skipped"] == stage["streams"] == stage["mixed_stream_us"] == 0, "unequal Find work")
     split = {}
     for op in OPS:
         total = split[op+"_total_us"] = io[op+"_total_us"]
@@ -109,6 +112,9 @@ def costs(values, logs):
     require(0 <= stage["open_read_us"] - sum(split.values()) <= 2
             and stage["metadata_us"] + stage["open_read_us"] + stage["slice_match_us"]
             <= worker["elapsed_us"] and hit <= worker["elapsed_us"], "inconsistent stage times")
+    counters = ("git_jobs", "git_overlap_us", "index_jobs", "index_overlap_us")
+    if any(worker[key] != 0 for key in counters):
+        raise BackgroundWork(" ".join(f"{key}={worker[key]}" for key in counters))
     return {**split, **{k: stage[k] for k in ("first_hit_us", "metadata_us", "open_read_us", "slice_match_us")},
             **{k: worker[k] for k in ("elapsed_us", "thread_cpu_us", "process_cpu_us")}}
 
@@ -244,12 +250,19 @@ def handoff(report):
     return actions
 
 
-def collect(root):
+def collect(root, run=subprocess.run):
     sources = decode(read((OUT/"sources.json").resolve()))
     prepare(root/"cache")
     fixture = snapshot(root/"cache")
     save(OUT/"fixture.json", fixture)
-    slots = [launch(root, i, sources, fixture) for i in range(len(PLAN))]
+    slots = []
+    for i in range(len(PLAN)):
+        try:
+            slots.append(launch(root, i, sources, fixture, run))
+        except BackgroundWork as error:
+            reason = f"slot-{i} rejected for nonzero Find background counters: {error}"
+            save(OUT/"failure.json", dict(stage="measurement", reason=reason, outcome="inconclusive"))
+            raise SystemExit(reason) from None
     report = reconcile(root, slots, sources["hashes"], fixture)
     save(OUT/"contrasts.json", report)
     save(OUT/"dm.json", handoff(report))
