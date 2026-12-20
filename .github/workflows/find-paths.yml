@@ -1,0 +1,54 @@
+name: Archived Find launch paths
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/find-paths/**']
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  find-paths:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T146-find-paths' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 130
+    env:
+      DIAG: scripts/perf/find-paths
+      REVIEWED: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Require independent review of opening head and archived diff
+        run: |
+          umask 077
+          mkdir evidence
+          python3 -IB "$DIAG/archives.py" opening
+          echo "PRIVATE=$(mktemp -d "$RUNNER_TEMP/paths.XXXXXXXX")" >> "$GITHUB_ENV"
+      - name: Retrieve both pinned archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB "$DIAG/archives.py" retrieve
+      - name: Cross apps and paths
+        run: |
+          umask 077
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$(command -v python3)" -IB "$DIAG/measure.py" "$PRIVATE"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        id: evidence
+        with:
+          name: find-paths-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        env:
+          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "[Reviewed head](https://github.com/$GITHUB_REPOSITORY/commit/$REVIEWED) [Run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT) [Evidence]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"

@@ -770,7 +770,7 @@ Pin both CI attempt 1 `macos-binaries` archives. B's tested merge has parents A 
 | B merge b115e90863d94aa55ffd852df5e655786dc55f53 | 50600457526 | 17356208853 | 021811d584221bba5c906ef09263169b2f9880d42f764402664177e0cfddbf61 |
 
 ### T146 Cross archived Find apps with both launch locations
-- status: todo
+- status: done
 - needs: T135
 - crates: scripts/perf/find-paths, .github/workflows/find-paths.yml, scripts/agent/test.sh
 - scope: On one fresh GitHub-hosted arm64 Mac compare both apps at X `perf-main/openstorm` and Y `target/release/openstorm` under one private root. Use one archived storm-perf throughout with single-target `run --search-only --runs 1` and a shared private `--search-cache`, 100 picker queries then a separate Find process on one unchanged 50,000-file fixture.
