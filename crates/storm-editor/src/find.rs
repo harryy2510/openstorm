@@ -60,6 +60,73 @@ pub struct MatchIndex {
     len: usize,
 }
 
+pub(crate) enum PreparedEdit {
+    Unchanged,
+    TooLarge,
+    Change {
+        bytes: Range<usize>,
+        trailing_chars: usize,
+        output: String,
+    },
+}
+
+fn common_bytes(a: &[u8], b: &[u8], backwards: bool) -> usize {
+    if backwards {
+        a.iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        a.iter().zip(b).take_while(|(a, b)| a == b).count()
+    }
+}
+
+// Captures::expand appends to a String without a size limit. Emit borrowed
+// pieces instead so repeated $0 references cannot allocate an unbounded hit.
+fn emit_expansion(
+    captures: &Captures<'_>,
+    mut template: &str,
+    emit: &mut impl FnMut(&str) -> Option<()>,
+) -> Option<()> {
+    while let Some((literal, rest)) = template.split_once('$') {
+        emit(literal)?;
+        template = rest;
+        if let Some(rest) = template.strip_prefix('$') {
+            emit("$")?;
+            template = rest;
+            continue;
+        }
+        let name = if let Some(braced) = template.strip_prefix('{') {
+            let Some((name, rest)) = braced.split_once('}') else {
+                emit("$")?;
+                continue;
+            };
+            template = rest;
+            name
+        } else {
+            let end = template
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(template.len());
+            if end == 0 {
+                emit("$")?;
+                continue;
+            }
+            let (name, rest) = template.split_at(end);
+            template = rest;
+            name
+        };
+        let hit = match name.parse::<usize>() {
+            Ok(index) => captures.get(index),
+            Err(_) => captures.name(name),
+        };
+        if let Some(hit) = hit {
+            emit(hit.as_str())?;
+        }
+    }
+    emit(template)
+}
+
 impl Pattern {
     /// Samples match ranges in order. Call `in_range` and `adjacent` with the same snapshot.
     pub fn index(&self, text: &str, cancel: &AtomicBool) -> Option<MatchIndex> {
@@ -127,6 +194,108 @@ impl Pattern {
                         .map(|hit| hit.range())
                 })
         }
+    }
+
+    /// Stream the expansion twice. Once its length is known the suffix can
+    /// be compared in place, even when an insertion shifts every later hit.
+    /// Keep only the first D12 window after the common prefix.
+    pub(crate) fn prepare_edit(
+        &self,
+        text: &str,
+        selected: Option<Range<usize>>,
+        replacement: &str,
+        cancel: &AtomicBool,
+    ) -> Option<PreparedEdit> {
+        const LIMIT: usize = 8 * 1024 * 1024;
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let range = selected.clone().unwrap_or(0..text.len());
+        let old = &text[range.clone()];
+        let stream = |emit: &mut dyn FnMut(&str) -> Option<()>| {
+            let mut write = |part: &str| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                emit(part)
+            };
+            if let Some(at) = &selected {
+                let captures = self.regex.captures_at(text, at.start)?;
+                if captures.get(0)?.range() != *at {
+                    return None;
+                }
+                if self.expand_captures {
+                    return emit_expansion(&captures, replacement, &mut write);
+                }
+                return write(replacement);
+            }
+            let mut end = 0;
+            if self.expand_captures {
+                for captures in self.regex.captures_iter(text) {
+                    let hit = captures.get(0)?;
+                    write(&text[end..hit.start()])?;
+                    emit_expansion(&captures, replacement, &mut write)?;
+                    end = hit.end();
+                }
+            } else {
+                for hit in self.regex.find_iter(text) {
+                    write(&text[end..hit.start()])?;
+                    write(replacement)?;
+                    end = hit.end();
+                }
+            }
+            write(&text[end..])
+        };
+        let mut len = 0usize;
+        let mut prefix = 0;
+        let mut oversized = false;
+        let result = stream(&mut |part| {
+            if prefix == len {
+                prefix += common_bytes(&old.as_bytes()[prefix..], part.as_bytes(), false);
+            }
+            len = len.saturating_add(part.len());
+            oversized = len > old.len().saturating_add(LIMIT);
+            (!oversized).then_some(())
+        });
+        if oversized {
+            return Some(PreparedEdit::TooLarge);
+        }
+        result?;
+        if prefix == len && len == old.len() {
+            return Some(PreparedEdit::Unchanged);
+        }
+        let prefix = old.floor_char_boundary(prefix);
+        let mut output = Vec::new();
+        let mut suffix = 0;
+        let mut offset = 0;
+        stream(&mut |part| {
+            let bytes = part.as_bytes();
+            let start = prefix.saturating_sub(offset).min(part.len());
+            let take = (LIMIT - output.len()).min(part.len() - start);
+            output.extend_from_slice(&bytes[start..start + take]);
+            offset += part.len();
+            let end = old.len().saturating_sub(len - offset);
+            let same = common_bytes(&old.as_bytes()[..end], bytes, true);
+            suffix = if same == part.len() {
+                suffix + same
+            } else {
+                same
+            };
+            Some(())
+        })?;
+        let suffix = suffix.min(old.len() - prefix).min(len - prefix);
+        let end = old.ceil_char_boundary(old.len() - suffix);
+        let inserted = len - prefix - (old.len() - end);
+        if inserted + (end - prefix) > LIMIT {
+            return Some(PreparedEdit::TooLarge);
+        }
+        output.truncate(inserted);
+        let output = String::from_utf8(output).expect("trimmed at scalar boundaries");
+        Some(PreparedEdit::Change {
+            bytes: range.start + prefix..range.start + end,
+            trailing_chars: selected.map_or(0, |_| old[end..].chars().count()),
+            output,
+        })
     }
 
     /// Rewrites all hits in one pass so capture expansion, empty matches and normal matches
@@ -339,10 +508,36 @@ mod tests {
     }
 
     #[test]
+    fn prepared_edit_matches_regex_order_and_scalar_boundaries() {
+        let cancel = AtomicBool::new(false);
+        for (query, text, template) in [
+            ("a*", "éa界a", "x"),
+            ("(?P<item>a)?b", "ab b", "$$:${item}:$0:$1:$unknown"),
+            ("(é)", "éé", "ĩ"),
+            ("(é)", "éé", "ê"),
+            ("x", "abcxabc", ""),
+            ("^|$", "界", "é"),
+            ("a", "aa", "$$1${broken$1"),
+        ] {
+            let pattern = compile(query, true, false, true);
+            let expected = pattern.replace_all(text, template, &cancel).unwrap();
+            let edit = pattern.prepare_edit(text, None, template, &cancel).unwrap();
+            let mut actual = text.to_owned();
+            match edit {
+                PreparedEdit::Change { bytes, output, .. } => actual.replace_range(bytes, &output),
+                PreparedEdit::Unchanged => assert_eq!(expected, text),
+                PreparedEdit::TooLarge => panic!("small edit rejected"),
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn a_cancelled_search_or_replacement_gives_no_result() {
         let pattern = compile("a", true, false, false);
         let cancel = AtomicBool::new(true);
         assert!(pattern.index("aba", &cancel).is_none());
+        assert!(pattern.prepare_edit("aba", None, "z", &cancel).is_none());
         assert!(pattern.replace_all("aba", "z", &cancel).is_none());
     }
 }

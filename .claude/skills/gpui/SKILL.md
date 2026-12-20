@@ -137,3 +137,5 @@ Trace the platform call after both cache lookups in gpui-pre 0.3.16 `src/text_sy
 ## Editor replacements (T177)
 
 Trim both ends on UTF-8 boundaries before converting offsets. Ropey 1.6.1 `src/rope.rs:619-635` maps an interior byte to its containing character. For bounded expansion, compare emitted pieces with regex 1.13.2 `Captures::expand` (`src/regex/string.rs:1933`). Its parser handles escaped dollars, names and numeric references in regex-automata 0.4.19 `src/util/interpolate.rs:94-134,260-325`. Check the final character range and insertion with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`) to include record overhead.
+
+For full-content checks in mounted tests, compare the rope directly with the expected string. Ropey 1.6.1 implements `PartialEq<String>` through a full slice (`src/rope.rs:2032-2037`), so the assertion needs no copy of the document.
