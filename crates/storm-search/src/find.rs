@@ -14,6 +14,11 @@ use ignore::overrides::{Override, OverrideBuilder};
 use crate::Cancel;
 use crate::index::Snapshot;
 
+#[cfg(test)]
+mod cancellation;
+#[cfg(test)]
+use cancellation::{Event, observe};
+
 /// Files larger than this are skipped (SPEC: large-file mode).
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const SMALL_FILE_BYTES: usize = 8 * 1024;
@@ -177,8 +182,12 @@ fn source_fingerprint(source: &str) -> u64 {
 
 /// Read one bounded UTF-8 snapshot so the search and fingerprint use identical bytes.
 fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
+    #[cfg(test)]
+    observe(Event::Open);
     let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
     let mut source = String::new();
+    #[cfg(test)]
+    observe(Event::ReadSource);
     file.read_to_string(&mut source)?;
     if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
         return Err(io::Error::other("replace source exceeds the size limit"));
@@ -291,12 +300,16 @@ impl Probe<'_> {
         searcher: &mut Searcher,
         sink: &mut Collector<'_>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        observe(Event::Open);
         let mut file = self.time(open, |s, cost| {
             s.open.record(s.visited, cost);
             s.open_read += cost;
         })?;
         let mut n = 0;
         if len <= SMALL_FILE_BYTES as u64 {
+            #[cfg(test)]
+            observe(Event::ReadSource);
             // Request only the expected bytes plus one for growth.
             n = self.time(
                 || file.read(&mut small[..=len as usize]),
@@ -311,6 +324,8 @@ impl Probe<'_> {
             // A short read can equal stale metadata. Check EOF in the
             // spare byte and keep any lookahead for stream replay.
             if n != 0 && n as u64 == len {
+                #[cfg(test)]
+                observe(Event::Lookahead);
                 let extra = self.time(
                     || file.read(&mut small[n..=n]),
                     |s, cost| {
@@ -332,6 +347,8 @@ impl Probe<'_> {
                 |s, cost| s.slice_match += cost,
             );
         }
+        #[cfg(test)]
+        observe(Event::Stream);
         // Replay the prefix on a short read, counting only new file bytes.
         if self.stages.is_none() {
             return searcher.search_reader(matcher, bytes.chain(file), sink);
@@ -366,9 +383,8 @@ impl<R: Read> Read for Counted<R> {
 
 /// Searches the files of `files` (paths relative to `root`) and calls
 /// `on_file` for each file that has hits, as soon as it is searched. Files
-/// are visited in list order. A cancelled search stops before the next file
-/// and returns a summary with `cancelled` set. Run it on the background
-/// executor.
+/// are visited in list order. Cancellation discards the file in progress and
+/// keeps all files already delivered. Run it on the background executor.
 pub fn find_in_files(
     root: &Path,
     files: &Snapshot,
@@ -511,7 +527,6 @@ fn run(
     let mut small = [0; SMALL_FILE_BYTES + 1];
     for entry in files.iter() {
         if cancel.is_cancelled() {
-            summary.cancelled = true;
             break;
         }
         if !mask_allows(mask.as_ref(), entry.relative_path()) {
@@ -527,6 +542,13 @@ fn run(
                 s.metadata += cost;
             },
         );
+        #[cfg(test)]
+        if let Ok(meta) = &metadata {
+            observe(Event::Metadata(meta.len()));
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
         let len = match metadata {
             Ok(meta) if meta.is_file() && meta.len() <= options.max_file_bytes => meta.len(),
             _ => {
@@ -554,7 +576,7 @@ fn run(
         let search = if replacement.is_some() {
             read_replace_source(&path, options.max_file_bytes).and_then(|text| {
                 searcher.search_slice(&matcher, text.as_bytes(), &mut sink)?;
-                if !sink.edits.is_empty() {
+                if !sink.edits.is_empty() && !cancel.is_cancelled() {
                     source = source_fingerprint(&text);
                 }
                 Ok(())
@@ -562,6 +584,8 @@ fn run(
         } else if len > SMALL_FILE_BYTES as u64 && probe.stages.is_none() {
             // With mmap and multiline disabled, grep-searcher opens the file
             // and calls search_reader. The probe counts actual reads there.
+            #[cfg(test)]
+            observe(Event::SearchPath);
             searcher.search_path(&matcher, &path, &mut sink)
         } else {
             probe.search(
@@ -572,16 +596,19 @@ fn run(
                 &mut sink,
             )
         };
+        #[cfg(test)]
+        if search.is_ok() && !sink.cancelled {
+            observe(Event::Collected(sink.hits.len() + sink.edits.len()));
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
         if sink.replacement_too_large {
             return Err(FindError::ReplacementTooLarge);
         }
         if search.is_err() {
             summary.files_skipped += 1;
             continue;
-        }
-        if sink.cancelled {
-            summary.cancelled = true;
-            break;
         }
         if sink.binary {
             summary.files_skipped += 1;
@@ -605,6 +632,8 @@ fn run(
             break;
         }
     }
+    // The last callback can cancel even when the result cap ends the walk.
+    summary.cancelled = cancel.is_cancelled();
     Ok(summary)
 }
 
@@ -688,10 +717,16 @@ impl Collector<'_> {
         let mut last_column = 1;
         matcher
             .find_iter(bytes, |found| {
+                if self.cancel.is_cancelled() {
+                    self.cancelled = true;
+                    return false;
+                }
                 let column = last_column + count_chars(&bytes[last_byte..found.start()]);
                 last_byte = found.start();
                 last_column = column;
                 let (preview, highlight) = clip_preview(bytes, found.start(), found.end(), width);
+                #[cfg(test)]
+                observe(Event::Preview(hits.len() + 1));
                 hits.push(Hit {
                     line,
                     column,
@@ -701,7 +736,7 @@ impl Collector<'_> {
                 hits.len() < cap
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(self.hits.len() < cap)
+        Ok(!self.cancelled && self.hits.len() < cap)
     }
 
     fn collect_edits(&mut self, line: u64, bytes: &[u8], replacement: &str) -> io::Result<bool> {
@@ -716,6 +751,10 @@ impl Collector<'_> {
             .map_err(|error| io::Error::other(error.to_string()))?;
         matcher
             .captures_iter(bytes, &mut captures, |captures| {
+                if self.cancel.is_cancelled() {
+                    self.cancelled = true;
+                    return false;
+                }
                 let Some(found) = captures.get(0) else {
                     return true;
                 };
@@ -737,6 +776,8 @@ impl Collector<'_> {
                         replacement.as_bytes(),
                         &mut expanded,
                     );
+                    #[cfg(test)]
+                    observe(Event::Interpolate(edits.len() + 1));
                 } else {
                     expanded.extend_from_slice(replacement.as_bytes());
                 }
@@ -755,7 +796,7 @@ impl Collector<'_> {
                 edits.len() < cap
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(!self.replacement_too_large && self.edits.len() < cap)
+        Ok(!self.cancelled && !self.replacement_too_large && self.edits.len() < cap)
     }
 }
 

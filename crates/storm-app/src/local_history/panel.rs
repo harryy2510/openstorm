@@ -601,3 +601,6 @@ mod tests {
         fs::remove_dir_all(fixture).unwrap();
     }
 }
+
+#[cfg(test)]
+mod moves;

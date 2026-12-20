@@ -15,7 +15,7 @@ use std::{
 
 use gpui_kit::{AppContext as _, Context, KeyBinding, PromptLevel, Task, Window, actions};
 use storm_analysis::{ByteRange, ExtractKind};
-use storm_buffer::{Buffer, Rope};
+use storm_buffer::{Buffer, Rope, Snapshot};
 use storm_lsp::lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, PositionEncodingKind, RenameParams,
     TextDocumentEdit, TextEdit, WorkspaceEdit, request::Rename,
@@ -1077,13 +1077,19 @@ impl MainWindow {
         self.set_refactor_rows(vec![PickerItem::new("Moving file…")], cx);
         let generation = self.refactoring.generation;
         let source = movement.clone();
+        let history = self.local_history.clone();
         let prepare = cx.background_spawn(async move {
-            let result = check_move_disk(&source, &operation).and_then(|disk| {
-                let identity = source.rename(None)?;
-                Ok((disk, identity))
-            });
+            let verify = || check_move_disk(&source, &operation);
+            let result = match &history {
+                Some(history) => history.prepare_move(&source, verify),
+                None => verify().and_then(|(disk, _)| {
+                    let identity = source.rename(None)?;
+                    Ok((disk, identity))
+                }),
+            };
             (operation, result)
         });
+        let history = self.local_history.clone();
         cx.spawn_in(window, async move |entity, cx| {
             let (operation, result) = prepare.await;
             let mut rollback = None;
@@ -1118,7 +1124,13 @@ impl MainWindow {
             let rollback_error = if let Some(identity) = rollback {
                 let reverse = movement.reversed();
                 cx.background_executor()
-                    .spawn(async move { reverse.rename(Some(identity)) })
+                    .spawn(async move {
+                        let result = reverse.rename(Some(identity));
+                        if let Some(history) = history {
+                            history.cancel_move();
+                        }
+                        result
+                    })
                     .await
                     .err()
             } else {
@@ -1166,6 +1178,8 @@ impl MainWindow {
                 false
             }
         };
+        // Changing the path can immediately start a queued save.
+        self.commit_history_move(cx);
         self.move_editor_document(movement, cx);
         for (path, _) in &mut self.refactoring.undo {
             if *path == movement.from {
@@ -1202,7 +1216,10 @@ impl MainWindow {
     }
 }
 
-fn check_move_disk(movement: &FileMove, operation: &MoveOperation) -> Result<DiskText, String> {
+fn check_move_disk(
+    movement: &FileMove,
+    operation: &MoveOperation,
+) -> Result<(DiskText, Snapshot), String> {
     match operation {
         MoveOperation::Apply(_, preview) => {
             preview.refresh_disk()?;
@@ -1211,7 +1228,8 @@ fn check_move_disk(movement: &FileMove, operation: &MoveOperation) -> Result<Dis
                 .iter()
                 .find(|file| file.path == movement.from)
                 .expect("the source file is part of every move preview");
-            Ok((source.disk.rope().clone(), source.disk.has_bom()))
+            let disk = (source.disk.rope().clone(), source.disk.has_bom());
+            Ok((disk, source.disk.text_snapshot()))
         }
         MoveOperation::Undo(prior, current) => {
             let mut remaining = MAX_BYTES;
@@ -1220,7 +1238,7 @@ fn check_move_disk(movement: &FileMove, operation: &MoveOperation) -> Result<Dis
             if &disk != prior && &disk != current {
                 return Err(changed(&movement.from));
             }
-            Ok(disk)
+            Ok((disk, buffer.text_snapshot()))
         }
     }
 }

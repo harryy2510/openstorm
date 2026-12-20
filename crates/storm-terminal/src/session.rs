@@ -71,7 +71,7 @@ pub(crate) struct Session {
     term: Arc<FairMutex<Term<TerminalEvents>>>,
     sender: EventLoopSender,
     #[cfg(unix)]
-    _shutdown: std::os::unix::net::UnixStream,
+    _shutdown: shutdown::Close,
 }
 
 pub(crate) struct VisibleCell {

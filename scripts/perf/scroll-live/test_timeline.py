@@ -1,5 +1,6 @@
 """Synthetic controls for agent-scripts. No app, replay process or capture."""
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 import sys
 import unittest
@@ -9,6 +10,7 @@ from timeline import Binding, timeline
 
 BASE = Binding("0-on-PM-0", "ba6a1ebdb4ee1a5004bdf2d34a7d1157adb37705",
                "P", "on", "a"*64, "d"*64, 100, (0, 0, 800, 550, 2))
+OFF = replace(BASE, mode="off")
 
 
 def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False, prepaint_miss=False):
@@ -116,11 +118,22 @@ def move_preparation(rows, start, end):
     return rows
 
 
+def probes_off(rows):
+    # Preparation only reserves a sequence position. Reuse the preceding stamp.
+    off = []
+    for row in rows:
+        if row[5] in ("enter", "leave") and row[7] != ["preparation"]:
+            continue
+        prev = off[-1][1] if off else 0
+        t = prev if row[7] == ["preparation"] else row[1]
+        off.append([len(off), t, t-prev, *row[3:6], None, row[7]])
+    return off
+
+
 class Controls(unittest.TestCase):
     def test_live_job_timeline_prepared_coverage(self):
         old, new = [2, 20, 70], [5, 50, 100]
-        for case in ("before", "after", "miss", "off"):
-            binding = replace(BASE, mode="off") if case == "off" else BASE
+        for binding, case in product((BASE, OFF), ("before", "after", "miss")):
             missed = 2 if case == "miss" else 1
             live = None
             for playback in (False, True):
@@ -148,13 +161,10 @@ class Controls(unittest.TestCase):
                     paint[5] = "miss"
                 elif case != "after":
                     frame[7][:3] = new
-                if case == "off":
-                    rows = [r for r in rows if r[5] not in ("enter", "leave")]
                 restamp(rows)
-                if case == "off":
-                    for row in rows:
-                        row[6] = None
-                with self.subTest(case=case, playback=playback):
+                if binding == OFF:
+                    rows = probes_off(rows)
+                with self.subTest(mode=binding.mode, case=case, playback=playback):
                     result = inspect(rows, binding, replay=live, missed=missed)
                     self.assertIsNone(result["pending"])
                     if case == "miss":
@@ -171,6 +181,72 @@ class Controls(unittest.TestCase):
                     clamp[7][:3] = new
                     if not playback:
                         live = result
+
+    def test_live_job_off_order(self):
+        def events(playback, shifted):
+            rows = journal(playback)
+            if shifted:
+                move_preparation(rows, 22, 23)
+            if playback:
+                for row in rows:
+                    row[1] *= 2
+                    if row[3:5] == [502, "prepaint"]:
+                        row[1] = 2 * 50210
+            return probes_off(rows)
+
+        live = [inspect(events(False, side), OFF) for side in (False, True)]
+        first, second = live
+        self.assertNotEqual(first["tape"], second["tape"])
+        self.assertEqual([i for i, (a, b) in enumerate(zip(first["identities"], second["identities"]), 1)
+                          if a != b], [502])
+        paints = [[e for e in data["projection"] if e[2] == "painted"] for data in live]
+        self.assertEqual(paints[0], paints[1])
+        for side, recording in enumerate(live):
+            playback = events(True, side)
+            copy = inspect(playback, OFF, replay=recording)
+            self.assertEqual(copy["frames"][501], 2 * recording["frames"][501])
+            self.assertEqual(copy["tape"], recording["tape"])
+            self.assertEqual(copy["identities"], recording["identities"])
+            for data in (recording, copy):
+                self.assertEqual(data["costs"], {})
+                self.assertIsNone(data["outside"])
+            self.assertRaises(ValueError, inspect, playback, OFF, replay=live[1-side])
+
+    def test_live_job_off_boundaries(self):
+        live = inspect(probes_off(journal()), OFF)
+        for replay in (None, live):
+            playback = replay is not None
+            for start, end, fault in ((23, 24, "cancellation"), (24, 26, "receipt")):
+                rows = move_preparation(journal(playback), start, end)
+                with self.assertRaisesRegex(ValueError, f"foreground {fault} during preparation"):
+                    inspect(probes_off(rows), OFF, replay=replay)
+
+        # Check malformed live journals directly, with no replay digest to catch them.
+        for copies in (0, 2):
+            rows = journal()
+            pair = [r for r in rows if r[3] == 503 and r[7] == ["preparation"]]
+            rows[rows.index(pair[0]):rows.index(pair[1])+1] = pair * copies
+            self.assertRaises(ValueError, inspect, probes_off(rows), OFF)
+        for kind in ("enter", "leave"):
+            rows = journal()
+            rows.remove(next(r for r in rows if r[3] == 503 and r[5] == kind
+                             and r[7] == ["preparation"]))
+            self.assertRaises(ValueError, inspect, probes_off(rows), OFF)
+        for offset in (20, 36):
+            rows = journal()
+            for row in rows:
+                if row[3] == 500 and row[5] in ("request", "start"):
+                    row[1] = 50000 + offset
+            restamp(rows)
+            self.assertRaises(ValueError, inspect, probes_off(rows), OFF)
+        self.assertIsNone(inspect(probes_off(journal(prepaint_miss=True)), OFF)["frames"][6])
+        rows = probes_off(journal())
+        marker = next(r for r in rows if r[5] == "enter")
+        marker[6] = 0
+        self.assertRaises(ValueError, inspect, rows, OFF)
+        marker[6] = None
+        marker[7] = ["sync"]
+        self.assertRaises(ValueError, inspect, rows, OFF)
 
     def test_live_job_timeline_preparation_order(self):
         live = inspect(journal())
@@ -198,10 +274,7 @@ class Controls(unittest.TestCase):
         playback = journal(True)
         copy = inspect(playback, replay=live)
         self.assertEqual(copy["tape"], live["tape"])
-        off = [r[:6]+[None, r[7]] for r in rows if r[5] not in ("enter", "leave")]
-        for i, row in enumerate(off):
-            row[0], row[2] = i, row[1] - (off[i-1][1] if i else 0)
-        self.assertEqual(inspect(off, replace(BASE, mode="off"))["costs"], {})
+        self.assertEqual(inspect(probes_off(rows), OFF)["costs"], {})
         self.assertRaises(ValueError, inspect, rows, replace(BASE, mode="off"))
         self.assertEqual(live["pending"]["id"], 5)
         self.assertEqual([x.get("outcome") for x in live["jobs"]],

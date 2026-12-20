@@ -98,6 +98,10 @@ For a tool window that follows an editor, keep a weak handle with `Entity::downg
 
 ## PTY shutdown
 
+On macOS enable IXON on the slave before printing. Setting attributes on the master can discard queued bytes (XNU `bsd/kern/tty_dev.c` master ioctl, lines 1060-1067). Read a marker byte and require level readiness again before writing VSTOP. Check IXON and VSTOP via rustix 1.1.6 `src/termios/tc.rs:30` and `types.rs:284,1284`. Expect WouldBlock without resuming output (XNU `tty.c:651-657`, `tty_ptmx.c:864-866`, `tty_dev.c:680-689`).
+
+Leave output queued by observing PTY readiness without reading. Keep a duplicate master to check that shutdown removed the bytes and assert ECHILD after the worker finishes. On macOS, the session leader can wait for output before revoking the terminal (XNU `bsd/kern/kern_exit.c:2327-2336`, `tty.c:1763-1792`). Output flush also clears stopped output and wakes waiters (`tty.c:1832-1843,1892,2909-2914`). Alacritty 0.26.0 exposes a nonblocking master (`src/tty/unix.rs:114,293`). Poll the signal socket between teardown reads (rustix 1.1.6 `src/event/poll.rs:45`, `src/termios/tc.rs:176`). Keep a duplicate close socket alive when testing shutdown before and after registration to model a concurrent fork.
+
 [Alacritty 0.26.0](https://docs.rs/alacritty_terminal/0.26.0/src/alacritty_terminal/event_loop.rs.html#205-325) waits before checking messages and returns the PTY in the thread result. Test a silent shell with no poll notification and close its socket on each side of registration. Require the shutdown key itself. A concurrent SIGCHLD can also wake the poller. For an early exit, check the status before PTY drop with `waitid(NOWAIT)` and require ECHILD afterward (`src/tty/unix.rs:310-320,384-403`, rustix 1.1.6 `src/process/wait.rs:488`, storm-terminal `src/session/shutdown.rs`).
 
 For a real shell that must ignore hangup before the test drops its session, pass the script to `/bin/sh -c` through `Shell::new` (`alacritty_terminal` 0.26.0, `src/tty/mod.rs:49-60`). Print a standalone marker after installing the trap and block in `read`. Typing the setup into an interactive PTY can put the prompt on the marker line. Give readiness and reader release separate diagnostics (`crates/storm-terminal/src/session.rs:338-351`).
@@ -192,3 +196,17 @@ Keep distinct checked-in launchers for each role. The idle harness compares devi
 ## First paint after a delayed highlight
 
 In a mounted editor, hold the completed output, scroll back and let the view settle. Observe the editor with `Context::observe_self` (gpui-pre 0.3.16, `src/app/context.rs:79-90`). After releasing the output, inspect any immediate paints and force a canvas draw before draining the executor. Call `window.refresh()` then `window.draw(cx).clear(cx)` in one window update (`src/window.rs:2964,4119,490`). Compare all row color runs as in `crates/storm-editor/src/editor/highlight_return.rs`.
+
+## Find cancellation
+
+Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For ordinary large files observe entry into `search_path`, which owns the open and reader (grep-searcher 0.1.18 `src/searcher/mod.rs:658-671,738-742`).
+
+## Move File and Local History
+
+Confirm a preview and request a save in the same window update to queue it before the rename completion. The editor can start that save as soon as its path changes (`crates/storm-editor/src/editor.rs:1705-1746`). To drive rollback, dismiss the preview in that update instead. Drain with `VisualTestContext::run_until_parked` (gpui-pre 0.3.16, `src/app/test_context.rs:914-916`). See `crates/storm-app/src/local_history/panel/moves.rs:189-256`.
+
+For contention, hold the history mutex on a scoped thread. Signal from the move worker when the mutex is busy, replace the source bytes and release the lock. Check both apply and undo without depending on sleep timing (`crates/storm-app/src/local_history.rs:101-116`, `crates/storm-app/src/local_history/panel/moves.rs:311-363`). For deletion during a provisional rename, inspect the committed versions before sending duplicate notifications so a later watcher event cannot mask a missed deletion (`moves.rs:366-410`).
+
+For a save that overtakes the move flush, remove the renamed destination and deliver duplicate removals while it is absent. Publish the commit, write the new snapshot, then invoke the observer in the order used by `crates/storm-editor/src/editor.rs:668-676`. Check all three versions with and without a preexisting store (`crates/storm-app/src/local_history/panel/moves.rs:415-456`). Keep verification and rename under the same [mutex guard](https://doc.rust-lang.org/std/sync/struct.Mutex.html#method.lock) and confirm absence with [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) so stale events and dangling links do not count as deletions (`crates/storm-app/src/local_history.rs:120-130,169-210`).
+
+For repeated separators, compare the editor path as an `OsStr` and reopen history using the project tree spelling before and after undo (`crates/storm-app/src/local_history/panel/moves.rs:463-496`). Path equality can hide a spelling difference that changes the stored key (`crates/storm-history/src/lib.rs:302-313`).
