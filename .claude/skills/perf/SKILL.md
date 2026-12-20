@@ -225,6 +225,10 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 
 In the disposable builds, gap 0 precedes the first highlighted paint. Gaps 1 through 1,000 precede the respective ten-line dispatches. Gap 1,001 precedes the unmoved clamp. Release a single ready result after retiring the previous sample and before starting D14 (`scripts/perf/scroll-replay/patch.py:36-73`, B `crates/storm-app/src/perf.rs:386-395,430-465`). Compare the actual accepted runs and painted palettes with the first P capture. The tape fixes delivery boundaries and excludes live scheduling cost. Neither contrast can establish ordinary causation or clear an earlier failure.
 
+## Live scroll frame order (T158)
+
+The canvas paints the frame returned by prepaint (`crates/storm-editor/src/editor.rs:2904-2927`). In live and playback journals, keep the preparation enter and leave events in sequence even with probes off. Use the job accepted at entry for that movement. A later delivery can affect the separate clamp (`scripts/perf/scroll-live/timeline.py:229-274`). Off controls reuse the preceding stamp for each boundary and omit CPU readings (`test_timeline.py:121-130`). Compare order even when colors and timestamps tie.
+
 ## Archived ordinary scroll comparison (T135)
 
 Before opening, independently review the exact head and the pinned A to B diff. Put the reviewed SHA and both revisions on the owner's attestation line in the opening body (`scripts/perf/scroll-archive/sources.py:52-63`). Only the opening attempt runs. The [artifact API](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact) issues a one-minute redirect. Use a new unauthenticated HTTPS connection immediately.

@@ -1294,7 +1294,7 @@ Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 
 Start T158 and T159 independently. Keep [#159's Find opening costs](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7883561527) and [#175's late frames](https://github.com/harryy2510/openstorm/pull/175#issuecomment-7889938648) open. T150 found no repeated effect. The ordinary scroll logs do not identify which job supplied a frame. Neither change below explains those failures or clears a red head. Keep T142 on #159, T156 on #175 and their current attempts, tests, workloads, D15 comparisons and reference requirements intact.
 
 ### T158 Keep the prepared frame identity when scroll probes are off
-- status: todo
+- status: done
 - needs: T140
 - crates: scripts/perf/scroll-live (timeline.py and synthetic controls)
 - scope: [The canvas paints the frame returned by prepaint](https://github.com/harryy2510/openstorm/blob/294326bbce595180d01e0ad97c4cfcf3101b7e6d/crates/storm-editor/src/editor.rs#L2949-L2971). With probes off, [the journal uses the latest acceptance at paint](https://github.com/harryy2510/openstorm/blob/2a0ae4b7617dc139213a9c9489082fbba7d54fe4/scripts/perf/scroll-live/timeline.py#L262-L268), even if it arrived after preparation. Keep preparation order and the actual source in the tape and work identity without phase clocks, CPU or inferred costs.

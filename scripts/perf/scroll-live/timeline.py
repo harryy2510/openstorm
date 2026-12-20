@@ -113,7 +113,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
         if enabled:
             unsigned(cpu)
         else:
-            need(cpu is None and kind not in ("enter", "leave"))
+            # Preparation boundaries order the frame even without phase probes.
+            need(cpu is None)
+            if kind in ("enter", "leave"):
+                need(args == ["preparation"])
         if worker:
             need(replay is None)
         else:
@@ -209,8 +212,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 closing.update(child=jid)
             else:
                 need(parent == 0 and stage in ("initial", "prepaint"))
-                if enabled and d14 is not None:
-                    need(phases == ["sync"])
+                if d14 is not None:
+                    # An ordinary request precedes row construction in both modes.
+                    need(phases == ["sync"] if enabled else ordinary == ["preparation"])
             if not jobs:
                 need((step, a, rev) == (0, 0, 0))
             revision = rev
@@ -249,7 +253,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
             need(not args and stage == "dispatch")
             # A miss may abandon this sequence. Completion sync belongs to
             # finish_highlight and never advances the canvas prepaint.
-            ordinary = ["sync", "preparation"] if enabled and d14 is not None else []
+            ordinary = []
+            if d14 is not None:
+                ordinary = ["sync", "preparation"] if enabled else ["preparation"]
             stage = "prepaint"
         elif kind == "paint":
             need(not args and stage == "prepaint" and not phases and not ordinary)
@@ -262,8 +268,8 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
         elif kind in ("initial", "painted"):
             jid, a, b, palette, borrowed, output = args
             unsigned(*args)
-            # Initial, clamp and probes-off paints have no preparation trace.
-            source = prepared if enabled and d14 is not None else accepted
+            # Only the initial and separate clamp paints are outside D14.
+            source = prepared if d14 is not None else accepted
             if not source or [jid, a, b] != [source["id"], *source["window"]]:
                 raise ValueError("paint coverage differs from frame source")
             need(palette and output and borrowed <= 36 and (not borrowed or binding.side == "R"))
