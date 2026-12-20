@@ -1468,7 +1468,7 @@ For each fix, link the failing case on the old behavior and the passing correcti
   - Preserve uninterrupted Find requests, one handle, T111, T113, T155, T159, T164, zero ordinary diagnostic clocks and `test_isolated_visit_patch` including both inline read sites. Link all six ordinary Mac first hits, stages and worker logs with 2,501 files, 114,494 bytes, zero skips and streams, and T120 controls.
 
 ### T175 Reject project replacements that would erase undo history
-- status: todo
+- status: done
 - needs: T32, T164
 - crates: storm-app (project_replace.rs, mounted tests in project_find.rs)
 - scope: [Project preflight](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-app/src/project_replace.rs#L126-L161) checks freshness but an [oversized group clears undo](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-buffer/src/lib.rs#L380-L394). Use Buffer::replacements_fit_history on every prepared disk snapshot off the UI thread before staging any file, naming the offending file and remedy in the panel.
