@@ -1264,7 +1264,7 @@ Start T155, T156 and T157 together on main. Each fixes a separate user-visible f
 Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 2. Preserve their branches, tests and captures. Review T155 alongside Find on #159 and #115, and T156 alongside scroll on #146, #154, #115 and #126. Identify the actual operations or deliveries affected before claiming any connection. The ordinary first-hit callback cancels after timing. T155 cannot explain earlier opens. Keep T142, T139, T144 and T145 in that order and retain the separate #126 idle finding. Each red head still needs a demonstrated mechanism, a failing regression case for the fix, a fresh ordinary gate and independent exact-head reviews.
 
 ### T155 Stop cancelled Find work before opening files or publishing results
-- status: todo
+- status: done
 - needs: T111, T113, T120
 - crates: storm-search (find.rs traversal, Collector and tests)
 - scope: [run](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-search/src/find.rs#L512-L608) checks cancellation before metadata and [matched](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-search/src/find.rs#L681-L779) checks once per matching line. Stop between metadata and open, during dense hit or edit collection and before publishing a cancelled file, including the final entry.
