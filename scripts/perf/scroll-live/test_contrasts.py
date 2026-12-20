@@ -115,11 +115,19 @@ class Controls(unittest.TestCase):
         self.assertRaises(ValueError, report, observed, bindings)
         slot["binding"] = saved
         self.assertRaises(ValueError, report, observed, {**bindings, saved.launch: saved._replace(binary="f"*64)})
+        other = observed[1][2]["binding"]
         for change in (dict(source=SOURCES["M"]), dict(binary="e"*64), dict(fixture="e"*64),
-                       dict(canvas=(1, 0, 800, 550, 2)), dict(mode="off"), dict(side="M")):
-            slot["binding"] = saved._replace(**change)
-            self.assertRaises(ValueError, report, observed, {**bindings, saved.launch: slot["binding"]})
-        slot["binding"] = saved
+                       dict(size=101), dict(canvas=(1, 0, 800, 550, 2)), dict(mode="off"),
+                       dict(launch=other.launch), dict(side="M"),
+                       dict(side="M", source=other.source, binary=other.binary)):
+            with self.subTest(**change):
+                # Keep the capture and both replays consistent with the expected binding.
+                switched = saved._replace(**change)
+                records = observed.copy()
+                for index in (0, 2, 4):
+                    key, pid, record = observed[index]
+                    records[index] = (key, pid, {**record, "binding": switched})
+                self.assertRaises(ValueError, report, records, {**bindings, saved.launch: switched})
         observed[48][2]["costs"] = slot["costs"]
         self.assertRaises(ValueError, report, observed, bindings)
         observed[48][2]["costs"] = {}
