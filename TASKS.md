@@ -803,7 +803,7 @@ Start T147 and T148 together. T149 can join them once T146 lands. Work in separa
   - `isolated_visit_records` checks 10,004 ordered on rows by ordinal, path-free fixture ID and operation, including metadata length. Reconcile inner intervals within outer wall costs, raw outer sums to stage totals before rounding and T113 maxima and first maxima. Both modes retain snapshot prefix IDs recovered after timing, first hit, cancellation, callback return, ordinary stages and worker logs. Emit a bounded separate sidecar on the worker after timing before results, preserving T146's 64 KiB log limit. Reject changed work at equal counts, lost, repeated, switched or malformed rows and unbound sidecars. Keep paths and contents private.
 
 ### T149 Distinguish build, launch location and order effects
-- status: todo
+- status: done
 - needs: T137, T146
 - crates: scripts/perf/find-isolation (report and synthetic tests), scripts/agent/test.sh
 - scope: Reuse T146's schedule and signed contrasts read-only for two new builds C and D in place of A and B. Apply them separately to off and on, using synthetic sessions and visits only.
