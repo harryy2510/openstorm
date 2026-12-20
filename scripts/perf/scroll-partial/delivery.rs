@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
+const MAX_BOUNDARIES: usize = 8192;
 const LIMIT: usize = 2004;
 const REGIONS: usize = 40;
 const MAX_FILE: usize = 8 << 20;
@@ -104,9 +105,13 @@ pub struct Record {
     pub follow: Option<Request>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Boundary { Dispatch, Enter, Leave, Paint, Miss, Clamp }
+
 pub struct Tape {
     binding: Binding,
-    boundary: usize,
+    boundaries: Vec<Boundary>,
     count: usize,
     standalone: Vec<usize>,
     running: Option<Request>,
@@ -123,7 +128,8 @@ pub fn start(binding: Binding) {
     TAPE.with(|slot| {
         assert!(slot.borrow().is_none());
         slot.replace(Some(Tape {
-            binding, boundary: 0, count: 0, running: None, closing: false,
+            binding, boundaries: Vec::with_capacity(MAX_BOUNDARIES),
+            count: 0, running: None, closing: false,
             standalone: Vec::with_capacity(LIMIT),
             overflow: false, records: Vec::with_capacity(LIMIT),
         }));
@@ -144,10 +150,10 @@ fn observe(f: impl FnOnce(&mut Tape)) {
 
 // T162 calls this at each dispatch, preparation entry/exit, paint, miss
 // and clamp. Receipts in gaps retain the preceding boundary ordinal.
-pub fn boundary() {
+pub fn boundary(kind: Boundary) {
     observe(|t| {
-        if t.closing || t.boundary >= 8192 { t.overflow = true; }
-        else { t.boundary += 1; }
+        if t.closing || t.boundaries.len() >= MAX_BOUNDARIES { t.overflow = true; }
+        else { t.boundaries.push(kind); }
     });
 }
 
@@ -163,7 +169,7 @@ pub fn request(revision: u64, windows: Windows) {
             t.records.last_mut().unwrap().follow = t.running;
         } else {
             // Stamp launches immediately, even if they never finish before clamp.
-            t.standalone.push(t.boundary);
+            t.standalone.push(t.boundaries.len());
         }
     });
 }
@@ -178,7 +184,7 @@ pub fn before(revision: u64, incoming: Windows, input: Input) {
         }
         t.closing = true;
         t.records.push(Record {
-            binding: t.binding, boundary: t.boundary, job, input,
+            binding: t.binding, boundary: t.boundaries.len(), job, input,
             actual: None, invalidated: false, follow: None,
         });
     });
@@ -284,7 +290,7 @@ impl Tape {
         let mut prepared = None;
         let mut revision = 0;
         for event in events {
-            match *event {
+            let kind = match *event {
                 Event::Request(job) if !disabled && running.is_none() && stage <= 1 => {
                     if *launches.next()? != tick { return None; }
                     if job.id != jobs + 1 || job.revision < revision
@@ -322,20 +328,35 @@ impl Tape {
                 Event::Dispatch(k) if stage == 0 && k == next && k <= moves + 1 => {
                     next += 1;
                     stage = 1;
+                    Boundary::Dispatch
                 }
                 Event::Enter if stage == 1 => {
                     prepared = accepted.map(|j| j.id);
                     stage = 2;
+                    Boundary::Enter
                 }
-                Event::Leave if stage == 2 => stage = 3,
-                Event::Paint(id) if stage == 3 && id == prepared => stage = 0,
-                Event::Miss if matches!(stage, 1 | 3) && next > 1 && next <= moves + 1 => stage = 0,
-                Event::Clamp if stage == 0 && next == moves + 2 => stage = 4,
+                Event::Leave if stage == 2 => {
+                    stage = 3;
+                    Boundary::Leave
+                }
+                Event::Paint(id) if stage == 3 && id == prepared => {
+                    stage = 0;
+                    Boundary::Paint
+                }
+                Event::Miss if matches!(stage, 1 | 3) && next > 1 && next <= moves + 1 => {
+                    stage = 0;
+                    Boundary::Miss
+                }
+                Event::Clamp if stage == 0 && next == moves + 2 => {
+                    stage = 4;
+                    Boundary::Clamp
+                }
                 _ => return None,
-            }
+            };
+            if *self.boundaries.get(tick)? != kind { return None; }
             tick += 1;
         }
-        (stage == 4 && tick == self.boundary && rows.next().is_none()
+        (stage == 4 && tick == self.boundaries.len() && rows.next().is_none()
             && launches.next().is_none() && jobs == self.count && running == self.running).then_some(decisions)
     }
 }

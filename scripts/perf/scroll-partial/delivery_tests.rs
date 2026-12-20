@@ -97,7 +97,15 @@ fn partial_delivery_records() {
 
 fn mark(events: &mut Vec<Event>, boundaries: impl IntoIterator<Item = Event>) {
     for e in boundaries {
-        boundary();
+        boundary(match &e {
+            Dispatch(_) => Boundary::Dispatch,
+            Enter => Boundary::Enter,
+            Leave => Boundary::Leave,
+            Paint(_) => Boundary::Paint,
+            Miss => Boundary::Miss,
+            Clamp => Boundary::Clamp,
+            _ => panic!("expected a frame boundary"),
+        });
         events.push(e);
     }
 }
@@ -105,6 +113,12 @@ fn mark(events: &mut Vec<Event>, boundaries: impl IntoIterator<Item = Event>) {
 // Untimed control. Hold B through the return, then hold the follow-up
 // through preparation. Only the clamp may paint the third job.
 fn reverse(source: Source) -> (Binding, Tape, Vec<Event>) {
+    reverse_with(source, Trip::Painted)
+}
+
+enum Trip { Painted, MissAfterChild, PrepareFirst, PrepareSecond }
+
+fn reverse_with(source: Source, trip: Trip) -> (Binding, Tape, Vec<Event>) {
     let binding = Binding { launch: 19, source };
     start(binding);
     let a = job(1, 0..100);
@@ -120,18 +134,30 @@ fn reverse(source: Source) -> (Binding, Tape, Vec<Event>) {
     mark(&mut events, [Dispatch(0), Enter, Leave, Paint(Some(1)), Dispatch(1)]);
     request(3, b.windows);
     events.push(Event::Request(b));
-    mark(&mut events, [Enter, Leave, Paint(Some(1))]);
     let (observed, previous) = match source {
         Source::M => (Retained, a),
         Source::S | Source::P => (Accepted, b),
     };
     let mut returned = input(windows([90..110]));
-    mark(&mut events, [Dispatch(2)]);
+    // Either movement can miss without preparation. In both schedules
+    // B lands at tick 9 and C remains outstanding through the clamp.
+    if matches!(trip, Trip::PrepareFirst | Trip::PrepareSecond) {
+        if matches!(trip, Trip::PrepareFirst) {
+            mark(&mut events, [Enter, Leave, Miss, Dispatch(2)]);
+        } else {
+            mark(&mut events, [Miss, Dispatch(2), Enter, Leave]);
+        }
+        events.push(deliver(b, returned, observed, Some(c)));
+        mark(&mut events, [Miss, Dispatch(3), Enter, Leave, Paint(Some(previous.id)), Clamp]);
+        return (binding, take().unwrap(), events);
+    }
+    mark(&mut events, [Enter, Leave, Paint(Some(1)), Dispatch(2)]);
     events.push(deliver(b, returned, observed, Some(c)));
     mark(&mut events, [Enter, Leave]);
     returned.previous = previous.windows;
     events.push(deliver(c, returned, Accepted, None));
-    mark(&mut events, [Paint(Some(previous.id)), Dispatch(3), Enter, Leave, Paint(Some(3)), Clamp]);
+    let end = if matches!(trip, Trip::MissAfterChild) { Miss } else { Paint(Some(previous.id)) };
+    mark(&mut events, [end, Dispatch(3), Enter, Leave, Paint(Some(3)), Clamp]);
     (binding, take().unwrap(), events)
 }
 
@@ -205,15 +231,24 @@ fn partial_delivery_order() {
         bad.swap(dispatch, dispatch + 1);
         assert!(tape.decode(binding, 2, &bad).is_none());
         let receipt = events.iter().position(|e| matches!(e, Event::Delivery { id: 3, .. })).unwrap();
-        for wrong in [Paint(Some(3)), Miss] {
-            let mut bad = events.clone();
-            bad[receipt + 1] = wrong;
-            if matches!(bad[receipt + 1], Miss) {
-                assert!(tape.decode(binding, 2, &bad).is_some());
-            } else {
-                assert!(tape.decode(binding, 2, &bad).is_none());
-            }
-        }
+        let mut bad = events.clone();
+        bad[receipt + 1] = Paint(Some(3));
+        assert!(tape.decode(binding, 2, &bad).is_none());
+        let (_, missed, journal) = reverse_with(source, Trip::MissAfterChild);
+        assert!(missed.decode(binding, 2, &journal).is_some());
+        assert!(tape.decode(binding, 2, &journal).is_none());
+        assert!(missed.decode(binding, 2, &events).is_none());
+
+        let (_, first, early) = reverse_with(source, Trip::PrepareFirst);
+        let (_, second, late) = reverse_with(source, Trip::PrepareSecond);
+        let expected = Some(vec![Reason::Replace, middle]);
+        assert_eq!(first.records[1].boundary, 9);
+        assert_eq!(second.records[1].boundary, 9);
+        assert_eq!(first.decode(binding, 2, &early), expected);
+        assert_eq!(second.decode(binding, 2, &late), expected);
+        assert!(first.decode(binding, 2, &late).is_none());
+        assert!(second.decode(binding, 2, &early).is_none());
+
         let mut bad = events.clone();
         bad.swap(receipt, receipt - 1);
         assert!(tape.decode(binding, 2, &bad).is_none());
@@ -247,7 +282,7 @@ fn partial_delivery_order() {
             assert!(bad.decode(binding, 2, &events).is_none());
         }
         start(binding);
-        for _ in 0..8193 { boundary(); }
+        for _ in 0..8193 { boundary(Boundary::Enter); }
         assert!(take().unwrap().overflow);
         start(binding);
         request(3, windows([0..10]));
