@@ -10,6 +10,12 @@ from sources import Invalid
 
 HASHES = dict(C="c"*64, D="d"*64)
 SAME = dict(C="c"*64, D="c"*64)
+AXES = ("D-C", "Y-X", "2-1")
+COSTS = {"first_hit_us", "metadata_us", "open_read_us", "slice_match_us",
+         "elapsed_us", "thread_cpu_us", "process_cpu_us", "open_total_us",
+         "initial_read_total_us", "eof_check_total_us"}
+OPERATIONS = ("metadata", "open", "initial_read", "eof_check")
+VISIT = tuple(f"{op}_{clock}_ns" for op in OPERATIONS for clock in ("elapsed", "user", "system"))
 
 
 def high(p, axis):
@@ -20,9 +26,9 @@ def high(p, axis):
 def slots():
     values = []
     for i, p in enumerate(e.PLAN):
-        costs = dict.fromkeys(e.COSTS, 10_000)
+        costs = dict.fromkeys(COSTS, 10_000)
         costs.update(open_read_us=30_000, first_hit_us=60_000, elapsed_us=70_000)
-        rows = [dict.fromkeys(e.VISIT, 1000) for _ in e.IDS] if p["mode"] == "on" else []
+        rows = [dict.fromkeys(VISIT, 1000) for _ in e.IDS] if p["mode"] == "on" else []
         sidecar = dict(pid=i+1, ids=e.IDS.copy(), visits=rows, callback_return_ns=60_001_000)
         values.append(dict(p, index=i, costs=costs, sidecar=sidecar))
     return values
@@ -39,6 +45,21 @@ def inject(values, amount):
 
 
 class Effects(unittest.TestCase):
+    def assert_effects(self, metrics, axis, expected):
+        self.assertEqual(metrics.keys(), expected.keys())
+        for key, delta in expected.items():
+            metric = metrics[key]
+            sign = (delta > 0) - (delta < 0)
+            self.assertEqual(metric["signs"], {a: sign if a == axis else 0 for a in AXES})
+            self.assertEqual(len(metric["blocks"]), 2)
+            for block in metric["blocks"]:
+                self.assertEqual(block["spread"], 0)
+                self.assertEqual(set(block["controls"]), {"CCXY", "CCYX", "DDXY", "DDYX"})
+                self.assertEqual(set(block["deltas"]), set(AXES))
+                for name, strata in block["deltas"].items():
+                    self.assertEqual(len(strata), 4)
+                    self.assertEqual(set(strata.values()), {delta if name == axis else 0})
+
     def test_isolated_session_effect(self):
         order = ["CDXY", "CDYX", "CCXY", "CCYX", "DDXY", "DDYX", "DCXY", "DCYX"]
         self.assertEqual([(p["block"], p["mode"]) for p in e.PLAN[::16]],
@@ -53,28 +74,26 @@ class Effects(unittest.TestCase):
         # Keep all 64 actual slots. Shorten only the matched prefix for the
         # matrix of effects. The full prefix passes through report below.
         with patch.object(e, "IDS", e.IDS[:2]):
-            for axis in e.AXES:
+            for axis in AXES:
                 for sign in (-1, 1):
                     values = slots()
                     inject(values, lambda p: 20*sign*high(p, axis))
+                    stages = dict(thread_cpu_us=-7, process_cpu_us=13, metadata_us=3,
+                                  slice_match_us=-3, initial_read_total_us=5, eof_check_total_us=-5)
                     for p in values:
-                        p["costs"]["thread_cpu_us"] -= 7*high(p, axis)
-                        p["costs"]["process_cpu_us"] += 13*high(p, axis)
+                        for key, delta in stages.items():
+                            p["costs"][key] += delta*high(p, axis)
                     result = e.report(values, HASHES)
                     self.assertEqual(result["assessment"]["matched_ordinals"], {"open": [1]})
-                    for mode, metrics in result["sessions"].items():
+                    expected = dict(stages, first_hit_us=20*sign, open_total_us=20*sign,
+                                    open_read_us=20*sign, elapsed_us=20*sign,
+                                    callback_return_ns=20_000*sign, mixed_stream_us=0)
+                    for mode in ("off", "on"):
                         self.assertEqual(result["assessment"][mode], {axis: sign})
-                        self.assertEqual(metrics.keys(), e.COSTS | {"mixed_stream_us", "callback_return_ns"}
-                                         | (set(e.VISIT) if mode == "on" else set()))
-                        for metric, effect in (("first_hit_us", 20*sign), ("open_total_us", 20*sign),
-                                               ("callback_return_ns", 20_000*sign), ("thread_cpu_us", -7),
-                                               ("process_cpu_us", 13), ("elapsed_us", 20*sign)):
-                            for block in metrics[metric]["blocks"]:
-                                self.assertEqual(block["spread"], 0)
-                                self.assertEqual(set(block["controls"]), {"CCXY","CCYX","DDXY","DDYX"})
-                                for name, strata in block["deltas"].items():
-                                    self.assertEqual(len(strata), 4)
-                                    self.assertEqual(set(strata.values()), {effect if name == axis else 0})
+                        totals = dict.fromkeys(VISIT, 0) if mode == "on" else {}
+                        if mode == "on":
+                            totals["open_elapsed_ns"] = 200*sign
+                        self.assert_effects(result["sessions"][mode], axis, expected | totals)
                     same = e.report(values, SAME)
                     self.assertTrue(same["same_build"])
                     self.assertEqual(same["assessment"]["outcome"],
@@ -119,24 +138,48 @@ class Effects(unittest.TestCase):
         for p in values:
             if p["mode"] == "on" and high(p, "Y-X"):
                 rows = p["sidecar"]["visits"]
-                for i, key in enumerate(e.VISIT, 1):
+                for i, key in enumerate(VISIT, 1):
                     rows[-1][key] += -i if key.endswith("_user_ns") else i
         result = e.report(values, HASHES)
         first, *middle, last = result["on_visits"]
         self.assertEqual((last["ordinal"], last["id"]), (2501, 10250))
-        self.assertEqual(first["metrics"]["open_elapsed_ns"]["signs"]["Y-X"], 1)
+        initial = dict.fromkeys(VISIT, 0)
+        initial["open_elapsed_ns"] = 200
+        self.assert_effects(first["metrics"], "Y-X", initial)
         self.assertEqual(len(middle), 2499)
-        for i, key in enumerate(e.VISIT, 1):
-            delta = -i if key.endswith("_user_ns") else i
-            for metric, expected in ((last["metrics"][key], delta),
-                                     (result["sessions"]["on"][key],
-                                      delta + 200*(key == "open_elapsed_ns"))):
-                for block in metric["blocks"]:
-                    self.assertEqual(set(block["deltas"]["Y-X"].values()), {expected})
-                    self.assertEqual(block["spread"], 0)
-            self.assertNotIn(key, result["sessions"]["off"])
+        zero = dict.fromkeys(VISIT, 0)
+        for visit in middle:
+            self.assert_effects(visit["metrics"], "Y-X", zero)
+        final = {key: -i if key.endswith("_user_ns") else i for i, key in enumerate(VISIT, 1)}
+        self.assert_effects(last["metrics"], "Y-X", final)
+        totals = {key: initial[key] + final[key] for key in VISIT}
+        session = dict.fromkeys(COSTS, 0)
+        session.update(first_hit_us=20, open_total_us=20, open_read_us=20, elapsed_us=20,
+                       callback_return_ns=20_000, mixed_stream_us=0)
+        self.assert_effects(result["sessions"]["off"], "Y-X", session)
+        self.assert_effects(result["sessions"]["on"], "Y-X", session | totals)
         self.assertEqual(result["assessment"]["matched_ordinals"],
-                         {op: [1, 2501] if op == "open" else [2501] for op in e.OPERATIONS})
+                         {op: [1, 2501] if op == "open" else [2501] for op in OPERATIONS})
+
+    def test_isolated_visit_effect_changes_ordinal(self):
+        with patch.object(e, "IDS", e.IDS[:2]):
+            values = slots()
+            inject(values, lambda p: 20*high(p, "D-C"))
+            for p in values:
+                if p["mode"] == "on" and p["block"] == 2 and p["app"] == "D":
+                    a, b = p["sidecar"]["visits"]
+                    a["open_elapsed_ns"] -= 200
+                    b["open_elapsed_ns"] += 200
+            result = e.report(values, HASHES)
+            for mode in ("off", "on"):
+                self.assertEqual(result["assessment"][mode], {"D-C": 1})
+            self.assertEqual(result["sessions"]["on"]["open_elapsed_ns"]["signs"]["D-C"], 1)
+            for visit, deltas in zip(result["on_visits"], ((200, 0), (0, 200)), strict=True):
+                metric = visit["metrics"]["open_elapsed_ns"]
+                self.assertEqual(metric["signs"]["D-C"], 0)
+                self.assertEqual([set(b["deltas"]["D-C"].values()) for b in metric["blocks"]],
+                                 [{d} for d in deltas])
+            self.assertEqual(result["assessment"]["outcome"], "inconclusive")
 
     def test_isolated_visit_effect_reversals(self):
         with patch.object(e, "IDS", e.IDS[:2]):
