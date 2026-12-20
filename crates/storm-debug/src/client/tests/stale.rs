@@ -41,6 +41,11 @@ fn inspect(held: &str, mode: &str) {
     assert_eq!(client.replies.len(), 1);
     assert_eq!(client.adapter.pending.len(), 1);
     let before = snapshot();
+    if mode == "replace" {
+        assert_eq!(before.watches.len(), 1);
+        assert_eq!(before.watches[0].name, "x");
+        assert_eq!(before.watches[0].value, "42");
+    }
     let next_seq = client.adapter.next_seq;
     notifications.try_recv().unwrap();
     receive(&mut client);
