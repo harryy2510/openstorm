@@ -1302,7 +1302,7 @@ Start T158 and T159 independently. Keep [#159's Find opening costs](https://gith
   - `live_job_off_order` repeats both step 502 orderings with no phase timings. Crossed playback fails even with equal colors. Independent recordings differ only at that movement in the work identities. Keep duration-only changes matched, including ordered ties, and off costs empty. Retain all on controls. Use the same event model and update synthetic producers as they land, including T142's `test_join.py` on whichever branch integrates second. T139 must emit these boundaries in live and playback and reject ambiguous input before comparisons.
 
 ### T159 Align first-line Find results with the UTF-8 editor buffer
-- status: todo
+- status: done
 - needs: T155
 - crates: storm-search (find.rs and tests), storm-app (project_find.rs mounted tests)
 - scope: [Find disables BOM sniffing](https://github.com/harryy2510/openstorm/blob/2a0ae4b7617dc139213a9c9489082fbba7d54fe4/crates/storm-search/src/find.rs#L640-L652), so [grep-searcher passes the mark through](https://docs.rs/grep-searcher/0.1.18/src/grep_searcher/searcher/mod.rs.html#547-556). Match the [editor](https://github.com/harryy2510/openstorm/blob/2a0ae4b7617dc139213a9c9489082fbba7d54fe4/crates/storm-buffer/src/lib.rs#L219-L227) and Replace by ignoring exactly one leading UTF-8 mark before matching, while keeping byte limits and I/O counts on raw input.

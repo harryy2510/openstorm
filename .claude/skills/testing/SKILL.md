@@ -199,7 +199,11 @@ In a mounted editor, hold the completed output, scroll back and let the view set
 
 ## Find cancellation
 
-Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For ordinary large files observe entry into `search_path`, which owns the open and reader (grep-searcher 0.1.18 `src/searcher/mod.rs:658-671,738-742`).
+Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For large files check one open followed by streaming in both Find modes.
+
+## Find byte order marks
+
+With BOM sniffing disabled, grep-searcher 0.1.18 passes marks through unchanged (src/searcher/mod.rs:325-331,544-556). Split the three bytes across chained readers, including a one-byte lookahead after stale metadata. Check raw bytes below replay and anchored matches above it (crates/storm-search/src/find.rs:351-405,1133). In mounted tests, dispatch Enter and check the editor caret as well as the picker point (crates/storm-app/src/project_find.rs:645-674, gpui-pre 0.3.16 src/app/test_context.rs:647-662).
 
 ## Move File and Local History
 
