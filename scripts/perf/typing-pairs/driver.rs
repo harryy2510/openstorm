@@ -15,10 +15,20 @@ fn check(ok: bool) -> io::Result<()> {
 
 pub fn private_work(work: &Path) -> io::Result<()> {
     check(work.is_absolute() && work.to_str().is_some()
-        && [TRACE, "OPENSTORM_PERF_DELAY_US", "OPENSTORM_PERF_IDLE_FOCUS"]
+        && [TRACE, "OPENSTORM_PERF_DELAY_US", "OPENSTORM_PERF_IDLE_FOCUS",
+            "OPENSTORM_PERF_SEARCH_DELAY_US", "OPENSTORM_PERF_ANALYSIS_DELAY_US"]
             .iter().all(|key| std::env::var_os(key).is_none()))?;
     fs::DirBuilder::new().mode(0o700).create(work)?;
     check(work.canonicalize()? == work)
+}
+
+pub fn write_report(work: &Path, path: &Path, json: &str) -> io::Result<()> {
+    // Even an unused name in traces would invalidate the verified file set.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = parent.metadata()?;
+    let traces = work.join("traces").metadata()?;
+    check((dir.dev(), dir.ino()) != (traces.dev(), traces.ino()))?;
+    writeln!(File::create_new(path)?, "{json}")
 }
 
 // Keep a bounded independent copy so a dropped, replaced or truncated line

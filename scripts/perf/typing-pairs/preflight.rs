@@ -56,6 +56,9 @@ case "$session" in
         event '{"event":"analysis_supported"}'
         event '{"event":"analysis_results","samples_us":[20,30]}' ;;
     idle)
+        if [ -f "$root/journal" ] || [ -f "$root/alias" ]; then
+            cp "$root/work/events.jsonl" "$root/before"
+        fi
         if [ -f "$root/noisy-idle" ]; then printf '%070000d' 0 >&2; exit 9; fi
         event '{"event":"first_frame","idle_focus":true}'
         read -r cmd && [ "$cmd" = begin ] || exit 8
@@ -96,7 +99,20 @@ esac
             "--launches", "5", "--runs", "3", "--idle-secs", "30",
             "--revision", &"a".repeat(40), "--base-revision", &base_revision,
             "--run-id", "123", "--base-run-id", "123"].map(String::from).to_vec();
-        let reports = [work.join("pr.json"), work.join("main.json")];
+        let mut reports = [work.join("pr.json"), work.join("main.json")];
+        match case {
+            "journal" => reports[0] = work.join("events.jsonl"),
+            "alias" => reports[1] = work.join("pr/../pr.json"),
+            "occupied" => {
+                reports[1] = dir.join("prior.json");
+                fs::write(&reports[1], b"original report").unwrap();
+            }
+            "trace-dir" => {
+                std::os::unix::fs::symlink(work.join("traces"), dir.join("alias")).unwrap();
+                reports[0] = dir.join("alias/23.json");
+            }
+            _ => {}
+        }
         for (flag, path) in [("--app", &apps[0]), ("--base", &apps[1]), ("--work", &work),
             ("--search-cache", &dir), ("--out", &reports[0]), ("--base-out", &reports[1])] {
             args.extend([flag.to_owned(), path.display().to_string()]);
@@ -108,6 +124,25 @@ esac
         let result = paired_run(&args, &mut clock);
         if case != "valid" {
             assert!(result.is_err(), "{case}");
+            if matches!(case, "journal" | "alias" | "occupied" | "trace-dir") {
+                assert_eq!(clock.0, [2,30,2,30]);
+                if matches!(case, "journal" | "alias") {
+                    let before = fs::read(dir.join("before")).unwrap();
+                    assert_eq!(lines(work.join("events.jsonl")).len(), 150);
+                    assert_eq!(fs::read(work.join("events.jsonl")).unwrap(), before);
+                }
+                match case {
+                    "journal" => assert!(!reports[1].exists()),
+                    "alias" => {
+                        let report = read_report(&reports[1]).unwrap();
+                        assert_eq!(report.idle.unwrap().role, Role::Candidate);
+                    }
+                    "occupied" => assert_eq!(fs::read(&reports[1]).unwrap(), b"original report"),
+                    _ => assert_eq!(fs::read_dir(work.join("traces")).unwrap().count(), 0),
+                }
+                fs::remove_dir_all(dir).unwrap();
+                return;
+            }
             assert!(!reports[0].exists());
             match case {
                 "override" | "leak" => assert!(!dir.join("actual").exists()),
@@ -247,15 +282,24 @@ esac
             case("valid", same, on);
         }
         for name in ["override", "stale", "noisy", "noisy-idle"] { case(name, true, true); }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "typing_pair_preflight::inherited_setting"])
-            .env("OPENSTORM_TYPE_TRACE", "leaked").output().unwrap();
-        assert!(status.status.success());
-        assert!(String::from_utf8_lossy(&status.stdout).contains("1 passed"));
+        for name in ["journal", "alias", "occupied"] { case(name, false, true); }
+        case("trace-dir", false, false);
+        for (key, value) in [("OPENSTORM_TYPE_TRACE", "leaked"),
+            ("OPENSTORM_PERF_SEARCH_DELAY_US", "50000"),
+            ("OPENSTORM_PERF_ANALYSIS_DELAY_US", "50000")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "typing_pair_preflight::inherited_setting"])
+                .env("TYPING_PAIR_SETTING", key).env(key, value).output().unwrap();
+            assert!(status.status.success(), "{key}: {status:?}");
+            assert!(String::from_utf8_lossy(&status.stdout).contains("1 passed"));
+        }
     }
 
     #[test]
     fn inherited_setting() {
-        if std::env::var_os("OPENSTORM_TYPE_TRACE").is_some() { case("leak", false, false); }
+        if let Ok(key) = std::env::var("TYPING_PAIR_SETTING") {
+            assert!(std::env::var_os(key).is_some());
+            case("leak", false, false);
+        }
     }
 }

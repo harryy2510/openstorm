@@ -49,6 +49,7 @@ fn paired_run(args: &[String], meter: &mut impl Meter) -> io::Result<bool> {""")
         measure_editor_session(targets, work, runs, launches, args)?;""")
     main = edit(main, "measure_idle_pair(targets, idle, meter)?;",
                 "measure_idle_pair(targets, idle, meter)?;\n        driver::finish()?;")
+    main = edit(main, 'std::fs::write(path, json + "\\n")?;', "driver::write_report(&work, path, &json)?;")
     # Keep the original measured wait and phase extraction inside the closure.
     main = edit(main, '''fn launch(&mut self) -> io::Result<(f64, Run)> {
         let mut run = self.start("startup", None)?;
