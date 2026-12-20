@@ -1383,7 +1383,7 @@ In block one run ES, EE, SS, SE with visit probes off, then the same list on. In
   - `editor_driver_pairs` checks six separate 100-query pickers each followed by a fresh Find, including round two and equal app paths. Check the original timer and cancellation sites, no fixture walk, sleep or extra launch between editor and search, no added editor work in S and no later workloads in either. Supply a patched driver test for T169 preflight.
 
 ### T167 Bind each paired Find result to its own worker
-- status: todo
+- status: done
 - needs: T150
 - crates: scripts/perf/find-editor (paired decoder and tests), scripts/agent/test.sh
 - scope: Adapt [T150's single-launch checks](https://github.com/harryy2510/openstorm/blob/6c9cc4ce63eeecfa7acca12f9a9c52d454818b83/scripts/perf/find-isolation/capture.py#L85-L118) to synthetic T166 child records, two reports and six sets of logs and sidecars per invocation. Return ordered slots with invocation, round, position, role, mode, T146 costs and T154 output.
