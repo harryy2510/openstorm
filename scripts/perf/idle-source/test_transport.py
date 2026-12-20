@@ -184,7 +184,7 @@ class Transport(unittest.TestCase):
     def test_wake_transport_pair(self):
         for mode in t.ORDER:
             for case in ("spawn", "exit", "signal", "missing", "cap", "large", "ok", "timeout"):
-                with self.subTest(mode, case), tempfile.TemporaryDirectory() as temp:
+                with self.subTest(mode=mode, case=case), tempfile.TemporaryDirectory() as temp:
                     path = Path(temp) / "result"
                     with capture_fd(1) as out, capture_fd(2) as err:
                         result = child(t.transfer, case, mode, path.parent / "trace", path, 4096, "--toc")
