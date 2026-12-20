@@ -1484,7 +1484,7 @@ For each fix, link the failing case on the old behavior and the passing correcti
   - `debug_stale_pause_error` delays each inspection rejection separately through continue, a second stop reusing frame and thread IDs, and child termination. Check no stale state or follow-up request. Preserve current inspection errors, real output, fatal startup errors, D18 correlation and stop with pending requests. Link the pinned Node and Chrome and packaged Debug checks.
 
 ### T177 Keep editor Replace All undoable on large documents
-- status: todo
+- status: done
 - needs: T19, T80, T82
 - crates: storm-editor (find.rs, editor/find_bar.rs and tests)
 - scope: [Replace All replaces the entire rope](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-editor/src/editor/find_bar.rs#L657-L705) even for a single changed character. Prepare a bounded edit on the worker that excludes unchanged prefix and suffix, check D12 before applying Replace or Replace All, and show an actionable error for an edit that cannot be undone.

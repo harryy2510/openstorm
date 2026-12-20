@@ -11,7 +11,7 @@ use storm_buffer::Rope;
 
 use super::{Editor, EditorColors, Input};
 use crate::actions::Command;
-use crate::find::{MatchIndex, Pattern, Query};
+use crate::find::{MatchIndex, Pattern, PreparedEdit, Query};
 use crate::layout::wrap::Row;
 use crate::layout::{Layout, char_column_from, window_start};
 
@@ -68,6 +68,7 @@ pub(super) struct FindBar {
     view_task: Option<Task<()>>,
     operation: Option<Task<()>>,
     replacing: bool,
+    replace_cancel: Arc<AtomicBool>,
     matches: Option<Arc<Matches>>,
     pending: VecDeque<FindControl>,
     pending_selection: Range<usize>,
@@ -87,6 +88,7 @@ impl FindBar {
 impl Drop for FindBar {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.replace_cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -132,6 +134,7 @@ impl Editor {
                 view_task: None,
                 operation: None,
                 replacing: false,
+                replace_cancel: Arc::default(),
                 matches: None,
                 pending: VecDeque::new(),
                 pending_selection: 0..0,
@@ -408,7 +411,11 @@ impl Editor {
             // Never commit a worker's stale copy of the replacement field.
             bar.pending
                 .retain(|control| !matches!(control, FindControl::Replace(_)));
+            if bar.matches.is_some() {
+                bar.error = None;
+            }
             if bar.replacing {
+                bar.replace_cancel.store(true, Ordering::Relaxed);
                 bar.operation = None;
                 bar.replacing = false;
                 self.resume_find(cx);
@@ -421,6 +428,7 @@ impl Editor {
         self.wake_find_input(cx);
         let Some(bar) = &mut self.find else { return };
         bar.cancel.store(true, Ordering::Relaxed);
+        bar.replace_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         bar.cancel = cancel.clone();
         bar.error = None;
@@ -649,24 +657,18 @@ impl Editor {
         }
         let bytes = rope.char_to_byte(selection.start)..rope.char_to_byte(selection.end);
         let source = rope.clone();
-        let chars = rope.len_chars();
         let cancel = bar.cancel.clone();
-        let replace_cancel = cancel.clone();
-        let target = selection.clone();
+        let replace_cancel = Arc::new(AtomicBool::new(false));
+        bar.replace_cancel = replace_cancel.clone();
+        bar.error = None;
         let replacement = bar.replacement.clone();
         let work = cx.background_executor().spawn(async move {
-            if all {
-                matches
-                    .pattern
-                    .replace_all(&matches.text, &replacement, &replace_cancel)
-                    .filter(|text| text != &matches.text)
-                    .map(|text| (0..chars, text))
-            } else {
-                matches
-                    .pattern
-                    .replacement(&matches.text, bytes, &replacement)
-                    .map(|text| (target, text))
-            }
+            matches.pattern.prepare_edit(
+                &matches.text,
+                (!all).then_some(bytes),
+                &replacement,
+                &replace_cancel,
+            )
         });
         bar.replacing = true;
         bar.operation = Some(cx.spawn(async move |entity, cx| {
@@ -695,21 +697,51 @@ impl Editor {
                     if bar.pending_selection != current {
                         bar.pending.clear();
                     }
-                    if let Some((range, text)) = edit {
-                        // Only our own edit carries later clicks into the new search.
-                        let pending = std::mem::take(&mut bar.pending);
-                        let caret = editor.head;
-                        let inserted = editor.edit_buffer(range, &text, cx);
-                        editor.set_caret(if all { caret } else { inserted.end }, cx);
-                        let selection = editor.selection();
-                        if let Some(bar) = &mut editor.find {
-                            bar.pending = pending;
-                            bar.pending_selection = selection;
+                    let prepared = match edit {
+                        None => {
+                            editor.navigate_find(true, cx);
+                            return;
                         }
-                    } else if !all {
-                        editor.navigate_find(true, cx);
-                    } else {
-                        editor.resume_find(cx);
+                        Some(PreparedEdit::Unchanged) => {
+                            if !all {
+                                bar.pending_selection = selection.end..selection.end;
+                                editor.apply_selection(selection.end, false, cx);
+                            }
+                            editor.resume_find(cx);
+                            return;
+                        }
+                        Some(PreparedEdit::TooLarge) => None,
+                        Some(PreparedEdit::Change {
+                            bytes,
+                            trailing_chars,
+                            output,
+                        }) => {
+                            let range =
+                                source.byte_to_char(bytes.start)..source.byte_to_char(bytes.end);
+                            let edit = (range, output);
+                            editor
+                                .buffer
+                                .borrow()
+                                .replacements_fit_history(std::slice::from_ref(&edit))
+                                .then_some((edit, trailing_chars))
+                        }
+                    };
+                    let Some(((range, text), trailing)) = prepared else {
+                        bar.error = Some("Too large to undo. Try a smaller replacement.".into());
+                        bar.pending.clear();
+                        cx.notify();
+                        return;
+                    };
+                    // Only our own edit carries later clicks into the new search.
+                    let pending = std::mem::take(&mut bar.pending);
+                    let caret = editor.head;
+                    let inserted = editor.edit_buffer(range, &text, cx);
+                    let end = inserted.end + trailing;
+                    editor.set_caret(if all { caret } else { end }, cx);
+                    let selection = editor.selection();
+                    if let Some(bar) = &mut editor.find {
+                        bar.pending = pending;
+                        bar.pending_selection = selection;
                     }
                 })
                 .ok();
@@ -992,18 +1024,14 @@ mod tests {
     #[gpui_kit::test]
     fn editor_replace_sparse_undo(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let half = "x".repeat(5 * 1024 * 512);
-        for (left, right, regex) in [
-            ("", half.repeat(2), false),
-            (half.as_str(), half.clone(), true),
-            (half.as_str(), half.clone(), false),
-            (half.as_str(), String::new(), true),
+        let padding = "x".repeat(5 * 1024 * 1024);
+        for (position, regex) in [
+            (0, false),
+            (padding.len() / 2, true),
+            (padding.len() / 2, false),
+            (padding.len(), true),
         ] {
-            let left = if right.is_empty() {
-                half.repeat(2)
-            } else {
-                left.to_owned()
-            };
+            let (left, right) = padding.split_at(position);
             let original = format!("{left}界é猫{right}\r\n");
             let before = format!("{original}!");
             let after = format!("{left}界ê猫{right}\r\n!");
@@ -1100,6 +1128,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editor_replace_caret_includes_the_unchanged_suffix(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = open(cx, "界é猫!", None);
+        prepare_replace(&view, cx, "界é猫", "界êê猫", false);
+        cx.simulate_keystrokes("enter");
+        click(cx, "Replace");
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert_eq!(editor.buffer().rope().to_string(), "界êê猫!");
+            assert_eq!(editor.selection(), 4..4);
+        });
+    }
+
+    #[gpui_kit::test]
     fn editor_replace_order(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let path = temp_path("editor-replace-order.txt");
@@ -1130,6 +1172,27 @@ mod tests {
             if event == "save" {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "bar");
             }
+        }
+        // A stale refusal must not overwrite the next search's status.
+        let original = "a".repeat(1024 * 1024);
+        for field in [true, false] {
+            let (view, cx) = open(cx, &original, None);
+            let split = view.update(cx, Editor::split);
+            prepare_replace(&view, cx, "a+", &"$0".repeat(10), true);
+            click(cx, "Replace All");
+            assert!(view.read_with(cx, |e, _| e.find.as_ref().unwrap().replacing));
+            if field {
+                keys(cx, "x");
+            } else {
+                split.update(cx, |editor, cx| editor.replace(0..1, "z", cx));
+            }
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(editor.find.as_ref().unwrap().error.is_none());
+                assert!(!editor.waiting_for_input());
+                assert_eq!(editor.buffer().len_chars(), original.len());
+                assert_eq!(editor.buffer().is_modified(), !field);
+            });
         }
         std::fs::remove_file(path).unwrap();
     }

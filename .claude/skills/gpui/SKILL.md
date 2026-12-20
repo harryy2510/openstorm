@@ -133,3 +133,7 @@ In gpui-pre 0.3.16, `src/window.rs:2453-2470,3596` updates the active bit before
 ## Native row costs (T126)
 
 Trace the platform call after both cache lookups in gpui-pre 0.3.16 `src/text_system/line_layout.rs:895-914`. In gpui-pre-apple 0.3.16 `src/text_system.rs:618-633,664-710`, the auxiliary space sets the tab interval on a style miss. Time it separately from the row [CTLine](https://developer.apple.com/documentation/coretext/ctline) and glyph runs. A glyph request can skip rasterization on an atlas hit and still submit a sprite. Count the callback in `src/window.rs:5639-5679,5731-5760` and use the boolean from `src/scene.rs:225-252` for clipping in disposable GPUI copies only.
+
+## Editor replacements (T177)
+
+Trim both ends on UTF-8 boundaries before converting offsets. Ropey 1.6.1 `src/rope.rs:619-635` maps an interior byte to its containing character. For bounded expansion, compare emitted pieces with regex 1.13.2 `Captures::expand` (`src/regex/string.rs:1933`). Its parser handles escaped dollars, names and numeric references in regex-automata 0.4.19 `src/util/interpolate.rs:94-134,260-325`. Check the final character range and insertion with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`) to include record overhead.
