@@ -734,7 +734,7 @@ Keep [#146 in attempt 1](https://github.com/harryy2510/openstorm/pull/146#issuec
 Use T135's A and B source commits for #146. For #154 use one build of [7822233](https://github.com/harryy2510/openstorm/commit/782223376245f71e6c006ed519d7b98ff6060ef7) for both labels C (main) and D ([merge](https://github.com/harryy2510/openstorm/commit/15a995fdd63b9b05c01bf16856681cb760cc80be) role). CD and DC measure order only. Run named synthetic checks in agent-scripts on every head. Only T145 collects new evidence. Leave ordinary CI, all four viewport controls, published builds, D14, D15, reference budgets and T66/T67 unchanged.
 
 ### T143 Compare the same scroll positions across three rounds
-- status: todo
+- status: done
 - needs: T135
 - crates: scripts/perf/scroll-rounds (report and synthetic tests), scripts/agent/test.sh
 - scope: Add an offline report over synthetic per-movement records with observed work identities and costs. Reuse T135's counting and ordering rules without downloading artifacts or depending on live hooks.
