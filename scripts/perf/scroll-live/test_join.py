@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parent))
 from join import joined_report, joined_slots
 from test_contrasts import expected_order, SOURCES
-from test_timeline import BASE, journal, move_preparation, restamp
+from test_timeline import BASE, journal, move_preparation, probes_off, restamp
 from timeline import timeline
 
 
@@ -33,17 +33,15 @@ def recording(key, tapes):
     original = block == 0 and mode == "on" and pair in ("PM", "MP", "PP", "MM")
     rows = journal(run != "live", palette=74 if b == BASE else 73, tails=original,
                    extra=2 if original and b.side == "M" else 0)
-    if b.launch == "1-on-PM-0":
+    if b.launch in ("1-on-PM-0", "1-off-PM-0"):
         move_preparation(rows, 22, 23)
     if b.side == "R":
         for row in rows:
             if row[5] == "painted":
                 row[7][4] = 12
-    if mode == "off":
-        rows = [r for r in rows if r[5] not in ("enter", "leave")]
-        if b.launch == "0-off-PM-0":
-            event(rows, "painted", 200)[7][5] += 1
-            event(rows, "receive", 501)[7][3][0][2] += 1
+    if b.launch == "0-off-PM-0":
+        event(rows, "painted", 200)[7][5] += 1
+        event(rows, "receive", 501)[7][3][0][2] += 1
     if not original:
         factor = {"P": 3, "M": 7, "U": 8, "R": 4}[b.side] + j
         factor += {"live": 2, "first": 0, "second": 1}[run]
@@ -51,8 +49,7 @@ def recording(key, tapes):
             row[1] *= factor
     restamp(rows)
     if mode == "off":
-        for row in rows:
-            row[6] = None
+        rows = probes_off(rows)
     data = dict(rows=rows, count=len(rows), lost=0, samples_us=[0]*999, missed=1)
     if run == "live":
         # The synthetic producer records the digest independently of the join.
@@ -103,7 +100,8 @@ class Controls(unittest.TestCase):
             # Step 502 changes work across recordings, but stays matched on
             # each own replay. Ordinals in the report are zero based.
             for name, effect, work in (("1-on-PM", 4, [501]), ("1-on-UR", -4, []),
-                                       ("0-off-PM", 4, [199, 501]), ("1-off-UR", -4, [])):
+                                       ("0-off-PM", 4, [199, 501]), ("1-off-PM", 4, [501]),
+                                       ("1-off-UR", -4, [])):
                 block, mode, pair = name.split("-")
                 group = comparisons[name+"-"+run]
                 self.assertEqual(group["excluded"], dict(miss=[6], work=work))
@@ -201,6 +199,27 @@ class Controls(unittest.TestCase):
         self.reject_at([first, other, (key, pid, b, loaded, {**data, "rows": rows, "count": len(rows)})])
         move_preparation(data["rows"], 22, 23)
         self.reject_at([first, other, replay])
+
+    def test_live_job_join_off_preparation(self):
+        # Keep the loaded tape and paints intact. Move playback preparation
+        # before job 4 cancellation and delivery, after job 3 invalidation.
+        prefix = []
+        for record in recordings():
+            prefix.append(record)
+            if record[0] == (0, "off", "PM", 0, "first"):
+                break
+        key, pid, b, loaded, data = prefix[-1]
+        rows = data["rows"]
+        boundaries = [r for r in rows if r[3] == 502 and r[7] == ["preparation"]]
+        self.assertEqual([r[5] for r in boundaries], ["enter", "leave"])
+        for row in boundaries:
+            self.assertEqual(row[2], 0)
+            self.assertIsNone(row[6])
+            rows.remove(row)
+        i = rows.index(event(rows, "invalidate", 502)) + 1
+        rows[i:i] = boundaries
+        data["rows"] = probes_off(rows)
+        self.reject_at(prefix)
 
     def test_live_job_join_swapped_tapes(self):
         # PP has identical foreground events. Only the launch distinguishes
