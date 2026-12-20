@@ -3,6 +3,19 @@ from contrasts import report, schedule
 from timeline import need, timeline
 
 
+def job_costs(slot):
+    """Keep measured intervals only. A job pending at clamp may lack its end stamps."""
+    jobs = slot["jobs"]
+    costs = {"requests": len(jobs), "outside_ns": slot["outside"],
+             "overlap_ns": sum(frame["worker_overlap"] for frame in slot["costs"].values())}
+    # Outside and overlap partition observed worker wall time through clamp.
+    # Execution and CPU totals below cover finished jobs only.
+    for field in ("queue", "execution", "receipt_delay", "acceptance", "worker_cpu"):
+        samples = [job[field] for job in jobs if field in job]
+        costs[field] = dict(count=len(samples), total_ns=sum(samples) if samples else None)
+    return costs
+
+
 def joined_slots(recordings):
     """Check playback against the scheduled live launch and the tape actually loaded.
 
@@ -27,19 +40,24 @@ def joined_slots(recordings):
         slot["clamp"] = dict(painted=next(args for step, _, kind, args in projection
                                           if step == 1001 and kind == "painted"),
                              pending=projection[-1][-1][0])
+        if replay is None and binding.mode == "on":
+            slot["job_costs"] = job_costs(slot)
         del slot["jobs"], slot["pending"]
         yield key, pid, slot
 
 
 def joined_report(recordings, bindings):
-    clamps = {}
+    details = {}
 
     def slots():
         for key, pid, slot in joined_slots(recordings):
-            clamps[slot["binding"].launch + "-" + key[-1]] = slot["clamp"]
+            name = slot["binding"].launch + "-" + key[-1]
+            details[name] = {"clamp": slot["clamp"]}
+            if "job_costs" in slot:
+                details[name]["job_costs"] = slot["job_costs"]
             yield key, pid, slot
 
     result = report(slots(), bindings)
-    for name, clamp in clamps.items():
-        result["sessions"][name]["clamp"] = clamp
+    for name, fields in details.items():
+        result["sessions"][name].update(fields)
     return result

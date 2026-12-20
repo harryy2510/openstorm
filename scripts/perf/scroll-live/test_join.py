@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from join import joined_report
+from join import joined_report, joined_slots
 from test_contrasts import expected_order, SOURCES
 from test_timeline import BASE, journal, move_preparation, restamp
 from timeline import timeline
@@ -75,10 +75,18 @@ class Controls(unittest.TestCase):
         for key in expected_order():
             b = binding(key)
             stats = result["sessions"][b.launch + "-" + key[-1]]
+            self.assertEqual("job_costs" in stats, b.mode == "on" and key[-1] == "live")
             self.assertEqual(stats["clamp"], dict(pending=5,
                              painted=[2, 20, 70, 83, 12 if b.side == "R" else 0, 92]))
             for window, painted, missed in (("all", 999, 1), ("first", 499, 1), ("second", 500, 0)):
                 self.assertEqual((stats[window]["painted"], stats[window]["missed"]), (painted, missed))
+        # Job 5 overlaps the last painted movement for 67 ns, then runs
+        # outside it for 90 ns until clamp. No finish or CPU stamp exists.
+        self.assertEqual(result["sessions"]["0-on-PM-0-live"]["job_costs"], dict(
+            requests=5, outside_ns=155, overlap_ns=189,
+            queue=dict(count=5, total_ns=13), execution=dict(count=4, total_ns=187),
+            worker_cpu=dict(count=4, total_ns=94), receipt_delay=dict(count=4, total_ns=11),
+            acceptance=dict(count=4, total_ns=11)))
         for run in ("live", "first", "second"):
             group = comparisons["0-on-PM-"+run]
             self.assertEqual(group["ordinals"], list(range(500, 1000)))
@@ -113,6 +121,33 @@ class Controls(unittest.TestCase):
                 unchanged = tag.startswith("0-on-") and b.side in "PM"
                 self.check_delta(own[window]["live_minus_first"], b.mode, 0 if unchanged else 2)
                 self.check_delta(own[window]["second_minus_first"], b.mode, 0 if unchanged else 1)
+
+    def test_live_job_join_pending_at_clamp(self):
+        # A queued job has no measured queue delay. A finished job without
+        # foreground receipt has execution and CPU, but no receipt delay.
+        for state in ("queued", "finished"):
+            with self.subTest(state=state):
+                key, pid, b, loaded, data = next(recordings())
+                rows = data["rows"]
+                if state == "queued":
+                    rows.remove(event(rows, "start", 1000))
+                else:
+                    rows.append([0, 100023, 0, 1000, "prepaint", "finish", 0, [5, "ok"]])
+                restamp(rows)
+                data["count"] = len(rows)
+                _, _, slot = next(joined_slots([(key, pid, b, loaded, data)]))
+                self.assertEqual(slot["clamp"]["pending"], 5)
+                costs = slot["job_costs"]
+                self.assertEqual(costs["receipt_delay"], dict(count=4, total_ns=11))
+                self.assertEqual(costs["acceptance"], dict(count=4, total_ns=11))
+                self.assertEqual(costs["outside_ns"], 65)
+                if state == "queued":
+                    self.assertEqual(costs["queue"], dict(count=4, total_ns=12))
+                    self.assertEqual(costs["overlap_ns"], 122)
+                else:
+                    self.assertEqual(costs["execution"], dict(count=5, total_ns=197))
+                    self.assertEqual(costs["worker_cpu"], dict(count=5, total_ns=99))
+                    self.assertEqual(costs["overlap_ns"], 132)
 
     def check_delta(self, delta, mode, scale):
         if mode == "off":
