@@ -80,7 +80,7 @@ def intervals(pieces, jobs, end):
     return frames, outside
 
 
-PARENT = {"sync": ("residual", "acceptance"), "preparation": ("residual",),
+PARENT = {"sync": ("residual",), "preparation": ("residual",),
           "native": ("preparation",), "raster": ("paint",)}
 
 
@@ -98,6 +98,7 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
     unsigned(*samples_us)
     step, stage, now, main_cpu, main_wall = 0, "initial", 0, 0, 0
     current = closing = accepted = None
+    completion = []
     jobs, pieces, phases, frames, projection = [], [], [], [], []
     tape_steps = [[] for _ in range(1002)]
     runs = revision = 0
@@ -125,7 +126,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 projection.append([step, stage, kind, args])
                 tape_steps[step].append([stage, kind, args])
             if closing:
-                need(kind == ("request" if closing["follow"] else "invalidate"))
+                need(kind == completion.pop(0))
+                if kind in ("enter", "leave"):
+                    need(args == ["sync"])
             elif current and "receipt" in current:
                 need(kind == "decision")
 
@@ -137,8 +140,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 need(len(args) == 1 and "start" not in job)
                 job.update(start=t, queue=t-job["dispatch"], cpu_origin=cpu)
             elif kind == "finish":
-                need(len(args) == 1 and "start" in job and "finish" not in job)
-                job.update(finish=t, execution=t-job["start"])
+                _, result = args
+                need("start" in job and "finish" not in job)
+                need(result == "ok" or (result == "stopped" and "cancel" in job))
+                job.update(finish=t, execution=t-job["start"], result=result)
                 if enabled:
                     need(cpu >= job["cpu_origin"])
                     job["worker_cpu"] = cpu-job["cpu_origin"]
@@ -146,19 +151,20 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 need(len(args) == 1 and "cancel" not in job)
                 job["cancel"] = t
             elif kind == "receive":
-                _, rev, spans = args
+                _, rev, result, spans = args
                 unsigned(rev)
-                need(rev == job["revision"] and (replay or "finish" in job))
-                need(type(spans) is list)
-                runs += len(spans)
+                need(rev == job["revision"] and (replay is not None or job.get("result") == result))
+                need((result == "ok" and type(spans) is list) or
+                     (result == "stopped" and "cancel" in job and spans is None))
+                runs += len(spans or [])
                 need(runs <= 1_000_000)
                 cursor, end = job["window"]
-                for a, b, k in spans:
+                for a, b, k in spans or []:
                     unsigned(a, b, k)
                     need(cursor <= a < b <= end and k < 22)
                     cursor = b
-                job.update(receipt=t, spans=spans, boundary=(step, stage), sequence=i)
-                if not replay:
+                job.update(receipt=t, result=result, spans=spans, boundary=(step, stage), sequence=i)
+                if replay is None:
                     job["receipt_delay"] = t-job["finish"]
                 phases.append("acceptance")
             else:
@@ -166,15 +172,23 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 unsigned(version)
                 need("receipt" in job and version >= revision and type(follow) is bool)
                 revision = version
-                expected = ("cancelled" if "cancel" in job else
+                need(("cancel" in job) == (version != job["revision"]))
+                expected = ("cancelled" if job["result"] == "stopped" else
                             "stale" if job["revision"] != version else "accepted")
                 need(outcome == expected)
                 if outcome == "accepted":
-                    need(job["spans"])
+                    if job["id"] == 1:
+                        need(job["spans"])
                     accepted = job
                 job.update(outcome=outcome, follow=follow, acceptance=t-job["receipt"])
                 closing, current = job, None
                 need(phases.pop() == "acceptance")
+                # finish_highlight always syncs before invalidation. Only a
+                # traced D14 interval has timing boundaries around that call.
+                completion = ["request"] if follow else []
+                if enabled and d14 is not None:
+                    completion = ["enter", *completion, "leave"]
+                completion.append("invalidate")
         elif kind == "request":
             jid, rev, a, b, parent = args
             unsigned(*args)
@@ -182,7 +196,7 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
             need(a < b <= binding.size and b-a <= 262144)
             if closing:
                 need(parent == closing["id"] and rev == revision)
-                closing.update(follow=False, child=jid)
+                closing.update(child=jid)
             else:
                 need(parent == 0 and stage in ("initial", "prepaint"))
             if not jobs:
@@ -200,8 +214,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
             phase, = args
             need(d14 is not None and phase in PARENT)
             if kind == "enter":
-                need((phases[-1] if phases else "residual") in PARENT[phase])
-                need(stage == ("paint" if phase == "raster" else "prepaint"))
+                if not closing:
+                    need((phases[-1] if phases else "residual") in PARENT[phase])
+                    need(stage == ("paint" if phase == "raster" else "prepaint"))
                 phases.append(phase)
             else:
                 need(phases and phases.pop() == phase)
