@@ -24,6 +24,11 @@ check() { # check <name> <expected> <actual>
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Find visit controls use the disposable observer without launching apps.
+rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
+"$tmp/read-visits" || exit 1
+python3 -IB "$here/../perf/find-reads/tests.py" -v || exit 1
+
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
 python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1

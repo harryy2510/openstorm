@@ -8860,6 +8860,7 @@ name = "storm-debug"
 version = "0.0.1"
 dependencies = [
  "async-channel",
+ "rustix",
  "serde",
  "serde_json",
  "storm-lsp",
