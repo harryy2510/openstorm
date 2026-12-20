@@ -47,6 +47,11 @@ The state lives in `storm-editor/src/highlight.rs` (no GPUI types, so plain test
 - Spans are bytes, the editor grid is cells. `style_line` walks the same chars as `layout::clip_line`, tracks the byte offset with `len_utf8`, and emits runs whose lengths are the bytes of the clipped, tab-expanded text, which is what `TextRun::len` counts (gpui-pre `text_system.rs` 1087).
 - Ask for spans of the visible lines plus a margin, capped in bytes, and look them up by binary search per line. A scroll outside the covered range starts a job that skips the reparse.
 
+## Markdown in the editor
+
+- For `.md` and `.markdown`, construct `MarkdownDocument` in the same worker that creates a single-grammar tree (`crates/storm-syntax/src/tree.rs:314-321`). Use the two grammars and two queries in tree-sitter-md 0.5.4 `bindings/rust/lib.rs:25-40`. Fences remain literal. Do not query just the block grammar or run injections.
+- Forward edits, cancellation and changed ranges through the document. Its virtual final newline belongs to the block parser only. Its inline index uses document bytes. Keep edited trees alive when comparing descendant IDs for reuse (tree-sitter 0.27.2 `binding_rust/lib.rs:1646,1848`). The editor checks one shared byte budget before passing separate folded windows to the two-layer query (`crates/storm-editor/src/highlight.rs:431-485`).
+
 ## Measuring
 
 `cargo bench -p storm-syntax` prints one JSON line: `syntax_reparse` with `median_reparse_us` for one keystroke in a 5,000-line file, `full_parse_ms` and `median_highlight_60_lines_us`.

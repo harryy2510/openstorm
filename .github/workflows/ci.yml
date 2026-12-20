@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/agent/test.sh
+      - run: python3 -IB scripts/perf/scroll-replay/tests.py -v
       - run: ruby scripts/release/test-packaged-debug-workflow.rb
       - run: ruby scripts/release/test-tsgolint-workflow.rb
 
@@ -129,6 +130,19 @@ jobs:
           path: fixtures
           key: fixtures-${{ hashFiles('xtask/src/fixtures.rs') }}
       - run: cargo run --locked --quiet --package xtask -- fixtures
+      - name: Check scroll replay installation and first dispatch without opening GPUI
+        run: |
+          set -o pipefail
+          root="$RUNNER_TEMP/replay-startup"
+          git worktree add --detach "$root" HEAD
+          python3 -IB scripts/perf/scroll-replay/startup.py "$root"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cd "$root"
+          cargo test --locked -p storm-editor --features scroll-work --lib replay_scroll_delivery
+          echo '[[[1,0,0,0,0,10],0,[[0,3,0]]]]' > "$RUNNER_TEMP/entry.json"
+          REPLAY_FILE="$RUNNER_TEMP/entry.json" FIXTURE_BYTES=10 \
+            cargo run --locked -p storm-app --features scroll-work --bin openstorm-scroll-work |
+            grep -Fx 'replay installed before GPUI'
 
   macos:
     runs-on: macos-latest
@@ -264,6 +278,20 @@ jobs:
           if [ -z "$paths" ]; then exit 0; fi
           ditto -x -k dist/OpenStorm-macos-arm64.zip "$RUNNER_TEMP/projects-bundle"
           target/release/storm-perf projects --app "$RUNNER_TEMP/projects-bundle/OpenStorm.app/Contents/MacOS/openstorm" --out perf-projects.json --budgets show
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-report
+          path: |
+            perf-*.json
+            target/perf/**/*.log
+            target/perf-self/**/*.log
+            target/perf-search-self/**/*.log
+            target/perf-analysis-self/**/*.log
+            target/perf-tools/**/*.log
+            target/perf-large/**/*.log
+          if-no-files-found: ignore
+        id: ordinary
       - name: Scroll work controls after ordinary sessions
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: |
@@ -306,20 +334,6 @@ jobs:
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 5
         run: python3 scripts/release/test-packaged-lint.py dist/OpenStorm-macos-arm64.zip
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: perf-report
-          path: |
-            perf-*.json
-            target/perf/**/*.log
-            target/perf-self/**/*.log
-            target/perf-search-self/**/*.log
-            target/perf-analysis-self/**/*.log
-            target/perf-tools/**/*.log
-            target/perf-large/**/*.log
-          if-no-files-found: ignore
-        id: ordinary
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).
       - uses: actions/upload-artifact@v4

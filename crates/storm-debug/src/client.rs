@@ -1201,6 +1201,54 @@ mod tests {
             .expect("closing the project should stop its Node process");
     }
 
+    fn chrome_fixture_args(marker: &str, windowed: bool) -> Vec<String> {
+        let mut arguments = vec![marker.to_owned()];
+        if windowed {
+            // js-debug waits for the initial page before navigating. Xvfb has no
+            // desktop keyring or user to dismiss a first-profile prompt.
+            arguments.push("--ozone-platform=x11".into());
+            // Xvfb has no DRM device or DRI3. Skip proactive hardware GPU
+            // setup while the adapter waits for the first page.
+            arguments.push("--disable-gpu".into());
+            arguments.push("--enable-automation".into());
+            arguments.push("--disable-search-engine-choice-screen".into());
+            arguments.push("--password-store=basic".into());
+            arguments.push("--enable-logging".into());
+        } else {
+            arguments.push("--headless".into());
+        }
+        arguments
+    }
+
+    #[test]
+    fn xvfb_chrome_uses_software_rendering_in_a_sandboxed_window() {
+        let marker = "--openstorm-fixture=test";
+        let request = |windowed| {
+            DebugLaunch::Chrome {
+                url: "http://127.0.0.1/".into(),
+                executable: None,
+                arguments: chrome_fixture_args(marker, windowed),
+            }
+            .arguments(Path::new("/project"), Path::new("node"))
+            .unwrap()
+        };
+        let launch = request(true);
+        assert_eq!(
+            launch["runtimeArgs"],
+            json!([
+                marker,
+                "--ozone-platform=x11",
+                "--disable-gpu",
+                "--enable-automation",
+                "--disable-search-engine-choice-screen",
+                "--password-store=basic",
+                "--enable-logging"
+            ])
+        );
+        assert_eq!(launch["cleanUp"], "wholeBrowser");
+        assert_eq!(request(false)["runtimeArgs"], json!([marker, "--headless"]));
+    }
+
     #[test]
     #[ignore = "requires the pinned js-debug stdio bundle, Chrome, and local sockets"]
     fn js_debug_steps_through_mapped_chrome_source_and_closes_its_browser() {
@@ -1254,24 +1302,13 @@ mod tests {
         });
         let marker = format!("--openstorm-fixture={}", project.display());
         let executable = env::var_os("OPENSTORM_CHROME").map(PathBuf::from);
-        let mut arguments = vec![marker.clone()];
-        if env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_some() {
-            // js-debug waits for the initial page before navigating. Xvfb has no
-            // desktop keyring or user to dismiss a first-profile prompt.
-            arguments.push("--ozone-platform=x11".into());
-            arguments.push("--enable-automation".into());
-            arguments.push("--disable-search-engine-choice-screen".into());
-            arguments.push("--password-store=basic".into());
-            arguments.push("--enable-logging".into());
-        } else {
-            arguments.push("--headless".into());
-        }
+        let windowed = env::var_os("OPENSTORM_TEST_CHROME_WINDOWED").is_some();
         let session = launch(
             &project,
             DebugLaunch::Chrome {
                 url,
                 executable,
-                arguments,
+                arguments: chrome_fixture_args(&marker, windowed),
             },
         );
         exercises_pause_and_step(&session, &project.join("fixture.ts"));

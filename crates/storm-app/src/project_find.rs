@@ -642,6 +642,38 @@ mod tests {
     use super::*;
 
     #[gpui_kit::test]
+    async fn find_bom_navigation(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("find-bom-navigation");
+        let target = root.join("guide.md");
+        fs::write(&target, "\u{feff}λ need\r\nnext\r\n").unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-f n e e d");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let find = view.project_find.as_ref().unwrap().0.read(cx);
+                assert_eq!(find.hits, [(target.clone(), Point::new(0, 2))]);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.project_find.is_none());
+                assert_eq!(view.tabs().active_path(), Some(target.as_path()));
+                let editor = view.editor().unwrap().read(cx);
+                assert_eq!(editor.caret(), 2);
+                assert!(editor.focus_handle().is_focused(window));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn filters_files_and_opens_at_the_matching_char_column(cx: &mut TestAppContext) {
         let root = crate::tests::temp_project("project-find");
         let target = root.join("guide.md");

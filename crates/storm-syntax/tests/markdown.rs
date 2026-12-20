@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use storm_syntax::{HighlightSpan, MarkdownDocument, TextSource, TokenKind};
+use storm_syntax::{HighlightSpan, Language, MarkdownDocument, SyntaxTree, TextSource, TokenKind};
 
 struct Chunks(&'static str);
 
@@ -23,6 +23,13 @@ fn spans(source: &'static str, expected: &[(Range<usize>, TokenKind)]) {
         })
         .collect();
     assert_eq!(doc.highlights(&text, 0..source.len()), expected, "{source}");
+    let mut tree = SyntaxTree::new(Language::Markdown).unwrap();
+    tree.parse(&text).unwrap();
+    assert_eq!(
+        tree.highlights(&text, 0..source.len()),
+        expected,
+        "{source}"
+    );
 }
 
 #[test]

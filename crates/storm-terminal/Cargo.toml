@@ -13,7 +13,8 @@ storm-ui = { path = "../storm-ui" }
 
 [target.'cfg(unix)'.dependencies]
 polling = "3.12"
-rustix = { version = "1.1.6", features = ["process"] }
+signal-hook = { version = "0.4", default-features = false }
+rustix = { version = "1.1.6", features = ["event", "process", "termios"] }
 
 [lints]
 workspace = true

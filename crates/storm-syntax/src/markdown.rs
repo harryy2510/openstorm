@@ -148,6 +148,13 @@ impl MarkdownDocument {
         self.revision.is_some()
     }
 
+    pub(crate) fn has_errors(&self) -> bool {
+        self.revision.as_ref().is_some_and(|rev| {
+            let has_error = |tree: &Tree| tree.root_node().has_error();
+            has_error(&rev.block) || rev.inline.iter().any(has_error)
+        })
+    }
+
     /// Start a different document, discarding all previous state.
     pub fn parse<S: TextSource + ?Sized>(&mut self, text: &S) -> Result<(), SyntaxError> {
         self.revision = None;

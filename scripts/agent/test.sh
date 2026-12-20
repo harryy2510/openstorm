@@ -24,8 +24,24 @@ check() { # check <name> <expected> <actual>
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Find visit controls use the disposable observer without launching apps.
+rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
+"$tmp/read-visits" || exit 1
+python3 -IB "$here/../perf/find-isolation/test_git_ready.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_observer.py" -v || exit 1
+python3 -IB "$here/../perf/find-reads/tests.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_effects.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_visit_schedule.py" -v || exit 1
+python3 -IB "$here/../perf/find-paths/tests.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_visit_binding.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_visits.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_capture.py" -v || exit 1
+
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
+python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-rounds/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1
+python3 -IB "$here/../perf/scroll-live/test_timeline.py" -v || exit 1
 
 # Exercise the XML fixtures on every revision without recording a trace.
 (
@@ -272,6 +288,7 @@ check "an https remote with a token names the repo" "o/r" "$(remote_repo token h
 check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@github.com/o/r.git)"
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
+python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
 python3 -B "$here/../reference/test_reference.py" || exit 1
 
 if python3 -B "$here/../reference/measure/test_collect.py"; then

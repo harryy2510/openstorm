@@ -1,5 +1,5 @@
 //! Syntax highlighting for OpenStorm: tree-sitter grammars for TypeScript, TSX, JavaScript,
-//! JSON and CSS, their bundled highlight queries, an incrementally reparsed tree per document,
+//! JSON, CSS and Markdown, their bundled highlight queries, incremental parsing,
 //! and light and dark theme colors.
 //!
 //! # Threading
@@ -13,7 +13,7 @@
 //!
 //! # Cost
 //!
-//! A reparse after an edit follows the size of the change. Highlighting follows the size of the
+//! Markdown reparses can visit every inline tree on the worker. Highlighting follows the
 //! requested byte window, so a 5 MB single-line file costs no more per frame than a short one,
 //! provided the caller asks for the visible columns only.
 //!
