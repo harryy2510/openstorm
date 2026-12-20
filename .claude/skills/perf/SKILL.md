@@ -52,6 +52,10 @@ For a successful attempt, use zero-based `sample_index` for that role's p50, p99
 
 Each editor log keeps up to 65,536 bytes including the final `[stderr truncated]` line on overflow. Drain a Unix socket pair during the session and discard overflow. After Run reaps the app, [shut down the shared write side](https://doc.rust-lang.org/std/os/unix/net/struct.UnixStream.html#method.shutdown) and join the reader so queued bytes survive even with inherited stderr (`crates/storm-perf/src/editor_logs.rs:111-142`). On early stdout closure, [try_wait](https://doc.rust-lang.org/std/process/struct.Child.html#method.try_wait) leaves a live child for Drop to kill and reap (`src/session.rs:407-439`). [File::create](https://doc.rust-lang.org/std/fs/struct.File.html#method.create) truncates an existing path, so include role, session and round.
 
+## Matched typing tails (T172)
+
+Use `scripts/perf/typing-pairs/tail.py:125-164` on all 48 bound sessions. Read each comparison as right minus left. Across AB and BA hold actual position fixed, including in the reversed second round. AA and BB compare second minus first. Session and pooled ranks use whole microseconds (nearest rank in `crates/storm-perf/src/lib.rs:394-402`). The traced over-8-ms flag uses exact nanoseconds. A missing or differently ordered callback has no comparable phase delta. Keep synchronous paint to return outside D14.
+
 ## Five-project session (T45, T65)
 
 When a PR changes project activation, analysis indexing, the language server lifecycle or the project fixture, the Mac CI job runs `storm-perf projects --app <bundle>/Contents/MacOS/openstorm --out perf-projects.json --budgets show` after the paired measurements. The app resolves the packaged TypeScript server in `crates/storm-app/src/language.rs:28`. For an unpackaged app, provide `--typescript <native-tsc>`.
