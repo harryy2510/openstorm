@@ -728,7 +728,7 @@ impl Editor {
                     };
                     let Some(((range, text), trailing)) = prepared else {
                         bar.error = Some("Too large to undo. Try a smaller replacement.".into());
-                        bar.pending.clear();
+                        editor.resume_find(cx);
                         cx.notify();
                         return;
                     };
@@ -1198,6 +1198,43 @@ mod tests {
                 assert!(!editor.waiting_for_input());
                 assert_eq!(editor.buffer().len_chars(), original.len());
                 assert_eq!(editor.buffer().is_modified(), !field);
+            });
+        }
+        // A refused Replace All must leave the following Replace ahead of Save.
+        let padding = "x".repeat(5 * 1024 * 1024);
+        let original = format!("a{padding}a");
+        let expected = format!("b{padding}a");
+        for wait_for_refusal in [false, true] {
+            std::fs::write(&path, &original).unwrap();
+            let (view, cx) = open(cx, &original, Some(path.clone()));
+            prepare_replace(&view, cx, "a", "b", false);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(view.read_with(cx, |editor, _| editor.selection()), 0..1);
+            click(cx, "Replace All");
+            if wait_for_refusal {
+                cx.run_until_parked();
+                view.read_with(cx, |editor, _| {
+                    assert!(editor.find.as_ref().unwrap().error.is_some());
+                });
+            }
+            click(cx, "Replace");
+            keys(cx, "cmd-s");
+            view.read_with(cx, |editor, _| {
+                assert!(editor.waiting_for_input());
+                if !wait_for_refusal {
+                    assert_eq!(editor.find.as_ref().unwrap().pending.len(), 1);
+                }
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(*editor.buffer().rope() == expected);
+                assert!(!editor.waiting_for_input());
+            });
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+            cx.simulate_keystrokes("escape cmd-z");
+            view.read_with(cx, |editor, _| {
+                assert!(*editor.buffer().rope() == original);
+                assert!(!editor.buffer().can_undo());
             });
         }
         std::fs::remove_file(path).unwrap();
