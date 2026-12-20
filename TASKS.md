@@ -787,7 +787,7 @@ Pin both CI attempt 1 `macos-binaries` archives. B's tested merge has parents A 
 Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 together using [#166's record format and tests](https://github.com/harryy2510/openstorm/tree/b75f9400a29b475cee82e162362546b710826253/scripts/perf/find-isolation) as the common interface. T154 joins them. Use separate modules under `scripts/perf/find-isolation` and separate test registrations in agent-scripts for offline checks on every head. Patch only disposable copies of T146's A source. T147 owns readiness in run and the worker bracket. T151 owns visit recording in measure and first_text_hit. T150 alone captures. Leave product code, ordinary CI sessions and controls, published artifacts, D14, D15, SPEC budgets and T66/T67 unchanged.
 
 ### T147 Wait for Git completion inside the diagnostic Find process
-- status: todo
+- status: done
 - needs: T108
 - crates: scripts/perf/find-isolation (readiness patch and tests), scripts/agent/test.sh
 - scope: Extend the [existing bounded readiness loop](https://github.com/harryy2510/openstorm/blob/38b26d56fd842136b8aa2aaf056afe8d60d340e5/crates/storm-app/src/perf/search.rs#L40-L51) only for Find. Require the current index and a completed startup Git scan in the same project before dispatch, retaining normal startup work and both timer boundaries.
@@ -804,7 +804,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
   - `isolated_visit_records` checks 10,004 ordered on rows by ordinal, path-free fixture ID and operation, including metadata length. Reconcile inner intervals within outer wall costs, raw outer sums to stage totals before rounding and T113 maxima and first maxima. Both modes retain snapshot prefix IDs recovered after timing, first hit, cancellation, callback return, ordinary stages and worker logs. Emit a bounded separate sidecar on the worker after timing before results, preserving T146's 64 KiB log limit. Reject changed work at equal counts, lost, repeated, switched or malformed rows and unbound sidecars. Keep paths and contents private.
 
 ### T149 Distinguish build, launch location and order effects
-- status: todo
+- status: done
 - needs: T137, T146
 - crates: scripts/perf/find-isolation (report and synthetic tests), scripts/agent/test.sh
 - scope: Reuse T146's schedule and signed contrasts read-only for two new builds C and D in place of A and B. Apply them separately to off and on, using synthetic sessions and visits only.
