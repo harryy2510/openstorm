@@ -8,6 +8,10 @@ use crate::testutil::TempDir;
 pub(super) enum Event {
     Metadata(u64),
     Open,
+    Opened,
+    ReadDone(usize),
+    Fingerprint,
+    Slice,
     ReadSource,
     Lookahead,
     Stream,
@@ -32,6 +36,11 @@ thread_local! {
 pub(super) fn observe(event: Event) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
+            if matches!(event, Opened | ReadDone(_) | Fingerprint | Slice)
+                && !matches!(trace.stop, Some(Opened | ReadDone(_)))
+            {
+                return;
+            }
             trace.events.push(event);
             if trace.stop == Some(event) {
                 trace.cancel.cancel();
@@ -272,4 +281,141 @@ fn find_cancel_last() {
             assert_first_only(&run, &dir, mode, cap == 2);
         }
     }
+}
+
+// Observe the real handle, including reads made inside read_to_string.
+pub(super) fn opened(file: impl Read) -> impl Read {
+    let short = TRACE.with_borrow(|trace| {
+        trace.as_ref().is_some_and(|trace| {
+            trace.stop == Some(ReadDone(3)) && trace.events.contains(&Metadata(MAX_FILE_BYTES))
+        })
+    });
+    observe(Opened);
+    Controlled { file, short }
+}
+
+struct Controlled<R> {
+    file: R,
+    short: bool,
+}
+
+impl<R: Read> Read for Controlled<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = if std::mem::take(&mut self.short) {
+            assert!(buf.len() > 3);
+            self.file.read(&mut buf[..3])?
+        } else {
+            self.file.read(buf)?
+        };
+        observe(ReadDone(n));
+        Ok(n)
+    }
+}
+
+fn assert_stopped(run: &Run) {
+    assert!(run.deliveries.is_empty());
+    assert_eq!(
+        run.summary,
+        FindSummary {
+            cancelled: true,
+            ..FindSummary::default()
+        }
+    );
+}
+
+fn single_cost(ticks: u64) -> IoCost {
+    let duration = Duration::from_nanos(501 * ticks);
+    IoCost {
+        count: 1,
+        total: duration,
+        max: duration,
+        first_max_visit: 1,
+    }
+}
+
+fn opened_stages() -> FindStages {
+    FindStages {
+        visited: 1,
+        metadata: Duration::from_nanos(501),
+        open_read: single_cost(3).total,
+        open: single_cost(3),
+        ..FindStages::default()
+    }
+}
+
+#[test]
+fn find_cancel_after_open() {
+    let dir = TempDir::new("cancel-after-open");
+    let small = SMALL_FILE_BYTES as u64;
+    for len in [small, small + 1, MAX_FILE_BYTES] {
+        dir.file("a.ts", &format!("é\n{}", "x".repeat(len as usize - 3)));
+        for mode in MODES {
+            let run = mode.run(&dir, Some(Opened), 10);
+            assert_eq!(run.events, [Metadata(len), Open, Opened]);
+            assert_stopped(&run);
+            if mode == Staged {
+                assert_eq!(run.stages, opened_stages());
+            }
+        }
+    }
+}
+
+#[test]
+fn find_cancel_after_read() {
+    let dir = TempDir::new("cancel-after-read");
+    dir.file("a.ts", FIRST);
+    let len = FIRST.len();
+    for mode in [Ordinary, Staged] {
+        for stop in [ReadDone(len), ReadDone(0)] {
+            let run = mode.run(&dir, Some(stop), 10);
+            let metadata = Metadata(len as u64);
+            let mut events = vec![metadata, Open, Opened, ReadSource, ReadDone(len)];
+            let mut stages = opened_stages();
+            stages.bytes_read = len as u64;
+            stages.initial_read = single_cost(5);
+            stages.open_read += stages.initial_read.total;
+            if stop == ReadDone(0) {
+                events.extend([Lookahead, ReadDone(0)]);
+                stages.eof_check = single_cost(7);
+                stages.open_read += stages.eof_check.total;
+            }
+            assert_eq!(run.events, events);
+            assert_stopped(&run);
+            if mode == Staged {
+                assert_eq!(run.stages, stages);
+            }
+        }
+    }
+}
+
+#[test]
+fn replace_cancel_chunks() {
+    let dir = TempDir::new("cancel-chunks");
+    dir.file("a.ts", FIRST);
+    let tail = "x".repeat(MAX_FILE_BYTES as usize - 3);
+    dir.file("b.ts", &format!("é\r{tail}"));
+    let run = Replace.run(&dir, Some(ReadDone(3)), 10);
+    assert_first_only(&run, &dir, Replace, false);
+    let second = run.events.iter().position(|&e| e == Callback).unwrap() + 1;
+    assert!(run.events[..second].contains(&Fingerprint));
+    let metadata = Metadata(MAX_FILE_BYTES);
+    assert_eq!(
+        run.events[second..],
+        [metadata, Open, Opened, ReadSource, ReadDone(3)]
+    );
+}
+
+#[test]
+fn replace_cancel_at_eof() {
+    let dir = TempDir::new("replace-cancel-at-eof");
+    let source = "é\rx";
+    dir.file("a.ts", source);
+    let run = Replace.run(&dir, Some(ReadDone(0)), 10);
+    let metadata = Metadata(source.len() as u64);
+    let data = ReadDone(source.len());
+    assert_eq!(
+        run.events,
+        [metadata, Open, Opened, ReadSource, data, ReadDone(0)]
+    );
+    assert_stopped(&run);
 }
