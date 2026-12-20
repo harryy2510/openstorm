@@ -126,6 +126,32 @@ class Controls(unittest.TestCase):
                 changed[-2][14] += 40_000_999 - sum(r[6] + r[14] for r in changed)
                 bad(ops=changed)
 
+                # A 7,000 ns CPU span needs at least 5,001 ns. Only
+                # 3,502 ns follow the read stop and 3,503 ns precede
+                # the open start. Charge both extensions to one deadline.
+                for early, late in [(False, True), (True, False), (True, True)]:
+                    with self.subTest(early=early, late=late):
+                        changed = [r.copy() for r in rows]
+                        changed[-2][14] += 40_000_999 - sum(r[6] + r[14] for r in changed)
+                        if late:
+                            changed[-1][7] += 2000
+                            changed[-1][10] += 4000
+                        if early:
+                            changed[0][7] -= 4000
+                            changed[0][10] -= 2000
+                        bad(ops=changed)
+                        extra = (1498 if early else 0) + (1499 if late else 0)
+                        changed[-2][14] -= extra - 1
+                        bad(ops=changed)
+                        changed[-2][14] -= 1
+                        rounded = json.dumps(changed).encode() + b"\n"
+                        (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
+                        result = v.decode(root/"rounded", 7, mode, logs)
+                        self.assertEqual(result["visits"][-1]["eof_check_user_ns"],
+                                         3000 if late else 1000)
+                        self.assertEqual(result["visits"][0]["metadata_user_ns"],
+                                         3000 if early else 1000)
+
                 # 6,000 ns combined exceeds the 3,001 ns call even with
                 # rounding. The worker still has 985 us to spare.
                 for col in (10, 11):

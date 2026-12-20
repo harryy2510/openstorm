@@ -108,27 +108,46 @@ def numbers(row, size):
     return row
 
 
-def check_wall(rows, hit):
-    # Relative to the first inner start, every inner start must leave room
-    # for all preceding outer calls. Choose the latest possible origin.
-    origin = wall = total = 0
-    for row in rows:
-        elapsed, outer, gap = row[6], row[13], row[14]
-        wall += gap
-        origin = min(origin, wall - total)
-        total += outer
-        wall += elapsed
-
-    # Finish each call as early as its inner stop and the preceding call
-    # allow. Starting the sequence earlier cannot shorten this span.
+def schedule_end(rows, quantum, origin=None):
+    # With no origin, run backwards from the last inner stop. Negate and
+    # exchange the CPU endpoints too. Each gap stays between the same calls.
+    reverse = origin is None
+    wall = next_gap = 0
     end = origin
-    wall = 0
-    for row in rows:
-        elapsed, outer, gap = row[6], row[13], row[14]
-        wall += gap
-        require(end <= wall, "overlapping outer operations")
-        wall += elapsed
-        end = max(wall, end + outer)
+    minimum = None
+    allowance = 2 * quantum - 1
+    for row in reversed(rows) if reverse else rows:
+        elapsed, u0, s0, _, u1, s1, _, outer, gap = row[6:]
+        first, last = u0 + s0, u1 + s1
+        if reverse:
+            first, last = -last, -first
+            gap, next_gap = next_gap, gap
+        start = wall + gap
+        wall = start + elapsed
+
+        # The outer call must follow its predecessor and contain the
+        # inner stop. Every prior sample also bounds both CPU samples here.
+        end = wall if end is None else max(wall, end + outer)
+        if minimum is not None:
+            require(first - minimum - allowance <= start, "impossible CPU start")
+            end = max(end, last - minimum - allowance)
+        require(end - outer <= start, "impossible outer start")
+
+        # The CPU start can be as early as the outer start and the stop
+        # as early as the inner stop. A delay forced by a prior CPU sample
+        # already contributes through minimum, so never renew its allowance.
+        offset = min(first - (end - outer), last - wall)
+        minimum = offset if minimum is None else min(minimum, offset)
+    return end
+
+
+def check_schedule(rows, hit, quantum):
+    # Reverse time gives the latest feasible origin relative to inner
+    # start zero. From there, place each outer end as early as possible.
+    # Moving the origin earlier can advance the end by at most that shift.
+    inner_span = sum(r[6] + r[14] for r in rows)
+    origin = inner_span - schedule_end(rows, quantum)
+    end = schedule_end(rows, quantum, origin)
     require(end - origin < (hit + 1) * 1000, "outer span outside first hit")
 
 
@@ -184,8 +203,7 @@ def decode(path, ticket, mode, logs):
                 visit[f"{op}_{key}_ns"] = value
         visits.append(visit)
     if enabled:
-        check_wall(rows, hit)
-        check_cpu_spans(rows, quantum)
+        check_schedule(rows, hit, quantum)
         # Each component can overstate its delta by less than one quantum.
         # The enclosing worker duration is truncated to whole microseconds.
         span = (user - rows[0][7]) + (system - rows[0][8])
@@ -202,29 +220,3 @@ def decode(path, ticket, mode, logs):
                 require(peak // 1000 == io[op+"_max_us"] and
                         outer.index(peak)+1 == io[op+"_first_max_visit"], "wrong first maximum")
     return dict(pid=pid, ids=ids, callback_return_ns=tail, visits=visits)
-
-
-def check_cpu_spans(rows, quantum):
-    # CPU start precedes inner start, CPU stop follows inner stop. Both
-    # fit in one outer call. Include both samples so gaps count too.
-    wall = 0
-    minimum = end = None
-    for row in rows:
-        elapsed, u0, s0, _, u1, s1, _, outer, gap = row[6:]
-        start = wall + gap
-        wall = start + elapsed
-        first, last = u0 + s0, u1 + s1
-        # The smallest prior CPU minus earliest wall time gives the
-        # strongest bound at either sample. Allow truncation once per span.
-        if minimum is None:
-            end = wall
-        else:
-            require(first - start < minimum + 2 * quantum, "impossible CPU start")
-            # The outer call must also fit after its predecessor and
-            # contain the earliest feasible CPU stop (integer ns).
-            end = max(end + outer, wall, last - minimum - 2 * quantum + 1)
-            require(end <= start + outer, "impossible CPU span")
-        # This call cannot start before end - outer. Its CPU stop
-        # cannot precede the inner stop, even if the outer call runs on.
-        offset = min(first - (end - outer), last - wall)
-        minimum = offset if minimum is None else min(minimum, offset)
