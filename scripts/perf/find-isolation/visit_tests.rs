@@ -185,3 +185,74 @@ fn isolated_visit_records_limit() {
     assert_eq!(err.kind(), io::ErrorKind::Other);
     assert!(!dest.exists());
 }
+
+// Use the actual patched retry loop and its caller, with only the reader,
+// collector and unrelated search events supplied by this offline harness.
+mod retries {
+    use super::*;
+    use crate as storm_open_clock;
+    const SMALL_FILE_BYTES: usize = 8192;
+    enum Event { ReadSource, Lookahead }
+    fn observe(_: Event) {}
+    struct Collector<'a> { cancel: &'a cancel::Cancel, cancelled: bool }
+    struct Attempts(usize);
+    impl Read for Attempts {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            let initial = self.0 <= 3;
+            assert_eq!(buf.len(), if initial { 4 } else { 1 });
+            event(if initial { 'r' } else { 'e' });
+            match self.0 {
+                1 | 2 | 4 | 5 => Err(io::ErrorKind::Interrupted.into()),
+                3 => b"nee".as_slice().read(buf),
+                6 => b"d".as_slice().read(buf),
+                _ => panic!("unexpected retry"),
+            }
+        }
+    }
+
+    include!("retry_probe.rs");
+
+    #[test]
+    fn isolated_visit_retry_costs() {
+        let path = Path::new("Component42.tsx");
+        for tid in [0, 1] {
+            DATA.set(Buffer { tid, visit: 1, file: 42, ..Default::default() });
+            CLOCK_READS.set(0);
+            let mut s = FindStages { visited: 1, ..Default::default() };
+            let mut probe = Probe { stages: Some(&mut s) };
+            let mut sink = Collector { cancel: &cancel::Cancel::new(), cancelled: false };
+            let mut buf = [0; 4];
+            let n = probe.attempt(path, |p| {
+                assert_eq!(path, p);
+                event('o');
+                Ok(Attempts(0))
+            }, &mut buf, &mut sink).unwrap();
+            assert_eq!((n, buf), (4, *b"need"));
+            assert_eq!(s.bytes_read, 4);
+            assert_eq!((s.open.count, s.initial_read.count, s.eof_check.count), (1, 3, 3));
+            assert_eq!(s.open_read, s.open.total + s.initial_read.total + s.eof_check.total);
+            let rows = DATA.take().rows;
+            let events: String = EVENTS.take().into_iter().collect();
+            if tid == 0 {
+                assert!(rows.is_empty());
+                assert_eq!(events, "orrreee");
+                continue;
+            }
+            assert_eq!(events, "orrreee".chars().map(|op| format!("cw{op}wc")).collect::<String>());
+            assert_eq!(rows.len(), 7);
+            let mut totals = [0_u128; 3];
+            for (i, expected) in [
+                [0,0,0,0], [1,4,-1,-2], [1,4,-1,-2], [1,4,3,0],
+                [2,1,-1,-2], [2,1,-1,-2], [2,1,1,0],
+            ].iter().enumerate() {
+                let row = rows[i];
+                assert_eq!(&row[..2], &[1, 42]);
+                assert_eq!(&row[2..6], expected);
+                assert_eq!(row[13], 501 * (2 * i as i128 + 1));
+                totals[row[2] as usize] += row[13] as u128;
+            }
+            assert_eq!(totals, [s.open.total, s.initial_read.total, s.eof_check.total].map(|d| d.as_nanos()));
+        }
+    }
+}
