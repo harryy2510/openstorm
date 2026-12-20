@@ -964,6 +964,176 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn prepare_replace(
+        view: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        pattern: &str,
+        replacement: &str,
+        regex: bool,
+    ) {
+        cx.simulate_keystrokes("cmd-r");
+        view.update(cx, |editor, cx| {
+            let bar = editor.find.as_mut().unwrap();
+            bar.query.text = pattern.into();
+            bar.query.regex = regex;
+            bar.query.case_sensitive = true;
+            bar.replacement = replacement.into();
+            bar.field = Field::Replace;
+            bar.select_input = false;
+            editor.restart_find(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            let bar = editor.find.as_ref().unwrap();
+            assert!(!bar.matches.as_ref().unwrap().index.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editor_replace_sparse_undo(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let half = "x".repeat(5 * 1024 * 512);
+        for (left, right, regex) in [
+            ("", half.repeat(2), false),
+            (half.as_str(), half.clone(), true),
+            (half.as_str(), half.clone(), false),
+            (half.as_str(), String::new(), true),
+        ] {
+            let left = if right.is_empty() {
+                half.repeat(2)
+            } else {
+                left.to_owned()
+            };
+            let original = format!("{left}界é猫{right}\r\n");
+            let before = format!("{original}!");
+            let after = format!("{left}界ê猫{right}\r\n!");
+            let (view, cx) = open(cx, &original, None);
+            let split = view.update(cx, |editor, cx| {
+                let end = editor.buffer().len_chars();
+                editor.replace(end..end, "!", cx);
+                editor.split(cx)
+            });
+            let (pattern, replacement) = if regex {
+                ("(界)é(猫)", "${1}ê$2")
+            } else {
+                ("é", "ê")
+            };
+            prepare_replace(&view, cx, pattern, replacement, regex);
+            click(cx, "Replace All");
+            for (keys, expected) in [
+                ("escape", &after),
+                ("cmd-z", &before),
+                ("shift-cmd-z", &after),
+                ("cmd-z", &before),
+                ("cmd-z", &original),
+            ] {
+                cx.run_until_parked();
+                cx.simulate_keystrokes(keys);
+                for pane in [&view, &split] {
+                    pane.read_with(cx, |editor, _| {
+                        assert!(editor.buffer().rope().to_string() == *expected);
+                    });
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_replace_noop(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for button in ["Replace", "Replace All"] {
+            let (view, cx) = open(cx, "foo", None);
+            cx.simulate_keystrokes("x cmd-z");
+            prepare_replace(&view, cx, "(foo)", "$1", true);
+            cx.simulate_keystrokes("enter");
+            let version = view.read_with(cx, |editor, _| editor.buffer().version());
+            click(cx, button);
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                let buffer = editor.buffer();
+                assert_eq!(buffer.version(), version);
+                assert!(!buffer.is_modified());
+                assert!(!buffer.can_undo());
+                assert!(buffer.can_redo());
+            });
+            cx.simulate_keystrokes("escape shift-cmd-z");
+            assert_eq!(
+                view.read_with(cx, |e, _| e.buffer().rope().to_string()),
+                "xfoo"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_replace_undo_limit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let n = 5 * 1024 * 512;
+        let original = format!("{}{}", "a".repeat(n), "b".repeat(n));
+        for button in ["Replace", "Replace All"] {
+            let (view, cx) = open(cx, &original, None);
+            cx.simulate_keystrokes("x");
+            prepare_replace(&view, cx, "(a+)(b+)", "$2$1", true);
+            cx.simulate_keystrokes("enter");
+            let version = view.read_with(cx, |editor, _| editor.buffer().version());
+            click(cx, button);
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                let error = editor.find.as_ref().unwrap().error.as_deref().unwrap();
+                assert!(error.contains("undo") && error.contains("smaller"));
+                assert_eq!(editor.selection(), 1..original.len() + 1);
+                assert!(editor.buffer().can_undo_version(version));
+                assert!(editor.buffer().rope().to_string() == format!("x{original}"));
+            });
+            prepare_replace(&view, cx, "x", "y", false);
+            click(cx, "Replace All");
+            cx.run_until_parked();
+            view.read_with(cx, |editor, _| {
+                assert!(editor.find.as_ref().unwrap().error.is_none());
+                assert!(editor.buffer().rope().to_string() == format!("y{original}"));
+            });
+            cx.simulate_keystrokes("escape cmd-z cmd-z");
+            view.read_with(cx, |editor, _| {
+                assert!(editor.buffer().rope().to_string() == original);
+                assert!(!editor.buffer().is_modified());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_replace_order(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let path = temp_path("editor-replace-order.txt");
+        for event in ["field", "split", "save"] {
+            std::fs::write(&path, "foo").unwrap();
+            let (view, cx) = open(cx, "foo", Some(path.clone()));
+            let split = view.update(cx, Editor::split);
+            prepare_replace(&view, cx, "foo", "bar", false);
+            click(cx, "Replace All");
+            assert!(view.read_with(cx, |e, _| e.find.as_ref().unwrap().replacing));
+            // Dispatch before the test executor can deliver the worker.
+            match event {
+                "field" => keys(cx, "x"),
+                "split" => split.update(cx, |editor, cx| editor.replace(0..1, "z", cx)),
+                _ => view.update(cx, Editor::save),
+            }
+            cx.run_until_parked();
+            let expected = match event {
+                "field" => "foo",
+                "split" => "zoo",
+                _ => "bar",
+            };
+            view.read_with(cx, |editor, _| {
+                assert_eq!(editor.buffer().rope().to_string(), expected);
+                assert!(editor.find.as_ref().unwrap().error.is_none());
+                assert!(!editor.waiting_for_input());
+            });
+            if event == "save" {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "bar");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[gpui_kit::test]
     fn replacement_buttons_follow_pending_field_input(cx: &mut TestAppContext) {
         cx.update(crate::init);
