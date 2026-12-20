@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use storm_lsp::frame;
 
 mod client;
+#[cfg(unix)]
+mod pipe;
 
 pub use client::{
     Breakpoints, DebugCommand, DebugLaunch, DebugSession, DebugState, DebugStatus, MAX_BREAKPOINTS,
@@ -112,6 +114,8 @@ pub struct Session {
     outbound: Option<SyncSender<String>>,
     inbound: Option<Receiver<ChannelResult>>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(unix)]
+    shutdown: io::PipeWriter,
     pending: HashMap<u64, (Option<String>, String)>,
     next_seq: u64,
     _storage: Option<tempfile::TempDir>,
@@ -141,19 +145,32 @@ impl Session {
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        let mut session = Self::spawn(&mut command)?;
+        let mut session = Self::spawn(command)?;
         session._storage = Some(storage);
         Ok(session)
     }
 
-    fn spawn(command: &mut Command) -> Result<Self, Error> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child.stdout.take().expect("piped debug adapter stdout");
-        let stdin = child.stdin.take().expect("piped debug adapter stdin");
+    fn spawn(mut command: Command) -> Result<Self, Error> {
+        command.stderr(Stdio::null());
+        #[cfg(unix)]
+        let (child, stdin, stdout, shutdown) = {
+            let (input, stdin) = io::pipe()?;
+            let (stdout, output) = io::pipe()?;
+            let (stop, shutdown) = io::pipe()?;
+            let stdin = pipe::Pipe::new(stdin, stop.try_clone()?)?;
+            let stdout = pipe::Pipe::new(stdout, stop)?;
+            let child = command.stdin(input).stdout(output).spawn()?;
+            drop(command);
+            (child, stdin, stdout, shutdown)
+        };
+        #[cfg(not(unix))]
+        let (child, stdin, stdout) = {
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn()?;
+            let stdout = child.stdout.take().expect("piped debug adapter stdout");
+            let stdin = child.stdin.take().expect("piped debug adapter stdin");
+            (child, stdin, stdout)
+        };
         let (incoming, inbound) = mpsc::sync_channel(QUEUE_LIMIT);
         let (outbound, outgoing) = mpsc::sync_channel::<String>(QUEUE_LIMIT);
         let writer_errors = incoming.clone();
@@ -187,6 +204,8 @@ impl Session {
             outbound: Some(outbound),
             inbound: Some(inbound),
             workers: vec![reader, writer],
+            #[cfg(unix)]
+            shutdown,
             pending: HashMap::new(),
             next_seq: 0,
             _storage: None,
@@ -315,6 +334,14 @@ impl Drop for Session {
         // The adapter can retain Node handles after acknowledging disconnect.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A concurrent spawn can inherit the peer before close-on-exec is set.
+        // Reaping our adapter alone then guarantees neither EOF nor a broken pipe.
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+
+            let _ = self.shutdown.write_all(&[1]);
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -333,7 +360,7 @@ mod tests {
     fn interleaves_events_adapter_requests_and_out_of_order_session_responses() {
         let mut command = Command::new("python3");
         command.args(["-u", "-c", include_str!("mock_adapter.py")]);
-        let mut adapter = Session::spawn(&mut command).unwrap();
+        let mut adapter = Session::spawn(command).unwrap();
         let root = adapter.initialize(None).unwrap();
         let worker = adapter
             .request(Some("worker"), "threads", json!({}))
@@ -455,7 +482,7 @@ mod tests {
         for order in ["event-first", "response-first"] {
             let mut command = Command::new("python3");
             command.args(["-u", "-c", include_str!("mock_adapter.py"), order]);
-            let mut adapter = Session::spawn(&mut command).unwrap();
+            let mut adapter = Session::spawn(command).unwrap();
             let worker = stop_node_child(&mut adapter, Path::new("fixture.js"));
             assert_eq!(worker, "worker");
         }
