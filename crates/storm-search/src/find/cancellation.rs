@@ -11,8 +11,6 @@ pub(super) enum Event {
     ReadSource,
     Lookahead,
     Stream,
-    // grep-searcher owns both the open and the reads on this path.
-    SearchPath,
     Preview(usize),
     Interpolate(usize),
     Collected(usize),
@@ -200,8 +198,7 @@ fn find_cancel_before_open() {
             match mode {
                 Replace => expected.extend([Open, ReadSource]),
                 _ if len == small => expected.extend([Open, ReadSource, Lookahead]),
-                Ordinary => expected.push(SearchPath),
-                Staged => expected.extend([Open, Stream]),
+                Ordinary | Staged => expected.extend([Open, Stream]),
             }
             expected.extend([mode.work(1), Collected(1), Callback]);
             assert_eq!(run.events, expected);
