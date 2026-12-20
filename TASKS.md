@@ -1418,7 +1418,7 @@ Start T170 through T172 independently with separate modules and agent-scripts re
 Use one fixed [paired invocation](https://github.com/harryy2510/openstorm/blob/c9894ca/.github/workflows/ci.yml#L220-L232) per two letters (candidate slot then baseline slot). Run BA, AA, BB, AB with tracing off, then AB, BB, AA, BA on. Use the same T123 executable per revision in both modes. Keep both roles in the same mode. No injected delay or timing-based selection.
 
 ### T170 Observe Type children in the paired editor sequence
-- status: todo
+- status: done
 - needs: T95, T123, T165
 - crates: scripts/perf/typing-pairs (driver patch and tests), scripts/agent/test.sh
 - scope: Add a disposable adapter to the identical A/B storm-perf sources. Reuse T165's E event contract and the child observation pattern from [#191](https://github.com/harryy2510/openstorm/blob/c9894ca/scripts/perf/find-editor/driver_mount.rs) without the Find patches or same-path restriction.

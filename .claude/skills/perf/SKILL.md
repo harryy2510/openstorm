@@ -35,6 +35,12 @@ The budgets in SPEC.md "Performance budgets" are hard limits, and any metric mor
 
 Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms (storm-buffer bench, 2026-12-13).
 
+## Disposable typing driver (T170)
+
+Use `scripts/perf/typing-pairs/driver.py <disposable checkout>` on 6c9cc4c or the d30df9e tree. Run the mounted `typing_pair_preflight::` tests in Actions before any diagnostic. Supply an absent absolute `--work` under a private canonical parent, the ordinary paired arguments, `--invocation` 1 through 8 and matching `--mode`. Read `events.jsonl` through the first picker and `typing.jsonl` by sequence. T123 writes before emitting the raw frames and end (`crates/storm-app/src/perf/type_trace.rs:135-150`). Keep the decoded event until both pass (`crates/storm-perf/src/session.rs:387-393`).
+
+Choose two fresh report paths outside the traces directory. The mount checks the parent directory identity and creates each report exclusively (`scripts/perf/typing-pairs/driver.rs:25-33`). Unset all three injected delay settings before launch (lines 16-21).
+
 ## Ordinary editor evidence
 
 For the offline editor prefix, pass the independently expected preparation, targets and both reports to `scripts/perf/editor-order/prefix.py` with the observed journal through the first picker launch. Read absolute input paths under `--work` (`crates/storm-perf/src/session.rs:444-447`). Startup pairs alternate across round boundaries and open pairs take the opposite order (`crates/storm-perf/src/main.rs:580-622`). Bind frame slices to validated completions before comparing aggregates.
