@@ -1282,7 +1282,7 @@ Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 
   - Mounted `scroll_work_partial_delivery` holds both completions separately on 10,000 TypeScript lines. Inspect the next canvas paint before draining the second job, in folded and partially overlapping plain views. Require no lost current colors, no notification or accepted-delivery count for the disjoint output and one acceptance for the final fresh-equivalent palette. Verify pending bracket and fold work resumes, edits invalidate stale colors and T116 eviction still wins. Keep T119's viewport work separate. Link all six T95 Mac scroll slices, p99, late frames and misses alongside T121 controls.
 
 ### T157 Record Move File and undo in Local History
-- status: todo
+- status: done
 - needs: T40, T60, T61
 - crates: storm-app (refactor.rs, local_history.rs and mounted tests)
 - scope: [A committed move](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-app/src/refactor.rs#L1152-L1225) emits removal and creation, but [Local History](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-app/src/local_history.rs#L134-L156) handles only removal. Record the verified disk version at the destination on successful apply and undo, preserving prior source history and ordering history writes with watcher events and later saves off the UI thread.

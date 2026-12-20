@@ -3,7 +3,10 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use gpui_kit::{AppContext as _, Context, Entity};
@@ -12,14 +15,21 @@ use storm_editor::Editor;
 use storm_history::{History, Limits, MAX_FILE_BYTES};
 use storm_workspace::{ChangeKind, FileChange, is_excluded_path};
 
-use crate::MainWindow;
+use crate::{MainWindow, file_move::FileMove};
 
 pub(super) mod panel;
 
 pub(super) struct LocalHistory {
     root: PathBuf,
     database: PathBuf,
-    history: Mutex<Option<History>>,
+    state: Mutex<State>,
+    committed: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    history: Option<History>,
+    pending: Option<(FileMove, Snapshot)>,
 }
 
 impl LocalHistory {
@@ -44,7 +54,8 @@ impl LocalHistory {
         Self {
             root: root.to_path_buf(),
             database: History::database_path(directory, root),
-            history: Mutex::new(None),
+            state: Mutex::default(),
+            committed: AtomicBool::new(false),
         }
     }
 
@@ -55,18 +66,59 @@ impl LocalHistory {
         .then_some(relative)
     }
 
+    // Workers serialize all access here. A save, panel read or subsequent move
+    // can overtake the scheduled flush, so each drains the single commit first.
+    fn serialized(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if self.committed.swap(false, Ordering::Acquire)
+            && let Some((movement, disk)) = state.pending.take()
+            && let Err(error) = self.record_move(&mut state, &movement, &disk)
+        {
+            eprintln!("openstorm: could not record Local History move: {error}");
+        }
+        state
+    }
+
+    fn store<'a>(&self, state: &'a mut State) -> storm_history::Result<&'a History> {
+        if state.history.is_none() {
+            state.history = Some(History::open(&self.database, Limits::default())?);
+        }
+        Ok(state.history.as_ref().expect("history was opened"))
+    }
+
     fn with_history<T>(
         &self,
         read: impl FnOnce(&History) -> storm_history::Result<T>,
     ) -> storm_history::Result<T> {
-        let mut history = self
-            .history
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if history.is_none() {
-            *history = Some(History::open(&self.database, Limits::default())?);
+        let mut state = self.serialized();
+        read(self.store(&mut state)?)
+    }
+
+    pub(super) fn prepare_move(&self, movement: &FileMove, disk: Snapshot) {
+        self.serialized().pending = Some((movement.clone(), disk));
+    }
+
+    pub(super) fn cancel_move(&self) {
+        self.serialized().pending = None;
+    }
+
+    fn record_move(
+        &self,
+        state: &mut State,
+        movement: &FileMove,
+        disk: &Snapshot,
+    ) -> storm_history::Result<()> {
+        if let Some(from) = self.relative(&movement.from) {
+            self.store(state)?.deleted(from)?;
         }
-        read(history.as_ref().expect("history was opened"))
+        if let Some(to) = self.relative(&movement.to)
+            && disk.len_bytes() <= MAX_FILE_BYTES
+        {
+            let mut bytes = Vec::with_capacity(disk.len_bytes());
+            disk.write_to(&mut bytes)?;
+            self.store(state)?.saved(to, &bytes)?;
+        }
+        Ok(())
     }
 
     fn saved(&self, snapshot: &Snapshot, path: &Path) -> storm_history::Result<()> {
@@ -91,16 +143,23 @@ impl LocalHistory {
         if !self.database.is_file() {
             return Ok(());
         }
-        self.with_history(|history| {
-            for path in paths {
-                if missing(path)
-                    && let Some(relative) = self.relative(path)
-                {
-                    history.deleted(relative)?;
-                }
+        let mut state = self.serialized();
+        for path in paths {
+            // A watcher can see the temporary absence before a rollback.
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|(movement, _)| path == &movement.from || path == &movement.to)
+            {
+                continue;
             }
-            Ok(())
-        })
+            if missing(path)
+                && let Some(relative) = self.relative(path)
+            {
+                self.store(&mut state)?.deleted(relative)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -109,17 +168,23 @@ fn missing(path: &Path) -> bool {
 }
 
 impl MainWindow {
+    pub(super) fn commit_history_move(&self, cx: &mut Context<Self>) {
+        if let Some(history) = self.local_history.clone() {
+            history.committed.store(true, Ordering::Release);
+            cx.background_spawn(async move { drop(history.serialized()) })
+                .detach();
+        }
+    }
+
     pub(super) fn attach_local_history(
         &self,
-        path: &Path,
+        _path: &Path,
         editor: &Entity<Editor>,
         cx: &mut Context<Self>,
     ) {
-        let Some(history) = self
-            .local_history
-            .clone()
-            .filter(|history| history.relative(path).is_some())
-        else {
+        // An excluded file may later move into the project. Check the
+        // actual path on each save, as well as on both ends of a move.
+        let Some(history) = self.local_history.clone() else {
             return;
         };
         editor.update(cx, |editor, _| {

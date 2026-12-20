@@ -196,3 +196,7 @@ Keep distinct checked-in launchers for each role. The idle harness compares devi
 ## First paint after a delayed highlight
 
 In a mounted editor, hold the completed output, scroll back and let the view settle. Observe the editor with `Context::observe_self` (gpui-pre 0.3.16, `src/app/context.rs:79-90`). After releasing the output, inspect any immediate paints and force a canvas draw before draining the executor. Call `window.refresh()` then `window.draw(cx).clear(cx)` in one window update (`src/window.rs:2964,4119,490`). Compare all row color runs as in `crates/storm-editor/src/editor/highlight_return.rs`.
+
+## Move File and Local History
+
+Confirm a preview and request a save in the same window update to queue it before the rename completion. The editor can start that save as soon as its path changes (`crates/storm-editor/src/editor.rs:1705-1746`). To drive rollback, dismiss the preview in that update instead. Drain with `VisualTestContext::run_until_parked` (gpui-pre 0.3.16, `src/app/test_context.rs:914-916`). See `crates/storm-app/src/local_history/panel/moves.rs:189-256`.
