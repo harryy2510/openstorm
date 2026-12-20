@@ -737,7 +737,7 @@ Pin these CI attempt 1 inputs by ID and archive SHA-256. A is the first parent o
 | Original perf-report | 50537702320 | 17330492929 | dfd8d16531add12c00012dad75ae567da35e5616d34c81d52524737722f0147c |
 
 ### T135 Compare archived ordinary scroll counts in both launch orders
-- status: todo
+- status: done
 - needs: T95
 - crates: scripts/perf/scroll-archive, .github/workflows/scroll-archive.yml, scripts/agent/test.sh
 - scope: On one fresh GitHub-hosted arm64 Mac use B's archived storm-perf throughout with the two archived openstorm executables. Keep this one-shot diagnostic separate from CI, with no rebuild, probes, rerun, publication or change to D14, D15, workloads or budgets.

@@ -214,3 +214,9 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 ## Recorded scroll replay (T134)
 
 In the disposable builds, gap 0 precedes the first highlighted paint. Gaps 1 through 1,000 precede the respective ten-line dispatches. Gap 1,001 precedes the unmoved clamp. Release a single ready result after retiring the previous sample and before starting D14 (`scripts/perf/scroll-replay/patch.py:36-73`, B `crates/storm-app/src/perf.rs:386-395,430-465`). Compare the actual accepted runs and painted palettes with the first P capture. The tape fixes delivery boundaries and excludes live scheduling cost. Neither contrast can establish ordinary causation or clear an earlier failure.
+
+## Archived ordinary scroll comparison (T135)
+
+Before opening, independently review the exact head and the pinned A to B diff. Put the reviewed SHA and both revisions on the owner's attestation line in the opening body (`scripts/perf/scroll-archive/sources.py:52-63`). Only the opening attempt runs. The [artifact API](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact) issues a one-minute redirect. Use a new unauthenticated HTTPS connection immediately.
+
+Read `original/counts.json` and `1` through `8/counts.json` beside each raw report, T95 index and editor logs. Ordinals start at one. With misses, retain complete counts but leave positions unknown. In `contrast.json`, AB and BA means are B minus A. AA and BB are second minus first even in round two (`scripts/perf/scroll-archive/compare.py:103-129`). Hand repeated excess to the DM for matched geometry, highlight and row-work evidence. Otherwise identify the order, drift or provenance gap. Neither result clears #146.
