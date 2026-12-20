@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 
@@ -72,7 +73,20 @@ while True:
         respond(request, stackFrames=[{"id": 1, "name": "main", "line": 1, "column": 1}])
     elif command == "scopes":
         respond(request, scopes=[])
-        output("ready")
+        if Path("hold").exists():
+            # Keep copies of another adapter's stdio until this process exits.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+                receiver.bind("stdio.sock")
+                output("ready")
+                _, held, _, _ = socket.recv_fds(receiver, 1, 2)
+                assert len(held) == 2
+                output("retained")
+        else:
+            if Path("share").exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                    sender.connect("../holder/stdio.sock")
+                    socket.send_fds(sender, [b"x"], [0, 1])
+            output("ready")
     elif command == "evaluate":
         assert session == "worker"
         evaluations.append(request)
