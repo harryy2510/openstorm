@@ -205,6 +205,8 @@ Return false inside each match iterator to stop a dense line (grep-matcher 0.1.1
 
 Ropey 1.6.1 with `cr_lines` counts CR, LF and CRLF as line breaks (`src/lib.rs:129-149`). grep-matcher 0.1.10 CRLF mode recognizes LF and CRLF (`src/lib.rs:215-222`). For grep-searcher 0.1.18 test both the rolling reader and slice paths (`src/searcher/mod.rs:806-848`). Split the same input at every byte and assert raw counts, line numbers and previews. Change only a lone CR to LF to check that replacement fingerprints cover the original endings (`crates/storm-search/src/find.rs`, `find_cr_lines` and `find_cr_stream`).
 
+Use grep-regex 0.1.15 `multi_line(true)` with `crlf(true)` for line anchors (`src/matcher.rs:125-134,305-329`). With input anchors, grep-searcher 0.1.18 checks each line after stripping only the exact CRLF pair (`src/searcher/core.rs:114-122`, `src/lines.rs:136-146`). Test `^needle$` on CRLF, LF and normalized lone CR together, with nonmatching prefixes and suffixes (`find_cr_anchors`).
+
 ## Find byte order marks
 
 With BOM sniffing disabled, grep-searcher 0.1.18 passes marks through unchanged (src/searcher/mod.rs:325-331,544-556). Split the three bytes across chained readers, including a one-byte lookahead after stale metadata. Check raw bytes below replay and anchored matches above it (crates/storm-search/src/find.rs:351-405,1133). In mounted tests, dispatch Enter and check the editor caret as well as the picker point (crates/storm-app/src/project_find.rs:645-674, gpui-pre 0.3.16 src/app/test_context.rs:647-662).

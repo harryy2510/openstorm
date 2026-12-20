@@ -778,7 +778,9 @@ fn build_matcher(options: &FindOptions) -> Result<RegexMatcher, FindError> {
         .case_insensitive(!options.case_sensitive)
         .word(options.whole_word)
         .fixed_strings(!options.regex)
-        // Line breaks are `\n` or `\r\n`, so `$` matches before either.
+        // Match line anchors before both LF and CRLF. With input anchors,
+        // grep's CRLF line check leaves a bare LF attached to the body.
+        .multi_line(true)
         .crlf(true);
     builder
         .build(&options.query)
@@ -1254,7 +1256,9 @@ mod tests {
             bytes.extend_from_slice(suffix);
             dir.bytes("a.ts", &bytes);
             let (hits, summary, stages) = both_modes(&dir, &options);
-            assert_eq!(hits, [needle(3), needle(4)]);
+            assert_eq!(hits, [needle(3), needle(4)], "raw length {len}");
+            assert_eq!(summary.total_results, 2);
+            assert!(!summary.truncated);
             assert_eq!((summary.files_searched, summary.files_skipped), (1, 0));
             assert_eq!(stages.open.count, 1);
             assert_eq!(stages.bytes_read, len as u64);
@@ -1271,6 +1275,39 @@ mod tests {
         assert!(hits.is_empty());
         assert_eq!(summary.files_skipped, 1);
         assert_eq!((stages.open.count, stages.bytes_read), (0, 0));
+    }
+
+    #[test]
+    fn find_cr_anchors() {
+        let dir = TempDir::new("find-cr-anchors");
+        // End the raw stream prefix on the CR of a CRLF pair.
+        let padding = "x".repeat(SMALL_FILE_BYTES + 1 - "\rneedle\r".len());
+        let text = format!("{padding}\rneedle\r\nneedle\nxneedle\rneedleX\rneedle\r");
+        dir.file("a.ts", &text);
+        let mut options = FindOptions::new("^needle$");
+        options.regex = true;
+        options.max_file_bytes = text.len() as u64;
+        let (hits, summary, stages) = both_modes(&dir, &options);
+        assert_eq!(hits, [needle(2), needle(3), needle(6)]);
+        assert_eq!(summary.total_results, 3);
+        assert_eq!(stages.bytes_read, options.max_file_bytes);
+        assert_eq!((stages.open.count, stages.streams), (1, 1));
+
+        let plan = replace(&dir, &options, "x").remove(0);
+        let expected = format!("{padding}\rx\r\nx\nxneedle\rneedleX\rx\r");
+        assert_eq!(apply_edits(&text, &plan.edits), expected);
+        let edits = plan.into_text_replacements(&text).unwrap();
+        assert_eq!(edits.len(), 3);
+        let mut actual = text;
+        for edit in edits.into_iter().rev() {
+            actual.replace_range(edit.range, &edit.replacement);
+        }
+        assert_eq!(actual, expected);
+
+        options.max_results = 2;
+        let (hits, summary, _) = both_modes(&dir, &options);
+        assert_eq!(hits, [needle(2), needle(3)]);
+        assert!(summary.truncated);
     }
 
     #[test]
