@@ -126,21 +126,41 @@ class Controls(unittest.TestCase):
                 changed[-2][14] += 40_000_999 - sum(r[6] + r[14] for r in changed)
                 bad(ops=changed)
 
+                # 6,000 ns combined exceeds the 3,001 ns call even with
+                # rounding. The worker still has 985 us to spare.
                 for col in (10, 11):
-                    for stop in (10**12, rows[-1][col] + 991_000):
+                    for stop in (10**12, rows[-1][col] + 991_000, rows[-1][col] + 3000):
                         last = rows[-1].copy()
                         last[col] = stop
                         bad(ops=[*rows[:-1], last])
-                # 30,012 us plus 990 us reaches the last allowed quantum.
-                last = rows[-1].copy()
-                last[10] += 990_000
-                # The first outer call must start before its inner clock.
-                opening = rows[1].copy()
-                opening[14] = 0
-                rounded = json.dumps([rows[0], opening, *rows[2:-1], last]).encode() + b"\n"
+
+                # 5,000 ns fits by one ns. Moving one ns of outer time to
+                # the first EOF preserves totals and the first maximum.
+                changed = [r.copy() for r in rows]
+                changed[-1][10] += 2000
+                rounded = json.dumps(changed).encode() + b"\n"
                 (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
                 result = v.decode(root/"rounded", 7, mode, logs)
-                self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 991_000)
+                self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 3000)
+                changed[-1][13] -= 1
+                changed[3][13] += 1
+                bad(ops=changed)
+
+                # Keep the 30,012 us span across feasible operations. The
+                # worker can report 30,010 us after rounding, but no less.
+                opening = rows[1].copy()
+                opening[14] = 0  # First outer call starts before its inner clock.
+                rounded = json.dumps([rows[0], opening, *rows[2:]]).encode() + b"\n"
+                for cpu in (30010, 30009):
+                    data = raw.replace(lines[2], rounded).replace(
+                        b"thread_cpu_us=31000", f"thread_cpu_us={cpu}".encode())
+                    adjusted = {}
+                    v.records(b"\n".join(data.splitlines()[3:]), adjusted)
+                    if cpu == 30009:
+                        reject(data, expected=adjusted)
+                    else:
+                        (root/"rounded").write_bytes(data)
+                        self.assertEqual(v.decode(root/"rounded", 7, mode, adjusted), on)
 
                 # Shift the raw maximum to visit two without changing rounded costs.
                 rows[1][13] -= 1

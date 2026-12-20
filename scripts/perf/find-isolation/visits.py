@@ -175,6 +175,10 @@ def decode(path, ticket, mode, logs):
             require(e0 == e1 == 0 and user <= u0 <= u1 and system <= s0 <= s1 and elapsed <= outer
                     and (i or j or gap == 0), "invalid nested clocks")
             require(not any(t % quantum for t in (u0, s0, u1, s1)), "off CPU quantum")
+            # Both CPU samples lie inside the outer call. Each truncated
+            # counter can overstate its delta by less than one microsecond.
+            require((u1 - u0) + (s1 - s0) < outer + 2 * quantum,
+                    "operation CPU exceeds outer duration")
             user, system = u1, s1
             for key, value in zip(("elapsed", "user", "system"), (elapsed, u1-u0, s1-s0)):
                 visit[f"{op}_{key}_ns"] = value
