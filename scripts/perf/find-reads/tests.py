@@ -98,6 +98,12 @@ class Visits(unittest.TestCase):
                 rows[2][6] = value(7 if pair == slot["group"] else -7)
                 rows[3][6] = value(3)
                 rows[4][6] = value(0)
+                # Vary absolute starts independently of the measured deltas.
+                # Only the final two visits contribute to session CPU totals.
+                for j, r in enumerate(rows[-6:]):
+                    base = (1 + slot["index"] + j) * 200_000
+                    r[7:12] = [base, 2*base, 0, base + 1000*value(11+j),
+                               2*base + 1000*value(-17-j)]
         out = {}
         def run(items):
             report(items, builds, 123, range(64), out.__setitem__)
@@ -109,6 +115,17 @@ class Visits(unittest.TestCase):
             self.assertEqual(off["session"]["callback_return_ns"][-1], -sign)
             self.assertEqual(on["session"]["callback_return_ns"][-1], sign)
             self.assertEqual(on[1]["open_elapsed_ns"], [[sign*7, sign*7, -2, 3, 3]]*2 + [sign])
+            for op, name in enumerate(OPS):
+                for clock, effect in (("user", 11+op), ("system", -17-op)):
+                    key = f"{name}_{clock}_ns"
+                    self.assertNotIn(key, off["session"])
+                    direction = sign if clock == "user" else -sign
+                    last = effect + (3 if clock == "user" else -3)
+                    for point, delta, count in ((2500, effect, 1), (2501, last, 1),
+                                                ("session", effect+last, 2)):
+                        diff = sign * delta * 1000
+                        expected = [diff, diff, -2000*count, 3000*count, 3000*count]
+                        self.assertEqual(on[point][key], [expected, expected, direction])
             for i, op in ((1, "initial_read"), (1, "eof_check"), (2, "open"), (2, "initial_read")):
                 self.assertEqual(on[i][op+"_elapsed_ns"][-1], 0)
         for bad in (slots[:-1], slots[::-1], [slots[0], *slots[:-1]],

@@ -35,6 +35,7 @@ app = crates / "storm-app/src/perf/search.rs"
 edit(app, 'let mode = std::env::var("PAIRED_OPENS").unwrap();', '''
         let key = std::env::var("PAIRED_OPENS").unwrap();
         let (mode, ticket) = key.split_once(':').unwrap();
+        let mode = mode.to_owned();
         let ticket: u64 = ticket.parse().unwrap();
 ''')
 edit(app, "storm_search::paired::finish();", f'''
