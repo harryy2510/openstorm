@@ -284,7 +284,7 @@ fn find_cancel_last() {
 }
 
 // Observe the real handle, including reads made inside read_to_string.
-pub(super) fn opened(file: &mut impl Read) -> impl Read {
+pub(super) fn opened(file: impl Read) -> impl Read {
     let short = TRACE.with_borrow(|trace| {
         trace.as_ref().is_some_and(|trace| {
             trace.stop == Some(ReadDone(3)) && trace.events.contains(&Metadata(MAX_FILE_BYTES))

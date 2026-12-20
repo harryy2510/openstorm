@@ -183,17 +183,38 @@ fn source_fingerprint(source: &str) -> u64 {
     hasher.finish()
 }
 
+fn check_cancel(cancel: &Cancel) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::other("find cancelled"));
+    }
+    Ok(())
+}
+
+struct SnapshotReader<'a, R> {
+    file: R,
+    cancel: &'a Cancel,
+}
+
+impl<R: Read> Read for SnapshotReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_cancel(self.cancel)?;
+        self.file.read(buf)
+    }
+}
+
 /// Read one bounded UTF-8 snapshot so the search and fingerprint use identical bytes.
-fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
+fn read_replace_source(path: &Path, limit: u64, cancel: &Cancel) -> io::Result<String> {
     #[cfg(test)]
     observe(Event::Open);
-    let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
+    let file = fs::File::open(path)?.take(limit.saturating_add(1));
     #[cfg(test)]
-    let mut file = cancellation::opened(&mut file);
+    let file = cancellation::opened(file);
+    check_cancel(cancel)?;
     let mut source = String::new();
     #[cfg(test)]
     observe(Event::ReadSource);
-    file.read_to_string(&mut source)?;
+    SnapshotReader { file, cancel }.read_to_string(&mut source)?;
+    check_cancel(cancel)?;
     if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
         return Err(io::Error::other("replace source exceeds the size limit"));
     }
@@ -329,6 +350,7 @@ impl Probe<'_> {
         })?;
         #[cfg(test)]
         let mut file = cancellation::opened(&mut file);
+        check_cancel(sink.cancel)?;
         let mut n = 0;
         if len <= SMALL_FILE_BYTES as u64 {
             #[cfg(test)]
@@ -344,6 +366,7 @@ impl Probe<'_> {
             if let Some(s) = &mut self.stages {
                 s.bytes_read += n as u64;
             }
+            check_cancel(sink.cancel)?;
             // A short read can equal stale metadata. Check EOF in the
             // spare byte and keep any lookahead for stream replay.
             if n != 0 && n as u64 == len {
@@ -359,6 +382,7 @@ impl Probe<'_> {
                 if let Some(s) = &mut self.stages {
                     s.bytes_read += extra as u64;
                 }
+                check_cancel(sink.cancel)?;
                 n += extra;
             }
         }
@@ -700,7 +724,7 @@ fn run(
         };
         let mut source = 0;
         let search = if replacement.is_some() {
-            read_replace_source(&path, options.max_file_bytes).and_then(|text| {
+            read_replace_source(&path, options.max_file_bytes, cancel).and_then(|text| {
                 #[cfg(test)]
                 observe(Event::Slice);
                 if text.as_bytes().contains(&b'\r') {
