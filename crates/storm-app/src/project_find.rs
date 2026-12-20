@@ -891,9 +891,9 @@ mod tests {
                             let version = editor.buffer().version();
                             assert_eq!(version, 1);
                             assert!(!editor.buffer().is_modified());
-                            assert!(editor.buffer().rope().to_string() == text);
+                            assert!(editor.buffer().rope() == text);
                             assert!(editor.undo_replacements(version, cx));
-                            assert!(editor.buffer().rope().to_string() == text[1..]);
+                            assert!(editor.buffer().rope() == &text[1..]);
                         });
                     }
                 })
