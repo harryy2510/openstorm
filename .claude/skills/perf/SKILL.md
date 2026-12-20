@@ -214,3 +214,9 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 ## Recorded scroll replay (T134)
 
 In the disposable builds, gap 0 precedes the first highlighted paint. Gaps 1 through 1,000 precede the respective ten-line dispatches. Gap 1,001 precedes the unmoved clamp. Release a single ready result after retiring the previous sample and before starting D14 (`scripts/perf/scroll-replay/patch.py:36-73`, B `crates/storm-app/src/perf.rs:386-395,430-465`). Compare the actual accepted runs and painted palettes with the first P capture. The tape fixes delivery boundaries and excludes live scheduling cost. Neither contrast can establish ordinary causation or clear an earlier failure.
+
+## Natural scroll jobs (T136)
+
+Use one launch origin and [checked_duration_since](https://doc.rust-lang.org/std/time/struct.Instant.html#method.checked_duration_since) for elapsed and adjacent wall deltas. Reject reversal before conversion. Supply the observed sequence even for equal times (`scripts/perf/scroll-live/timeline.py:1-7`). Record prepaint, paint and painted at the clamp but omit native phase hooks outside the 1,000 D14 movements. Only the top phase owns each main-thread interval. Worker overlap is wall time only (`timeline.py:49-75`). Keep whole worker CPU with its job.
+
+For T139 pass each capture to both of its playbacks. Check binding, slot and process independently before comparing (`scripts/perf/scroll-live/contrasts.py:14-20,86-112`). Keep T130/T131 mounted work checks and include their per-step work identities alongside the journal identities. The same-build replay controls follow actual launch order even in the reversed block.

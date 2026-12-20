@@ -755,7 +755,7 @@ Keep [#115 in attempt 1](https://github.com/harryy2510/openstorm/pull/115#issuec
 For T136 through T139, run named synthetic controls through production paths in ordinary agent-scripts, including after any fix. Keep each registration separate in scripts/agent/test.sh. T136 has no capture. Each other task gets one fresh GitHub-hosted arm64 Mac job. Test that only the first attempt on opening the named branch from harryy2510/openstorm to main can capture, after independent review of the exact opening head. Pin actions by full SHA, check out that SHA without persisted credentials and use contents read only. Use private temporary directories and disposable locked builds. Link bounded sanitized evidence even on failure, including reviewed SHA, run, attempt, runner image, scheduled and observed slots, source pins, patches, dependency, executable and fixture hashes where applicable. Reject missing, duplicate, reordered or substituted evidence. Keep ordinary CI measurements, D14, D15, workloads, all four viewport controls, published binaries and reference budgets unchanged. No result clears a finding. Require a demonstrated mechanism, failing regression case, fresh ordinary gate and exact-head reviews for any product fix.
 
 ### T136 Join natural highlight jobs to scroll frames
-- status: todo
+- status: done
 - needs: T134
 - crates: scripts/perf/scroll-live (event model and analysis), scripts/agent/test.sh
 - scope: Define the bounded journal and comparison used by T139. Retain T134's actual requested windows and delivered spans while distinguishing natural completion from release at a later dispatch.
