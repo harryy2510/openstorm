@@ -185,6 +185,7 @@ def decode(path, ticket, mode, logs):
         visits.append(visit)
     if enabled:
         check_wall(rows, hit)
+        check_cpu_spans(rows, quantum)
         # Each component can overstate its delta by less than one quantum.
         # The enclosing worker duration is truncated to whole microseconds.
         span = (user - rows[0][7]) + (system - rows[0][8])
@@ -201,3 +202,29 @@ def decode(path, ticket, mode, logs):
                 require(peak // 1000 == io[op+"_max_us"] and
                         outer.index(peak)+1 == io[op+"_first_max_visit"], "wrong first maximum")
     return dict(pid=pid, ids=ids, callback_return_ns=tail, visits=visits)
+
+
+def check_cpu_spans(rows, quantum):
+    # CPU start precedes inner start, CPU stop follows inner stop. Both
+    # fit in one outer call. Include both samples so gaps count too.
+    wall = 0
+    minimum = end = None
+    for row in rows:
+        elapsed, u0, s0, _, u1, s1, _, outer, gap = row[6:]
+        start = wall + gap
+        wall = start + elapsed
+        first, last = u0 + s0, u1 + s1
+        # The smallest prior CPU minus earliest wall time gives the
+        # strongest bound at either sample. Allow truncation once per span.
+        if minimum is None:
+            end = wall
+        else:
+            require(first - start < minimum + 2 * quantum, "impossible CPU start")
+            # The outer call must also fit after its predecessor and
+            # contain the earliest feasible CPU stop (integer ns).
+            end = max(end + outer, wall, last - minimum - 2 * quantum + 1)
+            require(end <= start + outer, "impossible CPU span")
+        # This call cannot start before end - outer. Its CPU stop
+        # cannot precede the inner stop, even if the outer call runs on.
+        offset = min(first - (end - outer), last - wall)
+        minimum = offset if minimum is None else min(minimum, offset)

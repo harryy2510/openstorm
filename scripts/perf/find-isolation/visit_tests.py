@@ -146,6 +146,30 @@ class Controls(unittest.TestCase):
                 changed[3][13] += 1
                 bad(ops=changed)
 
+                # Four individually valid 5,000 ns calls need more than
+                # 16,503 ns of wall time. Repeat across the last file
+                # boundary, carrying the offset through the remaining rows.
+                for count in (4, 6):
+                    changed = [r.copy() for r in rows]
+                    for k, row in enumerate(changed[-count:]):
+                        row[7] += 2000 * min(k, 4)
+                        row[10] += 2000 * min(k + 1, 4)
+                    bad(ops=changed)
+
+                # A jump between two tied calls can use only their gap.
+                # Leave 3,001 ns for a 5,000 ns jump, then remove one ns.
+                changed = [r.copy() for r in rows]
+                before, after = changed[-2:]
+                before[10:12] = before[7:9]
+                after[7:9] = after[10:12] = [before[10] + 3000, before[11] + 2000]
+                after[14] = 3001
+                rounded = json.dumps(changed).encode() + b"\n"
+                (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
+                result = v.decode(root/"rounded", 7, mode, logs)
+                self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 0)
+                after[14] -= 1
+                bad(ops=changed)
+
                 # Keep the 30,012 us span across feasible operations. The
                 # worker can report 30,010 us after rounding, but no less.
                 opening = rows[1].copy()
