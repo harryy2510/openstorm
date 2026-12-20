@@ -34,6 +34,7 @@ python3 -IB "$here/../perf/find-isolation/test_effects.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_visit_schedule.py" -v || exit 1
 python3 -IB "$here/../perf/find-paths/tests.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_visit_binding.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_visits.py" -v || exit 1
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
 python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1

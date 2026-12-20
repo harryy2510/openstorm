@@ -836,7 +836,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
   - `isolated_visit_deadline` requires the reported first-hit lower bound and raw metadata plus open/read total to fit that same deadline in both modes. Check exact fits and one ns overruns independently with consistent logs. At 40,000 µs first hit and 40,005 µs worker elapsed, tails of 5,000 and 5,001 ns give deadlines of 40,000,999 and 40,000,998 ns.
 
 ### T154 Validate emitted Find visits before comparison
-- status: todo
+- status: done
 - needs: T151, T152, T153
 - crates: scripts/perf/find-isolation (decoder and integration tests), scripts/agent/test.sh, .claude/skills/perf
 - scope: Feed T151's real offline output through T153 and enforce its deadline in T152 before returning normalized visits in on mode. Document the complete T148 contract and return no visit costs in off mode.
