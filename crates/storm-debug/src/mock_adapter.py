@@ -110,6 +110,10 @@ def inspection(held, mode):
         if delay == "evaluate":
             return watch
 
+    if mode == "startup":
+        reply(request(held), False, error={"format": "startup failed"})
+        return
+
     old = stop(held)
     if mode == "replace":
         send("event", event="output", body={"output": "held"})

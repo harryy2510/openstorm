@@ -527,6 +527,12 @@ impl<'a> Client<'a> {
                 ..
             } => {
                 let reply = self.replies.remove(&request_seq);
+                // Retire the request even when its suspension or watch list is gone.
+                if let Some(reply) = &reply
+                    && !self.is_current(reply)
+                {
+                    return Ok(());
+                }
                 if matches!(reply, Some(Reply::Breakpoints)) {
                     if let Some(target) = self.targets.get_mut(&session) {
                         target.breakpoints_in_flight = false;
@@ -549,14 +555,7 @@ impl<'a> Client<'a> {
                     ) {
                         return Err(io::Error::other(error).into());
                     }
-                    if let Some(Reply::Watch {
-                        pause,
-                        watch,
-                        expression,
-                    }) = reply
-                        && self.is_paused(pause)
-                        && watch == self.watch_revision
-                    {
+                    if let Some(Reply::Watch { expression, .. }) = reply {
                         self.publish.update(|state| {
                             state.watches.push(ValueRow {
                                 name: expression,
@@ -670,7 +669,7 @@ impl<'a> Client<'a> {
             }
             Some(Reply::Launch) if self.pause.is_none() => self.running(),
             Some(Reply::Step) => (),
-            Some(Reply::Stack(revision)) if self.is_paused(revision) => {
+            Some(Reply::Stack(revision)) => {
                 let frames: Vec<SourceFrame> = array(&body, "stackFrames")
                     .take(MAX_ROWS)
                     .filter_map(|row| SourceFrame::deserialize(row).ok())
@@ -688,7 +687,7 @@ impl<'a> Client<'a> {
                     self.evaluate_watches()?;
                 }
             }
-            Some(Reply::Scopes(revision)) if self.is_paused(revision) => {
+            Some(Reply::Scopes(revision)) => {
                 for reference in array(&body, "scopes")
                     .filter(|scope| scope["expensive"] != true)
                     .filter_map(|scope| scope["variablesReference"].as_u64())
@@ -703,7 +702,7 @@ impl<'a> Client<'a> {
                     )?;
                 }
             }
-            Some(Reply::Variables(revision)) if self.is_paused(revision) => {
+            Some(Reply::Variables(_)) => {
                 self.publish.update(|state| {
                     state.variables.extend(
                         array(&body, "variables")
@@ -717,11 +716,7 @@ impl<'a> Client<'a> {
                     );
                 })
             }
-            Some(Reply::Watch {
-                pause,
-                watch,
-                expression,
-            }) if self.is_paused(pause) && watch == self.watch_revision => {
+            Some(Reply::Watch { expression, .. }) => {
                 self.publish.update(|state| {
                     if let Some(result) = body["result"].as_str() {
                         state.watches.push(ValueRow {
@@ -734,6 +729,18 @@ impl<'a> Client<'a> {
             _ => (),
         }
         Ok(())
+    }
+
+    fn is_current(&self, reply: &Reply) -> bool {
+        match reply {
+            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause) => {
+                self.is_paused(*pause)
+            }
+            Reply::Watch { pause, watch, .. } => {
+                self.is_paused(*pause) && *watch == self.watch_revision
+            }
+            _ => true,
+        }
     }
 
     fn is_paused(&self, revision: u64) -> bool {

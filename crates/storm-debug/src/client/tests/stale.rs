@@ -101,3 +101,30 @@ fn debug_stale_pause_error() {
         }
     }
 }
+
+#[test]
+fn debug_startup_errors_remain_fatal() {
+    for (name, reply) in [
+        ("initialize", Reply::Initialize),
+        ("launch", Reply::Launch),
+        ("configurationDone", Reply::ConfigurationDone),
+    ] {
+        let mut command = Command::new("python3");
+        let peer = include_str!("../../mock_adapter.py");
+        command.args(["-u", "-c", peer, name, "startup"]);
+        let mut adapter = Session::spawn(command).unwrap();
+        let (changed, notifications) = async_channel::bounded(1);
+        let publish = Publish {
+            state: Arc::default(),
+            changed,
+        };
+        let mut client = Client::new(&mut adapter, &publish, json!({}), Breakpoints::new());
+        client
+            .request(Some("worker"), name, json!({}), reply)
+            .unwrap();
+        let message = client.adapter.receive(TIMEOUT).unwrap();
+        let error = client.message(message).unwrap_err();
+        assert_eq!(error.to_string(), "startup failed");
+        assert!(notifications.is_empty());
+    }
+}
