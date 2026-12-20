@@ -642,6 +642,56 @@ mod tests {
     use super::*;
 
     #[gpui_kit::test]
+    async fn find_cr_enter(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("find-cr-enter");
+        let target = root.join("guide.md");
+        let source = "a\rλ need\r\nnext\n";
+        fs::write(&target, source).unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-f n e e d");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let find = view.project_find.as_ref().unwrap().0.read(cx);
+                assert_eq!(find.hits, [(target.clone(), Point::new(1, 2))]);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.project_find.is_none());
+                assert_eq!(view.tabs().active_path(), Some(target.as_path()));
+                assert_eq!(view.editor().unwrap().read(cx).caret(), 4);
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-r n e e d tab tab x cmd-enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "shift-cmd-enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let buffer = view.editors[&target].read(cx).buffer();
+                assert_eq!(buffer.rope().to_string(), "a\rλ x\r\nnext\n");
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "escape cmd-z");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let buffer = view.editors[&target].read(cx).buffer();
+                assert_eq!(buffer.rope().to_string(), source);
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn find_bom_navigation(cx: &mut TestAppContext) {
         let root = crate::tests::temp_project("find-bom-navigation");
         let target = root.join("guide.md");

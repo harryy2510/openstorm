@@ -1349,7 +1349,7 @@ Start T160, T161, T163 and T164 independently. T160 and T161 use separate module
   - `history_compare_current` edits after display, checks invalidation before clicking Restore, then compares again and restores with one undo and unchanged disk. Caret motion alone keeps the preview. `history_compare_move` moves and undoes with visible and hidden comparisons, checks the old session releases its snapshot and opens fresh history at the current path. Preserve unrelated tabs, T61 and T157. No foreground diff, document scan or polling.
 
 ### T164 Open Find hits on the correct line after a lone carriage return
-- status: todo
+- status: done
 - needs: T159
 - crates: storm-search (find.rs and tests), storm-app (project_find.rs mounted tests)
 - scope: [Find](https://github.com/harryy2510/openstorm/blob/48ecfd02a4c2f60f9d48399cd83dc5aeb702db2d/crates/storm-search/src/find.rs#L671-L680) uses [LF and CRLF](https://docs.rs/grep-matcher/0.1.10/src/grep_matcher/lib.rs.html#213-222) while [the editor enables lone CR](https://github.com/harryy2510/openstorm/blob/228752a0c557d258700fee547f1f2ccfb0b2a823/crates/storm-buffer/Cargo.toml#L8). Align plain and staged Find, Replace preview and edit resolution with editor lines without changing stored endings or raw byte accounting.
