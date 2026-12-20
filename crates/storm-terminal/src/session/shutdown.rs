@@ -280,6 +280,43 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn closing_with_stopped_output_flushes_and_reaps_the_shell() {
+        use std::io::Write;
+
+        use rustix::termios::{InputModes, SpecialCodeIndex, tcgetattr};
+
+        // Setting attributes on the Darwin master can discard pending output.
+        // Configure the slave before printing and keep it open until teardown.
+        let script = "trap '' HUP; stty ixon stop '^S' && printf pending; read x";
+        let (mut pty, _close) = open(script);
+        let pid = pty.pid();
+        let poll = Arc::new(Poller::new().unwrap());
+        register(&mut pty, &poll);
+        await_key(&poll, 0, "shell marker");
+        let mut first = [0];
+        pty.pty.file().read_exact(&mut first).unwrap();
+        assert_eq!(first, *b"p");
+        await_key(&poll, 0, "remaining queued output");
+        pty.deregister(&poll).unwrap();
+
+        let mut master = pty.pty.file();
+        let attrs = tcgetattr(master).unwrap();
+        assert!(attrs.input_modes.contains(InputModes::IXON));
+        let stop = attrs.special_codes[SpecialCodeIndex::VSTOP];
+        assert_eq!(stop, 0x13);
+        master.write_all(&[stop]).unwrap();
+        let error = master.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+        // Never send VSTART. A read-only drain cannot empty this queue.
+        let worker = std::thread::spawn(move || drop(pty));
+        await_condition("shutdown with stopped output", || worker.is_finished());
+        worker.join().unwrap();
+        assert_reaped(pid);
+    }
+
     #[test]
     fn early_child_exit_keeps_the_pid_reserved_until_pty_drop() {
         let (mut pty, _close) = open("exit 37");
