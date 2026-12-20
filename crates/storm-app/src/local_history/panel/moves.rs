@@ -53,10 +53,14 @@ async fn mount(
 }
 
 fn preview(window: WindowHandle<MainWindow>, cx: &mut VisualTestContext) {
+    preview_to(window, cx, TO);
+}
+
+fn preview_to(window: WindowHandle<MainWindow>, cx: &mut VisualTestContext, input: &str) {
     cx.simulate_keystrokes("f6");
     window
         .update(cx, |view, window, cx| {
-            view.build_move_preview(TO, window, cx);
+            view.build_move_preview(input, window, cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -454,4 +458,39 @@ fn history_move_removed_before_queued_save() {
         versions(&history, "to.ts", &expected);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[gpui_kit::test]
+async fn history_move_repeated_separator(cx: &mut TestAppContext) {
+    let fixture = crate::tests::temp_project("history-move-separator");
+    let root = fixture.join("project");
+    let directory = fixture.join("history");
+    let history = Arc::new(LocalHistory::new(&root, &directory));
+    let (window, mut cx) = mount(cx, &history).await;
+    let reopen = || {
+        let mut state = history.state.lock().unwrap();
+        assert!(state.pending.is_none());
+        state.history = None;
+        LocalHistory::new(&root, &directory)
+    };
+
+    preview_to(window, &mut cx, "deep//renamed.ts");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let destination = root.join(TO);
+    assert_eq!(fs::read(&destination).unwrap(), DISK.as_bytes());
+    versions(&reopen(), TO, &[Some(DISK.as_bytes())]);
+    window
+        .update(&mut cx, |view, _, _| {
+            let active = view.tabs().active_path().unwrap();
+            assert_eq!(active.as_os_str(), destination.as_os_str());
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes("ctrl-cmd-z");
+    cx.run_until_parked();
+    assert!(!destination.exists());
+    assert_eq!(fs::read(root.join(FROM)).unwrap(), DISK.as_bytes());
+    versions(&reopen(), TO, &[None, Some(DISK.as_bytes())]);
+    fs::remove_dir_all(fixture).unwrap();
 }
