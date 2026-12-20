@@ -1442,7 +1442,7 @@ Use one fixed [paired invocation](https://github.com/harryy2510/openstorm/blob/c
   - `typing_pair_tail` shows signed B minus A phase and CPU differences at equal traced ordinals within rounds and across orders, including both sides' p99 tails, ties and all paints above 8 ms. Keep missing paints, different callback orders and absent on-time matches explicit. Test slower dispatch, longer post-dispatch wall with flat UI CPU, synchronous paint and shifted late ordinals. Never infer off ordinals across misses, subtract probe costs or transfer phases between sessions.
 
 ### T173 Capture one bounded two-revision typing comparison
-- status: todo
+- status: done
 - needs: T170, T171, T172
 - crates: scripts/perf/typing-pairs (integration and tests), .github/workflows/typing-pairs.yml, scripts/agent/test.sh
 - scope: Join the three paths on one fresh GitHub-hosted arm64 Mac with one disposable locked driver and two locked openstorm-type-trace builds. Use T150's guarded opening pattern and T165 read-only.
