@@ -100,7 +100,13 @@ class Binding(unittest.TestCase):
             self.reject(raw+raw)
             self.reject(raw.replace(b"[7,", b"[7,,"))
             self.reject(raw.replace(b"[7,", b"\xff[7,"))
-            self.reject(b"0"*v.LIMIT + b"\n")
+            limit = 4 * 1024 * 1024
+            self.reject(b"0"*limit + b"\n")
+            # Only whitespace inside the header array changes at the file size limit.
+            padded = raw[:1] + b" " * (limit - len(raw)) + raw[1:]
+            self.assertEqual(len(padded), limit)
+            self.assertEqual(self.bind(padded), result)
+            self.reject(padded[:1] + b" " + padded[1:])
             self.reject(raw.replace(b"\n", b"\r\n", 1))
             lines = logs().splitlines(keepends=True)
             for line in lines:
