@@ -37,6 +37,8 @@ Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms
 
 ## Ordinary editor evidence
 
+For the offline editor prefix, pass the independently expected preparation, targets and both reports to `scripts/perf/editor-order/prefix.py` with the observed journal through the first picker launch. Read absolute input paths under `--work` (`crates/storm-perf/src/session.rs:444-447`). Startup pairs alternate across round boundaries and open pairs take the opposite order (`crates/storm-perf/src/main.rs:580-622`). Bind frame slices to validated completions before comparing aggregates.
+
 Upload `perf-report` once after the five-project session and before scroll and typing controls (`.github/workflows/ci.yml:259-281`). [Upload-artifact v4](https://github.com/actions/upload-artifact/blob/v4/README.md#breaking-changes) creates immutable archives. Keep later diagnostics separate so a lost runner cannot take the uploaded samples with it.
 
 Read `<work>/editor-rounds.log` in order, one JSON object per attempt. Follow `log` relative to the work directory, including when stderr is empty. The default CI work directory is `target/perf`. The slowdown self-check uses `target/perf-self`. Round and target position start at one. Use the role even when both binaries match. Missing revision and run ID are null.

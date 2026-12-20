@@ -1367,7 +1367,7 @@ Start T165 through T168 independently. Use separate modules and test registratio
 In block one run ES, EE, SS, SE with visit probes off, then the same list on. In block two run SE, SS, EE, ES on, then off. These are 32 invocations and 192 Find launches. Within each invocation run candidate then baseline, baseline then candidate, candidate then baseline. Compare corresponding round and actual position across invocations. Never select by duration.
 
 ### T165 Verify the editor sequence before project sessions
-- status: todo
+- status: done
 - needs: T95, T135
 - crates: scripts/perf/editor-order (offline validator and tests), scripts/agent/test.sh
 - scope: Generalize [T135's editor reconciliation](https://github.com/harryy2510/openstorm/blob/6c9cc4ce63eeecfa7acca12f9a9c52d454818b83/scripts/perf/scroll-archive/compare.py#L51-L103) for T145 and T169 without requiring idle samples or fixed A/B identities. Take expected targets and synthetic ordered child records from preparation through the first picker, T95 index, logs and report samples.
