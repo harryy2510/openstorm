@@ -200,3 +200,13 @@ In a mounted editor, hold the completed output, scroll back and let the view set
 ## Find cancellation
 
 Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For ordinary large files observe entry into `search_path`, which owns the open and reader (grep-searcher 0.1.18 `src/searcher/mod.rs:658-671,738-742`).
+
+## Move File and Local History
+
+Confirm a preview and request a save in the same window update to queue it before the rename completion. The editor can start that save as soon as its path changes (`crates/storm-editor/src/editor.rs:1705-1746`). To drive rollback, dismiss the preview in that update instead. Drain with `VisualTestContext::run_until_parked` (gpui-pre 0.3.16, `src/app/test_context.rs:914-916`). See `crates/storm-app/src/local_history/panel/moves.rs:189-256`.
+
+For contention, hold the history mutex on a scoped thread. Signal from the move worker when the mutex is busy, replace the source bytes and release the lock. Check both apply and undo without depending on sleep timing (`crates/storm-app/src/local_history.rs:101-116`, `crates/storm-app/src/local_history/panel/moves.rs:311-363`). For deletion during a provisional rename, inspect the committed versions before sending duplicate notifications so a later watcher event cannot mask a missed deletion (`moves.rs:366-410`).
+
+For a save that overtakes the move flush, remove the renamed destination and deliver duplicate removals while it is absent. Publish the commit, write the new snapshot, then invoke the observer in the order used by `crates/storm-editor/src/editor.rs:668-676`. Check all three versions with and without a preexisting store (`crates/storm-app/src/local_history/panel/moves.rs:415-456`). Keep verification and rename under the same [mutex guard](https://doc.rust-lang.org/std/sync/struct.Mutex.html#method.lock) and confirm absence with [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) so stale events and dangling links do not count as deletions (`crates/storm-app/src/local_history.rs:120-130,169-210`).
+
+For repeated separators, compare the editor path as an `OsStr` and reopen history using the project tree spelling before and after undo (`crates/storm-app/src/local_history/panel/moves.rs:463-496`). Path equality can hide a spelling difference that changes the stored key (`crates/storm-history/src/lib.rs:302-313`).

@@ -24,17 +24,18 @@ pub(super) struct FileMove {
 
 impl FileMove {
     pub(super) fn new(root: &Path, from: PathBuf, input: &str) -> Result<Self, String> {
-        let relative = Path::new(input);
-        if input.is_empty()
-            || relative.is_absolute()
-            || relative
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-            || input.ends_with('/')
-        {
-            return Err("Enter a project-relative file path, such as src/new-name.ts.".into());
+        const INVALID_PATH: &str = "Enter a project-relative file path, such as src/new-name.ts.";
+        if input.is_empty() || input.ends_with('/') {
+            return Err(INVALID_PATH.into());
         }
-        let to = root.join(relative);
+        // History keys use raw path bytes, so match the spelling from the project tree.
+        let mut to = root.to_path_buf();
+        for component in Path::new(input).components() {
+            let Component::Normal(part) = component else {
+                return Err(INVALID_PATH.into());
+            };
+            to.push(part);
+        }
         if !from.starts_with(root) || from == to || from.extension() != to.extension() {
             return Err("Choose a different project path with the same file extension.".into());
         }
