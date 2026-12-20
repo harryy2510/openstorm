@@ -152,6 +152,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 need(len(args) == 1 and "cancel" not in job)
                 job["cancel"] = t
             elif kind == "receive":
+                # finish_highlight needs its own foreground entity update.
+                if phases:
+                    raise ValueError(f"foreground receipt during {phases[-1]}")
                 _, rev, result, spans = args
                 unsigned(rev)
                 need(rev == job["revision"] and (replay is not None or job.get("result") == result))

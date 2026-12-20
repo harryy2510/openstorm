@@ -210,11 +210,14 @@ class Controls(unittest.TestCase):
         self.assertIsNone(inspect(journal(prepaint_miss=True))["frames"][6])
         self.assertEqual(frame["overlap_native"], 10)
 
-        def reject(rows, fault):
+        def restamp(rows):
             rows.sort(key=lambda r: r[1])
             for i, row in enumerate(rows):
                 row[0], row[2] = i, row[1] - (rows[i-1][1] if i else 0)
                 row[6] = row[1] // 2
+
+        def reject(rows, fault):
+            restamp(rows)
             with self.assertRaises(ValueError, msg=fault):
                 inspect(rows)
 
@@ -250,6 +253,38 @@ class Controls(unittest.TestCase):
         self.assertEqual(frame["worker_overlap"], 17)
         self.assertEqual(data["jobs"][2]["child"], 4)
         self.assertNotIn("child", data["jobs"][3])
+        # A worker can start and finish inside raster on different frames.
+        rows = journal()
+        for row in rows:
+            if row[5] in ("start", "finish") and row[7][0] == 2:
+                row[1], row[4] = 100*row[3] + 46, "paint"
+        restamp(rows)
+        self.assertEqual(inspect(rows)["jobs"][1]["execution"], 100)
+
+        for phase in ("sync", "preparation", "native", "paint", "raster"):
+            for replay in (None, data):
+                rows = journal(replay is not None)
+                events = [r for r in rows if r[3] == 502]
+                if phase == "sync":
+                    next(r for r in events if r[5] == "leave")[1] = 50223
+                else:
+                    # Wrap job 4's receipt and completion in the selected phase.
+                    enter, leave = [r for r in events if r[7] == ["preparation"]]
+                    enter[1] = 50223
+                    if phase in ("paint", "raster"):
+                        leave[1] = 50224
+                        next(r for r in events if r[5] == "paint")[1] = 50224
+                        for row in events:
+                            if 50225 <= row[1] <= 50237:
+                                row[4] = "paint"
+                    if phase in ("native", "raster"):
+                        stage = "paint" if phase == "raster" else "prepaint"
+                        for t, kind in ((50224, "enter"), (50238, "leave")):
+                            rows.append([0, t, 0, 502, stage, kind, 0, [phase]])
+                restamp(rows)
+                with self.assertRaisesRegex(ValueError, f"foreground receipt during {phase}"):
+                    inspect(rows, replay=replay)
+
         for end in (50222, 50236):
             rows = [r for r in journal() if not (r[1] == end and r[5] == "leave")]
             for i, row in enumerate(rows):
