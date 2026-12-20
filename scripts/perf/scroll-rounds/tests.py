@@ -114,7 +114,13 @@ class RoundTests(unittest.TestCase):
             self.assertEqual(group["common"]["excluded"], {"rows": [14], "highlight": [68]})
             self.assertEqual(len(group["common"]["matches"]), 998)
         self.assertIn(68, three["comparisons"]["AA"]["matches"])
-        self.assertEqual(delta2["comparisons"]["AA"]["mean"]["elapsed_ns"], -1000)
+        aa = delta2["comparisons"]["AA"]
+        self.assertEqual(aa["excluded"], {"highlight": [68]})
+        self.assertEqual(len(aa["matches"]), 999)
+        self.assertNotIn(68, aa["matches"])
+        self.assertIn(101, aa["matches"])
+        self.assertEqual(aa["total"]["elapsed_ns"], -1_000_000)
+        self.assertEqual(aa["mean"]["elapsed_ns"], -1_000_000 / 999)
         fixed = delta2["common_changes"]["AA"]["within"]
         self.assertEqual(fixed["baseline"]["mean"]["elapsed_ns"], -20000)
         self.assertEqual(fixed["candidate"]["total"]["elapsed_ns"], -20000*998-1000000)
