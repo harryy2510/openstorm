@@ -78,11 +78,24 @@ class Visits(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 metrics(broken)
 
+        builds = {k: k for k in SOURCE}
+        slots = [synthetic(i) for i in range(64)]
+        report(slots, builds, 123, range(64), lambda *_: None)
+        # Only the PID changes between the valid schedule and the rejected one.
+        first, second = slots[4:6]
+        self.assertEqual((first["side"], second["side"]), ("P", "P"))
+        second["paired_clock"]["pid"] = first["paired_clock"]["pid"]
+        with self.assertRaises(AssertionError):
+            report(slots, builds, 123, range(64), lambda *_: None)
+
     def test_read_visit_report(self):
         self.assertEqual([x[3] for x in PLAN[:16:2]], "PM MP PP MM HP PH HH PP".split())
         self.assertEqual([x[3] for x in PLAN[32:48:2]], "PP HH PH HP MM PP MP PM".split())
         builds = {k: k for k in SOURCE}
         slots = [synthetic(i) for i in range(64)]
+        effects = dict(first_hit_us=21, elapsed_us=-22, thread_cpu_us=23,
+                       process_cpu_us=-24, git_jobs=25, git_overlap_us=-26,
+                       index_jobs=-27, index_overlap_us=28)
         for slot in slots:
             side, pair, pos = slot["side"], slot["order"], slot["position"]
             sign = 1 if slot["group"] == "PM" else -1
@@ -91,6 +104,14 @@ class Visits(unittest.TestCase):
                 return 100 + (pos*drift if pair[0] == pair[1] else
                               sign*effect*int(side == slot["group"][1]))
             slot["paired_return"]["callback_ns"] = value(7 if slot["mode"] == "on" else -9)
+            scale = 1 if slot["mode"] == "on" else -2
+            hit = slot["find_stages"]["first_hit_us"] + value(scale * effects["first_hit_us"])
+            slot["find_stages"]["first_hit_us"] = hit
+            slot["hit_ms"] = hit / 1000
+            if "find_io" in slot:
+                slot["find_io"]["first_hit_us"] = hit
+            for key in slot["find_worker"]:
+                slot["find_worker"][key] += value(scale * effects[key])
             if slot["paired_rows"]:
                 rows = slot["paired_rows"]
                 rows[0][6] = value(7)
@@ -114,6 +135,12 @@ class Visits(unittest.TestCase):
             self.assertEqual(list(off), ["session"])
             self.assertEqual(off["session"]["callback_return_ns"][-1], -sign)
             self.assertEqual(on["session"]["callback_return_ns"][-1], sign)
+            for result, scale in ((on, 1), (off, -2)):
+                for key, effect in effects.items():
+                    delta = sign * scale * effect
+                    block = [delta, delta, -2, 3, 3]
+                    self.assertEqual(result["session"][key],
+                                     [block, block, 1 if delta > 0 else -1], key)
             self.assertEqual(on[1]["open_elapsed_ns"], [[sign*7, sign*7, -2, 3, 3]]*2 + [sign])
             for op, name in enumerate(OPS):
                 for clock, effect in (("user", 11+op), ("system", -17-op)):
