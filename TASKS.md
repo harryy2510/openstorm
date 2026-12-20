@@ -927,7 +927,8 @@ For T136 through T142, run named synthetic controls through production paths in 
 - done when: `live_job_contrasts` exercises the production report against an independently specified T139 order in both modes and reversed blocks. Retain all T136 contrast requirements and #152 report controls, including own-tape replay pairs, signed phase deltas and same-mode controls, exact surviving and excluded ordinals, equal-count palette changes, misses of known and unknown location, full and half populations, p99 and late counts. Reject switched bindings and incomplete schedules. Off reports elapsed only. Empty matches, reversals and effects within controls stay inconclusive.
 
 ### T142 Join recorded highlight journals to the scroll report
-- status: todo
+- status: blocked
+- reason: [#159](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7891748076) remains open after failed attempts [2](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7891193077) and [3](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7891718015). Green CI at `e1a4b7a` leaves the original Find file opening slowdown unexplained. Preserve the branch, worktree, tests, evidence and thresholds.
 - needs: T140, T141
 - crates: scripts/perf/scroll-live (integration tests and report adapter), scripts/agent/test.sh
 - scope: Feed T140's validated synthetic live and replay journals directly through T141's schedule and reports. Restore every cross-module control from #152 and satisfy all of T136 before T139.
