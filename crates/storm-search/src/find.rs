@@ -176,6 +176,8 @@ impl FileEdits {
 }
 
 fn source_fingerprint(source: &str) -> u64 {
+    #[cfg(test)]
+    observe(Event::Fingerprint);
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     hasher.finish()
@@ -186,6 +188,8 @@ fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
     #[cfg(test)]
     observe(Event::Open);
     let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
+    #[cfg(test)]
+    let mut file = cancellation::opened(&mut file);
     let mut source = String::new();
     #[cfg(test)]
     observe(Event::ReadSource);
@@ -323,6 +327,8 @@ impl Probe<'_> {
             s.open.record(s.visited, cost);
             s.open_read += cost;
         })?;
+        #[cfg(test)]
+        let mut file = cancellation::opened(&mut file);
         let mut n = 0;
         if len <= SMALL_FILE_BYTES as u64 {
             #[cfg(test)]
@@ -360,6 +366,8 @@ impl Probe<'_> {
         if n as u64 == len {
             return self.time(
                 || {
+                    #[cfg(test)]
+                    observe(Event::Slice);
                     normalize_cr(&mut small[..n], None);
                     searcher.search_slice(matcher, without_bom(&small[..n]), sink)
                 },
@@ -693,6 +701,8 @@ fn run(
         let mut source = 0;
         let search = if replacement.is_some() {
             read_replace_source(&path, options.max_file_bytes).and_then(|text| {
+                #[cfg(test)]
+                observe(Event::Slice);
                 if text.as_bytes().contains(&b'\r') {
                     // Fingerprint the original before reusing its allocation.
                     source = source_fingerprint(&text);
