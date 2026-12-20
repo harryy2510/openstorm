@@ -97,7 +97,7 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
     need(not lost and count == len(rows) <= 500_000 and len(samples_us) + missed == 1000)
     unsigned(*samples_us)
     step, stage, now, main_cpu, main_wall = 0, "initial", 0, 0, 0
-    current = closing = accepted = None
+    current = closing = accepted = prepared = None
     completion = []
     ordinary = []
     jobs, pieces, phases, frames, projection = [], [], [], [], []
@@ -231,11 +231,16 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                     need(stage == ("paint" if phase == "raster" else "prepaint"))
                     if phase in ("sync", "preparation"):
                         need(ordinary and ordinary.pop(0) == phase)
+                    if phase == "preparation":
+                        # The rows keep their colors even if another job is
+                        # accepted between frame construction and paint.
+                        prepared = accepted
                 phases.append(phase)
             else:
                 need(phases and phases.pop() == phase)
         elif kind == "dispatch":
             need(not args and stage == "gap" and step < 1001)
+            prepared = None
             step += 1
             stage = "dispatch"
             if step <= 1000:
@@ -257,7 +262,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
         elif kind in ("initial", "painted"):
             jid, a, b, palette, borrowed, output = args
             unsigned(*args)
-            need(accepted and [jid, a, b] == [accepted["id"], *accepted["window"]])
+            # Initial, clamp and probes-off paints have no preparation trace.
+            source = prepared if enabled and d14 is not None else accepted
+            if not source or [jid, a, b] != [source["id"], *source["window"]]:
+                raise ValueError("paint coverage differs from frame source")
             need(palette and output and borrowed <= 36 and (not borrowed or binding.side == "R"))
             if kind == "initial":
                 need(stage == "initial" and accepted["id"] == 1)

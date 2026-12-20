@@ -97,9 +97,9 @@ def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False,
     return rows
 
 
-def inspect(rows, binding=BASE, replay=None, lost=0):
-    return timeline(binding, rows, count=len(rows), lost=lost, samples_us=[0]*999,
-                    missed=1, replay=replay)
+def inspect(rows, binding=BASE, replay=None, lost=0, missed=1):
+    return timeline(binding, rows, count=len(rows), lost=lost, samples_us=[0]*(1000-missed),
+                    missed=missed, replay=replay)
 
 
 def restamp(rows):
@@ -117,6 +117,61 @@ def move_preparation(rows, start, end):
 
 
 class Controls(unittest.TestCase):
+    def test_live_job_timeline_prepared_coverage(self):
+        old, new = [2, 20, 70], [5, 50, 100]
+        for case in ("before", "after", "miss", "off"):
+            binding = replace(BASE, mode="off") if case == "off" else BASE
+            missed = 2 if case == "miss" else 1
+            live = None
+            for playback in (False, True):
+                rows = journal(playback)
+                frame, clamp = [r for r in rows if r[3] >= 1000 and r[5] == "painted"]
+                clamp[7][:3] = new
+                rows[-1][7] = [0]
+                # Stable ties put finish after preparation leave at +35.
+                events = [(35, "finish", [5, "ok"]),
+                          (36, "receive", [5, 2, "ok", [[51, 52, 4]]]),
+                          (37, "decision", [5, 2, "accepted", False]),
+                          (38, "enter", ["sync"]), (39, "leave", ["sync"]),
+                          (39, "invalidate", [5, 1])]
+                if case == "before":
+                    enter = next(r for r in rows if r[3] == 1000 and r[7] == ["preparation"])
+                    enter[1] = 100020
+                for offset, kind, args in events:
+                    if playback and kind == "finish":
+                        continue
+                    t = 100000 + offset - (20 if case == "before" else 0)
+                    rows.append([0, t, 0, 1000, "prepaint", kind, 0, args])
+                if case == "miss":
+                    rows.remove(frame)
+                    paint = next(r for r in rows if r[3] == 1000 and r[5] == "paint")
+                    paint[5] = "miss"
+                elif case != "after":
+                    frame[7][:3] = new
+                if case == "off":
+                    rows = [r for r in rows if r[5] not in ("enter", "leave")]
+                restamp(rows)
+                if case == "off":
+                    for row in rows:
+                        row[6] = None
+                with self.subTest(case=case, playback=playback):
+                    result = inspect(rows, binding, replay=live, missed=missed)
+                    self.assertIsNone(result["pending"])
+                    if case == "miss":
+                        self.assertIsNone(result["frames"][-1])
+                    else:
+                        expected = frame[7][:3]
+                        frame[7][:3] = new if case == "after" else old
+                        with self.assertRaisesRegex(ValueError, "paint coverage"):
+                            inspect(rows, binding, replay=live, missed=missed)
+                        frame[7][:3] = expected
+                    clamp[7][:3] = old
+                    with self.assertRaisesRegex(ValueError, "paint coverage"):
+                        inspect(rows, binding, replay=live, missed=missed)
+                    clamp[7][:3] = new
+                    if not playback:
+                        live = result
+
     def test_live_job_timeline_preparation_order(self):
         live = inspect(journal())
         shifted = move_preparation(journal(True), 22, 23)
