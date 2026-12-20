@@ -843,7 +843,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
 - done when: `test_isolated_visit_records` runs every #166 decoder control and all six earlier fixes through the joined path. Check both modes, binding, identical work and exact elapsed, user and system fields for all four operations. Reject the two single-counter redistributions for both call and gap while accepting the split controls. In [the late-only exact fit](https://github.com/harryy2510/openstorm/blob/b75f9400a29b475cee82e162362546b710826253/scripts/perf/find-isolation/visit_tests.py#L129-L153) change only `header[13]`. Reject 5,001 ns and accept 5,000 ns. Link passing Actions evidence for all T148 and T151 through T154 checks before T150.
 
 ### T150 Capture isolated Find sessions on one hosted Mac
-- status: todo
+- status: done
 - needs: T147, T149, T154
 - crates: scripts/perf/find-isolation (driver and integration tests), .github/workflows/find-isolation.yml, scripts/agent/test.sh
 - scope: Run one separate diagnostic on a fresh GitHub-hosted arm64 Mac. Build one unmodified A driver and two independent locked release apps C and D from A's identical Rust inputs with identical T147 and T151 patches in clean targets.
