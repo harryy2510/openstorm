@@ -784,7 +784,7 @@ For T136 through T142, run named synthetic controls through production paths in 
   - `wake_transport_handoff` rejects a positive handoff for any failed reader or ambiguous stream. Only if both reader controls pass on a unique stream, hand the verified selector and transport to the DM for a separate reviewed comparison of T127's A and B. Require AB, BA, AA, BB and untraced controls, the full focused 30 s handshake, process, main and other thread CPU, launcher counts and actual age intersections with 4–8 and 12–16 s. Link initiating events to runnable and disjoint running intervals. Keep boundary and unknown work separate. A callback or control pass cannot identify the sender on #126.
 
 ### T140 Validate highlight job order and frame costs
-- status: todo
+- status: done
 - needs: T134
 - crates: scripts/perf/scroll-live (timeline.py and journal tests), scripts/agent/test.sh
 - scope: Recover #152's bounded journal and interval accounting independently of reports. Record each traced foreground event's position relative to ordinary row preparation in both the replay tape and per-step work identity.
