@@ -37,6 +37,8 @@ Known numbers (Linux, indicative): loading a 100 MB file takes about 66 to 93 ms
 
 ## Ordinary editor evidence
 
+Upload `perf-report` once after the five-project session and before scroll and typing controls (`.github/workflows/ci.yml:259-281`). [Upload-artifact v4](https://github.com/actions/upload-artifact/blob/v4/README.md#breaking-changes) creates immutable archives. Keep later diagnostics separate so a lost runner cannot take the uploaded samples with it.
+
 Read `<work>/editor-rounds.log` in order, one JSON object per attempt. Follow `log` relative to the work directory, including when stderr is empty. The default CI work directory is `target/perf`. The slowdown self-check uses `target/perf-self`. Round and target position start at one. Use the role even when both binaries match. Missing revision and run ID are null.
 
 When both paired PR reports exist, match each row's `role`, full `revision` and `run_id` to the corresponding report's `idle` record. Check both sources before attributing results to a head.

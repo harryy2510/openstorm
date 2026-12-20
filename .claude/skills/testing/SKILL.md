@@ -98,6 +98,8 @@ For a tool window that follows an editor, keep a weak handle with `Entity::downg
 
 ## PTY shutdown
 
+[Alacritty 0.26.0](https://docs.rs/alacritty_terminal/0.26.0/src/alacritty_terminal/event_loop.rs.html#205-325) waits before checking messages and returns the PTY in the thread result. Test a silent shell with no poll notification and close its socket on each side of registration. Require the shutdown key itself. A concurrent SIGCHLD can also wake the poller. For an early exit, check the status before PTY drop with `waitid(NOWAIT)` and require ECHILD afterward (`src/tty/unix.rs:310-320,384-403`, rustix 1.1.6 `src/process/wait.rs:488`, storm-terminal `src/session/shutdown.rs`).
+
 For a real shell that must ignore hangup before the test drops its session, pass the script to `/bin/sh -c` through `Shell::new` (`alacritty_terminal` 0.26.0, `src/tty/mod.rs:49-60`). Print a standalone marker after installing the trap and block in `read`. Typing the setup into an interactive PTY can put the prompt on the marker line. Give readiness and reader release separate diagnostics (`crates/storm-terminal/src/session.rs:338-351`).
 
 ## Window notifications while typing

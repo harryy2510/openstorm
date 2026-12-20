@@ -103,10 +103,10 @@ impl ProjectIndex {
                 index.files.insert(path, input);
             }
         }
-        let paths: Vec<_> = index.files.keys().cloned().collect();
-        for path in paths {
+        // The snapshot shares the facts map. Both edge maps start empty.
+        for (path, facts) in index.snapshot().iter() {
             check_cancelled(cancelled)?;
-            index.refresh_imports(&path);
+            index.add_imports(path, facts);
         }
         check_cancelled(cancelled)?;
         Ok(index)
@@ -278,9 +278,8 @@ impl ProjectIndex {
             self.resolver.clear_cache();
             self.outgoing = Arc::default();
             self.incoming = Arc::default();
-            let paths: Vec<_> = self.files.keys().cloned().collect();
-            for path in paths {
-                self.refresh_imports(&path);
+            for (path, facts) in self.snapshot().iter() {
+                self.add_imports(path, facts);
             }
         } else {
             for path in updates.keys() {
@@ -343,9 +342,12 @@ impl ProjectIndex {
                 }
             }
         }
-        let Some(facts) = self.facts(path) else {
-            return;
-        };
+        if let Some(facts) = self.facts.get(path).cloned() {
+            self.add_imports(path, &facts);
+        }
+    }
+
+    fn add_imports(&mut self, path: &Path, facts: &FileFacts) {
         let imports: Vec<_> = facts
             .requests
             .iter()
@@ -431,17 +433,64 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    match File::open(path).and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
-    {
-        Ok(size) if size as u64 <= MAX_SOURCE_BYTES => {
-            if bytes.starts_with(b"\xef\xbb\xbf") {
-                bytes.drain(..3);
-            }
-            Ok(String::from_utf8(bytes).ok())
-        }
-        Ok(_) => Ok(None),
+    match File::open(path).and_then(|file| read_text(file, metadata.len() as usize)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        result => result,
+    }
+}
+
+fn read_text(reader: impl Read, expected: usize) -> io::Result<Option<String>> {
+    // Metadata sizes the first read. Only EOF or the limit ends it, even after a short read.
+    let mut bytes = Vec::with_capacity(expected);
+    let size = reader.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)?;
+    if size as u64 > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        bytes.drain(..3);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_source_fits_in_one_data_read() {
+        struct CountReads<'a> {
+            source: &'a [u8],
+            data_reads: usize,
+        }
+
+        impl Read for CountReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let size = self.source.read(buf)?;
+                self.data_reads += usize::from(size != 0);
+                Ok(size)
+            }
+        }
+
+        let source = "export const message = 'hello';\n".repeat(4);
+        let mut reader = CountReads {
+            source: source.as_bytes(),
+            data_reads: 0,
+        };
+        let text = read_text(&mut reader, source.len()).unwrap().unwrap();
+        assert_eq!(text, source);
+        assert_eq!(reader.data_reads, 1);
+    }
+
+    #[test]
+    fn stale_source_size_never_truncates_or_bypasses_the_limit() {
+        let first = b"\xef\xbb".as_slice();
+        let rest = b"\xbfexport const value = 1;".as_slice();
+        let text = read_text(first.chain(rest), first.len()).unwrap().unwrap();
+        assert_eq!(text, "export const value = 1;");
+        assert_eq!(read_text(first, 128).unwrap(), None);
+
+        let mut growing = io::repeat(b'x').take(MAX_SOURCE_BYTES + 2);
+        assert_eq!(read_text(&mut growing, 32).unwrap(), None);
+        assert_eq!(growing.limit(), 1);
     }
 }

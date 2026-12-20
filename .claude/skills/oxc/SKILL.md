@@ -68,3 +68,9 @@ A hosted regression must exceed 5%, three frames per session and three standard 
 ### Clean lint snapshots
 
 The default plugins include Unicorn and correctness rules warn by default (pinned `crates/oxc_linter/src/config/plugins.rs:124-128`, `config/config_builder.rs:285-293,546-558`). An empty TypeScript file produces `unicorn(no-empty-file)` (`rules/unicorn/no_empty_file.rs:94-125`). Use a named export for a clean snapshot. Check for zero rows immediately after an edit and check the new snapshot separately after the debounce.
+
+## Cold project index
+
+Build empty edge maps from the shared facts snapshot in path order. Only an incremental replacement needs to remove old reverse edges first (`crates/storm-analysis/src/project.rs:106-111,278-289,332-372`). Preserve each resolved request in source order even when two specifiers have one target.
+
+[Take forwards bounded reads](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/util.rs#L235-L305) and uses the [default read_to_end](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/read.rs#L846-L931), which can start with a 32-byte probe. Reserve the checked metadata length and still read to EOF or one byte past the 2 MiB limit. Count nonempty reads with a reader that fills each request, then test stale lengths separately (`crates/storm-analysis/src/project.rs:427-496`).

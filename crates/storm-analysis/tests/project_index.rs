@@ -260,3 +260,39 @@ fn resolves_aliased_reexports_and_ignores_shadowing() {
         [reference]
     );
 }
+
+#[test]
+fn cold_imports_preserve_each_request_and_snapshots_survive_retargeting() {
+    let fixture = Fixture::new("cold-edges");
+    let source = "import { x } from './z'; import './z.js'; export const y = x;";
+    let app = fixture.write("app.ts", source);
+    let old = fixture.write("z.ts", "export const x = 1;");
+    let new = fixture.write("other.ts", "export const x = 2;");
+    let cancel = AtomicBool::default();
+    let mut index = ProjectIndex::build(&fixture.0, &cancel).unwrap();
+    let before = index.navigation();
+    let facts = index.facts(&app).unwrap();
+    assert_eq!(
+        index
+            .imports(&app)
+            .iter()
+            .map(|edge| (edge.specifier.text.as_str(), &edge.target))
+            .collect::<Vec<_>>(),
+        [("./z", &old), ("./z.js", &old)]
+    );
+    assert_eq!(index.dependents(&old).collect::<Vec<_>>(), [&app]);
+
+    fixture.write("app.ts", "import './other';");
+    let change = FileChange {
+        path: app.clone(),
+        kind: ChangeKind::Modified,
+    };
+    index.apply_changes(&[change], &cancel).unwrap();
+    assert_eq!(index.imports(&app).len(), 1);
+    assert_eq!(index.imports(&app)[0].target, new);
+    assert_eq!(index.dependents(&old).count(), 0);
+    assert_eq!(index.dependents(&new).collect::<Vec<_>>(), [&app]);
+    let reference = source.rfind('x').unwrap() as u32;
+    let definition = before.definition(&app, &facts, reference, &cancel).unwrap();
+    assert_eq!(definition.path, old);
+}

@@ -264,6 +264,20 @@ jobs:
           if [ -z "$paths" ]; then exit 0; fi
           ditto -x -k dist/OpenStorm-macos-arm64.zip "$RUNNER_TEMP/projects-bundle"
           target/release/storm-perf projects --app "$RUNNER_TEMP/projects-bundle/OpenStorm.app/Contents/MacOS/openstorm" --out perf-projects.json --budgets show
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-report
+          path: |
+            perf-*.json
+            target/perf/**/*.log
+            target/perf-self/**/*.log
+            target/perf-search-self/**/*.log
+            target/perf-analysis-self/**/*.log
+            target/perf-tools/**/*.log
+            target/perf-large/**/*.log
+          if-no-files-found: ignore
+        id: ordinary
       - name: Scroll work controls after ordinary sessions
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: |
@@ -306,20 +320,6 @@ jobs:
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 5
         run: python3 scripts/release/test-packaged-lint.py dist/OpenStorm-macos-arm64.zip
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: perf-report
-          path: |
-            perf-*.json
-            target/perf/**/*.log
-            target/perf-self/**/*.log
-            target/perf-search-self/**/*.log
-            target/perf-analysis-self/**/*.log
-            target/perf-tools/**/*.log
-            target/perf-large/**/*.log
-          if-no-files-found: ignore
-        id: ordinary
       # The same binaries: main's are what the next PRs are compared with, and any of them can be
       # rerun on the reference MacBook (perf skill).
       - uses: actions/upload-artifact@v4
