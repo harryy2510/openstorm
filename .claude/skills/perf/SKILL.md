@@ -126,6 +126,8 @@ In `find_overlap_workers` (`crates/storm-app/src/perf/search/worker.rs:295`), po
 
 In disposable Find builds, count each Git request before replacing the pending task (`crates/storm-app/src/git_panel.rs:543-609`). Keep a shared lease through both foreground delivery and worker closure drop (`scripts/perf/find-isolation/lease.rs:1-26`). Zero running jobs alone cannot distinguish debounce, queue and undelivered results. Compare the generation and start counts under the worker lock at both endpoints. Reject jobs even when their overlap rounds to zero microseconds.
 
+Check pending file events and rebuilds before both diagnostic Find dispatch and return. Inactive projects can keep the old snapshot while Git delivers a newer scan (`crates/storm-app/src/search_picker.rs:164-169,192-231`). In the mounted test, let the Git timer finish before reactivating the project. Count launches through the shared window update, which fails after window removal (gpui-pre 0.3.16 `src/window.rs:8390-8405`).
+
 ## Idle launcher activity
 
 In the paired macOS `perf-report` artifact, match `target/perf/pr/idle.log` to `perf-report.json` and `target/perf/main/idle.log` to `perf-main.json`. Check each report's `idle.role`, full `revision` and `run_id` as in Ordinary editor evidence. Record both focus flags, `process_cpu_seconds`, `sample_seconds`, `elapsed_seconds` and the gated percentage beside that role's counts. Keep self-check logs separate.

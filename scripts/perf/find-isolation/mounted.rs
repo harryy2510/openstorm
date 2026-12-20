@@ -81,3 +81,101 @@
         assert!(t.jobs.lock().unwrap().ready(Some(generation), false).is_err());
         assert!(t.jobs.lock().unwrap().ready(Some(generation), true).is_err());
     }
+
+    #[gpui_kit::test]
+    async fn isolated_git_ready_dispatch(cx: &mut TestAppContext) {
+        use super::super::{find_dispatch, find_returned};
+        use storm_workspace::{ChangeKind, FileChange};
+
+        let timeline = Arc::new(Timeline {
+            jobs: Mutex::default(),
+            time: Mutex::new(Instant::now()),
+        });
+        MOUNTED.with(|t| *t.borrow_mut() = Some(timeline.clone()));
+        let root = crate::tests::temp_project("isolated-find-dispatch");
+        let removed = root.join("old.ts");
+        std::fs::write(&removed, "old").unwrap();
+        std::fs::write(root.join("keep.ts"), "keep").unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        let launches = Cell::new(0);
+        let poll = |cx: &mut TestAppContext, deadline| {
+            find_dispatch(&window, cx, deadline, |(dir, files)| {
+                launches.set(launches.get() + 1);
+                assert_eq!(dir, root);
+                files
+            })
+        };
+        let later = Instant::now() + Duration::from_secs(30);
+        window.update(cx, |view, _, _| {
+            assert_eq!(view.isolated_find_inputs().unwrap().1.len(), 2);
+            assert!(view.git.observed_git.is_some());
+        }).unwrap();
+        assert!(poll(cx, later).unwrap().is_none()); // Git still debouncing.
+        cx.background_executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        let generation = window.update(cx, |view, _, _| {
+            let (dir, generation) = view.git.observed_git.as_mut().unwrap();
+            assert_eq!(*dir, root);
+            assert_eq!(timeline.jobs.lock().unwrap().snapshot().completed, *generation);
+            *dir = root.join("other");
+            *generation
+        }).unwrap();
+        assert!(poll(cx, later).unwrap().is_none());
+        window.update(cx, |view, _, cx| {
+            view.git.observed_git = Some((root.clone(), generation));
+            view.project_activation_changed(false, cx);
+            // Deliver the watcher event directly so no second watcher races it.
+            view.apply_changes(&[FileChange { path: removed, kind: ChangeKind::Removed }], cx);
+            assert!(view.git.observed_git.as_ref().unwrap().1 > generation);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| {
+            let (dir, current) = view.git.observed_git.as_ref().unwrap();
+            assert_eq!(dir, &root);
+            let counts = timeline.jobs.lock().unwrap().snapshot();
+            assert_eq!(counts.completed, *current);
+            assert_eq!(counts.released, *current);
+            assert_eq!(counts.active, [0, 0]);
+            assert_eq!(view.perf_search_inputs().unwrap().1.len(), 2);
+            assert!(view.isolated_find_inputs().is_none());
+        }).unwrap();
+        assert!(poll(cx, later).unwrap().is_none());
+        window.update(cx, |view, _, cx| {
+            view.project_activation_changed(true, cx);
+            assert!(view.perf_search_inputs().is_none());
+        }).unwrap();
+        assert!(poll(cx, later).unwrap().is_none());
+        cx.run_until_parked();
+        assert!(poll(cx, Instant::now()).is_err());
+        assert_eq!(launches.get(), 0);
+        let files = poll(cx, later).unwrap().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].as_str(), "keep.ts");
+        assert_eq!(launches.get(), 1);
+
+        timeline.sample(|| ());
+        window.update(cx, |view, _, cx| {
+            find_returned(view).unwrap();
+            view.project_activation_changed(false, cx);
+            // Isolate index invalidation from the independent Git race guard.
+            view.update_index_for_changes(&[FileChange {
+                path: root.join("keep.ts"), kind: ChangeKind::Removed,
+            }], cx);
+            assert!(find_returned(view).is_err());
+            view.evict_project_search(cx); // Clears pending but requires a rebuild.
+            assert!(view.perf_search_inputs().is_some());
+            assert!(find_returned(view).is_err());
+        }).unwrap();
+        assert!(poll(cx, later).unwrap().is_none());
+        window.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(poll(cx, later).err().unwrap().to_string(), "lost Find window");
+        assert_eq!(launches.get(), 1);
+        MOUNTED.with(|t| *t.borrow_mut() = None);
+        std::fs::remove_dir_all(root).unwrap();
+    }

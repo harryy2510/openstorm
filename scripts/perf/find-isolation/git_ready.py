@@ -43,7 +43,8 @@ def apply(root: Path):
     panel = src / "git_panel.rs"
     worker = src / "perf/search/worker.rs"
     search = src / "perf/search.rs"
-    for path in (panel, worker, search):
+    picker = src / "search_picker.rs"
+    for path in (panel, worker, search, picker):
         if not path.resolve().is_relative_to(src.resolve()) or path.stat().st_nlink != 1:
             raise ValueError("linked Git patch target")
     p = edit(panel.read_text(), "struct ProjectGit {", """struct ProjectGit {
@@ -60,7 +61,19 @@ def apply(root: Path):
                 }
                 this.git.scan = None;""")
 
-    w = edit(worker.read_text(), "struct Jobs {", "struct Jobs {\n    lifecycle: Lifecycle,")
+    x = edit(picker.read_text(), "    pub(super) fn perf_search_inputs(", """
+    pub(super) fn isolated_find_inputs(&self) -> Option<(PathBuf, Snapshot)> {
+        if self.search.rebuild || !self.search.pending.is_empty() {
+            return None;
+        }
+        self.perf_search_inputs()
+    }
+
+    pub(super) fn perf_search_inputs(""")
+
+    w = edit(worker.read_text(), "#[derive(Default)]\npub(crate) struct Observer",
+             "#[cfg_attr(not(test), derive(Default))]\npub(crate) struct Observer")
+    w = edit(w, "struct Jobs {", "struct Jobs {\n    lifecycle: Lifecycle,")
     w = edit(w, "state.running[kind] += 1;", """state.running[kind] += 1;
     let n = &mut state.lifecycle.counts.started[kind];
     *n = n.checked_add(1).unwrap();""")
@@ -76,16 +89,10 @@ mod tests {
 
     s = edit(search.read_text(), "let inputs = loop {", """let inputs = if session == Session::FindInFiles {
             loop {
-                match handle.update(cx, |view, _, _| {
-                    let inputs = view.perf_search_inputs();
-                    let generation = project(view, &inputs);
-                    worker::ready(generation, Instant::now() >= deadline)
-                        .map(|ready| inputs.filter(|_| ready))
-                }) {
-                    Ok(Ok(Some(inputs))) => break Ok(inputs),
-                    Ok(Ok(None)) => poll.timer(Duration::from_millis(10)).await,
-                    Ok(Err(error)) => break Err(error),
-                    Err(_) => break Err(io::Error::other("lost Find window")),
+                match find_dispatch(&handle, cx, deadline, std::convert::identity) {
+                    Ok(Some(inputs)) => break Ok(inputs),
+                    Ok(None) => poll.timer(Duration::from_millis(10)).await,
+                    Err(error) => break Err(error),
                 }
             }
         } else { loop {""")
@@ -94,20 +101,38 @@ mod tests {
                 let samples = measure(&poll, session, root, files, delay, log).await;
                 if session == Session::FindInFiles {
                     handle.update(cx, |view, _, _| {
-                        worker::returned(project(view, &view.perf_search_inputs()))
+                        find_returned(view)
                     }).unwrap_or_else(|_| Err(io::Error::other("lost Find window")))
                       .and(samples)
                 } else {
                     samples
                 }""")
     s += """
+fn find_dispatch<C: gpui_kit::AppContext, T>(
+    handle: &WindowHandle<MainWindow>,
+    cx: &mut C,
+    deadline: Instant,
+    launch: impl FnOnce((PathBuf, Snapshot)) -> T,
+) -> io::Result<Option<T>> {
+    handle.update(cx, |view, _, _| {
+        let inputs = view.isolated_find_inputs();
+        let generation = project(view, &inputs);
+        let ready = worker::ready(generation, Instant::now() >= deadline)?;
+        Ok(inputs.filter(|_| ready).map(launch))
+    }).map_err(|_| io::Error::other("lost Find window"))?
+}
+
+fn find_returned(view: &MainWindow) -> io::Result<()> {
+    worker::returned(project(view, &view.isolated_find_inputs()))
+}
+
 fn project(view: &MainWindow, inputs: &Option<(PathBuf, Snapshot)>) -> Option<u64> {
     let (root, _) = inputs.as_ref()?;
     let (dir, generation) = view.git.observed_git.as_ref()?;
     (root == dir).then_some(*generation)
 }
 """
-    for path, text in ((panel, p), (worker, w), (search, s)):
+    for path, text in ((panel, p), (worker, w), (search, s), (picker, x)):
         path.write_text(text)
 
 

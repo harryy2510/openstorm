@@ -25,12 +25,30 @@ impl Drop for Lease {
     }
 }
 
+// Mount the real startup and watcher paths on the test timeline. Each
+// background worker owns its observer before leaving the foreground.
+#[cfg(test)]
+thread_local! {
+    static MOUNTED: std::cell::RefCell<Option<std::sync::Arc<tests::Timeline>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Default for Observer {
+    fn default() -> Self {
+        Self { isolated: MOUNTED.with(|t| t.borrow().clone()) }
+    }
+}
+
 pub(super) fn ready(project: Option<u64>, expired: bool) -> std::io::Result<bool> {
-    JOBS.lock().unwrap().ready(project, expired)
+    let observer = Observer::default();
+    let mut jobs = observer.jobs().unwrap().lock().unwrap();
+    jobs.ready(project, expired)
 }
 
 pub(super) fn returned(project: Option<u64>) -> std::io::Result<()> {
-    let line = JOBS.lock().unwrap().returned(project)?;
+    let observer = Observer::default();
+    let line = observer.jobs().unwrap().lock().unwrap().returned(project)?;
     eprintln!("{line}");
     Ok(())
 }

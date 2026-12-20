@@ -16,7 +16,7 @@ class GitReady(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.src = self.root / SRC
-        for name in ("git_panel.rs", "perf/search.rs", "perf/search/worker.rs"):
+        for name in ("git_panel.rs", "search_picker.rs", "perf/search.rs", "perf/search/worker.rs"):
             target = self.src / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE.parents[2] / SRC / name, target)
@@ -31,8 +31,7 @@ class GitReady(unittest.TestCase):
                         before.index("};\n        let result = match inputs")]
         self.assertIn(picker, after)
         self.assertIn(before[before.index("async fn measure("):], after)
-        self.assertIn('Err(_) => break Err(io::Error::other("lost Find window"))', after)
-        self.assertIn("Instant::now() >= deadline", after)
+        self.assertIn("async fn isolated_git_ready_dispatch(", self.worker.read_text())
         self.assertIn("async fn isolated_git_ready(", self.worker.read_text())
 
         # Compile the actual patched counters, worker guard and bracket. Leave
