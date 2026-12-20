@@ -828,7 +828,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
   - `isolated_visit_components` repeats [the call and gap controls](https://github.com/harryy2510/openstorm/blob/b75f9400a29b475cee82e162362546b710826253/scripts/perf/find-isolation/visit_tests.py#L163-L197). At 3,001 ns accept a 3,000 plus 2,000 ns jump and reject it at 3,000 ns. With the same total reject user-only and system-only jumps at 3,001 ns in both cases. Check the single-counter 4,001 ns fit and 4,000 ns failure and mirrored spans.
 
 ### T153 Bind Find sidecars to the worker and callback deadline
-- status: todo
+- status: done
 - needs: T137, T146
 - crates: scripts/perf/find-isolation (record parser and synthetic sidecar tests), scripts/agent/test.sh
 - scope: Recover #166's bounded record and log checks on synthetic sidecars without importing the observer or scheduler. Return checked fields and one inclusive first-hit deadline in ns, the lesser of `1000 * first_hit_us + 999` and `1000 * elapsed_us + 999 - callback_return_ns`.
