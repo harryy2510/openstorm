@@ -293,6 +293,40 @@ impl Probe<'_> {
         result
     }
 
+    fn read_small(
+        &mut self,
+        file: &mut impl Read,
+        buffer: &mut [u8],
+        sink: &mut Collector<'_>,
+        operation: impl Fn(&mut FindStages) -> &mut IoCost,
+    ) -> io::Result<usize> {
+        loop {
+            let result = self.time(
+                || file.read(buffer),
+                |s, cost| {
+                    let visit = s.visited;
+                    operation(s).record(visit, cost);
+                    s.open_read += cost;
+                },
+            );
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    if sink.cancel.is_cancelled() {
+                        sink.cancelled = true;
+                        return Err(error);
+                    }
+                }
+                Ok(n) => {
+                    if let Some(s) = &mut self.stages {
+                        s.bytes_read += n as u64;
+                    }
+                    return Ok(n);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     fn search<R: Read>(
         &mut self,
         open: impl FnOnce() -> io::Result<R>,
@@ -313,32 +347,15 @@ impl Probe<'_> {
             #[cfg(test)]
             observe(Event::ReadSource);
             // Request only the expected bytes plus one for growth.
-            n = self.time(
-                || file.read(&mut small[..=len as usize]),
-                |s, cost| {
-                    s.initial_read.record(s.visited, cost);
-                    s.open_read += cost;
-                },
-            )?;
-            if let Some(s) = &mut self.stages {
-                s.bytes_read += n as u64;
-            }
+            let initial = &mut small[..=len as usize];
+            n = self.read_small(&mut file, initial, sink, |s| &mut s.initial_read)?;
             // A short read can equal stale metadata. Check EOF in the
             // spare byte and keep any lookahead for stream replay.
             if n != 0 && n as u64 == len {
                 #[cfg(test)]
                 observe(Event::Lookahead);
-                let extra = self.time(
-                    || file.read(&mut small[n..=n]),
-                    |s, cost| {
-                        s.eof_check.record(s.visited, cost);
-                        s.open_read += cost;
-                    },
-                )?;
-                if let Some(s) = &mut self.stages {
-                    s.bytes_read += extra as u64;
-                }
-                n += extra;
+                let spare = &mut small[n..=n];
+                n += self.read_small(&mut file, spare, sink, |s| &mut s.eof_check)?;
             }
         }
         let matcher = sink.matcher;
@@ -455,8 +472,8 @@ fn find(
     probe: Probe<'_>,
 ) -> Result<FindSummary, FindError> {
     run(
-        root,
-        files,
+        (root, files),
+        |path| fs::File::open(path),
         options,
         None,
         cancel,
@@ -484,8 +501,8 @@ pub fn replace_in_files(
     mut on_file: impl FnMut(FileEdits),
 ) -> Result<FindSummary, FindError> {
     run(
-        root,
-        files,
+        (root, files),
+        |path| fs::File::open(path),
         options,
         Some(replacement),
         cancel,
@@ -535,9 +552,9 @@ struct FileResult {
     source: u64,
 }
 
-fn run(
-    root: &Path,
-    files: &Snapshot,
+fn run<R: Read>(
+    (root, files): (&Path, &Snapshot),
+    mut open: impl FnMut(&Path) -> io::Result<R>,
     options: &FindOptions,
     replacement: Option<&str>,
     cancel: &Cancel,
@@ -618,7 +635,7 @@ fn run(
             })
         } else {
             probe.search(
-                || fs::File::open(&path),
+                || open(&path),
                 len,
                 options.max_file_bytes,
                 &mut small,
@@ -636,11 +653,7 @@ fn run(
         if sink.replacement_too_large {
             return Err(FindError::ReplacementTooLarge);
         }
-        if search.is_err() {
-            summary.files_skipped += 1;
-            continue;
-        }
-        if sink.binary {
+        if search.is_err() || sink.binary {
             summary.files_skipped += 1;
             continue;
         }
@@ -1057,6 +1070,237 @@ mod tests {
             column: 1,
             preview: "needle".into(),
             highlight: 0..6,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AfterInterrupt {
+        Resume,
+        Cancel,
+        Fail,
+    }
+
+    struct Interrupted<'a> {
+        bytes: &'a [u8],
+        prefix: usize,
+        interrupt_at: usize,
+        after: AfterInterrupt,
+        cancel: &'a Cancel,
+        requests: Vec<(usize, u64)>,
+    }
+
+    impl Read for Interrupted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.cancel.is_cancelled(), "read after cancellation");
+            let attempt = self.requests.len();
+            self.requests.push((buffer.len(), CLOCK_READS.get()));
+            let second = self.interrupt_at + 1;
+            if attempt == self.interrupt_at || attempt == second {
+                if attempt == second && matches!(self.after, AfterInterrupt::Cancel) {
+                    self.cancel.cancel();
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if attempt == self.interrupt_at + 2 && matches!(self.after, AfterInterrupt::Fail) {
+                return Err(io::Error::other("permanent read failure"));
+            }
+            // Return exactly the metadata length, even when more bytes exist.
+            if self.prefix != 0 {
+                let n = std::mem::take(&mut self.prefix);
+                assert_eq!(buffer.len(), n + 1);
+                return self.bytes.read(&mut buffer[..n]);
+            }
+            self.bytes.read(buffer)
+        }
+    }
+
+    #[test]
+    fn find_interrupted_reads() {
+        let dir = TempDir::new("interrupted-reads");
+        let mut boundary = vec![b'x'; SMALL_FILE_BYTES - 4];
+        boundary.extend_from_slice(b"\nneedle\n");
+        for (bytes, len, line) in [
+            (b"needle\n".as_slice(), 7, 1),
+            (b"needle\n".as_slice(), 3, 1),
+            (boundary.as_slice(), SMALL_FILE_BYTES, 2),
+        ] {
+            for name in ["a.ts", "b.ts"] {
+                dir.bytes(name, &bytes[..len]);
+            }
+            let files = files_of(&dir);
+            for measured in [false, true] {
+                for interrupt_at in [0, 1] {
+                    for stop in [false, true] {
+                        let cancel = Cancel::new();
+                        let mut stages = FindStages::default();
+                        let probe = Probe {
+                            stages: measured.then_some(&mut stages),
+                        };
+                        let mut opened = Vec::new();
+                        let mut found = Vec::new();
+                        CLOCK_READS.set(0);
+                        let summary = run(
+                            (dir.path(), &files),
+                            |path| {
+                                opened.push(path.to_owned());
+                                Ok(Interrupted {
+                                    bytes,
+                                    prefix: len,
+                                    interrupt_at,
+                                    after: AfterInterrupt::Resume,
+                                    cancel: &cancel,
+                                    requests: vec![],
+                                })
+                            },
+                            &FindOptions::new("needle"),
+                            None,
+                            &cancel,
+                            probe,
+                            &mut |file| {
+                                assert_eq!(file.hits, [needle(line)]);
+                                found.push(file.path);
+                                if stop {
+                                    cancel.cancel();
+                                }
+                            },
+                        )
+                        .unwrap();
+                        let count = if stop { 1 } else { 2 };
+                        let paths = [dir.path().join("a.ts"), dir.path().join("b.ts")];
+                        assert_eq!(opened, paths[..count]);
+                        assert_eq!(found, opened);
+                        assert_eq!(summary.files_searched, count);
+                        assert_eq!(summary.total_results, count);
+                        assert_eq!(summary.cancelled, stop);
+                        assert_eq!(summary.files_skipped, 0);
+                        if measured {
+                            assert_eq!(stages.visited, count);
+                            assert_eq!(stages.bytes_read, (count * bytes.len()) as u64);
+                            let streams = if len == bytes.len() { 0 } else { count };
+                            assert_eq!(stages.streams, streams);
+                        } else {
+                            assert_eq!(CLOCK_READS.get(), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_interrupted_stop() {
+        let dir = TempDir::new("interrupted-stop");
+        dir.file("a.ts", "needle\n");
+        let files = files_of(&dir);
+        for measured in [false, true] {
+            for interrupt_at in [0, 1] {
+                for after in [AfterInterrupt::Cancel, AfterInterrupt::Fail] {
+                    let cancel = Cancel::new();
+                    let mut reader = Interrupted {
+                        bytes: b"needle\n",
+                        prefix: 7,
+                        interrupt_at,
+                        after,
+                        cancel: &cancel,
+                        requests: vec![],
+                    };
+                    let mut handle = Some(&mut reader);
+                    let mut stages = FindStages::default();
+                    let probe = Probe {
+                        stages: measured.then_some(&mut stages),
+                    };
+                    CLOCK_READS.set(0);
+                    let summary = run(
+                        (dir.path(), &files),
+                        |_| Ok(handle.take().expect("reopened file")),
+                        &FindOptions::new("needle"),
+                        None,
+                        &cancel,
+                        probe,
+                        &mut |_| panic!("published a prefix hit"),
+                    )
+                    .unwrap();
+                    let failed = matches!(after, AfterInterrupt::Fail);
+                    let attempts = interrupt_at + 2 + usize::from(failed);
+                    assert_eq!(reader.requests.len(), attempts);
+                    assert_eq!(
+                        summary,
+                        FindSummary {
+                            cancelled: !failed,
+                            files_skipped: usize::from(failed),
+                            ..FindSummary::default()
+                        }
+                    );
+                    if measured {
+                        assert_eq!(stages.bytes_read, if interrupt_at == 0 { 0 } else { 7 });
+                        assert_eq!(stages.initial_read.count + stages.eof_check.count, attempts);
+                        assert_eq!(stages.slice_match + stages.mixed_stream, Duration::ZERO);
+                    } else {
+                        assert_eq!(CLOCK_READS.get(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_interrupted_costs() {
+        for measured in [false, true] {
+            for interrupt_at in [0, 1] {
+                for len in [3, 7] {
+                    let mut reader = Interrupted {
+                        bytes: b"needle\n",
+                        prefix: len,
+                        interrupt_at,
+                        after: AfterInterrupt::Resume,
+                        cancel: &Cancel::new(),
+                        requests: vec![],
+                    };
+                    let mut stages = FindStages::default();
+                    let probe = measured.then_some(&mut stages);
+                    let (result, hits) = search_reader(&mut reader, len as u64, probe);
+                    result.unwrap();
+                    assert_eq!(hits, [needle(1)]);
+                    let initial = len + 1;
+                    let sizes = if interrupt_at == 0 {
+                        [initial, initial, initial, 1]
+                    } else {
+                        [initial, 1, 1, 1]
+                    };
+                    for (i, size) in sizes.into_iter().enumerate() {
+                        let clock = if measured { 3 + 2 * i as u64 } else { 0 };
+                        assert_eq!(reader.requests[i], (size, clock));
+                    }
+                    for &(_, clock) in &reader.requests[4..] {
+                        assert_eq!(clock, if measured { 11 } else { 0 });
+                    }
+                    if !measured {
+                        assert_eq!(CLOCK_READS.get(), 0);
+                        continue;
+                    }
+                    assert_eq!(CLOCK_READS.get(), 12);
+                    let (initial_read, eof_check) = if interrupt_at == 0 {
+                        (cost(3, 15, 7, 1), cost(1, 9, 9, 1))
+                    } else {
+                        (cost(1, 3, 3, 1), cost(3, 21, 9, 1))
+                    };
+                    assert_eq!(
+                        stages,
+                        FindStages {
+                            visited: 1,
+                            bytes_read: 7,
+                            streams: usize::from(len == 3),
+                            open_read: ticks(25),
+                            open: cost(1, 1, 1, 1),
+                            initial_read,
+                            eof_check,
+                            slice_match: ticks(if len == 7 { 11 } else { 0 }),
+                            mixed_stream: ticks(if len == 3 { 11 } else { 0 }),
+                            ..FindStages::default()
+                        }
+                    );
+                }
+            }
         }
     }
 
