@@ -31,6 +31,7 @@ python3 -IB "$here/../perf/find-isolation/test_git_ready.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_observer.py" -v || exit 1
 python3 -IB "$here/../perf/find-reads/tests.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_effects.py" -v || exit 1
+python3 -IB "$here/../perf/find-isolation/test_visit_schedule.py" -v || exit 1
 python3 -IB "$here/../perf/find-paths/tests.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_visit_binding.py" -v || exit 1
 

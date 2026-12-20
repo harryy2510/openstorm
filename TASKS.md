@@ -820,7 +820,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
   - `isolated_visit_records` checks the actual writer independently in both modes. Recover the 2,501 IDs after timing. Write one new path-free file of at most 4 MiB on the worker before results, preserving the 64 KiB log. Check header, callback tail, three log copies, 10,004 on rows with gaps and outer costs, empty off rows and refusal to overwrite.
 
 ### T152 Bound Find CPU and wall time on one schedule
-- status: todo
+- status: done
 - needs: T137
 - crates: scripts/perf/find-isolation (schedule and synthetic clock tests), scripts/agent/test.sh
 - scope: Adapt [#166's two passes](https://github.com/harryy2510/openstorm/blob/b75f9400a29b475cee82e162362546b710826253/scripts/perf/find-isolation/visits.py#L111-L151) to synthetic operation rows and an inclusive nanosecond deadline. In both directions enforce user, system and combined bounds together for each call and every contiguous span across gaps and files, allowing less than one quantum per component once per span.
