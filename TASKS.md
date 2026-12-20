@@ -1434,7 +1434,7 @@ Use one fixed [paired invocation](https://github.com/harryy2510/openstorm/blob/c
   - `typing_pair_phases` checks ordinals 0 through 999, wall, UI thread and process CPU in callback order through the next key. For deferred paint split dispatch and return to paint. For synchronous paint show start to paint and separate paint to return outside D14. Check exact nanoseconds, truncate once to sample microseconds, preserve null middle and final misses. Test tied stamps, process CPU above wall, reversed clocks, overflow and fractional boundaries.
 
 ### T172 Compare typing tails at matched launch positions
-- status: todo
+- status: done
 - needs: T125, T165
 - crates: scripts/perf/typing-pairs (schedule, report and tests), scripts/agent/test.sh
 - scope: Compare synthetic T171 slots by revision in both role orders. Show B minus A within each AB and BA round, then match across AB and BA by mode, round and actual position alongside AA and BB second minus first.
