@@ -1324,7 +1324,7 @@ Start T160, T161, T163 and T164 independently. T160 and T161 use separate module
   - `partial_matches` compares each round on common equal-work ordinals across both orders and the two relevant same-build controls. Show matched totals, means and exclusions per contrast for elapsed, exclusive wall and main CPU phases, with worker overlap separate. Change only a delivery decision, preparation source or equal-count palette to exclude that step. Keep duration-only changes. Test unknown miss positions, disjoint matches, order reversal and effects no larger than control drift as inconclusive. No capture.
 
 ### T161 Identify partial retention at the actual delivery boundary
-- status: todo
+- status: done
 - needs: T132, T158
 - crates: scripts/perf/scroll-partial (delivery observer, decoder and tests), scripts/agent/test.sh
 - scope: Prepare disposable hooks for S, P and M at [finish_visible and apply](https://github.com/harryy2510/openstorm/blob/3db3ba99539209b549508088b5308dbddf683541/crates/storm-editor/src/highlight.rs#L527-L579). Record bounded ordered byte windows and actual outcomes for T162, including delivery between movements. Keep the product untouched.
