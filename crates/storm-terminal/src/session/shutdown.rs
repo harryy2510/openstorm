@@ -3,12 +3,12 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Options, Pty};
 use polling::{Event, PollMode, Poller};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, waitid};
 use signal_hook::{SigId, consts, low_level};
 
@@ -16,6 +16,16 @@ use signal_hook::{SigId, consts, low_level};
 // Its loop drains messages before dispatching any of these events.
 const CHILD: usize = 1;
 const SHUTDOWN: usize = 2;
+
+pub(super) struct Close(UnixStream);
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        // A concurrent fork can still hold a copy of this endpoint. Publish
+        // EOF immediately, independently of when that child execs or exits.
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
 
 struct ChildSignals {
     read: UnixStream,
@@ -36,7 +46,7 @@ pub(super) struct SessionPty {
 }
 
 impl SessionPty {
-    pub(super) fn open(options: &Options, size: WindowSize) -> io::Result<(Self, UnixStream)> {
+    pub(super) fn open(options: &Options, size: WindowSize) -> io::Result<(Self, Close)> {
         let (shutdown, close) = UnixStream::pair()?;
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
@@ -51,7 +61,7 @@ impl SessionPty {
                 shutdown,
                 registered: None,
             },
-            close,
+            Close(close),
         ))
     }
 
@@ -76,20 +86,38 @@ impl Drop for SessionPty {
             let _ = self.deregister(&poll);
         }
         let pid = self.pid();
-        if !matches!(self.probe(), Ok(None)) || kill_process(pid, Signal::HUP).is_err() {
+        if !matches!(self.probe(), Ok(None)) {
             return;
         }
 
-        // Pty::drop waits for the shell. Bound its grace period on the worker.
+        // Alacritty waits before closing the master. On Darwin a session
+        // leader can itself be waiting in ttywait for us to empty the queue,
+        // even after SIGKILL. Keep servicing it until exit is observable.
+        let _ = kill_process(pid, Signal::HUP);
         let deadline = Instant::now() + Duration::from_millis(150);
-        loop {
-            match self.probe() {
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = kill_process(pid, Signal::KILL);
-                    return;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                _ => return,
+        let mut killed = false;
+        let timeout = Timespec::try_from(Duration::from_millis(5)).unwrap();
+        while matches!(self.probe(), Ok(None)) {
+            if !killed && Instant::now() >= deadline {
+                killed = kill_process(pid, Signal::KILL).is_ok();
+            }
+
+            // A stopped output queue (Ctrl-S) cannot be read on Darwin.
+            #[cfg(target_os = "macos")]
+            {
+                use rustix::termios::{QueueSelector, tcflush};
+                let _ = tcflush(self.pty.file(), QueueSelector::OFlush);
+            }
+            // One nonblocking read per probe so a noisy writer cannot
+            // postpone escalation. Output is discarded only on teardown.
+            if matches!(self.pty.file().read(&mut [0; 8192]), Ok(n) if n > 0) {
+                continue;
+            }
+
+            // Wake on SIGCHLD or check again for late output from the shell.
+            let mut signals = [PollFd::new(&self.signals.read, PollFlags::IN)];
+            if matches!(poll(&mut signals, Some(&timeout)), Ok(1)) {
+                let _ = self.signals.read.read(&mut [0; 128]);
             }
         }
     }
@@ -177,7 +205,7 @@ mod tests {
     use super::*;
     use crate::session::tests::{INITIAL, await_condition};
 
-    fn open(script: &str) -> (SessionPty, UnixStream) {
+    fn open(script: &str) -> (SessionPty, Close) {
         let shell = Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()]);
         let options = Options {
             shell: Some(shell),
@@ -214,6 +242,7 @@ mod tests {
             let (mut pty, close) = open("read ignored");
             let pid = pty.pid();
             let poll = Arc::new(Poller::new().unwrap());
+            let _inherited_writer = close.0.try_clone().unwrap();
             if close_first {
                 drop(close);
                 register(&mut pty, &poll);
@@ -227,6 +256,27 @@ mod tests {
             pty.deregister(&poll).unwrap();
             drop(pty);
             assert_reaped(pid);
+        }
+    }
+
+    #[test]
+    fn closing_with_unread_output_drains_and_reaps_the_shell() {
+        for trap in ["", "printf final"] {
+            let script = format!("trap '{trap}' HUP; printf pending; read first; read second");
+            let (mut pty, _close) = open(&script);
+            let pid = pty.pid();
+            let poll = Arc::new(Poller::new().unwrap());
+            register(&mut pty, &poll);
+            // Leave all output queued, as when Shutdown wins over PTY input.
+            await_key(&poll, 0, "unread shell output");
+            pty.deregister(&poll).unwrap();
+            let mut master = pty.pty.file().try_clone().unwrap();
+            let worker = std::thread::spawn(move || drop(pty));
+            await_condition("shutdown with queued output", || worker.is_finished());
+            worker.join().unwrap();
+            assert_reaped(pid);
+            // A closed PTY can return EOF or EIO. Neither may hide unread data.
+            assert!(!matches!(master.read(&mut [0; 1]), Ok(1)));
         }
     }
 
