@@ -217,6 +217,9 @@ async fn history_compare_current(cx: &mut TestAppContext) {
     assert_eq!(run.text(), "newer\n");
     run.cx.simulate_keystrokes("cmd-z");
     assert_eq!(run.text(), "dyisk\n");
-    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "disk\n");
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "disk\n"
+    );
     fs::remove_dir_all(fixture).unwrap();
 }
