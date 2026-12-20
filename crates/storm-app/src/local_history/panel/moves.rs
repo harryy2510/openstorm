@@ -155,9 +155,9 @@ async fn history_move_undo(cx: &mut TestAppContext) {
     fs::remove_dir_all(fixture).unwrap();
 }
 
-fn reserve(history: &LocalHistory, movement: &FileMove, disk: Snapshot) {
+fn rename(history: &LocalHistory, movement: &FileMove, disk: Snapshot) -> FileIdentity {
     let verify = || Ok(((), disk));
-    history.prepare_move(movement, verify).unwrap();
+    history.prepare_move(movement, verify).unwrap().1
 }
 
 #[test]
@@ -171,8 +171,11 @@ fn history_move_order() {
         .with_history(|stored| stored.saved(Path::new("from.ts"), EARLIER))
         .unwrap();
     let disk = Buffer::load(&source).unwrap().text_snapshot();
-    reserve(&history, &movement, disk);
-    movement.rename(None).unwrap();
+    // A pre-rename absence and its delayed duplicate are both stale.
+    let stale = std::slice::from_ref(&movement.to);
+    history.removed(stale).unwrap();
+    rename(&history, &movement, disk);
+    history.removed(stale).unwrap();
     let removed = std::slice::from_ref(&source);
     history.removed(removed).unwrap();
     versions(&history, "from.ts", &[Some(EARLIER)]);
@@ -280,9 +283,9 @@ fn history_move_limits() {
     let record = |from: &str, to: &str, bytes: &[u8]| {
         let movement = FileMove::new(&root, root.join(from), to).unwrap();
         fs::create_dir_all(movement.to.parent().unwrap()).unwrap();
-        fs::write(&movement.to, bytes).unwrap();
+        fs::write(&movement.from, bytes).unwrap();
         let disk = Buffer::from_bytes(bytes).unwrap().text_snapshot();
-        reserve(&history, &movement, disk);
+        rename(&history, &movement, disk);
         history.committed.store(true, Ordering::Release);
         drop(history.serialized());
     };
@@ -377,8 +380,7 @@ fn history_move_destination_removed_before_commit() {
         }
         let removed = [source.clone(), movement.to.clone()];
         let disk = Buffer::load(&source).unwrap().text_snapshot();
-        reserve(&history, &movement, disk.clone());
-        let identity = movement.rename(None).unwrap();
+        let identity = rename(&history, &movement, disk.clone());
         history.removed(&removed).unwrap();
         movement.reversed().rename(Some(identity)).unwrap();
         history.removed(&removed).unwrap();
@@ -391,8 +393,7 @@ fn history_move_destination_removed_before_commit() {
             versions(&history, "to.ts", &[]);
         }
 
-        reserve(&history, &movement, disk);
-        movement.rename(None).unwrap();
+        rename(&history, &movement, disk);
         fs::remove_file(&movement.to).unwrap();
         history.removed(&removed).unwrap();
         history.removed(&removed).unwrap();
@@ -408,6 +409,49 @@ fn history_move_destination_removed_before_commit() {
         } else {
             versions(&history, "from.ts", &[]);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn history_move_removed_before_queued_save() {
+    for existing in [false, true] {
+        let root = crate::tests::temp_project("history-move-recreated");
+        let history = LocalHistory::new(&root, &root.join("history"));
+        let source = root.join("from.ts");
+        fs::write(&source, DISK).unwrap();
+        let movement = FileMove::new(&root, source.clone(), "to.ts").unwrap();
+        if existing {
+            history
+                .with_history(|stored| stored.saved(Path::new("from.ts"), EARLIER))
+                .unwrap();
+        }
+        let removed = std::slice::from_ref(&movement.to);
+        let disk = Buffer::load(&source).unwrap().text_snapshot();
+        history.removed(removed).unwrap();
+        let identity = rename(&history, &movement, disk.clone());
+        movement.reversed().rename(Some(identity)).unwrap();
+        history.removed(removed).unwrap();
+        history.cancel_move();
+        assert_eq!(history.database.is_file(), existing);
+        assert!(history.state.lock().unwrap().pending.is_none());
+
+        rename(&history, &movement, disk);
+        fs::remove_file(&movement.to).unwrap();
+        history.removed(removed).unwrap();
+        history.removed(removed).unwrap();
+        assert_eq!(history.database.is_file(), existing);
+
+        // The editor writes before its observer can drain the committed move.
+        history.committed.store(true, Ordering::Release);
+        let later = b"export const value = 2;\n";
+        let save = Buffer::from_bytes(later).unwrap().text_snapshot();
+        save.save(&movement.to).unwrap();
+        history.saved(&save, &movement.to).unwrap();
+        let expected = [Some(later.as_slice()), None, Some(DISK.as_bytes())];
+        versions(&history, "to.ts", &expected);
+        history.removed(removed).unwrap();
+        versions(&history, "to.ts", &expected);
         fs::remove_dir_all(root).unwrap();
     }
 }

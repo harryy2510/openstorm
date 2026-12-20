@@ -1080,18 +1080,13 @@ impl MainWindow {
         let history = self.local_history.clone();
         let prepare = cx.background_spawn(async move {
             let verify = || check_move_disk(&source, &operation);
-            let checked = match &history {
+            let result = match &history {
                 Some(history) => history.prepare_move(&source, verify),
-                None => verify().map(|(disk, _)| disk),
+                None => verify().and_then(|(disk, _)| {
+                    let identity = source.rename(None)?;
+                    Ok((disk, identity))
+                }),
             };
-            let result = checked.and_then(|disk| {
-                let identity = source.rename(None).inspect_err(|_| {
-                    if let Some(history) = &history {
-                        history.cancel_move();
-                    }
-                })?;
-                Ok((disk, identity))
-            });
             (operation, result)
         });
         let history = self.local_history.clone();
