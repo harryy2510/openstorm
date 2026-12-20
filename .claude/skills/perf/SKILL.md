@@ -211,6 +211,14 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 
 [XNU f6217f8](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/sched_prim.c#L933-L935) emits the target and wait result in arguments 1 and 3. Switches use argument 2 (3000, 3146). At that revision `osfmk/kern/thread.c:1149,1587` records termination and creation, `kern_types.h:88-89` distinguishes normal wake from timeout, and `timer_call.c:1014-1043` brackets the callout. Check the write descriptor at `bsd/dev/arm/systemcalls.c:548-552` with syscall 4 in `bsd/kern/syscalls.master`. A generic write context cannot prove a sender outside the controlled pipes.
 
+## Natural scroll jobs (T136)
+
+Use one launch origin and [checked_duration_since](https://doc.rust-lang.org/std/time/struct.Instant.html#method.checked_duration_since) for elapsed and adjacent wall deltas. Reject reversal before conversion. Supply the observed sequence even for equal times (`scripts/perf/scroll-live/timeline.py:1-7`). Record prepaint, paint and painted at the clamp but omit native phase hooks outside the 1,000 D14 movements. Only the top phase owns each main-thread interval. Worker overlap is wall time only (`timeline.py:49-75`). Keep whole worker CPU with its job.
+
+For T139 pass each capture to both of its playbacks. Check binding, slot and process independently before comparing (`scripts/perf/scroll-live/contrasts.py:14-20,86-112`). Keep T130/T131 mounted work checks and include their per-step work identities alongside the journal identities. The same-build replay controls follow actual launch order even in the reversed block.
+
+At pinned B, an edit raises the revision and requests cancellation. A finished job can still deliver stale spans (`crates/storm-editor/src/highlight.rs:393-396,516-529,1180-1185`). Record `ok` or `stopped` at finish and again at receipt. Use a list for success, including an empty list, and null for stopped. Keep the decision before sync, any child dispatch inside it and invalidation after it (`editor.rs:1504-1524,1553-1561`). Only traced D14 frames include the sync timing pair.
+
 ## Recorded scroll replay (T134)
 
 In the disposable builds, gap 0 precedes the first highlighted paint. Gaps 1 through 1,000 precede the respective ten-line dispatches. Gap 1,001 precedes the unmoved clamp. Release a single ready result after retiring the previous sample and before starting D14 (`scripts/perf/scroll-replay/patch.py:36-73`, B `crates/storm-app/src/perf.rs:386-395,430-465`). Compare the actual accepted runs and painted palettes with the first P capture. The tape fixes delivery boundaries and excludes live scheduling cost. Neither contrast can establish ordinary causation or clear an earlier failure.
