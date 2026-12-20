@@ -109,9 +109,10 @@ fn isolated_visit_records() {
                 let name = if id % 500 == 250 { "NeedleToken" } else { "value" };
                 let n = format!("export const {name} = () => 'Component {id}';\n").len() as i128;
                 for (op, requested, returned) in [(3,0,n), (0,0,0), (1,n+1,n), (2,1,0)] {
-                    let cpu = b.rows.len() as i128 * 3000;
+                    let cpu = 100_000_000 + b.rows.len() as i128 * 1000;
+                    let gap = if b.rows.is_empty() { 0 } else { 3500 };
                     b.rows.push([i as i128 + 1, id as i128, op, requested, returned, 0,
-                                 op, cpu, cpu, 0, cpu + 1000, cpu + 2000, 0, 3001, 0]);
+                                 op, cpu, 2 * cpu, 0, cpu + 1000, 2 * cpu + 2000, 0, 3001, gap]);
                 }
             }
         }

@@ -1,11 +1,12 @@
 """Mount only in a disposable copy of T146 A. No build identity in the app."""
 import json
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "find-paths"))
-from measure import costs, records, HIT, OPS, body, read, require
+from measure import costs, records, HIT, LOGS, OPS, body, read, require
 from pairs import IDS
 from build import edit
 
@@ -107,12 +108,39 @@ def numbers(row, size):
     return row
 
 
+def check_wall(rows, hit):
+    # Relative to the first inner start, every inner start must leave room
+    # for all preceding outer calls. Choose the latest possible origin.
+    origin = wall = total = 0
+    for row in rows:
+        elapsed, outer, gap = row[6], row[13], row[14]
+        wall += gap
+        origin = min(origin, wall - total)
+        total += outer
+        wall += elapsed
+
+    # Finish each call as early as its inner stop and the preceding call
+    # allow. Starting the sequence earlier cannot shorten this span.
+    end = origin
+    wall = 0
+    for row in rows:
+        elapsed, outer, gap = row[6], row[13], row[14]
+        wall += gap
+        require(end <= wall, "overlapping outer operations")
+        wall += elapsed
+        end = max(wall, end + outer)
+    require(end - origin < (hit + 1) * 1000, "outer span outside first hit")
+
+
 def decode(path, ticket, mode, logs):
     """logs is T146's parsed three-record dictionary. Return only normalized visits."""
     raw = read(Path(path), LIMIT)
     require(len(raw) <= LIMIT and raw.endswith(b"\n"), "truncated sidecar")
     lines = raw.split(b"\n")
-    require(len(lines) == 7, "unexpected sidecar records")
+    require(len(lines) == 7 and b"\r" not in raw, "unexpected sidecar records")
+    for name, line in zip(LOGS, lines[3:6]):
+        require(len(line) < 2048 and re.fullmatch(name.encode() + rb"( [a-z_]+=[0-9]{1,12})+", line),
+                "unexpected sidecar text")
     bound = {}
     records(b"\n".join(lines[3:6]), bound)
     require(bound == logs, "wrong worker log")
@@ -135,7 +163,7 @@ def decode(path, ticket, mode, logs):
             and aggregate // 1000 == stage["open_read_us"], "changed stage totals")
     require(type(rows) is list and len(rows) == enabled * 10004, "wrong visit count")
     visits = []
-    user = system = wall = 0
+    user = system = 0
     for i, file in enumerate(ids if enabled else ()):
         n = len(body(file))
         visit = {}
@@ -146,13 +174,18 @@ def decode(path, ticket, mode, logs):
             elapsed, u0, s0, e0, u1, s1, e1, outer, gap = r[6:]
             require(e0 == e1 == 0 and user <= u0 <= u1 and system <= s0 <= s1 and elapsed <= outer
                     and (i or j or gap == 0), "invalid nested clocks")
-            wall += gap + elapsed
-            require(wall < (hit + 1) * 1000 and not any(t % quantum for t in (u0, s0, u1, s1)),
-                    "clock outside first hit or off CPU quantum")
+            require(not any(t % quantum for t in (u0, s0, u1, s1)), "off CPU quantum")
             user, system = u1, s1
             for key, value in zip(("elapsed", "user", "system"), (elapsed, u1-u0, s1-s0)):
                 visit[f"{op}_{key}_ns"] = value
         visits.append(visit)
+    if enabled:
+        check_wall(rows, hit)
+        # Each component can overstate its delta by less than one quantum.
+        # The enclosing worker duration is truncated to whole microseconds.
+        span = (user - rows[0][7]) + (system - rows[0][8])
+        require(span < (bound["find_worker"]["thread_cpu_us"] + 1) * 1000 + 2 * quantum,
+                "visit CPU exceeds worker")
     for j, (op, total) in enumerate(zip(OPERATIONS, (metadata, opening, initial, eof))):
         if j:
             require(total // 1000 == io[op+"_total_us"], "rounded operation total")

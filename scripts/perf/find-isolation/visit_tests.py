@@ -92,6 +92,11 @@ class Controls(unittest.TestCase):
                 bad(prefix=[False, *ids[1:]])
                 reject(raw[:-1], mode)
                 reject(raw+raw, mode)
+                for line in lines[3:]:
+                    reject(raw.replace(line, b"private/path\r" + line), mode)
+                    reject(raw.replace(line, line[:-1] + b"\r\n"), mode)
+                    reject(raw.replace(line, line[:-1] + b" private/path\n"), mode)
+                reject(raw.replace(lines[0], lines[0][:-1] + b"\r\n"), mode)
                 if mode == "off":
                     bad(ops=[[1]*15])
                     continue
@@ -106,6 +111,37 @@ class Controls(unittest.TestCase):
                         row = rows[i].copy()
                         row[col] = value
                         bad(ops=[*rows[:i], row, *rows[i+1:]])
+
+                # The open cannot fit at all, or would need the very same
+                # gap as the following read. No outer cost or maximum changes.
+                for gaps in [(0, 0), (0, 3001, 0)]:
+                    changed = [r.copy() for r in rows]
+                    for row, gap in zip(changed[1:], gaps):
+                        row[14] = gap
+                    bad(ops=changed)
+                # The last inner stop fits, but the outer EOF call has
+                # to use time after it because its leading gap is zero.
+                changed = [r.copy() for r in rows]
+                changed[-1][14] = 0
+                changed[-2][14] += 40_000_999 - sum(r[6] + r[14] for r in changed)
+                bad(ops=changed)
+
+                for col in (10, 11):
+                    for stop in (10**12, rows[-1][col] + 991_000):
+                        last = rows[-1].copy()
+                        last[col] = stop
+                        bad(ops=[*rows[:-1], last])
+                # 30,012 us plus 990 us reaches the last allowed quantum.
+                last = rows[-1].copy()
+                last[10] += 990_000
+                # The first outer call must start before its inner clock.
+                opening = rows[1].copy()
+                opening[14] = 0
+                rounded = json.dumps([rows[0], opening, *rows[2:-1], last]).encode() + b"\n"
+                (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
+                result = v.decode(root/"rounded", 7, mode, logs)
+                self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 991_000)
+
                 # Shift the raw maximum to visit two without changing rounded costs.
                 rows[1][13] -= 1
                 rows[5][13] += 1
