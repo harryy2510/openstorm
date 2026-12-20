@@ -75,7 +75,42 @@ def child(transfer, case, mode, trace, path, limit, *args):
     if case == "spawn":
         cmd = (path.parent / "absent",)
     with patch.object(t, "EXPORT", cmd):
-        return transfer(mode, trace, path, limit, *args, seconds=2 if case == "timeout" else 10)
+        if case in ("timeout", "cleanup"):
+            return timed_child(transfer, case, mode, trace, path, limit, *args)
+        return transfer(mode, trace, path, limit, *args, seconds=10)
+
+
+def timed_child(transfer, case, *args):
+    popen = t.sp.Popen
+    children = []
+
+    def retain(*args, **kwargs):
+        proc = popen(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    try:
+        with patch.object(t.sp, "Popen", retain):
+            if case == "timeout":
+                result = transfer(*args, seconds=2)
+                # Polling here could reap the child and hide a missing wait.
+                proc, = children
+                if proc.returncode != -t.signal.SIGKILL:
+                    raise AssertionError("timeout child was not killed and reaped")
+                return result
+            # Expire before select or the normal wait. Only the reap can call wait.
+            with patch.object(popen, "wait", side_effect=t.sp.TimeoutExpired(SECRET, 3)) as wait:
+                try:
+                    transfer(*args, seconds=0)
+                except Unsupported:
+                    wait.assert_called_once_with(timeout=3)
+                    raise
+                raise AssertionError("reap timeout did not reject the export")
+    finally:
+        for proc in children:
+            if proc.returncode is None:
+                proc.kill()
+                proc.wait(timeout=3)
 
 
 class Transport(unittest.TestCase):
@@ -124,6 +159,7 @@ class Transport(unittest.TestCase):
                     redirect_stderr(log), redirect_stdout(log), capture_fd(1) as out, capture_fd(2) as err:
                 uname.return_value.machine = "arm64"
                 probe.main()
+                self.assertTrue(all(not call[2].parent.exists() for call in calls))
                 self.assertEqual((out.tell(), err.tell()), (0, 0))
                 record.assert_called_once()
                 builds.assert_not_called()
@@ -161,6 +197,12 @@ class Transport(unittest.TestCase):
                             self.assertEqual(path.read_bytes(), b"<trace-toc/>".ljust(32))
                         if case in ("cap", "large"):
                             self.assertEqual(path.stat().st_size, 4096)
+        for outcomes in (("cleanup", "ok"), ("ok", "cleanup")):
+            with self.subTest(outcomes=outcomes):
+                report = self.exercise(real=True, outcomes=outcomes)
+                self.assertEqual(report["status"], "unsupported")
+                self.assertEqual(report["reason"], "incomplete inventory")
+                self.assertNotIn("handoff", report)
         for first in [[("2", "main", xml())], [("1", "different", xml())], [PARTIAL, FULL]]:
             report = self.exercise(first=first)
             self.assertEqual(report["reason"], "inventory conflict")
