@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 
@@ -30,6 +31,9 @@ def respond(request, success=True, **body):
 def output(line):
     write("event", event="output", body={"output": line})
 
+
+for fd in (0, 1):
+    assert stat.S_ISFIFO(os.fstat(fd).st_mode)
 
 seq = 0
 evaluations = []

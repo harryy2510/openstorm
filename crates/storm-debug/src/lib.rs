@@ -12,14 +12,13 @@ use std::{
     time::Duration,
 };
 
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storm_lsp::frame;
 
 mod client;
+#[cfg(unix)]
+mod pipe;
 
 pub use client::{
     Breakpoints, DebugCommand, DebugLaunch, DebugSession, DebugState, DebugStatus, MAX_BREAKPOINTS,
@@ -116,7 +115,7 @@ pub struct Session {
     inbound: Option<Receiver<ChannelResult>>,
     workers: Vec<JoinHandle<()>>,
     #[cfg(unix)]
-    shutdown: [UnixStream; 2],
+    shutdown: io::PipeWriter,
     pending: HashMap<u64, (Option<String>, String)>,
     next_seq: u64,
     _storage: Option<tempfile::TempDir>,
@@ -155,15 +154,12 @@ impl Session {
         command.stderr(Stdio::null());
         #[cfg(unix)]
         let (child, stdin, stdout, shutdown) = {
-            use std::os::fd::OwnedFd;
-
-            let (stdin, input) = UnixStream::pair()?;
-            let (stdout, output) = UnixStream::pair()?;
-            let shutdown = [stdin.try_clone()?, stdout.try_clone()?];
-            let child = command
-                .stdin(OwnedFd::from(input))
-                .stdout(OwnedFd::from(output))
-                .spawn()?;
+            let (input, stdin) = io::pipe()?;
+            let (stdout, output) = io::pipe()?;
+            let (stop, shutdown) = io::pipe()?;
+            let stdin = pipe::Pipe::new(stdin, stop.try_clone()?)?;
+            let stdout = pipe::Pipe::new(stdout, stop)?;
+            let child = command.stdin(input).stdout(output).spawn()?;
             drop(command);
             (child, stdin, stdout, shutdown)
         };
@@ -341,8 +337,10 @@ impl Drop for Session {
         // A concurrent spawn can inherit the peer before close-on-exec is set.
         // Reaping our adapter alone then guarantees neither EOF nor a broken pipe.
         #[cfg(unix)]
-        for stream in &self.shutdown {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        {
+            use std::io::Write;
+
+            let _ = self.shutdown.write_all(&[1]);
         }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
