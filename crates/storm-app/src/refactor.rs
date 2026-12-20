@@ -1079,10 +1079,12 @@ impl MainWindow {
         let source = movement.clone();
         let history = self.local_history.clone();
         let prepare = cx.background_spawn(async move {
-            let result = check_move_disk(&source, &operation).and_then(|(disk, snapshot)| {
-                if let Some(history) = &history {
-                    history.prepare_move(&source, snapshot);
-                }
+            let verify = || check_move_disk(&source, &operation);
+            let checked = match &history {
+                Some(history) => history.prepare_move(&source, verify),
+                None => verify().map(|(disk, _)| disk),
+            };
+            let result = checked.and_then(|disk| {
                 let identity = source.rename(None).inspect_err(|_| {
                     if let Some(history) = &history {
                         history.cancel_move();

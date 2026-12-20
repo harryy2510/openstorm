@@ -24,6 +24,8 @@ pub(super) struct LocalHistory {
     database: PathBuf,
     state: Mutex<State>,
     committed: AtomicBool,
+    #[cfg(test)]
+    move_waiting: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -56,6 +58,8 @@ impl LocalHistory {
             database: History::database_path(directory, root),
             state: Mutex::default(),
             committed: AtomicBool::new(false),
+            #[cfg(test)]
+            move_waiting: Default::default(),
         }
     }
 
@@ -94,8 +98,22 @@ impl LocalHistory {
         read(self.store(&mut state)?)
     }
 
-    pub(super) fn prepare_move(&self, movement: &FileMove, disk: Snapshot) {
-        self.serialized().pending = Some((movement.clone(), disk));
+    pub(super) fn prepare_move<T>(
+        &self,
+        movement: &FileMove,
+        verify: impl FnOnce() -> Result<(T, Snapshot), String>,
+    ) -> Result<T, String> {
+        #[cfg(test)]
+        if let Some(waiting) = self.move_waiting.get() {
+            assert!(self.state.try_lock().is_err());
+            waiting.send(()).unwrap();
+        }
+        // Drain earlier writes before checking disk. Reserve both paths under
+        // the same lock so no second wait separates verification and rename.
+        let mut state = self.serialized();
+        let (baseline, disk) = verify()?;
+        state.pending = Some((movement.clone(), disk));
+        Ok(baseline)
     }
 
     pub(super) fn cancel_move(&self) {
@@ -116,7 +134,9 @@ impl LocalHistory {
         {
             let mut bytes = Vec::with_capacity(disk.len_bytes());
             disk.write_to(&mut bytes)?;
-            self.store(state)?.saved(to, &bytes)?;
+            // The watcher may already have reported a deletion while the
+            // rename was provisional, even before this store existed.
+            record_saved(self.store(state)?, to, &movement.to, &bytes)?;
         }
         Ok(())
     }
@@ -130,13 +150,7 @@ impl LocalHistory {
         }
         let mut bytes = Vec::with_capacity(snapshot.len_bytes());
         snapshot.write_to(&mut bytes)?;
-        self.with_history(|history| {
-            history.saved(relative, &bytes)?;
-            if missing(path) {
-                history.deleted(relative)?;
-            }
-            Ok(())
-        })
+        self.with_history(|history| record_saved(history, relative, path, &bytes))
     }
 
     fn removed(&self, paths: &[PathBuf]) -> storm_history::Result<()> {
@@ -161,6 +175,19 @@ impl LocalHistory {
         }
         Ok(())
     }
+}
+
+fn record_saved(
+    history: &History,
+    relative: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> storm_history::Result<()> {
+    history.saved(relative, bytes)?;
+    if missing(path) {
+        history.deleted(relative)?;
+    }
+    Ok(())
 }
 
 fn missing(path: &Path) -> bool {

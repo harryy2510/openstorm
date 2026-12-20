@@ -200,3 +200,5 @@ In a mounted editor, hold the completed output, scroll back and let the view set
 ## Move File and Local History
 
 Confirm a preview and request a save in the same window update to queue it before the rename completion. The editor can start that save as soon as its path changes (`crates/storm-editor/src/editor.rs:1705-1746`). To drive rollback, dismiss the preview in that update instead. Drain with `VisualTestContext::run_until_parked` (gpui-pre 0.3.16, `src/app/test_context.rs:914-916`). See `crates/storm-app/src/local_history/panel/moves.rs:189-256`.
+
+For contention, hold the history mutex on a scoped thread. Signal from the move worker when the mutex is busy, replace the source bytes and release the lock. Check both apply and undo without depending on sleep timing (`crates/storm-app/src/local_history.rs:101-116`, `crates/storm-app/src/local_history/panel/moves.rs:311-363`). For deletion during a provisional rename, inspect the committed versions before sending duplicate notifications so a later watcher event cannot mask a missed deletion (`moves.rs:366-410`).
