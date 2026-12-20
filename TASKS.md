@@ -787,7 +787,7 @@ Pin both CI attempt 1 `macos-binaries` archives. B's tested merge has parents A 
 Start T147 and T148 together. T149 can join them once T146 lands. Work in separate modules under `scripts/perf/find-isolation`. Use separate registrations in agent-scripts for offline controls on every head. T147 and T148 patch only disposable copies of T146's A source, owning Git readiness and visit recording respectively. T147 owns readiness in run and the worker bracket. T148 owns measure and first_text_hit. T150 alone captures. Leave product code, ordinary CI sessions and controls, published artifacts, D14, D15, SPEC budgets and T66/T67 unchanged.
 
 ### T147 Wait for Git completion inside the diagnostic Find process
-- status: todo
+- status: done
 - needs: T108
 - crates: scripts/perf/find-isolation (readiness patch and tests), scripts/agent/test.sh
 - scope: Extend the [existing bounded readiness loop](https://github.com/harryy2510/openstorm/blob/38b26d56fd842136b8aa2aaf056afe8d60d340e5/crates/storm-app/src/perf/search.rs#L40-L51) only for Find. Require the current index and a completed startup Git scan in the same project before dispatch, retaining normal startup work and both timer boundaries.
