@@ -235,6 +235,10 @@ Before opening, independently review the exact head and the pinned A to B diff. 
 
 Read `original/counts.json` and `1` through `8/counts.json` beside each raw report, T95 index and editor logs. Ordinals start at one. With misses, retain complete counts but leave positions unknown. In `contrast.json`, AB and BA means are B minus A. AA and BB are second minus first even in round two (`scripts/perf/scroll-archive/compare.py:103-129`). Hand repeated excess to the DM for matched geometry, highlight and row-work evidence. Otherwise identify the order, drift or provenance gap. Neither result clears #146.
 
+## Partial highlight comparison (T160)
+
+Use the pinned first parent harness order (2a0ae4b, `crates/storm-perf/src/main.rs:603-622` and `editor_logs.rs:56-76`). Number scroll launches from 1 through 54. Keep the two same-build controls in actual launch order even in round two. Intersect both orders and those controls separately for each contrast (`scripts/perf/scroll-partial/partial_report.py:49-98`). Fingerprint the delivery decision, preparation source and ordered palette without timings or launch-specific IDs. Preserve the selected movements even when excluded.
+
 ## Archived Find launch paths (T146)
 
 Before opening, get independent review of the exact source and A to B archived diff. Include both attestation lines from `scripts/perf/find-paths/archives.py:29-43`. Use the [attempt jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) and the whole supplying job window. B's successful upload step 29 ended at 08:37:47 UTC and the [artifact](https://github.com/harryy2510/openstorm/actions/runs/50600457526/artifacts/17356208853) was created at 08:37:48. Use T135's immediate [one-minute redirect](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact) handling.

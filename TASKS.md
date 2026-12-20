@@ -1317,7 +1317,7 @@ Start T160, T161, T163 and T164 independently. T160 and T161 use separate module
 [#175 measured 24 late frames against 5](https://github.com/harryy2510/openstorm/pull/175#issuecomment-7889938648). The [separate traces](https://github.com/harryy2510/openstorm/pull/175#issuecomment-7890003606) cannot identify the failed frames' deliveries. T143 through T145 compare round three on #146 and #154 without observing the partial-retention branch introduced on #175. For #175 distinguish S, the [supplying main](https://github.com/harryy2510/openstorm/commit/9a677bcc42524629decdba2f120d3dcaee4edf3a), P, the [first parent including T155](https://github.com/harryy2510/openstorm/commit/2a0ae4b7617dc139213a9c9489082fbba7d54fe4), and M, the [tested merge](https://github.com/harryy2510/openstorm/commit/378ff4dee4f37ad6e23fee0212da9b89efff8176) with second parent 3db3ba99539209b549508088b5308dbddf683541.
 
 ### T160 Separate the two changes in the #175 scroll comparison
-- status: todo
+- status: done
 - needs: T143
 - crates: scripts/perf/scroll-partial (report and tests), scripts/agent/test.sh
 - scope: Reuse T143's matching, counts and signed costs read-only on synthetic three-round sessions. Report M minus P, P minus S and M minus S independently for the fixed T162 schedule.

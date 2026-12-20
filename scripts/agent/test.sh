@@ -40,6 +40,7 @@ python3 -IB "$here/../perf/find-isolation/test_capture.py" -v || exit 1
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
 python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/tests.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-partial/test_report.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1
 python3 -IB "$here/../perf/scroll-live/test_timeline.py" -v || exit 1
 
