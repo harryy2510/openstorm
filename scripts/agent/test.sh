@@ -33,6 +33,12 @@ python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs
   REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
 ) || exit 1
 
+# T138 synthetic exports only, including after the one-shot capture.
+(
+  cd "$here/../.." || exit 1
+  REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_transport.py -v
+) || exit 1
+
 # Run the viewport reuse controls without launching a capture.
 (
   cd "$here/../.." || exit 1

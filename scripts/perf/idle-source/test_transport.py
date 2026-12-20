@@ -1,0 +1,200 @@
+"""Synthetic controls for both real child transports. No System Trace in these tests."""
+from contextlib import redirect_stdout, redirect_stderr
+from copy import deepcopy
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import measure
+import opening
+import probe
+import selection
+from test_export import FIELDS, OBS, ROWS, SECRET, WRITER, writer, xml
+import transport as t
+from wake import READY, Unsupported, WRITE
+
+ENV = dict(GITHUB_REPOSITORY=opening.REPO, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+           RUNNER_ARCH="ARM64", RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS",
+           GITHUB_EVENT_NAME="pull_request", REVIEWED_SOURCE="a"*40, CHECKED_HEAD="a"*40,
+           ImageVersion="20261201.001")
+EVENT = dict(action="opened", pull_request=dict(
+    head=dict(repo=dict(full_name=opening.REPO), ref="agent/T138-wake-transport", sha="a"*40),
+    base=dict(repo=dict(full_name=opening.REPO), ref="main")))
+FULL = ("1", "main", xml())
+PARTIAL = ("1", "other", xml(fields=FIELDS[:-1]))
+CHILD = """
+import os, resource, signal, sys, time
+sys.stderr.write('private-kdebug-8127364')
+mode = sys.argv[1]
+if mode == "exit":
+    sys.exit(7)
+if mode == "signal":
+    os.kill(os.getpid(), signal.SIGTERM)
+if mode == "timeout":
+    time.sleep(60)
+if mode == "missing":
+    sys.exit(0)
+data = b'<trace-toc/>'.ljust(4096 if mode == 'cap' else 500000 if mode == 'large' else 32)
+if "--output" in sys.argv:
+    assert resource.getrlimit(resource.RLIMIT_FSIZE) == (4096, 4096)
+    with open(sys.argv[3], 'wb') as out:
+        out.write(data)
+else:
+    sys.stdout.buffer.write(data)
+"""
+
+
+class Transport(unittest.TestCase):
+    def exercise(self, entries=(FULL,), outcomes=("ok", "ok"), first=None, candidate="ok"):
+        log = io.StringIO()
+        calls = []
+
+        def send(mode, trace, path, limit, *args):
+            calls.append((mode, trace, path, limit, args))
+            if args == ("--toc",):
+                status = outcomes[len(calls)-1]
+                if status == "parse":
+                    path.write_text("<" + SECRET)
+                    return "ok"
+                if status == "discovery":
+                    path.write_text("<trace-toc/>")
+                    return "ok"
+                if status != "ok":
+                    return status
+            elif candidate != "ok":
+                return candidate
+            source = first if first is not None and mode == "file" else entries
+            writer(source)(trace, path, limit, *args)
+            return "ok"
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "report.json"
+            with patch.object(measure, "REPORT", path), patch.object(os, "uname") as uname, \
+                    patch.object(opening, "start", return_value=opening.initial(ENV, EVENT)), \
+                    patch.object(measure, "record", side_effect=lambda f, *_: (f/"trace", *OBS)) as record, \
+                    patch.object(measure, "builds") as builds, patch.object(measure, "sample") as sample, \
+                    patch.object(t, "transfer", side_effect=send), \
+                    patch.object(os, "getpid", return_value=WRITER[0]), \
+                    patch.object(probe.threading, "get_native_id", return_value=WRITER[1]), \
+                    redirect_stderr(log), redirect_stdout(log):
+                uname.return_value.machine = "arm64"
+                probe.main()
+                record.assert_called_once()
+                builds.assert_not_called()
+                sample.assert_not_called()
+            content = path.read_text()
+            self.assertLessEqual(len(content), 4096)
+            saved = json.loads(content)
+            for private in (SECRET, temp, "<", "trace-toc", "xpath", "stderr", "private.xml"):
+                self.assertNotIn(private, content + log.getvalue())
+            self.assertEqual(log.getvalue(), saved["status"] + " " + saved.get("reason", "") + "\n")
+            self.assertEqual([x[0] for x in calls[:2]], ["file", "stream"])
+            self.assertEqual([x[3:] for x in calls[:2]], [(2 << 20, ("--toc",))]*2)
+            self.assertEqual(len(set(x[1] for x in calls)), 1)
+            self.assertEqual(len(set(x[2] for x in calls)), len(calls))
+            self.assertTrue(all(x[0] == "stream" and x[4][0] == "--xpath" for x in calls[2:]))
+            self.assertEqual([x["status"] for x in saved["observed"]], list(outcomes))
+            self.assertEqual(saved["attribution"], "open")
+            self.assertEqual("handoff" in saved, saved["status"] == "control proven")
+            return saved
+
+    def test_wake_transport_pair(self):
+        for mode in t.ORDER:
+            for case in ("spawn", "exit", "signal", "missing", "cap", "large", "ok", "timeout"):
+                with self.subTest(mode, case), tempfile.TemporaryDirectory() as temp:
+                    cmd = (sys.executable, "-I", "-c", CHILD) if case != "spawn" else (temp+"/absent",)
+                    with patch.object(t, "EXPORT", cmd):
+                        path = Path(temp) / "result"
+                        result = t.transfer(mode, case, path, 4096, "--toc",
+                                            seconds=0 if case == "timeout" else 10)
+                        self.assertEqual(result, "cap" if case == "large" else case)
+                        if case == "ok":
+                            self.assertEqual(path.read_bytes(), b"<trace-toc/>".ljust(32))
+                        if case in ("cap", "large"):
+                            self.assertEqual(path.stat().st_size, 4096)
+        for first in [[("2", "main", xml())], [("1", "different", xml())], [PARTIAL, FULL]]:
+            report = self.exercise(first=first)
+            self.assertEqual(report["reason"], "inventory conflict")
+            self.assertNotIn("inspected", report)
+        self.assertEqual(self.exercise(outcomes=("exit", "timeout"))["reason"], "incomplete inventory")
+
+    def test_wake_transport_selection(self):
+        self.assertEqual(self.exercise([PARTIAL, FULL])["inspected"], 2)
+        self.assertEqual(self.exercise(outcomes=("exit", "ok"))["status"], "control proven")
+        self.assertEqual(self.exercise(outcomes=("ok", "exit"))["reason"], "incomplete inventory")
+        for entries, reason in [
+            ([FULL, ("1", "other", Unsupported(SECRET))], "export failed"),
+            ([FULL, ("1", "other", xml([]))], "multiple complete streams"),
+            ([("1", "main", xml(fields=FIELDS+["arg1"]))], "ambiguous fields"),
+            ([("1", "main", xml([e for e in ROWS if e.code != READY]))], "missing event classes"),
+            ([("1", "main", xml([e for e in ROWS if e.ns != 27]))], "source failure"),
+        ]:
+            with self.subTest(reason):
+                self.assertEqual(self.exercise(entries)["reason"], reason)
+        with patch.object(selection, "MAX_TOTAL", 512):
+            self.assertEqual(self.exercise()["reason"], "byte limit")
+
+    def test_wake_transport_privacy(self):
+        self.assertEqual(self.exercise()["status"], "control proven")
+        for failure in t.FAILURES:
+            with self.subTest(failure):
+                report = self.exercise(outcomes=(failure, failure))
+                self.assertEqual(report["status"], "unsupported")
+                report = self.exercise(candidate=failure)
+                self.assertEqual(report["candidate_failure"], failure)
+                self.assertNotIn("handoff", report)
+        self.assertEqual(self.exercise([("1", "main", OSError(SECRET))])["reason"], "export failed")
+
+    def test_wake_transport_handoff(self):
+        report = self.exercise()
+        plan = report["handoff"]
+        self.assertEqual(plan["sources"], measure.SOURCES)
+        self.assertEqual(plan["orders"], ["AB", "BA", "AA", "BB"])
+        self.assertTrue(plan["untraced"] and plan["launcher_counts"])
+        self.assertEqual(plan["focused_seconds"], 30)
+        self.assertEqual(plan["age_intersections_seconds"], [[4, 8], [12, 16]])
+        self.assertEqual(plan["cpu"], ["process", "main", "other"])
+        self.assertEqual(plan["joins"], ["initiator", "runnable", "disjoint running"])
+        self.assertEqual(plan["separate"], ["boundary", "unknown"])
+        for fd in (24, 25):
+            rows = [e._replace(tid=42) if e.code == WRITE + 1 and e.a == fd else e for e in ROWS]
+            self.assertNotIn("handoff", self.exercise([("1", "main", xml(rows))]))
+        file, stream = report["observed"]
+        for invalid in [dict(observed=slots) for slots in
+                        ([], [stream], [stream, file], [file, file], [file, dict(stream, transport="other")])] + [
+                dict(events={}), dict(candidate_failure="timeout"),
+                dict(complete=2), dict(inspected=0), dict(agreement=False), dict(explicit=False),
+                dict(timer=False), dict(unrelated=False), dict(scheduled=["stream", "file"])]:
+            with self.assertRaises(Unsupported):
+                t.handoff(dict(report, **invalid))
+
+    def test_wake_transport_opening(self):
+        workflow = Path(".github/workflows/idle-source.yml").read_text()
+        self.assertIn("permissions:\n  contents: read\njobs:", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertEqual(len(re.findall(r"uses: actions/[a-z-]+@[0-9a-f]{40} ", workflow)), 2)
+        self.assertEqual(workflow.count("runs-on: macos-latest"), 1)
+        self.assertEqual(workflow.count('export CHECKED_HEAD="$(git rev-parse HEAD)"'), 2)
+        for key in ENV:
+            with self.subTest(key), self.assertRaises(Unsupported):
+                opening.initial(dict(ENV, **{key: "wrong"}), EVENT)
+        for path in ["action", "pull_request.head.repo.full_name", "pull_request.base.repo.full_name",
+                     "pull_request.head.ref", "pull_request.base.ref", "pull_request.head.sha"]:
+            event = deepcopy(EVENT)
+            node = event
+            *prefix, key = path.split(".")
+            for part in prefix:
+                node = node[part]
+            node[key] = "wrong"
+            with self.subTest(path), self.assertRaises(Unsupported):
+                opening.initial(ENV, event)
+
+
+if __name__ == "__main__":
+    unittest.main()

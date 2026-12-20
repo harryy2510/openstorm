@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   wake_source:
-    if: github.repository == 'harryy2510/openstorm' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/T129-wake-export' && github.run_attempt == 1
+    if: github.repository == 'harryy2510/openstorm' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/T138-wake-transport' && github.run_attempt == 1
     runs-on: macos-latest
     timeout-minutes: 20
     env:
@@ -22,10 +22,14 @@ jobs:
           persist-credentials: false
       - run: |
           mkdir -m 700 "$RUNNER_TEMP/wake-report"
+          export CHECKED_HEAD="$(git rev-parse HEAD)"
+          python3 -B scripts/perf/idle-source/opening.py
           python3 scripts/perf/idle-source/test_wake.py -v
           python3 scripts/perf/idle-source/test_export.py -v
       - name: Inspect one private System Trace against known controls
-        run: python3 scripts/perf/idle-source/probe.py
+        run: |
+          export CHECKED_HEAD="$(git rev-parse HEAD)"
+          python3 -B scripts/perf/idle-source/probe.py 2>/dev/null
       - id: report
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
