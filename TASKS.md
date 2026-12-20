@@ -795,7 +795,7 @@ Start T147 and T148 together. T149 can join them once T146 lands. Work in separa
   - `isolated_git_race` tests the real worker bracket. Record bounded lifecycle counts and generation at readiness and both endpoints. Invalidate new Git scheduling after readiness through return, including a queued-only race, and any Git or index jobs or overlap, even below one microsecond. Preserve all four T108 counters. No external delay, blocked foreground, suppressed work, resampling or timer change. Exercise the state transitions offline and supply mounted tests for T150.
 
 ### T148 Measure the same Find operations on each file
-- status: todo
+- status: done
 - needs: T137
 - crates: scripts/perf/find-isolation (visit patch, decoder and tests), scripts/agent/test.sh
 - scope: Adapt T137's observer read-only to include [metadata](https://github.com/harryy2510/openstorm/blob/38b26d56fd842136b8aa2aaf056afe8d60d340e5/crates/storm-search/src/find.rs#L523-L530), open, initial read and EOF. Use one identical patch without T137's compiled side label and bind a runtime ticket and mode to each launch.
