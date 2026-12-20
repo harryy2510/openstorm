@@ -12,7 +12,7 @@ from contrasts import PINS, population, report, schedule, verdict
 BASE = Binding("0-on-PM-0", PINS["P"], "P", "on", "a"*64, "d"*64, 100, (0, 0, 800, 550, 2))
 
 
-def journal(replay=False, palette=73, tails=False, extra=0):
+def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False):
     rows = []
     step, stage = 0, "initial"
 
@@ -42,7 +42,9 @@ def journal(replay=False, palette=73, tails=False, extra=0):
             continue
         emit(t+10, "prepaint", after="prepaint")
         if n == 500:
+            emit(t+10, "enter", "sync")
             emit(t+11, "request", 2, 0, 20, 70, 0)
+            emit(t+14, "leave", "sync")
             emit(t+15, "start", 2)
         if n in (500, 501):
             emit(t+15, "enter", "preparation")
@@ -66,9 +68,13 @@ def journal(replay=False, palette=73, tails=False, extra=0):
             emit(t+30, "enter", "sync")
             emit(t+36, "leave", "sync")
             emit(t+37, "invalidate", 4, 0)
-        if n == 1000:
+        if n == (1001 if clamp_request else 1000):
+            if not clamp_request:
+                emit(t+11, "enter", "sync")
             emit(t+12, "request", 5, 2, 50, 100, 0)
             emit(t+13, "start", 5)
+            if not clamp_request:
+                emit(t+15, "leave", "sync")
         emit(t+40, "paint", after="paint")
         if n in (500, 501):
             emit(t+45, "enter", "raster")
@@ -193,8 +199,25 @@ class Controls(unittest.TestCase):
             self.assertEqual(frame["wall_native"], 10)
             self.assertEqual(frame["wall_preparation"], 10)
             self.assertEqual(frame["wall_paint"], 10)
-            self.assertEqual(frame["wall_residual"], 20)
+            self.assertEqual(frame["wall_residual"], 16 if i == 500 else 20)
             self.assertEqual(sum(v for k, v in frame.items() if k.startswith("cpu_")), 30)
+        frame = data["costs"][500]
+        self.assertEqual([frame[k] for k in ("wall_sync", "cpu_sync", "cpu_residual")], [4, 2, 8])
+        self.assertEqual(inspect(journal(clamp_request=True))["pending"]["requested"], (1001, "prepaint"))
+        for fault in ("missing sync", "native dispatch"):
+            rows = journal()
+            if fault == "missing sync":
+                rows = [r for r in rows if not (r[3] == 500 and r[7] == ["sync"])]
+            else:
+                for row in rows:
+                    if row[3] == 500 and row[5] in ("request", "start"):
+                        row[1] = 50021 if row[5] == "request" else 50022
+                        row[6] = row[1] // 2
+                rows.sort(key=lambda r: r[1])
+            for i, row in enumerate(rows):
+                row[0], row[2] = i, row[1] - (rows[i-1][1] if i else 0)
+            with self.assertRaises(ValueError, msg=fault):
+                inspect(rows)
         frame = data["costs"][502]
         self.assertEqual([frame[k] for k in ("wall_sync", "cpu_sync", "overlap_sync")], [11, 6, 3])
         self.assertEqual([frame[k] for k in ("wall_acceptance", "cpu_acceptance", "overlap_acceptance")],

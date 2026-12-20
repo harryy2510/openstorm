@@ -199,6 +199,8 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 closing.update(child=jid)
             else:
                 need(parent == 0 and stage in ("initial", "prepaint"))
+                if enabled and d14 is not None:
+                    need(phases == ["sync"])
             if not jobs:
                 need((step, a, rev) == (0, 0, 0))
             revision = rev
