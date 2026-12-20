@@ -179,6 +179,12 @@ impl Windows {
             .any(|range| range.start <= wanted.start && wanted.end <= range.end)
     }
 
+    fn overlaps(&self, wanted: &Range<usize>) -> bool {
+        self.ranges()
+            .iter()
+            .any(|range| range.start.max(wanted.start) < range.end.min(wanted.end))
+    }
+
     fn edit(&mut self, edit: &TextEdit) {
         match self {
             Self::One(range) => *range = shift_window(range.clone(), edit),
@@ -516,21 +522,30 @@ impl Highlighter {
         })
     }
 
-    /// If the view returned to current colors, recover just the tree. Check every
-    /// source region, including the rows on the far side of a fold.
+    /// Keep complete coverage, or partial coverage when the incoming windows
+    /// miss every visible source region. In both cases recover the tree.
     pub(super) fn finish_visible(
         &mut self,
         output: JobOutput,
         rope: &Rope,
         visible: &[Range<usize>],
     ) -> Delivery {
-        let retain = self.spans_current
-            && rope.len_bytes() <= MAX_HIGHLIGHT_BYTES
-            && !visible.is_empty()
-            && visible
-                .iter()
-                .all(|range| self.covered.covers(&visible_bytes(rope, range)));
-        self.apply(output, retain)
+        if !self.spans_current || rope.len_bytes() > MAX_HIGHLIGHT_BYTES || visible.is_empty() {
+            return self.apply(output, false);
+        }
+        let mut complete = true;
+        let mut partial = false;
+        let mut incoming = false;
+        for range in visible {
+            let bytes = visible_bytes(rope, range);
+            complete = complete && self.covered.covers(&bytes);
+            partial = partial || self.covered.overlaps(&bytes);
+            incoming = incoming || output.window.overlaps(&bytes);
+            if !complete && incoming {
+                break;
+            }
+        }
+        self.apply(output, complete || (partial && !incoming))
     }
 
     /// Keep a stale tree for incremental edits unless the edit history was invalidated.
@@ -1375,10 +1390,16 @@ mod tests {
         let output = h.request(&rope, 3000..3010).unwrap().run();
         // Only the first region of the new folded view is covered.
         let visible = [0..5, 800..805];
+        let first = line_at(&h, &rope, 0);
+        assert_eq!(kind_of(&first, "const"), Some(TokenKind::Keyword));
+        let coverage = h.covered.ranges().to_vec();
         assert_eq!(
             h.finish_visible(output, &rope, &visible),
-            Delivery::Accepted
+            Delivery::Retained
         );
+        assert_eq!(line_at(&h, &rope, 0), first);
+        assert_eq!(h.covered.ranges(), coverage);
+        assert_eq!(line_at(&h, &rope, 3000).kind_at(0), None);
         let job = h.request_regions(&rope, &visible).unwrap();
         assert!(h.request_regions(&rope, &visible).is_none());
         let output = job.run();
@@ -1390,6 +1411,8 @@ mod tests {
             let line = line_at(&h, &rope, row);
             assert_eq!(kind_of(&line, "const"), Some(TokenKind::Keyword));
         }
+
+        assert!(h.request_regions(&rope, &visible).is_none());
 
         // A scroll-only job checks cancellation before each disjoint query.
         let job = h.request_regions(&rope, &[1000..1010, 2000..2010]).unwrap();
@@ -1408,6 +1431,45 @@ mod tests {
         );
         assert_ne!(line_at(&h, &rope, 0).kind_at(1), Some(TokenKind::Keyword));
         assert!(h.request_regions(&rope, &visible).is_none());
+    }
+
+    #[test]
+    fn highlight_return_eviction_precedes_partial_coverage() {
+        let mut rope = Rope::from_str(&big_source());
+        let mut h = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut h, &rope, 0..10));
+        let output = h.request(&rope, 3000..3010).unwrap().run();
+        let visible = [0..5, 800..805];
+        let tail = " ".repeat(MAX_HIGHLIGHT_BYTES - rope.len_bytes() + 1);
+        let end = rope.len_chars();
+        h.record_edit(text_edit(&rope, end..end, &tail));
+        rope.insert(end, &tail);
+        assert!(h.request_regions(&rope, &visible).is_none());
+        assert_evicted(&h, &rope);
+        assert_eq!(h.finish_visible(output, &rope, &visible), Delivery::Stale);
+        assert_evicted(&h, &rope);
+    }
+
+    #[test]
+    fn highlight_return_accepts_useful_overlap() {
+        let rope = Rope::from_str(&big_source());
+        let mut h = Highlighter::new(Language::TypeScript);
+        assert!(settle(&mut h, &rope, 0..10));
+        let visible = [0..5, 800..805];
+        // The 20-line margin starts exactly at the exclusive end of the second region.
+        let output = h.request(&rope, 825..830).unwrap().run();
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Retained
+        );
+        let output = h.request(&rope, 824..829).unwrap().run();
+        assert_eq!(
+            h.finish_visible(output, &rope, &visible),
+            Delivery::Accepted
+        );
+        assert_eq!(line_at(&h, &rope, 804).kind_at(0), Some(TokenKind::Keyword));
+        let boundary = rope.line_to_byte(805);
+        assert!(!h.covered.overlaps(&(boundary..boundary)));
     }
 
     #[test]

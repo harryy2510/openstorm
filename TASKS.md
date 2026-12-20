@@ -1274,7 +1274,7 @@ Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 
   - Use controlled boundaries without sleeps. Retain T111's successful [short reads](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read), T113 accounting and zero ordinary diagnostic clocks. Leave [Interrupted retries](https://doc.rust-lang.org/std/io/trait.Read.html#errors) at the initial and lookahead reads to T133 on #146. Reconcile both sets of tests when the branches meet. Link all six Mac first-hit samples, stages, worker CPU and overlap, 2,501 files, 114,494 bytes, zero skips and streams, and T120 controls.
 
 ### T156 Preserve partial viewport colors when a distant job finishes
-- status: todo
+- status: done
 - needs: T132
 - crates: storm-editor (highlight.rs, editor.rs, editor/highlight_return.rs and scroll-work tests)
 - scope: When current coverage colors part of the visible source and an incoming window misses every visible region, [finish_visible](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/highlight.rs#L521-L563) replaces useful spans. Recover the tree, keep the visible colors and [request the remaining work immediately](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/editor.rs#L1521-L1544) without a redundant repaint or a second cache.

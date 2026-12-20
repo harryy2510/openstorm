@@ -196,3 +196,5 @@ Keep distinct checked-in launchers for each role. The idle harness compares devi
 ## First paint after a delayed highlight
 
 In a mounted editor, hold the completed output, scroll back and let the view settle. Observe the editor with `Context::observe_self` (gpui-pre 0.3.16, `src/app/context.rs:79-90`). After releasing the output, inspect any immediate paints and force a canvas draw before draining the executor. Call `window.refresh()` then `window.draw(cx).clear(cx)` in one window update (`src/window.rs:2964,4119,490`). Compare all row color runs as in `crates/storm-editor/src/editor/highlight_return.rs`.
+
+For partial coverage, scroll one margin plus five rows before holding the distant job. Release it and arm the next hold in the same entity update. Compare the next paint to the partial palette, then the second delivery to the original fully colored paint (`crates/storm-editor/src/editor/highlight_return.rs:194-287`). The scroll probe counts jobs in the gap after `take` clears the active sample (`crates/storm-editor/src/scroll_work.rs:54-72`).

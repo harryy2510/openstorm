@@ -1518,6 +1518,7 @@ impl Editor {
             return;
         };
         let regions = regions.as_deref().unwrap_or(std::slice::from_ref(&visible));
+        let mut retained = false;
         if let Some(output) = output {
             match highlighter.finish_visible(output, buffer.rope(), regions) {
                 Delivery::Accepted => {
@@ -1527,19 +1528,18 @@ impl Editor {
                     }
                     cx.notify();
                 }
-                Delivery::Retained => {
-                    // There will be no redraw to restart queries waiting for the tree.
-                    drop(buffer);
-                    self.sync_brackets(false, cx);
-                    self.sync_fold(cx);
-                    return;
-                }
+                Delivery::Retained => retained = true,
                 Delivery::Disabled => cx.notify(),
                 Delivery::Stale => {}
             }
         }
-        let job = highlighter.request_regions(buffer.rope(), regions);
-        let Some(job) = job else {
+        // Partial coverage needs a follow-up even though we skipped the redraw.
+        let Some(job) = highlighter.request_regions(buffer.rope(), regions) else {
+            if retained {
+                drop(buffer);
+                self.sync_brackets(false, cx);
+                self.sync_fold(cx);
+            }
             return;
         };
         drop(buffer);
