@@ -28,6 +28,7 @@ trap 'rm -rf "$tmp"' EXIT
 rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
 "$tmp/read-visits" || exit 1
 python3 -IB "$here/../perf/find-reads/tests.py" -v || exit 1
+python3 -IB "$here/../perf/find-paths/tests.py" -v || exit 1
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
 python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
