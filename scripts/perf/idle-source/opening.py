@@ -16,6 +16,8 @@ def initial(env, event):
     head = env["REVIEWED_SOURCE"]
     run = env["GITHUB_RUN_ID"]
     image = env["ImageVersion"]
+    approvals = [line for line in (pr.get("body") or "").splitlines()
+                 if line.startswith("Independent GO ")]
     need(env["GITHUB_EVENT_NAME"] == "pull_request" and event["action"] == "opened"
          and env["GITHUB_REPOSITORY"] == pr["head"]["repo"]["full_name"]
          == pr["base"]["repo"]["full_name"] == REPO
@@ -23,7 +25,8 @@ def initial(env, event):
          and env["GITHUB_RUN_ATTEMPT"] == "1" and env["RUNNER_ENVIRONMENT"] == "github-hosted"
          and env["RUNNER_OS"] == "macOS" and env["RUNNER_ARCH"] == "ARM64"
          and re.fullmatch("[0-9.]{1,40}", image) and re.fullmatch("[0-9]{1,20}", run)
-         and re.fullmatch("[0-9a-f]{40}", head) and head == env["CHECKED_HEAD"] == pr["head"]["sha"],
+         and re.fullmatch("[0-9a-f]{40}", head) and head == env["CHECKED_HEAD"] == pr["head"]["sha"]
+         and approvals == ["Independent GO " + head],
          "invalid opening")
     return dict(head=head, run=run, attempt=1, image=image, platform="macOS ARM64",
                 scheduled=list(ORDER), observed=[], patches=[], attribution="open",

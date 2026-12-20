@@ -1,5 +1,5 @@
 """Synthetic controls for both real child transports. No System Trace in these tests."""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from copy import deepcopy
 import io
 import json
@@ -24,14 +24,18 @@ ENV = dict(GITHUB_REPOSITORY=opening.REPO, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEM
            GITHUB_EVENT_NAME="pull_request", REVIEWED_SOURCE="a"*40, CHECKED_HEAD="a"*40,
            ImageVersion="20261201.001")
 EVENT = dict(action="opened", pull_request=dict(
+    body="Review\r\nIndependent GO " + "a"*40 + "\r\n",
     head=dict(repo=dict(full_name=opening.REPO), ref="agent/T138-wake-transport", sha="a"*40),
     base=dict(repo=dict(full_name=opening.REPO), ref="main")))
 FULL = ("1", "main", xml())
 PARTIAL = ("1", "other", xml(fields=FIELDS[:-1]))
 CHILD = """
 import os, resource, signal, sys, time
-sys.stderr.write('private-kdebug-8127364')
-mode = sys.argv[1]
+os.write(2, b'private-kdebug-8127364')
+if "--output" in sys.argv:
+    os.write(1, b'unexpected-file-stdout')
+mode, limit, source = sys.argv[1:4]
+limit = int(limit)
 if mode == "exit":
     sys.exit(7)
 if mode == "signal":
@@ -40,23 +44,58 @@ if mode == "timeout":
     time.sleep(60)
 if mode == "missing":
     sys.exit(0)
-data = b'<trace-toc/>'.ljust(4096 if mode == 'cap' else 500000 if mode == 'large' else 32)
+data = b'<trace-toc/>'.ljust(limit if mode == 'cap' else 500000 if mode == 'large' else 32)
+if mode in ('ok', 'parse', 'discovery') and os.path.isfile(source):
+    with open(source, 'rb') as fixture:
+        data = fixture.read()
 if "--output" in sys.argv:
-    assert resource.getrlimit(resource.RLIMIT_FSIZE) == (4096, 4096)
-    with open(sys.argv[3], 'wb') as out:
+    assert resource.getrlimit(resource.RLIMIT_FSIZE) == (limit, limit)
+    with open(sys.argv[5], 'wb') as out:
         out.write(data)
 else:
     sys.stdout.buffer.write(data)
 """
 
 
+@contextmanager
+def capture_fd(fd):
+    # Python stream redirection alone leaves inherited child descriptors unchanged.
+    with tempfile.TemporaryFile() as log:
+        original = os.dup(fd)
+        try:
+            os.dup2(log.fileno(), fd)
+            yield log
+        finally:
+            os.dup2(original, fd)
+            os.close(original)
+
+
+def child(transfer, case, mode, trace, path, limit, *args):
+    cmd = (sys.executable, "-I", "-c", CHILD, case, str(limit))
+    if case == "spawn":
+        cmd = (path.parent / "absent",)
+    with patch.object(t, "EXPORT", cmd):
+        return transfer(mode, trace, path, limit, *args, seconds=2 if case == "timeout" else 10)
+
+
 class Transport(unittest.TestCase):
-    def exercise(self, entries=(FULL,), outcomes=("ok", "ok"), first=None, candidate="ok"):
+    def exercise(self, entries=(FULL,), outcomes=("ok", "ok"), first=None, candidate="ok",
+                 real=False):
         log = io.StringIO()
         calls = []
+        transfer = t.transfer
 
         def send(mode, trace, path, limit, *args):
             calls.append((mode, trace, path, limit, args))
+            if real:
+                case = outcomes[len(calls)-1] if args == ("--toc",) else candidate
+                if case == "parse":
+                    trace.write_text("<" + SECRET)
+                elif case == "discovery":
+                    trace.write_text("<trace-toc/>")
+                else:
+                    writer(entries)(trace, trace, limit, *args)
+                return child(transfer, case, mode, trace, path, limit, *args)
             if args == ("--toc",):
                 status = outcomes[len(calls)-1]
                 if status == "parse":
@@ -82,16 +121,18 @@ class Transport(unittest.TestCase):
                     patch.object(t, "transfer", side_effect=send), \
                     patch.object(os, "getpid", return_value=WRITER[0]), \
                     patch.object(probe.threading, "get_native_id", return_value=WRITER[1]), \
-                    redirect_stderr(log), redirect_stdout(log):
+                    redirect_stderr(log), redirect_stdout(log), capture_fd(1) as out, capture_fd(2) as err:
                 uname.return_value.machine = "arm64"
                 probe.main()
+                self.assertEqual((out.tell(), err.tell()), (0, 0))
                 record.assert_called_once()
                 builds.assert_not_called()
                 sample.assert_not_called()
             content = path.read_text()
             self.assertLessEqual(len(content), 4096)
             saved = json.loads(content)
-            for private in (SECRET, temp, "<", "trace-toc", "xpath", "stderr", "private.xml"):
+            for private in (SECRET, "unexpected-file-stdout", temp, "<", "trace-toc", "xpath",
+                            "stderr", "private.xml"):
                 self.assertNotIn(private, content + log.getvalue())
             self.assertEqual(log.getvalue(), saved["status"] + " " + saved.get("reason", "") + "\n")
             self.assertEqual([x[0] for x in calls[:2]], ["file", "stream"])
@@ -108,11 +149,13 @@ class Transport(unittest.TestCase):
         for mode in t.ORDER:
             for case in ("spawn", "exit", "signal", "missing", "cap", "large", "ok", "timeout"):
                 with self.subTest(mode, case), tempfile.TemporaryDirectory() as temp:
-                    cmd = (sys.executable, "-I", "-c", CHILD) if case != "spawn" else (temp+"/absent",)
-                    with patch.object(t, "EXPORT", cmd):
-                        path = Path(temp) / "result"
-                        result = t.transfer(mode, case, path, 4096, "--toc",
-                                            seconds=0 if case == "timeout" else 10)
+                    path = Path(temp) / "result"
+                    with capture_fd(1) as out, capture_fd(2) as err:
+                        result = child(t.transfer, case, mode, path.parent / "trace", path, 4096, "--toc")
+                        self.assertEqual((out.tell(), err.tell()), (0, 0))
+                        if path.exists():
+                            self.assertNotIn(SECRET.encode(), path.read_bytes())
+                            self.assertNotIn(b"unexpected-file-stdout", path.read_bytes())
                         self.assertEqual(result, "cap" if case == "large" else case)
                         if case == "ok":
                             self.assertEqual(path.read_bytes(), b"<trace-toc/>".ljust(32))
@@ -141,6 +184,11 @@ class Transport(unittest.TestCase):
             self.assertEqual(self.exercise()["reason"], "byte limit")
 
     def test_wake_transport_privacy(self):
+        self.assertEqual(self.exercise(real=True)["status"], "control proven")
+        for case in ("spawn", "exit", "signal", "missing", "cap", "timeout", "parse", "discovery"):
+            with self.subTest(real_child=case):
+                report = self.exercise(real=True, outcomes=(case, case))
+                self.assertEqual(report["status"], "unsupported")
         self.assertEqual(self.exercise()["status"], "control proven")
         for failure in t.FAILURES:
             with self.subTest(failure):
@@ -181,6 +229,10 @@ class Transport(unittest.TestCase):
         self.assertEqual(len(re.findall(r"uses: actions/[a-z-]+@[0-9a-f]{40} ", workflow)), 2)
         self.assertEqual(workflow.count("runs-on: macos-latest"), 1)
         self.assertEqual(workflow.count('export CHECKED_HEAD="$(git rev-parse HEAD)"'), 2)
+        go = "Independent GO " + ENV["REVIEWED_SOURCE"]
+        for body in (None, "", "Independent GO " + "b"*40, go+"\n"+go, go+" extra"):
+            with self.subTest(body=body), self.assertRaises(Unsupported):
+                opening.initial(ENV, dict(EVENT, pull_request=dict(EVENT["pull_request"], body=body)))
         for key in ENV:
             with self.subTest(key), self.assertRaises(Unsupported):
                 opening.initial(dict(ENV, **{key: "wrong"}), EVENT)
