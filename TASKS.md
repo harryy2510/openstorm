@@ -827,7 +827,7 @@ For T136 through T142, run named synthetic controls through production paths in 
   - `live_job_timeline` keeps live step 502 unchanged and restamps playback alone with preparation at +22 through +23 after job 3 invalidation. Reject job 4 delivery moving from before preparation to after it even without nesting. Compare independent valid recordings on opposite sides and require different tapes and step identities. Replay each on its own side with changed durations and require identical identities. [Paint uses the prepared frame](https://github.com/harryy2510/openstorm/blob/294326bbce595180d01e0ad97c4cfcf3101b7e6d/crates/storm-editor/src/editor.rs#L2951-L2971).
 
 ### T141 Verify signed comparisons on synthetic scroll slots
-- status: todo
+- status: done
 - needs: T134
 - crates: scripts/perf/scroll-live (contrasts.py and report tests), scripts/agent/test.sh
 - scope: Recover #152's schedule, source pins, matching and report independently using synthetic slot records at its existing report interface. Keep report validation self-contained without importing T140.
