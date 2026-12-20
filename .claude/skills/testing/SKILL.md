@@ -201,6 +201,8 @@ In a mounted editor, hold the completed output, scroll back and let the view set
 
 Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For large files check one open followed by streaming in both Find modes.
 
+Wrap the opened handle to observe successful [reads](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) inside snapshot loading (`crates/storm-search/src/find/cancellation.rs:287-313`). A short read can leave more input. Cancel on its return and check the event sequence through the last completed operation, including zero bytes for EOF (`find_cancel_after_read` and `replace_cancel_chunks`).
+
 ## Find line endings
 
 Ropey 1.6.1 with `cr_lines` counts CR, LF and CRLF as line breaks (`src/lib.rs:129-149`). grep-matcher 0.1.10 CRLF mode recognizes LF and CRLF (`src/lib.rs:215-222`). For grep-searcher 0.1.18 test both the rolling reader and slice paths (`src/searcher/mod.rs:806-848`). Split the same input at every byte and assert raw counts, line numbers and previews. Change only a lone CR to LF to check that replacement fingerprints cover the original endings (`crates/storm-search/src/find.rs`, `find_cr_lines` and `find_cr_stream`).
@@ -222,6 +224,10 @@ For a save that overtakes the move flush, remove the renamed destination and del
 For repeated separators, compare the editor path as an `OsStr` and reopen history using the project tree spelling before and after undo (`crates/storm-app/src/local_history/panel/moves.rs:463-496`). Path equality can hide a spelling difference that changes the stored key (`crates/storm-history/src/lib.rs:302-313`).
 
 For comparison races, hold the publisher after the worker returns and signal whether it succeeded. Retain the suspended task with `Task::ready` as its replacement, then require cancellation before release and `is_ready` afterwards (gpui-pre-scheduler 0.3.16 `src/executor.rs:577,600`, futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). See `crates/storm-app/src/local_history/panel/freshness.rs:15-23,87-113`. Observe the source editor directly (gpui-pre 0.3.16 `src/app/context.rs:63`). Split edits notify it even for plain text (`crates/storm-editor/src/editor.rs:571-618`). Match the version and Ropey 1.6.1 root pointer (`src/rope.rs:1193-1197`) to distinguish reloads from caret motion in constant time.
+
+## Project replacement history
+
+Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` before adding the tab. This keeps undo history while matching disk. Order the mounted preview plans before Apply so directory enumeration cannot hide partial staging (`crates/storm-app/src/project_find.rs:771-856`). Check the complete group after no-op filtering with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`).
 
 ## Delayed debugger replies
 
