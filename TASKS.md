@@ -812,7 +812,7 @@ Continue T147 (#165) and T149 (#164) independently. Start T151, T152 and T153 to
   - `isolated_visit_effect` checks matched on visits and their session sums for all four operations by wall and both CPU components, with the same signed contrasts and control spreads. Test both signs, isolated effects, interactions, ties, control-sized spikes, reversed order or block, on-only signals, missing slots and [T137's isolated visit differences despite session reversals](https://github.com/harryy2510/openstorm/pull/153#issuecomment-7882174959). Keep ambiguous or unsupported results inconclusive. Never subtract probe costs or infer visit costs off.
 
 ### T151 Recover the disposable Find observer and sidecar writer
-- status: todo
+- status: done
 - needs: T137, T146
 - crates: scripts/perf/find-isolation (observer patch, Rust helpers and emitter tests), scripts/agent/test.sh
 - scope: Recover #166's T137-based observer, finish and sidecar helpers without the decoder. Keep one patch for both builds, runtime ticket and mode, unchanged timers, original cancellation and no compiled side label.
