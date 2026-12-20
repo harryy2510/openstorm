@@ -284,7 +284,7 @@ fn find_cancel_last() {
 }
 
 // Observe the real handle, including reads made inside read_to_string.
-pub(super) fn opened(file: impl Read) -> impl Read {
+pub(super) fn opened(file: &mut impl Read) -> impl Read {
     let short = TRACE.with_borrow(|trace| {
         trace.as_ref().is_some_and(|trace| {
             trace.stop == Some(ReadDone(3)) && trace.events.contains(&Metadata(MAX_FILE_BYTES))
@@ -403,4 +403,19 @@ fn replace_cancel_chunks() {
         run.events[second..],
         [metadata, Open, Opened, ReadSource, ReadDone(3)]
     );
+}
+
+#[test]
+fn replace_cancel_at_eof() {
+    let dir = TempDir::new("replace-cancel-at-eof");
+    let source = "é\rx";
+    dir.file("a.ts", source);
+    let run = Replace.run(&dir, Some(ReadDone(0)), 10);
+    let metadata = Metadata(source.len() as u64);
+    let data = ReadDone(source.len());
+    assert_eq!(
+        run.events,
+        [metadata, Open, Opened, ReadSource, data, ReadDone(0)]
+    );
+    assert_stopped(&run);
 }
