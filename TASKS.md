@@ -764,7 +764,7 @@ For T136 through T139, run named synthetic controls through production paths in 
   - `live_job_contrasts` exercises the T139 schedule and report with known signs, swapped tapes, equal counts with changed palettes, missing frames, empty halves, reversals and effects within controls. Require complete full-session and half reports even when no steps match. Keep unknown miss locations unknown.
 
 ### T137 Compare Find initial reads and opens on the same visits
-- status: todo
+- status: done
 - needs: T128
 - crates: scripts/perf/find-reads, .github/workflows/find-reads.yml, scripts/agent/test.sh
 - scope: [T128](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7800272437) priced individual opens. On agent/T137-find-reads compare T130's P and M with identical search source, and separately H and P across the intervening stage changes, using T128's dc07029 harness and one 50,000-file snapshot.

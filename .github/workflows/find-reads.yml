@@ -1,0 +1,83 @@
+name: Find visit comparison
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/find-reads/**']
+permissions:
+  contents: read
+
+jobs:
+  find-reads:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T137-find-reads' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      DIAG: scripts/perf/find-reads
+      REVIEWED: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Bind opening head, plan and runner
+        run: |
+          umask 077
+          mkdir evidence
+          python3 -IB "$DIAG/pairs.py" opening
+          test "$(uname -m)" = arm64
+          echo "PRIVATE=$(mktemp -d "$RUNNER_TEMP/visits.XXXXXXXX")" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustc -vV > evidence/toolchain.txt
+          cargo -V >> evidence/toolchain.txt
+      - name: Build locked sources and the dc07029 harness
+        run: |
+          umask 077
+          export CARGO_TARGET_DIR="$PRIVATE/target"
+          while read -r side rev lock; do
+            git fetch --no-tags --depth=1 https://github.com/harryy2510/openstorm.git "$rev"
+            root="$PRIVATE/source-$side"
+            git worktree add --detach "$root" "$rev"
+            test "$(git -C "$root" rev-parse HEAD)" = "$rev"
+            test "$(git -C "$root" rev-parse HEAD:Cargo.lock)" = "$lock"
+            shasum -a 256 < "$root/Cargo.lock" > "evidence/$side.source-lock"
+            if [[ "$side" == H ]]; then
+              (cd "$root" && cargo build --release --locked --bin storm-perf)
+              cp "$CARGO_TARGET_DIR/release/storm-perf" "$PRIVATE/storm-perf"
+              shasum -a 256 < "$PRIVATE/storm-perf" > evidence/storm-perf.sha256
+              cp "$root/crates/storm-perf/src/search_fixture.rs" "$PRIVATE/search_fixture.rs"
+              shasum -a 256 < "$PRIVATE/search_fixture.rs" > evidence/generator.sha256
+              echo 'mod search_fixture; fn main() { search_fixture::prepare(std::path::Path::new("cache")).unwrap(); }' > "$PRIVATE/prepare.rs"
+              (cd "$PRIVATE" && rustc --edition=2024 prepare.rs && ./prepare)
+            fi
+            python3 -IB "$DIAG/inject.py" "$root" "$side"
+            git -C "$root" add -N crates/storm-open-clock
+            git -C "$root" diff -- crates Cargo.lock > "evidence/$side.patch"
+            shasum -a 256 < "$root/Cargo.lock" > "evidence/$side.build-lock"
+            (cd "$root" && cargo build --release --locked --bin openstorm)
+            cp "$CARGO_TARGET_DIR/release/openstorm" "$PRIVATE/$side"
+            shasum -a 256 < "$PRIVATE/$side" > "evidence/$side.sha256"
+            (cd "$root" && cargo clean)
+          done < evidence/pins.txt
+          git diff --exit-code "$(git -C "$PRIVATE/source-P" rev-parse HEAD)" "$(git -C "$PRIVATE/source-M" rev-parse HEAD)" -- crates/storm-search
+      - name: Capture the fixed schedule
+        run: |
+          umask 077
+          python3 -IB "$DIAG/pairs.py" collect
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        id: evidence
+        if: always()
+        with:
+          name: find-reads-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        env:
+          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "[Reviewed head](https://github.com/$GITHUB_REPOSITORY/commit/$REVIEWED) [Run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT) [Evidence]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
