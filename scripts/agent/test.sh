@@ -30,6 +30,7 @@ rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-vi
 python3 -IB "$here/../perf/find-reads/tests.py" -v || exit 1
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
+python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1
 
 # Exercise the XML fixtures on every revision without recording a trace.
