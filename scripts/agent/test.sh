@@ -275,6 +275,7 @@ check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@githu
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-live/test_join.py" -v || exit 1
 python3 -B "$here/../reference/test_reference.py" || exit 1
 
 if python3 -B "$here/../reference/measure/test_collect.py"; then
