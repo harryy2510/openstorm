@@ -25,6 +25,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Find visit controls use the disposable observer without launching apps.
+python3 -IB "$here/../perf/find-editor/test_driver.py" -v || exit 1
 rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
 "$tmp/read-visits" || exit 1
 python3 -IB "$here/../perf/find-isolation/test_git_ready.py" -v || exit 1

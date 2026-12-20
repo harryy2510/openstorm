@@ -1375,7 +1375,7 @@ In block one run ES, EE, SS, SE with visit probes off, then the same list on. In
   - `editor_prefix_samples` binds both sets of 15 startup and 15 highlight samples and all 12 indexed entries to those launches. Check first highlight, 5,000 and 10,000 line inputs, logs, 1,000 attempts, contiguous frame slices, percentiles, misses and drops. Reject shifted ranges, duplicate evidence, malformed samples and stale indices. Retain T135's archive and idle checks separately. No live hooks or capture.
 
 ### T166 Observe paired launches in a disposable Find driver
-- status: todo
+- status: done
 - needs: T95, T150
 - crates: scripts/perf/find-editor (driver patch, Rust helpers and tests), scripts/agent/test.sh
 - scope: Patch only A's disposable storm-perf to exercise the two paths above through the original measure_editor_session, measure_project and [measure_search](https://github.com/harryy2510/openstorm/blob/38b26d56fd842136b8aa2aaf056afe8d60d340e5/crates/storm-perf/src/main.rs#L237-L268). Give each Find child its own ticket, mode and exclusive sidecar destination instead of inheriting T150's single ticket throughout.
