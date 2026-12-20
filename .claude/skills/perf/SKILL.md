@@ -255,6 +255,10 @@ Use the 64 slots in `scripts/perf/find-isolation/effects.py:10-19`. Each mode re
 
 `effects.py:80-107` requires one joint first-hit and aggregate-open direction in both modes before interpreting visits. Equal hashes exclude a build conclusion. A repeated operation wall difference needs support from both its sum and matched visits. [T137](https://github.com/harryy2510/openstorm/pull/153#issuecomment-7882174959) had individual read differences despite session reversals. Neither those visits nor a new diagnostic can establish the cause of archived timings.
 
+## Prior editor work (T168)
+
+Use the 32 invocations in `scripts/perf/find-editor/contrasts.py:8-18`. Pass `report` all 192 T167 slots in launch order. Read ES and SE as E minus S and EE and SS as second minus first. Keep each candidate minus baseline gap separate even when baseline ran first. A zero joint sign leaves visits uninterpreted. For a nonzero sign, read each on visit against the strata in `on.sums` and check its matching sum before using `matched_ordinals` (`contrasts.py:118-141`). CPU signs are independent. These differences cannot establish a cause or clear #159.
+
 ## Find sidecar binding (T153)
 
 Pass the launch ticket, mode and T146 parsed logs to `bind` in `scripts/perf/find-isolation/visit_binding.py:88-112`. The first hit precedes cancellation and return inside the measured worker (`crates/storm-app/src/perf/search.rs:88-93,138-143` at 38b26d5). Use the returned inclusive `deadline_ns` for the whole schedule. It already reserves the callback tail. The raw rows still need the schedule check before comparison.

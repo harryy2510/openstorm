@@ -1391,7 +1391,7 @@ In block one run ES, EE, SS, SE with visit probes off, then the same list on. In
   - `editor_find_work` uses T147 at readiness, worker start, end and return, T146 records and costs and T154 decode in both modes. Require delivered Git, current index, no new work or overlap, identical 2,501 IDs, 114,494 bytes, no skips or streams, same first hit and cancellation, 10,004 ordered operation rows on and none off. Test T146's 815 µs overlap, queued races, changed work at equal counts and invalid clocks. Preserve log and sidecar bounds.
 
 ### T168 Compare prior editor work at matching search positions
-- status: todo
+- status: done
 - needs: T149, T154
 - crates: scripts/perf/find-editor (schedule, report and synthetic tests), scripts/agent/test.sh
 - scope: Compare T167-shaped synthetic slots by block, mode, round and actual position. Use E minus S for both cross orders and actual second minus first for EE and SS.
