@@ -108,6 +108,7 @@ pub struct Tape {
     binding: Binding,
     boundary: usize,
     count: usize,
+    standalone: Vec<usize>,
     running: Option<Request>,
     closing: bool,
     overflow: bool,
@@ -123,6 +124,7 @@ pub fn start(binding: Binding) {
         assert!(slot.borrow().is_none());
         slot.replace(Some(Tape {
             binding, boundary: 0, count: 0, running: None, closing: false,
+            standalone: Vec::with_capacity(LIMIT),
             overflow: false, records: Vec::with_capacity(LIMIT),
         }));
     });
@@ -157,7 +159,12 @@ pub fn request(revision: u64, windows: Windows) {
         }
         t.count += 1;
         t.running = Some(Request { id: t.count, revision, windows });
-        if t.closing { t.records.last_mut().unwrap().follow = t.running; }
+        if t.closing {
+            t.records.last_mut().unwrap().follow = t.running;
+        } else {
+            // Stamp launches immediately, even if they never finish before clamp.
+            t.standalone.push(t.boundary);
+        }
     });
 }
 
@@ -268,6 +275,8 @@ impl Tape {
         if binding != self.binding || self.overflow || self.closing || moves > 1000
             || events.len() > 16384 { return None; }
         let mut rows = self.records.iter();
+        let mut launches = self.standalone.iter();
+        let mut disabled = false;
         let mut decisions = Vec::new();
         let (mut tick, mut next, mut stage, mut jobs) = (0, 0, 0, 0);
         let mut running: Option<Request> = None;
@@ -276,7 +285,8 @@ impl Tape {
         let mut revision = 0;
         for event in events {
             match *event {
-                Event::Request(job) if running.is_none() && stage <= 1 => {
+                Event::Request(job) if !disabled && running.is_none() && stage <= 1 => {
+                    if *launches.next()? != tick { return None; }
                     if job.id != jobs + 1 || job.revision < revision
                         || !job.windows.valid(MAX_FILE) || !job.windows.fits()
                         || job.windows.len == 0 { return None; }
@@ -302,7 +312,8 @@ impl Tape {
                     revision = rev;
                     decisions.push(row.classify()?);
                     if row.actual == Some(Outcome::Accepted) { accepted = Some(row.job); }
-                    if row.input.full || row.actual == Some(Outcome::Disabled)
+                    disabled = row.actual == Some(Outcome::Disabled);
+                    if row.input.full || disabled
                         || row.input.size > MAX_FILE { accepted = None; }
                     running = follow;
                     jobs += usize::from(follow.is_some());
@@ -325,7 +336,7 @@ impl Tape {
             tick += 1;
         }
         (stage == 4 && tick == self.boundary && rows.next().is_none()
-            && jobs == self.count && running == self.running).then_some(decisions)
+            && launches.next().is_none() && jobs == self.count && running == self.running).then_some(decisions)
     }
 }
 

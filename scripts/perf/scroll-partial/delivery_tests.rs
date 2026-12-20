@@ -26,7 +26,7 @@ fn deliver(j: Request, i: Input, actual: Outcome, child: Option<Request>) -> Eve
     if invalidated { notify(); }
     if let Some(next) = child { request(next.revision, next.windows); }
     Event::Delivery {
-        id: j.id, revision: i.revision, result: i.result, invalidated, follow: child,
+        id: j.id, input: i, invalidated, follow: child,
     }
 }
 
@@ -135,10 +135,56 @@ fn reverse(source: Source) -> (Binding, Tape, Vec<Event>) {
     (binding, take().unwrap(), events)
 }
 
+fn check_outstanding(binding: Binding) {
+    start(binding);
+    let mut events = Vec::new();
+    mark(&mut events, [Dispatch(0), Enter, Leave, Paint(None), Dispatch(1)]);
+    let pending = job(1, 0..100);
+    request(pending.revision, pending.windows);
+    events.push(Event::Request(pending));
+    mark(&mut events, [Enter, Leave, Paint(None), Dispatch(2), Enter, Leave, Paint(None), Clamp]);
+    let tape = take().unwrap();
+    assert_eq!(tape.decode(binding, 1, &events), Some(vec![]));
+    events.swap(4, 5);
+    assert!(tape.decode(binding, 1, &events).is_none());
+}
+
+fn check_disabled(binding: Binding) {
+    for restart in [false, true] {
+        start(binding);
+        let mut events = Vec::new();
+        let mut i = input(windows([10..30]));
+        i.current = false;
+        i.previous = windows([0..0]);
+        i.result = Error;
+        let first = job(1, 0..100);
+        request(first.revision, first.windows);
+        events.push(Event::Request(first));
+        events.push(deliver(first, i, Disabled, None));
+        let paint = if restart {
+            let second = job(2, 0..100);
+            request(second.revision, second.windows);
+            events.push(Event::Request(second));
+            i.result = Success;
+            events.push(deliver(second, i, Accepted, None));
+            Some(2)
+        } else {
+            None
+        };
+        mark(&mut events, [Dispatch(0), Enter, Leave, Paint(paint),
+                           Dispatch(1), Enter, Leave, Paint(paint), Clamp]);
+        let tape = take().unwrap();
+        let expected = if restart { None } else { Some(vec![Reason::Error]) };
+        assert_eq!(tape.decode(binding, 0, &events), expected);
+    }
+}
+
 #[test]
 fn partial_delivery_order() {
     for source in [Source::S, Source::P, Source::M] {
         let (binding, tape, events) = reverse(source);
+        check_outstanding(binding);
+        check_disabled(binding);
         let middle = match source {
             Source::M => Reason::Partial,
             Source::S | Source::P => Reason::Replace,
@@ -154,6 +200,10 @@ fn partial_delivery_order() {
             bad.insert(k, events[k].clone());
             assert!(tape.decode(binding, 2, &bad).is_none());
         }
+        let mut bad = events.clone();
+        let dispatch = bad.iter().position(|e| matches!(e, Dispatch(1))).unwrap();
+        bad.swap(dispatch, dispatch + 1);
+        assert!(tape.decode(binding, 2, &bad).is_none());
         let receipt = events.iter().position(|e| matches!(e, Event::Delivery { id: 3, .. })).unwrap();
         for wrong in [Paint(Some(3)), Miss] {
             let mut bad = events.clone();
