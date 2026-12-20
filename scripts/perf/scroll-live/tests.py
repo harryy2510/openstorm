@@ -12,7 +12,7 @@ from contrasts import PINS, population, report, schedule, verdict
 BASE = Binding("0-on-PM-0", PINS["P"], "P", "on", "a"*64, "d"*64, 100, (0, 0, 800, 550, 2))
 
 
-def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False):
+def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False, prepaint_miss=False):
     rows = []
     step, stage = 0, "initial"
 
@@ -37,20 +37,24 @@ def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False)
         t = 100*n
         emit(t, "dispatch", after="dispatch")
         step = n
-        if n == 7:
+        if n == 7 and not prepaint_miss:
             emit(t+60, "miss", after="gap")
             continue
         emit(t+10, "prepaint", after="prepaint")
-        if n == 500:
+        if n <= 1000:
             emit(t+10, "enter", "sync")
+        if n == 500:
             emit(t+11, "request", 2, 0, 20, 70, 0)
-            emit(t+14, "leave", "sync")
+        if n == (1001 if clamp_request else 1000):
+            emit(t+12, "request", 5, 2, 50, 100, 0)
+            emit(t+13, "start", 5)
+        if n <= 1000:
+            emit(t+(12 if n == 502 else 14), "leave", "sync")
+        if n == 7:
+            emit(t+60, "miss", after="gap")
+            continue
+        if n == 500:
             emit(t+15, "start", 2)
-        if n in (500, 501):
-            emit(t+15, "enter", "preparation")
-            emit(t+20, "enter", "native")
-            emit(t+30, "leave", "native")
-            emit(t+35, "leave", "preparation")
         if n == 502:
             emit(t+12, "cancel", 3)
             emit(t+13, "finish", 3, "stopped")
@@ -68,13 +72,12 @@ def journal(replay=False, palette=73, tails=False, extra=0, clamp_request=False)
             emit(t+30, "enter", "sync")
             emit(t+36, "leave", "sync")
             emit(t+37, "invalidate", 4, 0)
-        if n == (1001 if clamp_request else 1000):
-            if not clamp_request:
-                emit(t+11, "enter", "sync")
-            emit(t+12, "request", 5, 2, 50, 100, 0)
-            emit(t+13, "start", 5)
-            if not clamp_request:
-                emit(t+15, "leave", "sync")
+        if n <= 1000:
+            emit(t+(37 if n == 502 else 15), "enter", "preparation")
+            if n in (500, 501):
+                emit(t+20, "enter", "native")
+                emit(t+30, "leave", "native")
+            emit(t+(39 if n == 502 else 35), "leave", "preparation")
         emit(t+40, "paint", after="paint")
         if n in (500, 501):
             emit(t+45, "enter", "raster")
@@ -199,31 +202,51 @@ class Controls(unittest.TestCase):
             self.assertEqual(frame["wall_native"], 10)
             self.assertEqual(frame["wall_preparation"], 10)
             self.assertEqual(frame["wall_paint"], 10)
-            self.assertEqual(frame["wall_residual"], 16 if i == 500 else 20)
+            self.assertEqual(frame["wall_residual"], 16)
             self.assertEqual(sum(v for k, v in frame.items() if k.startswith("cpu_")), 30)
         frame = data["costs"][500]
         self.assertEqual([frame[k] for k in ("wall_sync", "cpu_sync", "cpu_residual")], [4, 2, 8])
         self.assertEqual(inspect(journal(clamp_request=True))["pending"]["requested"], (1001, "prepaint"))
-        for fault in ("missing sync", "native dispatch"):
-            rows = journal()
-            if fault == "missing sync":
-                rows = [r for r in rows if not (r[3] == 500 and r[7] == ["sync"])]
-            else:
-                for row in rows:
-                    if row[3] == 500 and row[5] in ("request", "start"):
-                        row[1] = 50021 if row[5] == "request" else 50022
-                        row[6] = row[1] // 2
-                rows.sort(key=lambda r: r[1])
+        self.assertIsNone(inspect(journal(prepaint_miss=True))["frames"][6])
+        self.assertEqual(frame["overlap_native"], 10)
+
+        def reject(rows, fault):
+            rows.sort(key=lambda r: r[1])
             for i, row in enumerate(rows):
                 row[0], row[2] = i, row[1] - (rows[i-1][1] if i else 0)
+                row[6] = row[1] // 2
             with self.assertRaises(ValueError, msg=fault):
                 inspect(rows)
+
+        for step, phase in ((500, "sync"), (503, "sync"), (503, "preparation"), (502, "sync")):
+            rows = [r for r in journal() if not (r[3] == step and r[7] == [phase]
+                                                and (step != 502 or r[1] < 50213))]
+            reject(rows, f"missing ordinary {phase} at {step}")
+        for phase, offset in (("sync", 14), ("preparation", 35)):
+            rows = journal()
+            for row in [r.copy() for r in rows if r[3] == 503 and r[7] == [phase]]:
+                row[1] = 50300 + offset
+                rows.append(row)
+            reject(rows, f"duplicate {phase}")
+        for fault in ("native dispatch", "sync after preparation"):
+            rows = journal()
+            for row in rows:
+                if row[3] != 500:
+                    continue
+                if fault == "native dispatch":
+                    if row[5] in ("request", "start"):
+                        row[1] = 50021 if row[5] == "request" else 50022
+                elif row[7] == ["sync"] or row[5] in ("request", "start"):
+                    row[1] = 50036 + ("enter", "request", "leave", "start").index(row[5])
+            reject(rows, fault)
         frame = data["costs"][502]
-        self.assertEqual([frame[k] for k in ("wall_sync", "cpu_sync", "overlap_sync")], [11, 6, 3])
+        self.assertEqual([frame[k] for k in ("wall_sync", "cpu_sync", "overlap_sync")], [13, 7, 5])
+        self.assertEqual([frame[k] for k in ("wall_preparation", "cpu_preparation", "overlap_preparation")],
+                         [2, 1, 0])
         self.assertEqual([frame[k] for k in ("wall_acceptance", "cpu_acceptance", "overlap_acceptance")],
                          [5, 3, 0])
         self.assertEqual([frame[k] for k in ("wall_residual", "cpu_residual", "overlap_residual")],
-                         [24, 11, 14])
+                         [20, 9, 12])
         self.assertEqual(frame["worker_overlap"], 17)
         self.assertEqual(data["jobs"][2]["child"], 4)
         self.assertNotIn("child", data["jobs"][3])

@@ -99,6 +99,7 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
     step, stage, now, main_cpu, main_wall = 0, "initial", 0, 0, 0
     current = closing = accepted = None
     completion = []
+    ordinary = []
     jobs, pieces, phases, frames, projection = [], [], [], [], []
     tape_steps = [[] for _ in range(1002)]
     runs = revision = 0
@@ -219,6 +220,8 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 if not closing:
                     need((phases[-1] if phases else "residual") in PARENT[phase])
                     need(stage == ("paint" if phase == "raster" else "prepaint"))
+                    if phase in ("sync", "preparation"):
+                        need(ordinary and ordinary.pop(0) == phase)
                 phases.append(phase)
             else:
                 need(phases and phases.pop() == phase)
@@ -230,9 +233,12 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 d14 = t
         elif kind == "prepaint":
             need(not args and stage == "dispatch")
+            # A miss may abandon this sequence. Completion sync belongs to
+            # finish_highlight and never advances the canvas prepaint.
+            ordinary = ["sync", "preparation"] if enabled and d14 is not None else []
             stage = "prepaint"
         elif kind == "paint":
-            need(not args and stage == "prepaint" and not phases)
+            need(not args and stage == "prepaint" and not phases and not ordinary)
             phases.append("paint")
             stage = "paint"
         elif kind == "miss":
