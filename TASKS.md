@@ -716,7 +716,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
   - `find_interrupted_costs` checks each attempt against controlled clocks, successful bytes once, disjoint T113 totals, no ordinary clock reads and unchanged uninterrupted read sizes. Retain T111 and T120. Link all six Mac first-hit samples and stage logs including worker CPU, 2,501 files, 114,494 bytes and zero streams. No evidence identifies interruptions in #115.
 
 ### T134 Replay one recorded highlight schedule through native scroll paint
-- status: todo
+- status: done
 - needs: T130, T131
 - crates: scripts/perf/scroll-replay, .github/workflows/scroll-replay.yml
 - scope: [T130](https://github.com/harryy2510/openstorm/pull/142#issuecomment-7803263447) shared only two moving positions per traced block and [T131](https://github.com/harryy2510/openstorm/pull/141#issuecomment-7802707580) only the clamp in the second half. Reuse their drivers and reports read-only to compare M with P and R with U under one fixed sequence of real TypeScript span deliveries through mounted native preparation and paint, beyond the [immediate and every-ninth-step replay](https://github.com/harryy2510/openstorm/pull/115#issuecomment-7791308685).

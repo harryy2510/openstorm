@@ -1,0 +1,80 @@
+name: Recorded scroll replay
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/scroll-replay/**']
+permissions:
+  contents: read
+
+jobs:
+  scroll-replay:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/T134-scroll-replay' &&
+      github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      DIAG: scripts/perf/scroll-replay
+      REVIEWED: ${{ github.event.pull_request.head.sha }}
+      P: ba6a1ebdb4ee1a5004bdf2d34a7d1157adb37705
+      M: 34f33c3cb494039d8cb5540dfd20314e9075aac1
+      B: 294326bbce595180d01e0ad97c4cfcf3101b7e6d
+      HOOK: 6ea4b3538e4041d5409cf198e4e5f64a5b773cfe
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test
+          save-if: false
+      - name: Check opening, sources and negative controls
+        run: |
+          mkdir evidence
+          python3 -I "$DIAG/replay.py" guard
+          git fetch --no-tags --depth=2 origin "$M" "$HOOK"
+          git fetch --no-tags --depth=1 origin "$B"
+          python3 -I "$DIAG/tests.py" -v
+      - name: Build private locked targets with pinned GPUI
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for side in M P B; do
+            root="$RUNNER_TEMP/source-$side"
+            git worktree add --detach "$root" "${!side}"
+            (cd "$root" && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+            python3 -I "$DIAG/patch.py" "$root" "$side"
+            (cd "$root" && cargo build --locked --release -p storm-app --bin openstorm-scroll-work --features scroll-work)
+            cp target/release/openstorm-scroll-work "$RUNNER_TEMP/$side"
+            (cd "$RUNNER_TEMP" && shasum -a 256 "$side") >> evidence/builds.txt
+          done
+      - name: Reject a live race and a wrong replay window
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cd "$RUNNER_TEMP/source-B"
+          cargo test --locked --release -p storm-editor --features scroll-work --lib replay_scroll_delivery
+      - name: Exercise native controls and generate TypeScript
+        run: |
+          sed 's/dir.join("A")/dir.join("M")/' scripts/perf/native-scroll/sessions.rs > crates/storm-perf/tests/identity.rs
+          IDENTITY="$RUNNER_TEMP/identity" cargo test --locked -p storm-perf --test identity native_row_costs -- --exact
+          cp "$RUNNER_TEMP/identity" evidence/identity.txt
+          (cd "$RUNNER_TEMP" && shasum -a 256 10000.ts) > evidence/fixture.sha256
+      - name: record_scroll_delivery, replay_scroll_delivery and replay_scroll_pairs
+        run: python3 -I "$DIAG/replay.py" capture
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        id: evidence
+        with:
+          name: scroll-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        env:
+          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "[Reviewed head](https://github.com/$GITHUB_REPOSITORY/commit/$REVIEWED) [Run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT) [Evidence]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
