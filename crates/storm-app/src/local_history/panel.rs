@@ -26,8 +26,34 @@ pub(crate) struct Session {
     path: PathBuf,
     relative: PathBuf,
     _request: Task<()>,
+    source: Option<(Rope, u64)>,
+    _observer: Subscription,
+    #[cfg(test)]
+    hold: Option<freshness::Hold>,
     cancel: Arc<AtomicBool>,
     _events: Subscription,
+}
+
+impl Session {
+    fn comparison_current(&mut self, cx: &mut Context<MainWindow>) -> bool {
+        let Some((original, version)) = &self.source else {
+            return false;
+        };
+        let editor = self.editor.read(cx);
+        let buffer = editor.buffer();
+        if buffer.version() == *version && buffer.rope().is_instance(original) {
+            return true;
+        }
+        drop(buffer);
+        self.cancel.store(true, Ordering::Release);
+        self.source = None;
+        self.view.update(cx, |panel, cx| {
+            panel.clear_comparison(cx);
+            panel.status = "Editor changed. Select a saved version to compare again.".into();
+            cx.notify();
+        });
+        false
+    }
 }
 
 impl Drop for Session {
@@ -50,6 +76,20 @@ struct HistoryPanel {
     scroll: UniformListScrollHandle,
     status: String,
     restore: Option<Restore>,
+}
+
+impl HistoryPanel {
+    fn clear_comparison(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.restore = None;
+        // Releasing every aligned row can cost as much as walking the file.
+        if !self.rows.is_empty() {
+            let rows = std::mem::take(&mut self.rows);
+            cx.background_executor()
+                .spawn(async move { drop(rows) })
+                .detach();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +232,14 @@ impl MainWindow {
         }
     }
 
+    pub(crate) fn close_history_for_move(&mut self, from: &Path, cx: &mut Context<Self>) {
+        if let Some(session) = &self.local_history_panel
+            && session.path == from
+        {
+            self.close_local_history(cx);
+        }
+    }
+
     fn close_local_history(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.local_history_panel.take() else {
             return;
@@ -199,11 +247,9 @@ impl MainWindow {
         let view = session.view.clone();
         drop(session);
         // The dock retains even its hidden views. Release the snapshot and diff too.
-        view.update(cx, |panel, _| {
-            panel.restore = None;
-            panel.rows = Vec::new();
+        view.update(cx, |panel, cx| {
+            panel.clear_comparison(cx);
             panel.versions = Vec::new();
-            panel.selected = None;
         });
         if let Some(dock) = &self.dock
             && dock.read(cx).state().panel(Slot::Bottom) == Some(PANEL)
@@ -272,12 +318,24 @@ impl MainWindow {
                 cx.notify();
             });
         });
+        // Plain text editors and their splits notify even without language services.
+        let observer = cx.observe(&editor, |this, editor, cx| {
+            if let Some(session) = &mut this.local_history_panel
+                && session.editor == editor
+            {
+                session.comparison_current(cx);
+            }
+        });
         self.local_history_panel = Some(Session {
             view: panel.clone(),
             editor,
             path,
             relative,
             _request: request,
+            source: None,
+            _observer: observer,
+            #[cfg(test)]
+            hold: None,
             cancel: Arc::default(),
             _events: events,
         });
@@ -301,13 +359,14 @@ impl MainWindow {
         let had_bom = session.editor.read(cx).buffer().has_bom();
         session.cancel.store(true, Ordering::Release);
         session.cancel = Arc::default();
+        session.source = Some((original.clone(), version));
         let cancel = Arc::clone(&session.cancel);
+        let ticket = cancel.clone();
         let relative = session.relative.clone();
         let view = session.view.clone();
         view.update(cx, |view, cx| {
+            view.clear_comparison(cx);
             view.selected = Some(id);
-            view.restore = None;
-            view.rows.clear();
             view.status = "Loading comparison…".into();
             cx.notify();
         });
@@ -323,6 +382,9 @@ impl MainWindow {
                 || bytes.len() > storm_git::MAX_COMPARISON_BYTES
             {
                 return Err("File is too large to compare".into());
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err("Comparison cancelled".into());
             }
             let stored = Buffer::from_bytes(&bytes).map_err(|error| error.to_string())?;
             let bom_unchanged = stored.has_bom() == had_bom;
@@ -348,37 +410,61 @@ impl MainWindow {
             };
             Ok((rows, first_change, restore, status))
         });
-        session._request = cx.spawn(async move |_, cx| {
+        #[cfg(test)]
+        let hold = session.hold.take();
+        session._request = cx.spawn(async move |this, cx| {
             let result = read.await;
-            view.update(cx, |view, cx| {
-                match result {
-                    Ok((rows, first_change, restore, status)) => {
-                        view.rows = rows;
-                        view.restore = restore;
-                        view.status = status.into();
-                        if let Some(row) = first_change {
-                            view.scroll.scroll_to_item(row, ScrollStrategy::Top);
-                        }
-                    }
-                    Err(error) => view.status = error,
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.ready.send(result.is_ok()).unwrap();
+                hold.release.await.unwrap();
+            }
+            let _ = this.update(cx, |this, cx| {
+                let current = this.local_history_panel.as_mut().is_some_and(|session| {
+                    Arc::ptr_eq(&session.cancel, &ticket) && session.comparison_current(cx)
+                });
+                if !current {
+                    cx.background_executor()
+                        .spawn(async move { drop(result) })
+                        .detach();
+                    return;
                 }
-                cx.notify();
+                view.update(cx, |view, cx| {
+                    match result {
+                        Ok((rows, first_change, restore, status)) => {
+                            view.rows = rows;
+                            view.restore = restore;
+                            view.status = status.into();
+                            if let Some(row) = first_change {
+                                view.scroll.scroll_to_item(row, ScrollStrategy::Top);
+                            }
+                        }
+                        Err(error) => view.status = error,
+                    }
+                    cx.notify();
+                });
             });
         });
     }
 
     fn restore_local_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = &self.local_history_panel else {
+        let Some(session) = &mut self.local_history_panel else {
             return;
         };
+        if !session.comparison_current(cx) {
+            return;
+        }
         let Some(restore) = session.view.update(cx, |view, _| view.restore.take()) else {
             return;
         };
+        session.source = None;
+        let editor = session.editor.clone();
         let edits = vec![(0..restore.original.len_chars(), restore.text)];
         let view = session.view.clone();
-        let restored = self.tabs().active_path() == Some(session.path.as_path())
-            && self.editor() == Some(&session.editor)
-            && session.editor.update(cx, |editor, cx| {
+        let active = self.panes.active_tabs().active_path() == Some(session.path.as_path());
+        let restored = active
+            && self.editor() == Some(&editor)
+            && editor.update(cx, |editor, cx| {
                 let buffer = editor.buffer();
                 if buffer.version() != restore.version || !buffer.replacements_fit_history(&edits) {
                     return false;
@@ -387,8 +473,8 @@ impl MainWindow {
                 editor.apply_replacements(&restore.original, edits, cx)
             });
         view.update(cx, |view, cx| {
+            view.clear_comparison(cx);
             view.status = if restored {
-                view.rows.clear();
                 "Restored in editor. Undo to bring back your previous text.".into()
             } else {
                 "Could not apply this preview. Select the version again to compare with the current editor.".into()
@@ -602,5 +688,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod freshness;
 #[cfg(test)]
 mod moves;

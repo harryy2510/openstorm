@@ -1343,7 +1343,7 @@ Start T160, T161, T163 and T164 independently. T160 and T161 use separate module
   - Link bounded sanitized records, builds, patches, hashes, runner image, reviewed SHA, run and attempt even on failure. Report missing evidence and probe effects. No diagnostic clears a finding. Any product fix needs a demonstrated mechanism, failing regression test, fresh ordinary gate and exact-head reviews.
 
 ### T163 Invalidate stale Local History comparisons
-- status: todo
+- status: done
 - needs: T61, T157
 - crates: storm-app (local_history/panel.rs, editor_panes.rs and mounted tests)
 - scope: [The panel publishes a completed diff unconditionally](https://github.com/harryy2510/openstorm/blob/228752a0c557d258700fee547f1f2ccfb0b2a823/crates/storm-app/src/local_history/panel.rs#L292-L366) and checks freshness only on Restore. Cancel comparisons and retire old rows and Restore when the source changes, including [a move of the same editor](https://github.com/harryy2510/openstorm/blob/228752a0c557d258700fee547f1f2ccfb0b2a823/crates/storm-app/src/editor_panes.rs#L28-L51), per SPEC Cancellation.

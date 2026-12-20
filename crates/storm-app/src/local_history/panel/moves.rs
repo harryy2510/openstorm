@@ -494,3 +494,77 @@ async fn history_move_repeated_separator(cx: &mut TestAppContext) {
     versions(&reopen(), TO, &[None, Some(DISK.as_bytes())]);
     fs::remove_dir_all(fixture).unwrap();
 }
+
+#[gpui_kit::test]
+async fn history_compare_move(cx: &mut TestAppContext) {
+    let fixture = crate::tests::temp_project("history-compare-move");
+    let root = fixture.join("project");
+    let history = Arc::new(LocalHistory::new(&root, &fixture.join("history")));
+    let (window, mut cx) = mount(cx, &history).await;
+    let earlier = history
+        .with_history(|stored| stored.saved(Path::new(FROM), b"\xef\xbb\xbfearlier\n"))
+        .unwrap()
+        .unwrap();
+    cx.dispatch_action(crate::SplitVertically);
+    cx.run_until_parked();
+    let show = |cx: &mut VisualTestContext, path: &str, id: Option<u64>| {
+        cx.dispatch_action(ShowLocalHistory);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                assert_eq!(session.path, root.join(path));
+                assert_eq!(session.relative, Path::new(path));
+                let versions = &session.view.read(cx).versions;
+                let id = id.unwrap_or_else(|| versions[0].id);
+                assert!(versions.iter().any(|entry| entry.id == id));
+                view.compare_local_history(id, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |view, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                let panel = session.view.read(cx);
+                let text = match path {
+                    FROM => "earlier\n",
+                    _ => &DISK[3..],
+                };
+                assert_eq!(panel.restore.as_ref().unwrap().text, text);
+                assert!(!panel.rows.is_empty());
+                (session.view.clone(), session.cancel.clone())
+            })
+            .unwrap()
+    };
+    let retired = |cx: &VisualTestContext, old: Entity<HistoryPanel>, cancel: Arc<AtomicBool>| {
+        assert!(cancel.load(Ordering::Acquire));
+        old.read_with(cx, |panel, _| {
+            assert!(panel.restore.is_none());
+            assert!(panel.rows.is_empty());
+            assert!(panel.versions.is_empty());
+        });
+        window
+            .read_with(cx, |view, _| assert!(view.local_history_panel.is_none()))
+            .unwrap();
+    };
+
+    let (old, cancel) = show(&mut cx, FROM, Some(earlier.id));
+    preview(window, &mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    retired(&cx, old, cancel);
+    let (moved, cancel) = show(&mut cx, TO, None);
+    cx.dispatch_action(crate::git_panel::ToggleGit);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-cmd-z");
+    cx.run_until_parked();
+    retired(&cx, moved, cancel);
+    window
+        .read_with(&cx, |view, cx| {
+            let dock = view.dock.as_ref().unwrap().read(cx);
+            assert_eq!(dock.state().panel(Slot::Bottom), Some("git"));
+        })
+        .unwrap();
+    show(&mut cx, FROM, Some(earlier.id));
+    fs::remove_dir_all(fixture).unwrap();
+}
