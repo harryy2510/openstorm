@@ -284,7 +284,7 @@ fn find_cancel_last() {
 }
 
 // Observe the real handle, including reads made inside read_to_string.
-pub(super) fn opened(file: &mut impl Read) -> impl Read {
+pub(super) fn opened(file: impl Read) -> impl Read {
     let short = TRACE.with_borrow(|trace| {
         trace.as_ref().is_some_and(|trace| {
             trace.stop == Some(ReadDone(3)) && trace.events.contains(&Metadata(MAX_FILE_BYTES))
@@ -368,7 +368,8 @@ fn find_cancel_after_read() {
     for mode in [Ordinary, Staged] {
         for stop in [ReadDone(len), ReadDone(0)] {
             let run = mode.run(&dir, Some(stop), 10);
-            let mut events = vec![Metadata(len as u64), Open, Opened, ReadSource, ReadDone(len)];
+            let metadata = Metadata(len as u64);
+            let mut events = vec![metadata, Open, Opened, ReadSource, ReadDone(len)];
             let mut stages = opened_stages();
             stages.bytes_read = len as u64;
             stages.initial_read = single_cost(5);

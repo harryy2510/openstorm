@@ -201,6 +201,8 @@ In a mounted editor, hold the completed output, scroll back and let the view set
 
 Return false inside each match iterator to stop a dense line (grep-matcher 0.1.10 `src/lib.rs:625-638,749-763`). Stop the sink too so it will not request another line. In `crates/storm-search/src/find/cancellation.rs:30-43` the test thread records completed previews and capture expansions and cancels at a chosen event. Check collection separately from delivery. For large files check one open followed by streaming in both Find modes.
 
+Wrap the opened handle to observe successful [reads](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) inside snapshot loading (`crates/storm-search/src/find/cancellation.rs:287-313`). A short read can leave more input. Cancel on its return and check the event sequence through the last completed operation, including zero bytes for EOF (`find_cancel_after_read` and `replace_cancel_chunks`).
+
 ## Find line endings
 
 Ropey 1.6.1 with `cr_lines` counts CR, LF and CRLF as line breaks (`src/lib.rs:129-149`). grep-matcher 0.1.10 CRLF mode recognizes LF and CRLF (`src/lib.rs:215-222`). For grep-searcher 0.1.18 test both the rolling reader and slice paths (`src/searcher/mod.rs:806-848`). Split the same input at every byte and assert raw counts, line numbers and previews. Change only a lone CR to LF to check that replacement fingerprints cover the original endings (`crates/storm-search/src/find.rs`, `find_cr_lines` and `find_cr_stream`).

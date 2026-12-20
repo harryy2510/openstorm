@@ -1459,7 +1459,7 @@ Start T174 through T177 independently. These cases follow from current product p
 For each fix, link the failing case on the old behavior and the passing correction in Actions, exact head, tested merge, supplying main and fresh ordinary paired Mac report. Keep independent reviews, D14, D15, all workloads and controls, published builds and reference budgets intact. No new diagnostic runs.
 
 ### T174 Stop Find and Replace reads when a query is cancelled
-- status: todo
+- status: done
 - needs: T155, T159, T164
 - crates: storm-search (find.rs and find/cancellation.rs)
 - scope: After [open and the first small read](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-search/src/find.rs#L319-L370), cancellation can still lead to another read or slice match. Check cancellation between successful operations in ordinary and staged Find and during [Replace snapshot reads](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-search/src/find.rs#L184-L200), leaving T133's interrupted reads on #146.
