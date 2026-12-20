@@ -1407,6 +1407,49 @@ In block one run ES, EE, SS, SE with visit probes off, then the same list on. In
   - `editor_find_join` drives fake launches through collection and reporting in agent-scripts. Bind actual argv, order, fresh private work directories, tickets, reports and journals to the fixed schedule. Check one unchanged 50,000-file snapshot and fixed app path and digests before and after each invocation. Fail inconclusive on drift, timeout, overlap, substitutions or incomplete evidence. Preserve the failed slot without retry, replacement or partial comparison.
   - Link bounded sanitized records, patches, hashes, runner image, reviewed SHA, run and attempt even on failure. Report carryover and probe limits. Hand sensitivity or unresolved differences to the DM. Both original sides followed editor work. Attribution needs evidence differentiating those sides. No result clears #159 or another failure. Any fix still requires a demonstrated mechanism, failing Actions regression case, passing correction, unchanged ordinary gate and fresh independent exact-head reviews.
 
+### M4 Typing during the #191 slowdown
+
+Keep [T166 attempt 1](https://github.com/harryy2510/openstorm/pull/191#issuecomment-7893207920) open. In [six ordinary sessions](https://github.com/harryy2510/openstorm/actions/runs/50666821751/artifacts/17382742662) pooled p99 rose from 5.166 to 6.874 ms with no misses. None of the late ordinals in the [separate candidate controls](https://github.com/harryy2510/openstorm/actions/runs/50666821751/artifacts/17384070867) was late in those candidate sessions. We need both revisions traced within the same slow comparison.
+
+A is supplying main `6c9cc4ce63eeecfa7acca12f9a9c52d454818b83` (50660339290). B is tested merge `d30df9ee6eaac88d0af2aec463a47a90f170687e` (50666821751). Its first parent 6884ca0 did not supply the baseline. Verify B's tree `8ed3a31ef4c07190f7bba18943aa45257b6df688` against head c9894ca even if the merge ref moves. Keep original identities separate from diagnostic run IDs and rebuilt binary hashes.
+
+Start T170 through T172 independently with separate modules and agent-scripts registrations. Only T173 captures. T145 observes scroll on other revisions. Leave its hooks, T166, T169, ordinary CI, T123 controls, published builds, D14, D15, SPEC budgets and T66/T67 unchanged.
+
+Use one fixed [paired invocation](https://github.com/harryy2510/openstorm/blob/c9894ca/.github/workflows/ci.yml#L220-L232) per two letters (candidate slot then baseline slot). Run BA, AA, BB, AB with tracing off, then AB, BB, AA, BA on. Use the same T123 executable per revision in both modes. Keep both roles in the same mode. No injected delay or timing-based selection.
+
+### T170 Observe Type children in the paired editor sequence
+- status: todo
+- needs: T95, T123, T165
+- crates: scripts/perf/typing-pairs (driver patch and tests), scripts/agent/test.sh
+- scope: Add a disposable adapter to the identical A/B storm-perf sources. Reuse T165's E event contract and the child observation pattern from [#191](https://github.com/harryy2510/openstorm/blob/c9894ca/scripts/perf/find-editor/driver_mount.rs) without the Find patches or same-path restriction.
+- done when: `typing_pair_driver` exercises the mounted helpers with controlled children. Preserve search preparation, both warmups, three rounds of five alternating startup and opposite open pairs with continuous parity, then Type and Scroll per target with round two reversed. Record actual launches and completions through the first picker launch for T165, retaining the original search, analysis and 30 s idle per target. Reject changed patch sites, lost events and failed children.
+  - `typing_pair_outputs` binds each raw keystrokes event to invocation, round, position, role, executable, PID and a fresh private destination. Set OPENSTORM_TYPE_TRACE only for the six Type children when on. Test distinct and identical targets, leaked settings, stale paths and bounded failure output. Keep timers and workloads intact. Supply a mounted Actions preflight.
+
+### T171 Bind both revisions' typing traces to their own frames
+- status: todo
+- needs: T125, T165
+- crates: scripts/perf/typing-pairs (decoder and tests), scripts/agent/test.sh
+- scope: Join synthetic T170 records to T165 sessions and T95 slices. Reuse [T123 reconciliation](https://github.com/harryy2510/openstorm/blob/c9894ca/crates/storm-perf/tests/type_trace.rs#L48-L95) and the [T125 focused edit endpoint](https://github.com/harryy2510/openstorm/blob/c9894ca/crates/storm-app/src/perf/typing.rs#L34-L112) unchanged.
+- done when: `typing_pair_binding` checks both reports, six Type launches, raw samples_us, misses and exactly one matching PID/path trace per on launch, none off. Reject switched roles or rounds, reused evidence, altered slices and missing or extra records even for AA and BB.
+  - `typing_pair_phases` checks ordinals 0 through 999, wall, UI thread and process CPU in callback order through the next key. For deferred paint split dispatch and return to paint. For synchronous paint show start to paint and separate paint to return outside D14. Check exact nanoseconds, truncate once to sample microseconds, preserve null middle and final misses. Test tied stamps, process CPU above wall, reversed clocks, overflow and fractional boundaries.
+
+### T172 Compare typing tails at matched launch positions
+- status: todo
+- needs: T125, T165
+- crates: scripts/perf/typing-pairs (schedule, report and tests), scripts/agent/test.sh
+- scope: Compare synthetic T171 slots by revision in both role orders. Show B minus A within each AB and BA round, then match across AB and BA by mode, round and actual position alongside AA and BB second minus first.
+- done when: `typing_pair_slowdown` pins all 48 sessions. Show per-session and pooled p50, p99, misses and counts over 8 ms. Flag B slowdown per cross invocation only when both pooled B against pooled A and every B session against the worst A session exceed 5% and 0.5 ms as in D15. Test the original six values, equality, pooled-only excess, reversed order, mode-only effects and missing or duplicate slots.
+  - `typing_pair_tail` shows signed B minus A phase and CPU differences at equal traced ordinals within rounds and across orders, including both sides' p99 tails, ties and all paints above 8 ms. Keep missing paints, different callback orders and absent on-time matches explicit. Test slower dispatch, longer post-dispatch wall with flat UI CPU, synchronous paint and shifted late ordinals. Never infer off ordinals across misses, subtract probe costs or transfer phases between sessions.
+
+### T173 Capture one bounded two-revision typing comparison
+- status: todo
+- needs: T170, T171, T172
+- crates: scripts/perf/typing-pairs (integration and tests), .github/workflows/typing-pairs.yml, scripts/agent/test.sh
+- scope: Join the three paths on one fresh GitHub-hosted arm64 Mac with one disposable locked driver and two locked openstorm-type-trace builds. Use T150's guarded opening pattern and T165 read-only.
+- done when: `typing_pair_opening` tests independent review before opening agent/T173-typing-pairs, exact Independent GO head and checkout, same-repo owner PR to main, opening attempt one only, pinned actions, contents read only, no persisted credentials, secrets or shared caches. Verify trees, toolchain, dependencies, patch and executable hashes and mounted preflight before capture.
+  - `typing_pair_join` drives fake launches through the full schedule. Check actual argv, private work paths, fixed search fixture, generated inputs, first highlight, 1,000 keys on 5000.ts, ordinary 10,000-line scroll, all 74 editor children and 12 T95 entries per invocation, both reports and idle identities. Reject substitution, timeout, incomplete or reused evidence. Upload bounded sanitized logs, records, hashes, patch, runner image, reviewed head, run and attempt even on failure.
+  - Stop after eight invocations or first invalid capture. Link all results to #191. Without a traced slowdown in both orders corroborated off, or if an absolute AA or BB p99 gap equals or exceeds the cross gap in the same round and mode or ambiguous phase evidence, report inconclusive and stop. No replacement slots, retries, automatic follow-up captures, historical attribution or gate clearance. Return any reproducible excess for mechanism review. A fix needs a demonstrated cause, failing regression case, passing correction, fresh ordinary gate and independent reviews.
+
 ### T66 M4 engineering and candidate gate
 - status: todo
 - needs: T47, T57, T65, T89, T94, T98, T100, T101, T106, T109, T117, T124, T125, T133, T155, T156, T157, T159, T163, T164
