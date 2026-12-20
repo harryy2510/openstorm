@@ -205,6 +205,8 @@ In each A trace, triples are elapsed, UI thread CPU and process CPU in ns. Elaps
 
 For every traced interval above 8,000,000 ns, compare the phase triples with on-time observations at that ordinal. For deferred paint, sum `dispatch_ns` and `to_paint_ns`. For synchronous paint, only `start_to_paint_ns` counts toward D14. The following `paint_to_return_ns` completes the dispatch. An empty on-time list means no match. Process CPU includes other threads and may exceed elapsed time. Keep probe costs in the observations. These controls cannot establish a cause, clear #120 or replace D15.
 
+For a paired invocation, pass both reports and independently expected preparation and targets to `scripts/perf/typing-pairs/binding.py:63-117`. Join the six raw events by launch sequence, role, position, PID and private trace path even if both targets are the same. Check the original microseconds against the T95 slice using the producer conversion (`crates/storm-perf/src/session.rs:217-228`). Trace ordinals retain null misses. Off has no ordinal evidence.
+
 ## Focused typing paints (T125)
 
 GPUI 0.3.16 redraws a dirty window before picking the key dispatch path (`src/window.rs:6972-6979`). A handled key alone cannot prove insertion (`:6503-6525`). [One diagnostic](https://github.com/harryy2510/openstorm/pull/120#issuecomment-7795317134) caught 214 early endpoints in 1,000 attempts. It does not explain the earlier #120 failure.
