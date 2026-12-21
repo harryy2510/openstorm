@@ -111,7 +111,8 @@ const https = 'https://example.org/start.mjs';
 
 function receiverFrame(file, method) {
   const type = 'render(preview/v2)';
-  const Receiver = { [type]: class {} }[type];
+  // A literal key gives V8 the constructor's debug name at parse time.
+  const Receiver = { 'render(preview/v2)': class {} }[type];
   const receiver = new Receiver();
   assert.equal(receiver.constructor.name, type);
   receiver.draw = runInThisContext('(function draw() { return (\n        new Error()); })', {
