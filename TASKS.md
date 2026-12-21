@@ -1646,7 +1646,7 @@ T139 must still wait for [T142 on #159](https://github.com/harryy2510/openstorm/
   - `live_native_work` checks unique injection sites and actual body and gutter cache hits, platform misses, attributed runs, glyph and sprite identities. Exclude changed equal-count native work from traced cross-launch matches without rewriting the replay tape. Keep T131's synthetic 38 versus 10 requests with 28 borrowed and ten identical misses eligible. Supply mounted `live_native_delivery` for T139 on each path. Check clipped sprites, tabs and raster misses on the native backend.
 
 ### T193 Bind the live schedule to fresh processes and immutable inputs
-- status: todo
+- status: done
 - needs: T134, T141, T184
 - crates: scripts/perf/scroll-live (launch adapter and controlled child tests), scripts/agent/test.sh
 - scope: Drive controlled children from [T141's schedule](https://github.com/harryy2510/openstorm/blob/1c5c1aae0d0cc2fabbcfd7f1f90c7ddce467bfad/scripts/perf/scroll-live/contrasts.py#L32-L38) and supply observed slot keys, PIDs and independent expected bindings to T139. Replace T134's single shared P tape in this adapter only.

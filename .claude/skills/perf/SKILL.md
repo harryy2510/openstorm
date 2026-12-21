@@ -235,6 +235,14 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 
 [XNU f6217f8](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/sched_prim.c#L933-L935) emits the target and wait result in arguments 1 and 3. Switches use argument 2 (3000, 3146). At that revision `osfmk/kern/thread.c:1149,1587` records termination and creation, `kern_types.h:88-89` distinguishes normal wake from timeout, and `timer_call.c:1014-1043` brackets the callout. Check the write descriptor at `bsd/dev/arm/systemcalls.c:548-552` with syscall 4 in `bsd/kern/syscalls.master`. A generic write context cannot prove a sender outside the controlled pipes.
 
+## Live scroll launch order (T193)
+
+Use the independently reviewed opening head for checkout. [GitHub sets GITHUB_SHA to the merge](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). Supply both to `scripts/perf/scroll-live/launch.py:68-89`, together with the actual source history, dependency hashes and independently pinned patches. T139 collects these inputs. Put P, M, B and 10000.ts beside the patch directory. Reserve a new private work path on each run.
+
+Keep the capture tag in SYNTAX_SLOT for all three launches. Only playbacks get REPLAY_FILE. Every child gets a distinct OPENSTORM_SCROLL_TICKET. Emit one bounded JSON observation on stdout. For live and playback, check the envelope's ticket, pid, tag and run against the launch and hash those same bytes. Leave the journal payload to T139 (`launch.py:160-172`).
+
+Require the exclusive log to remain empty until the parent writes. Flush and read back the exact bytes. Compare the open descriptor from [fstat](https://docs.python.org/3/library/os.html#os.fstat) with the path using [samestat](https://docs.python.org/3/library/os.path.html#os.path.samestat) and check size separately (`launch.py:42-49,175-184`). Keep that identity through the final directory check. Return observed keys, PIDs, paths and independent T140 bindings only after the full schedule (`launch.py:187-264`). Never publish raw child output or partial comparisons.
+
 ## Recorded scroll replay (T134)
 
 In the disposable builds, gap 0 precedes the first highlighted paint. Gaps 1 through 1,000 precede the respective ten-line dispatches. Gap 1,001 precedes the unmoved clamp. Release a single ready result after retiring the previous sample and before starting D14 (`scripts/perf/scroll-replay/patch.py:36-73`, B `crates/storm-app/src/perf.rs:386-395,430-465`). Compare the actual accepted runs and painted palettes with the first P capture. The tape fixes delivery boundaries and excludes live scheduling cost. Neither contrast can establish ordinary causation or clear an earlier failure.
