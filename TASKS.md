@@ -1532,7 +1532,7 @@ Start T181, T182 and T183 independently. T184 combines T181 and T182. These are 
 Use T184 for T139's live input. Keep [T142 blocked on #159](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7891748076) and T158 required before T139, including the full T142 join. T139 still owns playback, native phases, source preflight and its sole capture. T144 adapts the validated hooks after T139 and T143. T145 uses T183 after T144 and T165. T162 uses that driver with T160 and T161 after T145. Preserve all original needs, PRs, attempts, tests and captures, including the stop after T173. Keep #115 Find and #126 idle separate. No historical attribution or clearance. Any fix still needs a demonstrated mechanism, failing Actions case, passing correction, fresh ordinary gate and independent exact-head reviews. Keep D14, D15, all workloads and controls, published builds, reference budgets and T66/T67 unchanged.
 
 ### T181 Record ordered scroll events across foreground and worker callbacks
-- status: todo
+- status: done
 - needs: T140, T158
 - crates: scripts/perf/scroll-live (Rust recorder and emitter tests), scripts/agent/test.sh
 - scope: Add the bounded in-memory producer for [timeline.py](https://github.com/harryy2510/openstorm/blob/caaf537fc10cecba411941556e5a6f5798516631/scripts/perf/scroll-live/timeline.py#L1-L8). Reserve sequence, movement and stage at observation across the editor and its worker, retaining typed payloads for conversion off-thread after timing.
