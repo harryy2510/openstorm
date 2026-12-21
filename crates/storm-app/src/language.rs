@@ -21,10 +21,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUEUED_REQUESTS: usize = 8;
 
+type Dispatch = Box<dyn FnOnce(&mut ProjectSession) -> Result<(), storm_lsp::Error> + Send>;
+
 struct LanguageJob {
     path: PathBuf,
     source: Rope,
-    dispatch: Box<dyn FnOnce(&mut ProjectSession) + Send>,
+    dispatch: Dispatch,
 }
 
 enum BatchError {
@@ -215,11 +217,21 @@ impl MainWindow {
             path: path.clone(),
             source,
             dispatch: Box::new(move |session| {
-                if !sender.is_canceled() {
-                    let encoding = session.position_encoding().clone();
-                    let reply = request(session, &path).map(|request| (request, encoding));
-                    let _ = sender.send(reply);
+                if sender.is_canceled() {
+                    return Ok(());
                 }
+                let sender = Arc::new(sender);
+                let owner = Arc::downgrade(&sender);
+                session.cancel_wait_if(move || owner.upgrade().is_none_or(|tx| tx.is_canceled()));
+                let encoding = session.position_encoding().clone();
+                let reply = request(session, &path).map(|request| (request, encoding));
+                let expired = matches!(reply, Err(storm_lsp::Error::Timeout));
+                let sender = Arc::into_inner(sender).expect("only the worker owns the sender");
+                let _ = sender.send(reply);
+                if expired {
+                    return Err(storm_lsp::Error::Timeout);
+                }
+                Ok(())
             }),
         });
         self.run_language(cx);
@@ -305,6 +317,13 @@ impl MainWindow {
                 }
                 None => return Ok(None),
             };
+            session.begin_batch(Arc::clone(&stopped), IO_TIMEOUT, move |_request| {
+                #[cfg(all(test, unix))]
+                {
+                    let operation = if _request { "request" } else { "sync" };
+                    restart::saturated(&configuration.root, operation);
+                }
+            });
             for (path, snapshot) in changes {
                 if stopped.load(Ordering::Acquire) {
                     let _ = session.shutdown(IO_TIMEOUT);
@@ -314,10 +333,6 @@ impl MainWindow {
                     Some(snapshot) => session.sync(&path, snapshot.text()),
                     None => session.close(&path),
                 };
-                #[cfg(all(test, unix))]
-                if matches!(result, Err(storm_lsp::Error::Busy)) {
-                    restart::saturated(&configuration.root, "sync");
-                }
                 if reused && matches!(result, Err(storm_lsp::Error::Closed)) {
                     return Err(BatchError::Disconnected(requests));
                 }
@@ -336,7 +351,7 @@ impl MainWindow {
                     let _ = session.shutdown(IO_TIMEOUT);
                     return Ok(None);
                 }
-                (request.dispatch)(&mut session);
+                (request.dispatch)(&mut session)?;
             }
             Ok(Some(session))
         });

@@ -326,10 +326,9 @@ async fn language_restart_backpressure(cx: &mut TestAppContext) {
     let mut reply = app.queue();
     app.release();
     assert!(started.elapsed() < IO_TIMEOUT * 2);
-    assert!(matches!(
-        reply.try_recv(),
-        Err(_) | Ok(Some(Err(Error::Timeout)))
-    ));
+    let full = fs::read_to_string(app.root.join("full")).unwrap();
+    assert_eq!(full, "request");
+    assert!(matches!(reply.try_recv(), Ok(Some(Err(Error::Timeout)))));
     app.update(|view, _| {
         assert!(view.language.running.is_none());
         assert!(!view.language.live());
