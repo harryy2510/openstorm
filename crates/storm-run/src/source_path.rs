@@ -21,7 +21,7 @@ pub(crate) fn resolve(source: &str, frame: bool, cwd: &Path, project: &Path) -> 
 }
 
 fn local_file_path(url: &Url) -> Option<PathBuf> {
-    if !matches!(url.host_str(), None | Some("localhost")) {
+    if !matches!(url.host_str(), None | Some("localhost")) || url.path().ends_with('/') {
         return None;
     }
     // Node requires complete escapes and forbids encoded separators in the pathname.
@@ -36,7 +36,12 @@ fn local_file_path(url: &Url) -> Option<PathBuf> {
     }
     // Unix file conversion decodes once but accepts arbitrary bytes.
     let path = url.to_file_path().ok()?;
-    path.to_str()?;
+    let decoded = path.to_str()?;
+    // url 2.5.9 appends a slash even on Unix for drive-like suffixes such as "report:".
+    // The pathname checks above rule out both literal and encoded trailing slashes.
+    if cfg!(unix) && let Some(file) = decoded.strip_suffix('/') {
+        return Some(PathBuf::from(file));
+    }
     Some(path)
 }
 
@@ -85,6 +90,24 @@ mod tests {
         let literal = plant(&cwd, "dir%2Fmain.mjs");
         let escaped = format!("file://{}/dir%252Fmain.mjs", cwd.display());
         plant(&cwd, &escaped);
+
+        for (name, encoded) in [
+            ("report:", "report%3A"),
+            ("report|", "report%7C"),
+            ("report%3A", "report%253A"),
+            ("report%7C", "report%257C"),
+        ] {
+            let file = plant(&cwd, name);
+            let source = format!("file://{}/{encoded}", cwd.display());
+            plant(&cwd, &source);
+            for frame in [false, true] {
+                let lookup = |source: &str| resolve(source, frame, &cwd, &root);
+                assert_eq!(lookup(&source).as_ref(), Some(&file));
+                assert_eq!(lookup(&format!("{source}?q=/#/")).as_ref(), Some(&file));
+                assert_eq!(lookup(&format!("{source}/")), None);
+                assert_eq!(lookup(&format!("{source}/?q=1")), None);
+            }
+        }
 
         for bad in ["bad%ZZ.mjs", "bad%2Z.mjs", "bad%", "bad%2"] {
             let file = plant(&cwd, bad);
