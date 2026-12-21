@@ -68,6 +68,73 @@ def child(order):
            "body": {"threadId": 1}})
 
 
+def inspection(held, mode):
+    seq = 0
+
+    def send(kind, **fields):
+        nonlocal seq
+        seq += 1
+        write(dict(type=kind, seq=seq, sessionId="worker", **fields))
+
+    def request(command):
+        req = read()
+        assert req["command"] == command and req["sessionId"] == "worker"
+        return req
+
+    def reply(req, success=True, **body):
+        send("response", command=req["command"], request_seq=req["seq"],
+             success=success, body=body)
+
+    def stop(delay):
+        send("event", event="stopped", body={"threadId": 1, "reason": "breakpoint"})
+        stack = request("stackTrace")
+        assert stack["arguments"]["threadId"] == 1
+        if delay == "stackTrace":
+            return stack
+        reply(stack, stackFrames=[{"id": 2, "name": "main", "line": 1, "column": 1}])
+        scopes = request("scopes")
+        assert scopes["arguments"]["frameId"] == 2
+        if delay == "scopes":
+            return scopes
+        reply(scopes, scopes=[{"variablesReference": 3}])
+        if held == "evaluate":
+            watch = request("evaluate")
+            assert watch["arguments"]["frameId"] == 2
+            if not delay:
+                reply(watch, result="42")
+        variables = request("variables")
+        assert variables["arguments"]["variablesReference"] == 3
+        if delay == "variables":
+            return variables
+        reply(variables, variables=[{"name": "x", "value": "42"}])
+        if delay == "evaluate":
+            return watch
+
+    if mode == "startup":
+        reply(request(held), False, error={"format": "startup failed"})
+        return
+
+    old = stop(held)
+    if mode == "replace":
+        send("event", event="output", body={"output": "held"})
+        new = request("evaluate")
+        assert new["arguments"] == old["arguments"]
+        reply(new, result="42")
+    elif mode == "again":
+        send("event", event="continued", body={"threadId": 1})
+        stop(None)
+    elif mode != "current":
+        send("event", event=mode, body={"threadId": 1})
+    send("event", event="output", body={"output": "real output"})
+    reply(old, False, error={"format": "error" + "!" * 1024})
+    sys.stdin.buffer.read()
+
+
+if len(sys.argv) == 3:
+    inspection(*sys.argv[1:])
+    sys.exit(0)
+
+
 if len(sys.argv) > 1:
     child(sys.argv[1])
     sys.exit(0)

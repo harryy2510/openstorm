@@ -228,3 +228,7 @@ For comparison races, hold the publisher after the worker returns and signal whe
 ## Project replacement history
 
 Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` before adding the tab. This keeps undo history while matching disk. Order the mounted preview plans before Apply so directory enumeration cannot hide partial staging (`crates/storm-app/src/project_find.rs:771-856`). Check the complete group after no-op filtering with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`).
+
+## Delayed debugger replies
+
+Reuse thread, frame and variable IDs at the second stop. The [DAP schema](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) limits variable references to the suspension. Have the stdio peer emit an output event before releasing the held response (`crates/storm-debug/src/mock_adapter.py:71-122`). Drain the notification, deliver that response alone and inspect both pending maps, the outgoing sequence, the state revision and the notification queue (`crates/storm-debug/src/client/tests/stale.rs:41-69`).

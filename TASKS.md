@@ -1476,7 +1476,7 @@ For each fix, link the failing case on the old behavior and the passing correcti
   - `project_replace_undo_fit` checks a group exceeding D12 only in aggregate, then narrows the preview and applies successfully. Verify exact UTF-8, BOM and mixed endings after one undo per file. Keep no-op filtering, whole-plan stale rejection, queued input and save guards and the 32 MiB bounds.
 
 ### T176 Discard obsolete debugger inspection failures
-- status: todo
+- status: done
 - needs: T59, T109
 - crates: storm-debug (client.rs and controlled adapter tests)
 - scope: [Failed watch replies fall through to Console](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-debug/src/client.rs#L536-L568) after a watch change or resume. Apply the [success path's revision checks](https://github.com/harryy2510/openstorm/blob/e9dde18241ca2ee255533e9ba52b20201ccb3bb9/crates/storm-debug/src/client.rs#L672-L739) to rejected watches, stack traces, scopes and variables before publishing errors.
