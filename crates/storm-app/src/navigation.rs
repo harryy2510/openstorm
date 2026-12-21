@@ -99,6 +99,8 @@ pub(super) struct Navigation {
     back: VecDeque<Bookmark>,
     forward: VecDeque<Bookmark>,
     cancellation: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold: Option<reload::Hold>,
 }
 
 impl Drop for Navigation {
@@ -262,8 +264,12 @@ impl MainWindow {
                     .collect()
             }
         });
+        #[cfg(test)]
+        let mut hold = self.navigation.hold.take();
         cx.spawn_in(window, async move |entity, cx| {
             let mut destinations = local.await;
+            #[cfg(test)]
+            reload::pause(&mut hold, false, &destinations).await;
             if destinations.is_empty() && !cancellation.load(Ordering::Acquire) {
                 let fallback = cx
                     .update(|_, cx| {
@@ -287,6 +293,8 @@ impl MainWindow {
                     .flatten();
                 if let Some(fallback) = fallback {
                     destinations = fallback.await;
+                    #[cfg(test)]
+                    reload::pause(&mut hold, true, &destinations).await;
                 }
             }
             if !cancellation.load(Ordering::Acquire) {
@@ -390,6 +398,9 @@ impl MainWindow {
 fn protocol_location(location: Location, encoding: &PositionEncodingKind) -> Option<Destination> {
     Destination::protocol(location.uri, location.range.start, encoding)
 }
+
+#[cfg(test)]
+mod reload;
 
 #[cfg(test)]
 mod tests {
