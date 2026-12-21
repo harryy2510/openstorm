@@ -497,3 +497,6 @@ mod tests {
         std::fs::remove_dir_all(project).unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+mod restart;
