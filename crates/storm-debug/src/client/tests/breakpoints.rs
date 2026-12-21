@@ -37,7 +37,7 @@ fn scenario(mode: &str, run: impl FnOnce(&mut Client<'_>, &Path)) {
         ..Target::default()
     };
     client.targets.insert(None, target());
-    if mode == "progress" {
+    if matches!(mode, "progress" | "encoding") {
         client.targets.insert(Some("worker".into()), target());
     }
     run(&mut client, &project);
@@ -93,6 +93,57 @@ fn debug_breakpoint_recovery() {
             }
             assert_eq!(client.targets[&None].acknowledged, client.breakpoints);
             errors(client, failures);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    for name in [b"a\xff.js", b"z\xff.js"] {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        scenario("encoding", |client, project| {
+            let z = project.join("z.js");
+            let invalid = project.join(OsStr::from_bytes(name));
+            fs::write(&z, "").unwrap();
+            fs::write(&invalid, "").unwrap();
+            assert_eq!(invalid.canonicalize().unwrap(), invalid);
+            let edit = |client: &mut Client<'_>, selection| {
+                let command = DebugCommand::SetBreakpoints(selection);
+                client.command(command).unwrap();
+                assert_eq!(client.replies.len(), 2);
+                receive(client);
+                receive(client);
+                drained(client);
+            };
+            let initial = Breakpoints::from([(z, [1].into())]);
+            edit(client, initial.clone());
+            edit(client, Breakpoints::new());
+            errors(client, 2);
+            for target in client.targets.values() {
+                assert_eq!(target.acknowledged, initial);
+            }
+            receive(client); // Neither target retried before the next edit.
+            let mut selection = Breakpoints::from([(invalid.clone(), [3].into())]);
+            edit(client, selection.clone());
+            for target in client.targets.values() {
+                assert!(target.acknowledged.is_empty());
+            }
+            let warning = format!("JavaScript debugging requires UTF-8 paths: {invalid:?}");
+            let check = |client: &Client<'_>, count: usize| {
+                let state = client.publish.state.lock().unwrap();
+                assert_eq!(state.console.len(), 2 + count);
+                for line in state.console.iter().skip(2) {
+                    assert_eq!(&**line, warning.as_str());
+                }
+            };
+            check(client, 1);
+            let b = project.join("b.js");
+            selection.insert(b.clone(), [7].into());
+            edit(client, selection);
+            check(client, 2);
+            let expected = Breakpoints::from([(b, [7].into())]);
+            for target in client.targets.values() {
+                assert_eq!(target.acknowledged, expected);
+            }
         });
     }
 }

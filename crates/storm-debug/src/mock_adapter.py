@@ -261,6 +261,24 @@ def breakpoint_peer(mode, project):
         root(a, [2], success=False)
         barrier(22)
         respond(request("disconnect", "worker"), "worker")
+    elif mode == "encoding":
+        z = project + "/z.js"
+
+        def both(path, lines, success=True):
+            pair = [read(), read()]
+            assert {req.get("sessionId") for req in pair} == {None, "worker"}
+            for req in pair:
+                replace(req, path, lines, success=success)
+
+        both(z, [1])
+        both(z, [], success=False)
+        assert all(files == {z: [1]} for files in state.values())
+        barrier(25)
+        both(z, [])
+        assert all(not files for files in state.values())
+        both(b, [7])
+        assert all(files == {b: [7]} for files in state.values())
+        respond(request("disconnect", "worker"), "worker")
     elif mode == "held":
         root(a, [1])
         for sent, latest in [(2, 4), (5, 4)]:

@@ -408,7 +408,7 @@ impl<'a> Client<'a> {
             launch,
             targets: HashMap::new(),
             replies: HashMap::new(),
-            breakpoints: bound_breakpoints(breakpoints),
+            breakpoints: bound_breakpoints(breakpoints, publish),
             pause: None,
             pause_revision: 0,
             watch_revision: 0,
@@ -872,7 +872,7 @@ impl<'a> Client<'a> {
     fn command(&mut self, command: DebugCommand) -> Result<(), Error> {
         let command = match command {
             DebugCommand::SetBreakpoints(replacement) => {
-                self.breakpoints = bound_breakpoints(replacement);
+                self.breakpoints = bound_breakpoints(replacement, self.publish);
                 for target in self.targets.values_mut() {
                     target.select(&self.breakpoints);
                 }
@@ -961,7 +961,8 @@ impl<'a> Client<'a> {
     }
 }
 
-fn bound_breakpoints(breakpoints: Breakpoints) -> Breakpoints {
+fn bound_breakpoints(breakpoints: Breakpoints, publish: &Publish) -> Breakpoints {
+    let mut reported = false;
     let mut bounded = Breakpoints::new();
     let mut remaining = MAX_BREAKPOINTS;
     for (path, mut lines) in breakpoints {
@@ -975,6 +976,15 @@ fn bound_breakpoints(breakpoints: Breakpoints) -> Breakpoints {
         let Ok(path) = path.canonicalize() else {
             continue;
         };
+        // Filter before queuing work for any target, including ones that
+        // will advance their queue from a reply to an earlier edit.
+        if let Err(error) = protocol_path(&path) {
+            if !reported {
+                publish.console(&format!("{error}: {path:?}"));
+                reported = true;
+            }
+            continue;
+        }
         let target = bounded.entry(path).or_default();
         let before = target.len();
         for line in lines {
