@@ -205,6 +205,8 @@ Wrap the opened handle to observe successful [reads](https://doc.rust-lang.org/s
 
 For [Interrupted](https://doc.rust-lang.org/std/io/trait.Read.html#errors), return the error before consuming input. A successful short read can still leave more data. Script each opened handle separately and record the request and current clock inside the reader (`crates/storm-search/src/find/cancellation.rs:313-375`). Check cancellation at the second error and on the next successful return, including zero bytes. In `check_costs` (`cancellation.rs:522-586`), every initial and EOF attempt advances the staged clock separately. Tail reads share the stream interval.
 
+A scripted short read caps the caller’s request. Even with sniffing disabled, encoding_rs_io 0.1.8 wraps the stream in BomPeeker and requests three bytes first (`src/lib.rs:164-173,384-387`, `src/util.rs:134-168`). grep-searcher 0.1.18 uses a 64 KiB line buffer and propagates read errors (`src/searcher/mod.rs:326-331,795-816`, `src/line_buffer.rs:6,418`). In `find_interrupted_prefix`, check the request and result together. After the three bytes of "én", six more reach CR. Interrupt the one-byte LF lookahead and the following read with LF pending.
+
 ## Find line endings
 
 Ropey 1.6.1 with `cr_lines` counts CR, LF and CRLF as line breaks (`src/lib.rs:129-149`). grep-matcher 0.1.10 CRLF mode recognizes LF and CRLF (`src/lib.rs:215-222`). For grep-searcher 0.1.18 test both the rolling reader and slice paths (`src/searcher/mod.rs:806-848`). Split the same input at every byte and assert raw counts, line numbers and previews. Change only a lone CR to LF to check that replacement fingerprints cover the original endings (`crates/storm-search/src/find.rs`, `find_cr_lines` and `find_cr_stream`).

@@ -658,6 +658,47 @@ fn find_interrupted_reads() {
     }
 }
 
+fn attempts(run: &Run) -> Vec<(usize, Event)> {
+    run.events
+        .windows(2)
+        .filter_map(|pair| match *pair {
+            [Attempt(size, _), result] => Some((size, result)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_prefix(
+    mode: Mode,
+    run: &Run,
+    expected: &[Delivery],
+    reads: &[(usize, Event)],
+    bytes: usize,
+    split: usize,
+) {
+    check_costs(mode, run);
+    assert_eq!(run.deliveries, expected, "{:?}", run.events);
+    assert_eq!(run.summary.total_results, 3);
+    let actual = attempts(run);
+    assert_eq!(actual[0], (bytes + 1, Interrupted(1)));
+    assert_eq!(actual[1], (bytes + 1, Interrupted(2)));
+    assert_eq!(actual[2], (bytes + 1, ReadDone(split)));
+    let (stream, eof) = actual[3..].split_at(reads.len());
+    assert_eq!(stream, reads);
+    assert!(eof.iter().all(|&(_, result)| result == ReadDone(0)));
+    let total: usize = actual
+        .iter()
+        .map(|&(_, event)| match event {
+            ReadDone(n) => n,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(total, bytes);
+    if mode == Staged {
+        assert_eq!(run.stages.bytes_read, bytes as u64);
+    }
+}
+
 #[test]
 fn find_interrupted_prefix() {
     let dir = TempDir::new("interrupted-prefix");
@@ -671,28 +712,45 @@ fn find_interrupted_prefix() {
     for mode in [Ordinary, Staged] {
         for split in [1, 2] {
             dir.file("a.ts", source);
-            // Complete the split BOM, then stop a tail read on CR. The
-            // one-byte LF lookahead is also interrupted.
-            let steps = vec![
-                Interrupt,
-                Interrupt,
-                Short(split),
-                Interrupt,
-                Short(3 - split),
-                Short(9),
-                Interrupt,
-                Pass,
-            ];
-            let run = mode.scripted(&dir, None, FindOptions::new("needle"), vec![steps]);
-            check_costs(mode, &run);
+            let mut start = vec![Interrupt, Interrupt, Short(split)];
+            start.extend([Interrupt, Short(3 - split)]);
+            let mut steps = start.clone();
+            // The decoder asks for three bytes even with sniffing off.
+            // Keep the failing script: the fourth error is a regular read.
+            steps.extend([Short(9), Interrupt, Pass]);
+            let options = FindOptions::new("needle");
+            let run = mode.scripted(&dir, None, options, vec![steps]);
             let hits = vec![accented.clone(), needle(2), needle(3)];
-            assert_eq!(run.deliveries, [delivered(&dir, "a.ts", hits)]);
-            assert_eq!(run.summary.total_results, 3);
-            assert!(run.events.contains(&Interrupted(4)));
-            assert!(run.events.contains(&ReadDone(9)));
-            if mode == Staged {
-                assert_eq!(run.stages.bytes_read, source.len() as u64);
-            }
+            let expected = [delivered(&dir, "a.ts", hits)];
+            let common = |tail| {
+                vec![
+                    (tail, Interrupted(3)),
+                    (tail, ReadDone(3 - split)),
+                    (3, ReadDone(3)),
+                ]
+            };
+            let mut reads = common(SMALL_FILE_BYTES + 1 - split);
+            let free = 64 * 1024 - 3;
+            reads.extend([(free, Interrupted(4)), (free, ReadDone(20))]);
+            check_prefix(mode, &run, &expected, &reads, source.len(), split);
+
+            // After "én", six bytes end at CR. Interrupt the LF lookahead
+            // and then the next read while that LF is pending.
+            let mut steps = start;
+            steps.extend([Pass, Short(6), Interrupt, Pass, Interrupt, Short(9)]);
+            let mut options = FindOptions::new("needle");
+            options.max_file_bytes = source.len() as u64;
+            let run = mode.scripted(&dir, None, options, vec![steps]);
+            let mut reads = common(source.len() - split);
+            reads.extend([
+                (20, ReadDone(6)),
+                (1, Interrupted(4)),
+                (1, ReadDone(1)),
+                (13, Interrupted(5)),
+                (13, ReadDone(9)),
+                (4, ReadDone(4)),
+            ]);
+            check_prefix(mode, &run, &expected, &reads, source.len(), split);
         }
 
         // Stale length one. The EOF byte is still part of the BOM. The
@@ -706,10 +764,70 @@ fn find_interrupted_prefix() {
             check_costs(mode, &run);
             let mut hits = vec![accented.clone(), needle(2), needle(3)];
             hits.truncate(3 - trim);
+            let remaining = source.len() - trim - 2;
+            assert_eq!(
+                attempts(&run),
+                [
+                    (2, Interrupted(1)),
+                    (2, Interrupted(2)),
+                    (2, ReadDone(1)),
+                    (1, Interrupted(3)),
+                    (1, Interrupted(4)),
+                    (1, ReadDone(1)),
+                    (remaining, ReadDone(remaining)),
+                ]
+            );
             assert_eq!(run.deliveries, [delivered(&dir, "a.ts", hits)]);
             assert_eq!(run.summary.total_results, 3 - trim);
             if mode == Staged {
                 assert_eq!(run.stages.bytes_read, (source.len() - trim) as u64);
+            }
+        }
+    }
+}
+
+#[test]
+fn find_interrupted_stream_stop() {
+    let dir = TempDir::new("interrupted-stream-stop");
+    dir.file("a.ts", "needle\n");
+    dir.file("b.ts", "xyzneedle\r\nneedle");
+    dir.file("c.ts", "needle\n");
+    for mode in [Ordinary, Staged] {
+        for (before, size) in [
+            (vec![Short(3)], 7),
+            (vec![Short(3), Short(7)], 1),
+            (vec![Short(3), Short(7), Pass], 6),
+        ] {
+            for result in [Interrupted(2), ReadDone(size), Failed] {
+                let mut steps = before.clone();
+                steps.extend([Interrupt, Interrupt]);
+                if result != Interrupted(2) {
+                    steps.push(if result == Failed { Fail } else { Short(size) });
+                }
+                let failed = result == Failed;
+                let mut scripts = vec![vec![], steps];
+                let mut hits = vec![delivered(&dir, "a.ts", vec![needle(1)])];
+                if failed {
+                    scripts.push(vec![]);
+                    hits.push(delivered(&dir, "c.ts", vec![needle(1)]));
+                }
+                let stop = (!failed).then_some(result);
+                let run = mode.scripted(&dir, stop, FindOptions::new("needle"), scripts);
+                check_find(&run, &hits, usize::from(failed), !failed);
+                check_costs(mode, &run);
+                let reads = attempts(&run);
+                let first = reads.iter().position(|r| r.1 == Interrupted(1)).unwrap();
+                let request = reads[first].0;
+                assert_eq!(reads[first + 1], (request, Interrupted(2)));
+                if result != Interrupted(2) {
+                    assert_eq!(reads[first + 2], (request, result));
+                }
+                let end = run.events.iter().rposition(|&e| e == result).unwrap();
+                if failed {
+                    assert_eq!(run.events[end + 1], Metadata(7));
+                } else {
+                    assert_eq!(end + 1, run.events.len());
+                }
             }
         }
     }
