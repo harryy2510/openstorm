@@ -269,6 +269,8 @@ Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` befor
 
 ## Delayed debugger replies
 
+For [DAP source replacements](https://microsoft.github.io/debug-adapter-protocol/specification#Requests_SetBreakpoints), keep the peer's accepted lines separately for each session. Reject a clear without removing the old lines. A successful response with unverified locations still replaces the source. Send a reverse request between rejection and the next edit to detect unsolicited retries on the wire (`crates/storm-debug/src/mock_adapter.py:209-294`, `crates/storm-debug/src/client/tests/breakpoints.rs:65-97`).
+
 Reuse thread, frame and variable IDs at the second stop. The [DAP schema](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) limits variable references to the suspension. Have the stdio peer emit an output event before releasing the held response (`crates/storm-debug/src/mock_adapter.py:71-122`). Drain the notification, deliver that response alone and inspect both pending maps, the outgoing sequence, the state revision and the notification queue (`crates/storm-debug/src/client/tests/stale.rs:41-69`).
 
 For a resume with no continued event, read through the output marker after inspection, then deliver only the step or continue reply. Check both request maps and the next outgoing sequence before any later stop (`crates/storm-debug/src/client/tests/resume.rs:13-55,87-119`). The [DAP schema](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) defaults omitted `allThreadsContinued` to true. A false continue response still resumes the requested thread. A false event applies to its named thread.

@@ -206,6 +206,96 @@ def inspection(held, mode):
     reply(old, False, error={"format": "error" + "!" * 1024})
 
 
+def breakpoint_peer(mode, project):
+    state = {None: {}, "worker": {}}
+    a, b = project + "/a.js", project + "/b.js"
+
+    def request(command, target=None):
+        req = read()
+        assert req["command"] == command and req.get("sessionId") == target
+        return req
+
+    def replace(req, path, lines, success=True, verified=True):
+        target = req.get("sessionId")
+        assert req["command"] == "setBreakpoints"
+        assert req["arguments"] == {
+            "source": {"path": path},
+            "breakpoints": [{"line": line} for line in lines],
+        }
+        reply = dict(seq=20, type="response", command=req["command"],
+                     request_seq=req["seq"], success=success)
+        if target is not None:
+            reply["sessionId"] = target
+        if success:
+            if lines:
+                state[target][path] = lines
+            else:
+                del state[target][path]
+            reply["body"] = {"breakpoints": [{"verified": verified} for _ in lines]}
+        else:
+            reply["message"] = "A rejected"
+        write(reply)
+
+    def root(path, lines, **options):
+        replace(request("setBreakpoints"), path, lines, **options)
+
+    if mode == "progress":
+        # Root and child requests may be queued in either order. The root
+        # keeps rejecting A even while the child accepts the same selection.
+        first = [read(), read()]
+        requests = {req.get("sessionId"): req for req in first}
+        barrier(21)
+        replace(requests[None], a, [1], success=False)
+        root(b, [7])
+        root(a, [2], success=False)
+        done = request("configurationDone")
+        respond(done)
+        step = request("next")
+        assert step["arguments"] == {"threadId": 1}
+        respond(step)
+        replace(requests["worker"], a, [1])
+        replace(request("setBreakpoints", "worker"), b, [7])
+        replace(request("setBreakpoints", "worker"), a, [2])
+        respond(request("configurationDone", "worker"), "worker")
+        assert state[None] == {b: [7]} and state["worker"] == {a: [2], b: [7]}
+        root(a, [2], success=False)
+        barrier(22)
+        respond(request("disconnect", "worker"), "worker")
+    elif mode == "held":
+        root(a, [1])
+        for sent, latest in [(2, 4), (5, 4)]:
+            held = request("setBreakpoints")
+            barrier(30 + sent)
+            replace(held, a, [sent])
+            root(a, [latest])
+        assert state[None] == {a: [4]}
+    else:
+        lines = [1, 3]
+        if mode == "clear":
+            root(a, lines)
+            root(a, [], success=False)
+            assert state[None] == {a: lines}
+        elif mode == "add":
+            root(a, lines, success=False)
+            assert state[None] == {}
+        else:
+            root(a, lines, verified=False)
+        barrier(40)
+        if mode != "unverified":
+            root(a, [] if mode == "clear" else lines)
+        root(b, [7])
+        expected = {b: [7]} if mode == "clear" else {a: lines, b: [7]}
+        assert state[None] == expected
+    stop = request("disconnect")
+    assert stop["arguments"]["terminateDebuggee"]
+    respond(stop)
+
+
+if len(sys.argv) == 4 and sys.argv[1] == "breakpoints":
+    breakpoint_peer(*sys.argv[2:])
+    sys.exit(0)
+
+
 if len(sys.argv) == 3:
     inspection(*sys.argv[1:])
     sys.stdin.buffer.read()
