@@ -25,6 +25,9 @@ class Native(unittest.TestCase):
         cls.root = Path(temp.name)
         for name in ("live.rs", "recorder.rs", "native_controls.rs"):
             (cls.root / name).write_bytes((HERE / name).read_bytes())
+        paint = cls.root / "native_paint.rs"
+        paint.write_bytes((HERE / paint.name).read_bytes())
+        patch.sprites(paint)
         frame = cls.root / "frame.rs"
         frame.write_text(patch.mount.observer())
         patch.editor_hooks(cls.root / "live.rs", frame)
@@ -37,10 +40,10 @@ class Native(unittest.TestCase):
         subprocess.run(["rustc", "--edition=2024", "--test", "native_controls.rs", "-o", "driver"],
                        cwd=cls.root, check=True)
 
-    def launch(self, mode):
+    def launch(self, mode, change=""):
         root = Path(tempfile.mkdtemp(dir=self.root))
         result = subprocess.run([self.root / "driver", "--exact", "callbacks"], cwd=root,
-                                env=dict(os.environ, CASE=mode), timeout=60, capture_output=True)
+                                env=dict(os.environ, CASE=mode, CHANGE=change), timeout=60, capture_output=True)
         if mode == "reverse":
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"wall reversed", result.stdout + result.stderr)
@@ -120,6 +123,19 @@ class Native(unittest.TestCase):
                 seq[k] ^= 1
                 self.assertEqual(changed["tape"], base["tape"])
                 self.assertEqual(matches([base, changed])["excluded"]["work"], [0])
+            for field in ("mono", "subpixel", "emoji", "glyph", "origin", "bounds", "mask", "clip", "miss"):
+                with self.subTest(lane=lane, field=field):
+                    variant = self.launch("on", f"{lane}{field}")
+                    first = variant["steps"][0]
+                    self.assertEqual(first["native"], record["native"])
+                    self.assertEqual(first["details"], record["details"])
+                    self.assertEqual(first["submissions"][1-lane], record["submissions"][1-lane])
+                    self.assertNotEqual(first["submissions"][lane], record["submissions"][lane])
+                    changed = decode(BASE, variant, samples, 1)
+                    self.assertEqual(changed["tape"], base["tape"])
+                    self.assertEqual(matches([base, changed])["excluded"], {"miss": [7], "work": [0]})
+        print("live_native_work body/gutter mono subpixel emoji glyph origin bounds mask clip miss "
+              "equal counts, excluded work=[0], tape unchanged", flush=True)
         def archived(reused):
             result = deepcopy(record)
             for v, d in zip(result["native"], result["details"]):
@@ -156,14 +172,8 @@ class Native(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch.require_pass(bad)
         path = self.root / "paint.rs"
-        for site, n in [("crate::native::count(23 + usize::from(params.is_emoji), 1);", 2),
-                        ("let _raster = crate::native::start(6);", 2),
-                        ("crate::native::count(if kept { 26 } else { 27 }, 1);", 3)]:
-            with path.open("a") as out:
-                out.write((site+"\n")*n)
-        excerpt = path.read_text()
-        patch.sprites(path)
-        self.assertEqual(path.read_text().count("crate::native::submission("), 7)
+        excerpt = (HERE / "native_paint.rs").read_text()
+        self.assertEqual((self.root / "native_paint.rs").read_text().count("crate::native::submission("), 7)
         for bad in (excerpt*2, excerpt.replace("kept", "other")):
             path.write_text(bad)
             with self.assertRaises(ValueError):

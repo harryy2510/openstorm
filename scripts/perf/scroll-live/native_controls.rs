@@ -48,19 +48,13 @@ fn prepare_lane(on: bool, lane: usize, n: usize) {
     }
 }
 
-fn paint_lane(on: bool, lane: usize, n: usize) {
-    use native::*;
+include!("native_paint.rs");
+
+fn paint_lane(on: bool, lane: usize, n: usize, change: &str) {
     for i in 0..n {
-        let _batch = row(on, lane, 5);
-        count(23, 1);
-        submission((7, i, lane));
-        if i == 0 {
-            let _raster = start(6);
-            submission("miss");
-            tick(20);
-        }
-        count(if i == 1 { 27 } else { 26 }, 1);
-        submission((i != 1, i));
+        let _batch = native::row(on, lane, 5);
+        let clipped = if change == "clip" { 4 } else { 3 };
+        Window { next_frame: Frame { scene: Scene(i != clipped) } }.paint(i, change);
         tick(1);
     }
 }
@@ -78,6 +72,7 @@ fn callbacks() {
         panic!("accepted reversed wall");
     }
     let on = mode != "off";
+    let change = std::env::var("CHANGE").unwrap();
     install(on, on.then(now),
         if mode == "wall" { || (N.load(Relaxed) != 16).then(now) }
         else if on { || Some(now()) } else { forbidden },
@@ -169,7 +164,10 @@ fn callbacks() {
         } else {
             tick(5);
             paint();
-            for lane in 0..2 { paint_lane(on, lane, hi-lo); }
+            for lane in 0..2 {
+                let variant = if i == 1 { change.strip_prefix(&lane.to_string()).unwrap_or("") } else { "" };
+                paint_lane(on, lane, hi-lo, variant);
+            }
             geometry([0., 0., 800., 550., 2.], lo..hi);
             consumed(src, 71, 0, 91);
             tick(1900);

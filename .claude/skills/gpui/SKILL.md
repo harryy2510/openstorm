@@ -142,7 +142,7 @@ Trace the platform call after both cache lookups in gpui-pre 0.3.16 `src/text_sy
 
 In T139, call `native_patch.extend(root, side)` once after T184 mounts each clean source. Use T126's verified archives and evidence directory. Run `native_patch.preflight(root, binary, mode, temp)` with a fresh temp directory for each of P, M, R and U. The native child checks both levels of cache hits, tabs, clipping and atlas callbacks before the first movement. Require the exact `live_native_delivery` pass.
 
-In gpui-pre 0.3.16, `src/text_system.rs:1123-1147` hashes a local font ID in the atlas key. Keep it out of cross-process identities. Use T130's resolved names, the glyph and placement, and the actual sprite bounds, mask and insertion result (`src/window.rs:5639-5679,5731-5760`). Feed the journal and separate per-step counters to `scripts/perf/scroll-live/native_work.py:decode`. Only platform and raster misses open nested T181 phases. Leave their finer measurements out of D14 sums.
+In gpui-pre 0.3.16, `src/text_system.rs:1123-1147` hashes a local font ID in the atlas key. Keep it out of cross-process identities. Use T130's resolved names, the glyph and placement, and the actual sprite bounds, mask and insertion result (`src/window.rs:5639-5679,5731-5760`). Use the Copy sprite passed to the scene (`src/scene.rs:1063-1074,1128-1160`). Hash its effective HSLA color (`src/color.rs:401-408,637-644`) or emoji opacity bits (`src/window.rs:5660,5670,5746,5756`). Feed the journal and separate per-step counters to `scripts/perf/scroll-live/native_work.py:decode`. Only platform and raster misses open nested T181 phases. Leave their finer measurements out of D14 sums.
 
 ## Editor replacements (T177)
 

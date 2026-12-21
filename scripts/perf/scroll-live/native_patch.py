@@ -36,17 +36,33 @@ def sprites(path):
                 params.scale_factor.to_bits(), origin.x, origin.y));
         }""", 2),
         ("let _raster = crate::native::start(6);", ' crate::native::submission("miss");', 2),
-        ("crate::native::count(if kept { 26 } else { 27 }, 1);", """
-            if crate::native::active() {
-                let bits = |b: crate::Bounds<crate::ScaledPixels>| [
-                    b.origin.x.0.to_bits(), b.origin.y.0.to_bits(),
-                    b.size.width.0.to_bits(), b.size.height.0.to_bits()];
-                crate::native::submission((kept, bits(bounds), bits(content_mask.bounds)));
-            }""", 3),
     ]:
         if text.count(site) != count:
             raise ValueError("unexpected GPUI paint sites")
         text = text.replace(site, site + extra)
+    # Bind the Copy sprite once so the identity sees the exact submitted
+    # color (including element opacity) or the emoji's opacity.
+    insert = "self.next_frame.scene.try_insert_primitive("
+    count = "crate::native::count(if kept { 26 } else { 27 }, 1);"
+    end = ".into()); " + count
+    if text.count(count) != 3:
+        raise ValueError("unexpected GPUI insertion count")
+    for kind in ("Monochrome", "Subpixel", "Polychrome"):
+        start = "let kept = " + insert + kind + "Sprite {"
+        if text.count(start) != 1:
+            raise ValueError("unexpected GPUI sprite site")
+        before, body = text.split(start)
+        fields, after = body.split(end, 1)
+        appearance = "sprite.opacity.to_bits()" if kind == "Polychrome" else "sprite.color"
+        text = (before + "let sprite = " + kind + "Sprite {" + fields + "; let kept = "
+                + insert + "sprite.into()); " + count + """
+            if crate::native::active() {
+                let bits = |b: crate::Bounds<crate::ScaledPixels>| [
+                    b.origin.x.0.to_bits(), b.origin.y.0.to_bits(),
+                    b.size.width.0.to_bits(), b.size.height.0.to_bits()];
+                crate::native::submission((kept, bits(sprite.bounds),
+                    bits(sprite.content_mask.bounds), """ + appearance + """));
+            }""" + after)
     path.write_text(text)
 
 
