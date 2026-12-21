@@ -14,6 +14,7 @@ use rustix::{
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
 };
+use url::{ParseError, Url};
 
 use crate::Invocation;
 
@@ -248,7 +249,9 @@ pub struct SourceLocation {
 impl SourceLocation {
     /// Resolves Node stack frames and plain `path:line:column` output within the project.
     pub fn resolve(text: &str, cwd: &Path, root: &Path) -> Option<Self> {
-        let text = text.trim().strip_prefix("at ").unwrap_or(text.trim());
+        let text = text.trim();
+        let stack_frame = text.strip_prefix("at ");
+        let text = stack_frame.unwrap_or(text);
         let text = if let Some(frame) = text.strip_suffix(')') {
             frame.split_once('(')?.1
         } else {
@@ -257,7 +260,19 @@ impl SourceLocation {
         let mut parts = text.rsplitn(3, ':');
         let column = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
         let line = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
-        let path = cwd.join(parts.next()?).canonicalize().ok()?;
+        let source = parts.next()?;
+        let candidate = match Url::parse(source) {
+            Err(ParseError::RelativeUrlWithoutBase) => cwd.join(source),
+            Err(_) => return None,
+            Ok(url) => match url.scheme() {
+                "file" => url.to_file_path().ok()?,
+                "node" | "data" | "blob" => return None,
+                // Only plain output can use an opaque name like part:one%20.mjs.
+                _ if stack_frame.is_none() && url.cannot_be_a_base() => cwd.join(source),
+                _ => return None,
+            },
+        };
+        let path = candidate.canonicalize().ok()?;
         (path.starts_with(root) && path.is_file()).then_some(Self { path, line, column })
     }
 }
