@@ -33,6 +33,8 @@ mod git_panel;
 mod language;
 mod local_history;
 mod navigation;
+#[cfg(test)]
+mod open_tests;
 pub mod perf;
 mod preferences;
 mod problems;
@@ -671,6 +673,8 @@ pub struct MainWindow {
     /// How many row elements `render_rows` has built (tests only).
     #[cfg(test)]
     rows_built: usize,
+    #[cfg(test)]
+    open_probe: open_tests::Probe,
     panes: Panes,
     /// The original view owns document saves even if its own tab closes first.
     editors: HashMap<PathBuf, Entity<Editor>>,
@@ -764,6 +768,8 @@ impl MainWindow {
             tree_scroll: UniformListScrollHandle::new(),
             #[cfg(test)]
             rows_built: 0,
+            #[cfg(test)]
+            open_probe: open_tests::Probe::default(),
             panes: Panes::default(),
             editors: HashMap::new(),
             pane_editors: HashMap::new(),
@@ -933,6 +939,10 @@ impl MainWindow {
         self.search.opened(&path);
         self.start_analysis(&path, cx);
         self.refresh_test_gutter(&path, cx);
+        #[cfg(test)]
+        {
+            self.open_probe.language_syncs += 1;
+        }
         self.sync_language(&path, false, cx);
         self.queue_problems(&path, cx);
         self.git_gutter(&path, cx);
@@ -1053,12 +1063,19 @@ impl MainWindow {
             self.select_location(pane, location, cx);
             return;
         }
+        #[cfg(test)]
+        let hold = self.open_probe.hold.take();
         let read_path = path.clone();
         let read = cx
             .background_executor()
             .spawn(async move { Buffer::load(&read_path) });
         cx.spawn(async move |this, cx| {
             let result = read.await;
+            #[cfg(test)]
+            if let Some((loaded, release)) = hold {
+                loaded.send(result.is_ok()).unwrap();
+                release.await.unwrap();
+            }
             this.update(cx, |this, cx| {
                 if this.panes.tabs(pane).is_none() || this.moving_file(&path) {
                     return;
