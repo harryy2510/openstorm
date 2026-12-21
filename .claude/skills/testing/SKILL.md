@@ -276,3 +276,7 @@ For a resume with no continued event, read through the output marker after inspe
 ## Delayed tab reads (T198)
 
 Hold the foreground continuation after the worker returns. Signal the load outcome and wait on a separate release channel (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). Drain the mounted window before inspecting the first signal (gpui-pre 0.3.16 `src/app/test_context.rs:629`). Use a weak editor handle across close (`src/app/entity_map.rs:550,874`) and check the surviving focus handle (`src/window.rs:622`). Ropey 1.6.1 `src/rope.rs:1195` compares snapshot identity without scanning the text.
+
+## Local History excerpts (T205)
+
+Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-112,170-179`).
