@@ -2,6 +2,7 @@
 set -euo pipefail
 
 destination=${1:?Pass the destination for the js-debug bundle}
+release=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 archive=${2:-"$scratch/js-debug.tgz"}
@@ -18,7 +19,9 @@ printf '%s  %s\n' \
 tar -xzf "$archive" -C "$scratch" --strip-components=1
 (
   cd "$scratch"
-  npm ci --ignore-scripts --no-audit --no-fund
+  npm ci --ignore-scripts --include=optional --no-audit --no-fund
+  unset ESBUILD_BINARY_PATH
+  node "$release/js-debug-esbuild.mjs"
   node_modules/.bin/gulp flatSessionBundle
 )
 test -s "$scratch/dist/LICENSE"

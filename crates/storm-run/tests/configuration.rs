@@ -237,15 +237,38 @@ mod tools {
 
     use super::*;
 
-    const WRAPPER: &str = "#!/usr/bin/env node\n";
-    const PRODUCTION: &str = "#!/usr/bin/env -S NODE_ENV=production node\n";
-    const RECORDER: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n";
+    const WRAPPER: &str = "session/npm.sh";
+    const PRODUCTION: &str = "configuration/production.sh";
+    const RECORDER: &str = "configuration/record.sh";
 
-    fn tool(dir: &Path, name: &str, body: &str) -> PathBuf {
-        write(dir, name, body);
+    fn tool(dir: &Path, name: &str, script: &str) -> PathBuf {
+        // A parallel fork can inherit a generated executable's writer and cause ETXTBSY.
+        fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        if path.is_symlink() {
+            fs::remove_file(&path).unwrap();
+        }
+        let scripts = Path::new("tests").canonicalize().unwrap();
+        symlink(scripts.join(script), &path).unwrap();
         path
+    }
+
+    #[test]
+    fn run_tools_use_checked_in_executables() {
+        let project = project();
+        let bin = project.path().join("manager prefix");
+        let scripts = Path::new("tests").canonicalize().unwrap();
+        let npm = bin.join("npm");
+        let launcher = tool(&bin, "npm-cli.js", WRAPPER);
+        symlink(&launcher, &npm).unwrap();
+        let node = tool(&bin, "node", RECORDER);
+        assert_eq!(node.canonicalize().unwrap(), scripts.join(RECORDER));
+        for script in [WRAPPER, PRODUCTION, WRAPPER] {
+            tool(&bin, "npm-cli.js", script);
+            assert_eq!(fs::read_link(&npm).unwrap(), launcher);
+            assert_eq!(npm.canonicalize().unwrap(), scripts.join(script));
+            assert_ne!(fs::metadata(&npm).unwrap().permissions().mode() & 0o111, 0);
+        }
     }
 
     fn config(target: Target) -> Configuration {
@@ -400,11 +423,7 @@ mod tools {
             tools.node = Some(custom.clone());
         }
         tool(&managers, "npm-cli.js", PRODUCTION);
-        let selected = tool(
-            &root.join("selected"),
-            "node",
-            "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$NODE_ENV\" \"$1\"\n",
-        );
+        let selected = tool(&root.join("selected"), "node", "configuration/env.sh");
         tools.node = Some(selected.clone());
         let output = launch(&script(PackageManager::Npm), root, &tools);
         assert_eq!(
@@ -415,7 +434,7 @@ mod tools {
         tools.fallback.clear();
         tools.node = Some(root.join("missing"));
         // The native shell opens its first argument in the configured working directory.
-        write(root, "web/run", RECORDER);
+        tool(&root.join("web"), "run", RECORDER);
         for (manager, name) in [(PackageManager::Bun, "bun"), (PackageManager::Pnpm, "pnpm")] {
             let path = managers.join(name);
             if path.exists() {
@@ -434,9 +453,9 @@ mod tools {
         let root = project.path();
         let bin = root.join("bin");
         let mut tools = search(&[&bin]);
-        tool(&bin, "node", "#!/bin/sh\n: > competing-node\n");
+        tool(&bin, "node", "configuration/competing.sh");
         let stale = root.join("stale");
-        let shim = tool(&stale, "node", "#!/missing/old-prefix/bin/bash\n");
+        let shim = tool(&stale, "node", "configuration/stale.sh");
         tools.node = Some(shim.clone());
         for launcher in [WRAPPER, PRODUCTION] {
             tool(&bin, "npm", launcher);
@@ -460,11 +479,7 @@ mod tools {
         let root = project.path();
         let bin = root.join("bin");
         let mut tools = search(&[&bin]);
-        let npm = tool(
-            &bin,
-            "npm",
-            "#!/usr/bin/env -S NODE_ENV=production node --stack-size=512 --trace-warnings\n",
-        );
+        let npm = tool(&bin, "npm", "configuration/flags.sh");
         let selected = tool(&root.join("node prefix"), "node", RECORDER);
         tools.node = Some(selected.clone());
         let config = script(PackageManager::Npm);
@@ -527,13 +542,13 @@ mod tools {
         tools.node = Some(root.join("missing"));
         error(&npm, root, &tools, &["OPENSTORM_NODE", "absolute"]);
         tools.node = Some(tool(root, "node", RECORDER));
-        for args in [
-            "-S NODE_ENV=production PATH=/usr/bin node",
-            "-S 'PATH=/usr/bin' node",
-            "-S -i node",
-            "-S \"node\"",
+        for invalid in [
+            "configuration/path.sh",
+            "configuration/quoted-path.sh",
+            "configuration/ignore.sh",
+            "configuration/quoted-node.sh",
         ] {
-            tool(&bin, "npm", &format!("#!/usr/bin/env {args}\n"));
+            tool(&bin, "npm", invalid);
             error(&npm, root, &tools, &["OPENSTORM_NODE", "PATH", "Use"]);
         }
         tool(&bin, "npm", WRAPPER);
@@ -560,7 +575,7 @@ mod tools {
         let bins = ["node_modules/.bin", "web/node_modules/.bin"];
         for dir in ["", "web", "web/bin"].into_iter().chain(bins) {
             for name in ["node", "npm"] {
-                tool(&root.join(dir), name, "#!/bin/sh\nexit 99\n");
+                tool(&root.join(dir), name, "configuration/decoy.sh");
             }
         }
         let npm = script(PackageManager::Npm);
