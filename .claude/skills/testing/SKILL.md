@@ -300,3 +300,7 @@ In `run_source_local`, pair `report%3A` and `report%7C` with real Unix files end
 ## Completion delivery (T207)
 
 Hold suggestions and resolved items after the worker finishes, using separate test app globals for each app (gpui-pre 0.3.16 `src/app.rs:2829`, futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). Start in the mirror because the window keeps the document owner while any split remains (`crates/storm-app/src/lib.rs:1289-1309`). Check the closed mirror through a weak handle before releasing the reply. The [LSP 3.17 completion contract](https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.17/language/completion.md) preserves data for resolve and permits a separate, non-overlapping import. Return only that extra edit on resolve and check both edits with one Undo (`lsp-types` 0.97.0 `src/completion.rs:519,537`).
+
+## Run frame evidence
+
+Use [Node's runInThisContext](https://github.com/nodejs/node/blob/v24.24.0/lib/vm.js#L314-L319) with an explicit filename. Return the [V8 CallSites](https://v8.dev/docs/stack-trace-api) from Error.prepareStackTrace and restore the hook immediately after reading the stack. Compare structured fields before comparing CallSite.toString() bytes (`crates/storm-run/tests/frame-collisions.mjs:8-42`). V8 can infer a name from assignment. Use a standalone anonymous function expression and suspend the child before throwing to expose the caller's async await frame (lines 60-80).

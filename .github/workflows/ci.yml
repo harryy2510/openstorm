@@ -104,6 +104,14 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.24.0'
+      - name: Run frame evidence (run_frame_collision and run_async_collision)
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SUPPLYING_MAIN: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "head=${PR_HEAD:-$GITHUB_SHA} tested=$GITHUB_SHA main=${SUPPLYING_MAIN:-$GITHUB_SHA}"
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          node --test --test-reporter=tap crates/storm-run/tests/frame-collisions.mjs
       - name: JavaScript debug adapter stdio smoke test
         run: |
           scratch=$(mktemp -d)

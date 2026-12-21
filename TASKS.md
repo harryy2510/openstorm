@@ -1798,7 +1798,7 @@ Start T206, T207 and T208 independently. Each fits one ready PR under about 800 
 Start T209 and T210 independently. T211 waits for T210 and the ordinary-bounds work through T145. Keep [#229](https://github.com/harryy2510/openstorm/pull/229#issuecomment-7919265020) and [#237](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922063156) blocked with their branches, worktrees, tests and findings intact. No fifth attempt. T203 still needs T201, T202 and T204. Keep [T205 attempt 2](https://github.com/harryy2510/openstorm/pull/234#issuecomment-7922335028), its excerpt tests and all earlier dependencies and captures intact. No change to ordinary sessions, D14, D15, controls, published builds, reference budgets or T66/T67. Link named Actions results, head, tested merge, supplying main, run and attempt. No result clears a finding or authorizes a fix.
 
 ### T209 Show which Run frame boundaries V8 loses in text
-- status: todo
+- status: done
 - needs: T54, T98
 - crates: storm-run (test data and test harness only), .github/workflows/ci.yml (Linux after setup-node), docs
 - scope: [V8 writes the source verbatim](https://github.com/nodejs/node/blob/v22.14.0/deps/v8/src/objects/call-site-info.cc#L657-L687) and [adds async and name delimiters without escaping](https://github.com/nodejs/node/blob/v22.14.0/deps/v8/src/objects/call-site-info.cc#L768-L800). On the [pinned Node 24.24.0 child](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L864-L897), produce real structured CallSites alongside their rendered text for a decision on which spellings Run supports, without importing or changing either blocked parser.
