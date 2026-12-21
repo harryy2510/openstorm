@@ -595,3 +595,99 @@ fn points_and_offsets() {
     assert_eq!(buffer.point_to_offset(Point::new(0, 99)), 2);
     assert_eq!(buffer.point_to_offset(Point::new(9, 0)), 12);
 }
+
+struct ScriptedReader<'a> {
+    bytes: &'a [u8],
+    consumed: usize,
+    calls: usize,
+    errors: VecDeque<(usize, io::Error)>,
+}
+
+impl<'a> ScriptedReader<'a> {
+    fn new(bytes: &'a [u8], offsets: &[usize]) -> Self {
+        let mut errors = VecDeque::new();
+        for &offset in offsets {
+            for _ in 0..2 {
+                errors.push_back((offset, io::ErrorKind::Interrupted.into()));
+            }
+        }
+        Self {
+            bytes,
+            consumed: 0,
+            calls: 0,
+            errors,
+        }
+    }
+}
+
+impl Read for ScriptedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        let mut end = self.bytes.len();
+        if let Some(&(offset, _)) = self.errors.front() {
+            if offset == self.consumed {
+                return Err(self.errors.pop_front().unwrap().1);
+            }
+            end = offset;
+        }
+        let count = (&self.bytes[self.consumed..end]).read(buf)?;
+        self.consumed += count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn stream_interrupted_body() {
+    fn check(input: &str, offsets: &[usize]) {
+        let bytes = input.as_bytes();
+        let mut reader = ScriptedReader::new(bytes, offsets);
+        let actual = Buffer::from_reader(&mut reader).unwrap();
+        assert!(reader.errors.is_empty());
+        assert_eq!(reader.consumed, bytes.len());
+
+        let expected = Buffer::from_bytes(bytes).unwrap();
+        assert_eq!(actual.rope(), expected.rope());
+        assert_eq!(actual.has_bom(), expected.has_bom());
+        assert_eq!(actual.line_count(), expected.line_count());
+        assert_eq!(actual.line_ending(), expected.line_ending());
+        assert_eq!(written(&actual), bytes);
+    }
+
+    check("", &[0]);
+    check("a", &[0, 1]);
+    check("é", &[1, 2]);
+    check(BOM, &[1, 2, 3]);
+
+    let row = "x".repeat(5 * 1024 * 1024);
+    for prefix in ["abc", BOM, "\u{feff}\u{feff}", "a", "ab"] {
+        let emoji = prefix.len();
+        let lf = emoji + '😀'.len_utf8() + 1;
+        let input = format!("{prefix}😀\r\n{row}\n{row}\rend");
+        assert!(input.len() as u64 > STREAMING_THRESHOLD);
+        let mut offsets = vec![1, 2, 3, emoji + 1, emoji + 2, emoji + 3, lf, input.len()];
+        offsets.sort_unstable();
+        offsets.dedup();
+        check(&input, &offsets);
+    }
+}
+
+#[test]
+fn stream_interrupted_error() {
+    let mut reader = ScriptedReader::new(b"abcdeunread", &[3, 5]);
+    let failure = io::Error::new(io::ErrorKind::PermissionDenied, "body failed");
+    reader.errors.push_back((5, failure));
+    let error = Buffer::from_reader(&mut reader).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "body failed");
+    assert!(reader.errors.is_empty());
+    // Two successful reads, four interruptions, then the permanent error.
+    assert_eq!(reader.calls, 7);
+    assert_eq!(&reader.bytes[reader.consumed..], b"unread");
+
+    let truncated = b"abc\xf0\x9f\x98";
+    let mut reader = ScriptedReader::new(truncated, &[3, 4, truncated.len()]);
+    let error = Buffer::from_reader(&mut reader).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(reader.errors.is_empty());
+    assert_eq!(reader.consumed, truncated.len());
+}

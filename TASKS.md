@@ -1778,7 +1778,7 @@ Start T206, T207 and T208 independently. Each fits one ready PR under about 800 
   - `debug_thread_exit_late` holds inspection and step replies across exit and a fresh stop reusing thread and frame IDs. Deliver old successes and errors separately. Check both request maps retire those entries without follow-up, console errors, notifications or changes to the new inspection. Verify fresh watches, child then root disconnect, T195 resume ordering and real Node, Chrome and packaged Debug checks.
 
 ### T207 Keep completion suggestions and resolved imports in their original editor
-- status: todo
+- status: done
 - needs: T25, T41, T186, T199
 - crates: storm-app (completion.rs and dedicated completion tests)
 - scope: [CompletionOrigin](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-app/src/completion.rs#L30-L48) accepts the other split at the same caret, and [a resolved item](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-app/src/completion.rs#L133-L198) can apply after a newer completion request. Bind publication, acceptance and final edit to the originating editor ID and request generation alongside existing snapshot checks.
@@ -1786,7 +1786,7 @@ Start T206, T207 and T208 independently. Each fits one ready PR under about 800 
   - Mounted `completion_resolve_order` accepts a server item needing resolution and holds its additional import edit before delivery. Switch splits as above and separately start a newer completion at the unchanged caret in the original view. Release the old response and require no insertion, import, dirty flag, undo entry or disturbance to the newer picker. Resolve a current item after a supplementary character and check exact import and insertion in both panes, one Undo and unchanged disk. Keep reload, edit, selection and size guards. Exercise the real asynchronous continuations without retaining closed editors.
 
 ### T208 Keep streaming a large document across interrupted reads
-- status: todo
+- status: done
 - needs: T12, T71
 - crates: storm-buffer (lib.rs and tests.rs)
 - scope: As [the buffer retro review noted](https://github.com/harryy2510/openstorm/pull/1#issuecomment-7676010105), [Buffer::from_reader](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-buffer/src/lib.rs#L215-L253) retries Interrupted only during the BOM probe. [Ropey 1.6.1](https://docs.rs/ropey/1.6.1/src/ropey/rope.rs.html#186-189) returns subsequent errors directly, so handle [Interrupted](https://doc.rust-lang.org/std/io/trait.Read.html#errors) throughout the same stream without reopening, seeking or buffering a second copy.
