@@ -20,6 +20,7 @@ pub enum Event {
     Cancel(u64),
     Receive(u64, u64, Option<Arc<[[u32; 3]]>>),
     Decision(u64, u64, Outcome, bool),
+    Resync(u64, u64, Outcome, Arc<OnceLock<bool>>),
     Invalidate(u64, bool),
     Initial([u64; 6]),
     Dispatch,
@@ -58,7 +59,7 @@ struct Row {
 
 pub struct Recorder {
     enabled: bool,
-    origin: Instant,
+    origin: Option<Instant>,
     foreground: ThreadId,
     cursor: AtomicU64,
     jobs: AtomicUsize,
@@ -76,6 +77,11 @@ fn charge(counter: &AtomicUsize, n: usize, cap: usize) -> bool {
 
 impl Recorder {
     pub fn new(enabled: bool, origin: Instant) -> Arc<Self> {
+        Self::launch(enabled, Some(origin))
+    }
+
+    pub fn launch(enabled: bool, origin: Option<Instant>) -> Arc<Self> {
+        assert!(!enabled || origin.is_some());
         Arc::new(Self {
             enabled, origin, foreground: thread::current().id(),
             cursor: AtomicU64::new(0),
@@ -183,6 +189,8 @@ impl Frozen {
         if thread::current().id() == rec.foreground {
             return Err(invalid());
         }
+        // Untimed launches use the first D14 dispatch as their zero.
+        let mut origin = rec.origin;
         let mut previous = 0;
         let mut main_cpu = 0;
         let mut worker = None;
@@ -190,7 +198,7 @@ impl Frozen {
         for (i, slot) in rec.slots[..count].iter().enumerate() {
             let row = slot.get().ok_or_else(invalid)?;
             let t = match row.stamp {
-                Some(at) => at.checked_duration_since(rec.origin).ok_or_else(invalid)?
+                Some(at) => at.checked_duration_since(*origin.get_or_insert(at)).ok_or_else(invalid)?
                     .as_nanos().try_into().map_err(|_| invalid())?,
                 None => previous,
             };
@@ -221,6 +229,9 @@ impl Frozen {
             let step = (row.boundary % STAGE) / STEP;
             let stage = ["initial", "gap", "dispatch", "prepaint", "paint"]
                 [(row.boundary / STAGE) as usize];
+            if let Resync(_, _, _, child) = &row.event {
+                child.get().ok_or_else(invalid)?;
+            }
             let (kind, args) = row.event.fields();
             let reading = row.cpu.map_or_else(|| "null".into(), |v| v.to_string());
             writeln!(out, r#"[{i},{t},{delta},{step},"{stage}","{kind}",{reading},{args}]"#)?;
@@ -241,6 +252,8 @@ impl Event {
                 let runs = spans.as_ref().map_or_else(|| "null".into(), |s| format!("{s:?}"));
                 ("receive", format!(r#"[{id},{rev},"{}",{runs}]"#, result(spans.is_some())))
             }
+            Resync(id, rev, outcome, child) =>
+                Decision(*id, *rev, *outcome, *child.get().unwrap()).fields(),
             Decision(id, rev, outcome, child) => {
                 let name = match outcome {
                     Outcome::Accepted => "accepted",
@@ -267,5 +280,12 @@ impl Event {
             Miss => ("miss", "[]".into()),
             Clamp(id) => ("clamp", format!("[{id}]")),
         }
+    }
+}
+
+#[cfg(test)]
+impl Recorder {
+    pub(crate) fn observed(&self) -> Vec<&Event> {
+        self.slots.iter().map_while(|slot| slot.get().map(|r| &r.event)).collect()
     }
 }
