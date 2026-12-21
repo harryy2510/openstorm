@@ -50,7 +50,7 @@ fn ticket(j: &Journal, sequence: usize) -> String {
             let key = k.to_string_lossy();
             !key.starts_with("OPENSTORM_SCROLL") && !key.starts_with("OPENSTORM_TYPE_TRACE")
                 && !key.starts_with("OPENSTORM_PERF") && !key.starts_with("ISOLATED_")
-                && !matches!(&*key, "SYNTAX_SLOT" | "REUSE_PATH")
+                && !matches!(&*key, "SYNTAX_SLOT" | "REUSE_PATH" | "REUSE_SLOT" | "REPLAY_FILE")
         })
         && [TRACE,''')
     main = edit(main, 'mode: String,', 'namespace: String,')
@@ -60,6 +60,15 @@ fn ticket(j: &Journal, sequence: usize) -> String {
         && namespace.bytes().all(|b| b.is_ascii_hexdigit())''')
     main = edit(main, '"mode":mode,', '"mode":"on",')
     main = edit(main, 'mode: mode.into(),', 'namespace: namespace.into(),')
+    # Warmup keeps startup.log. Repeated measured calls have a unique T165 sequence.
+    main = edit(main, 'let sequence = n + 1;', '''let sequence = n + 1;
+        let measured_log;
+        let log = if matches!(session, "startup" | "open") {
+            measured_log = log.with_file_name(format!("{session}-{sequence}.log"));
+            measured_log.as_path()
+        } else {
+            log
+        };''')
     main = edit(main, 'if session == "type" {', 'if session == "scroll" {')
     main = edit(main, '''            if j.mode == "on" {
                 settings.push((TRACE.to_owned(), dest.display().to_string()));
@@ -92,6 +101,11 @@ fn ticket(j: &Journal, sequence: usize) -> String {
 
 fn measure_sessions(""")
     (src / "main.rs").write_text(main)
+
+    logs = (src / "editor_logs.rs").read_text()
+    logs = edit(logs, "File::create(&path)", "File::create_new(&path)")
+    logs = edit(logs, "File::create(path)", "File::create_new(path)")
+    (src / "editor_logs.rs").write_text(logs)
 
     session = (src / "session.rs").read_text()
     session = edit(session, "Ok((samples, missed, event.json))",
