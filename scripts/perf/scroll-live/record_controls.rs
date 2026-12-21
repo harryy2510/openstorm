@@ -7,19 +7,30 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn launch(enabled: bool, early: bool) {
+fn launch(enabled: bool, order: &str) {
+    let early = order == "early";
     let origin = Instant::now();
     let at = |ns| origin + Duration::from_nanos(ns);
     let rec = Recorder::new(enabled, origin);
     let reads = AtomicUsize::new(0);
     let observe = |event, t, endpoint, worker, hold: Option<&dyn Fn()>| {
+        let reading = match (order, &event) {
+            ("reuse" | "tie" | "different", Start(1)) => 1,
+            ("reuse" | "tie" | "different", Finish(1, _)) => 2,
+            ("reuse" | "different", Start(2)) => 1,
+            ("tie", Start(2)) => 2,
+            ("reuse" | "tie" | "different", Finish(2, _)) => 3,
+            ("pending", Start(5)) => 1,
+            _ if worker => t / 4,
+            _ => 100_000_000 + t / 2,
+        };
         assert!(rec.record(event, endpoint, || {
             reads.fetch_add(1, Relaxed);
             if let Some(wait) = hold { wait(); }
             Some(at(t))
         }, || {
             reads.fetch_add(1, Relaxed);
-            Some(if worker { t / 4 } else { 100_000_000 + t / 2 })
+            Some(reading)
         }));
     };
     thread::scope(|scope| {
@@ -47,8 +58,15 @@ fn launch(enabled: bool, early: bool) {
         };
         let main = |event, t| observe(event, t, None, false, None);
         main(Request(1, 0, 0, 50, 0), 0);
-        worker(Start(1), 1);
-        worker(Finish(1, true), 9);
+        if order == "different" {
+            scope.spawn(move || {
+                callback(Start(1), 1, None, true, None);
+                callback(Finish(1, true), 9, None, true, None);
+            }).join().unwrap();
+        } else {
+            worker(Start(1), 1);
+            worker(Finish(1, true), 9);
+        }
         main(Receive(1, 0, Some(Arc::from([[2, 4, 3]]))), 10);
         main(Decision(1, 0, Accepted, false), 11);
         main(Invalidate(1, true), 12);
@@ -125,6 +143,15 @@ fn launch(enabled: bool, early: bool) {
     });
     let frozen = rec.freeze().unwrap();
     assert!(rec.freeze().is_none());
+    if matches!(order, "reuse" | "pending" | "tie" | "different") {
+        let result = thread::spawn(move || frozen.emit(io::sink())).join().unwrap();
+        match result {
+            Ok(_) => println!("accepted"),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => println!("rejected"),
+            Err(e) => panic!("{e}"),
+        }
+        return;
+    }
     let next = Recorder::new(false, origin);
     let late = rec.clone();
     thread::spawn(move || {
@@ -277,6 +304,6 @@ fn main() {
                 fault(case);
             }
         }
-        mode => launch(mode == "on", std::env::args().nth(2).unwrap() == "early"),
+        mode => launch(mode == "on", &std::env::args().nth(2).unwrap()),
     }
 }

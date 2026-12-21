@@ -23,6 +23,12 @@ def mount(mode, order):
 class Recorder(unittest.TestCase):
     def live_record_order(self):
         subprocess.run([BINARY, "faults"], check=True, timeout=60)
+        for case, expected in (("reuse", "rejected"), ("pending", "rejected"),
+                               ("tie", "accepted"), ("different", "accepted")):
+            with self.subTest(worker_cpu=case):
+                actual = subprocess.check_output([BINARY, "on", case], text=True, timeout=60)
+                print("live_record_order worker CPU", case, actual.strip(), flush=True)
+                self.assertEqual(actual.strip(), expected)
         early, a = mount("on", "early")
         late, b = mount("on", "late")
         for rows, data in ((early, a), (late, b)):
