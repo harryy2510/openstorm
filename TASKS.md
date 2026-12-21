@@ -1638,7 +1638,7 @@ T139 must still wait for [T142 on #159](https://github.com/harryy2510/openstorm/
   - `live_tape_limits` rejects a playback as origin, swapped launch, changed binding or projection, invalid window, kind or run, truncated, duplicate or trailing data and overflow before use. Bound bytes before allocating, check T181 limits and one over, and prepare typed results before GPUI. Keep matching and consumption in memory without timed decoding or file access.
 
 ### T192 Charge native layout and raster work to the observed frame
-- status: todo
+- status: done
 - needs: T126, T130, T131, T184
 - crates: scripts/perf/scroll-live (native patch, work adapter and tests), scripts/agent/test.sh
 - scope: Adapt [T130's GPUI hooks](https://github.com/harryy2510/openstorm/blob/1c5c1aae0d0cc2fabbcfd7f1f90c7ddce467bfad/scripts/perf/scroll-syntax/hooks.py) to T184 disposable trees without repeating the transplant. Emit T181 Native inside preparation and Raster inside paint, keeping finer T126 and T130 breakdowns separate.
