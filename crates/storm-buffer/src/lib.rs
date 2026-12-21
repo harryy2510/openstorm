@@ -181,6 +181,20 @@ impl Snapshot {
     }
 }
 
+// Ropey propagates read errors, including interruptions, without retrying.
+struct RetryInterrupted<R>(R);
+
+impl<R: Read> Read for RetryInterrupted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 /// An editable text with undo history.
 #[derive(Debug, Default)]
 pub struct Buffer {
@@ -236,16 +250,16 @@ impl Buffer {
 
     /// Builds a buffer from UTF-8 read in chunks, without holding the whole
     /// input in memory twice.
-    pub fn from_reader(mut reader: impl Read) -> io::Result<Self> {
+    pub fn from_reader(reader: impl Read) -> io::Result<Self> {
+        let mut reader = RetryInterrupted(reader);
         let mut head = [0u8; BOM.len()];
         let mut filled = 0;
         while filled < head.len() {
-            match reader.read(&mut head[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+            let n = reader.read(&mut head[filled..])?;
+            if n == 0 {
+                break;
             }
+            filled += n;
         }
         let bom = head[..filled] == *BOM.as_bytes();
         let prefix = if bom { &head[..0] } else { &head[..filled] };
