@@ -1,7 +1,7 @@
 use gpui_kit::{Div, ParentElement as _, Styled as _, div, px, rgb};
 use std::ops::Range;
 use storm_editor::FONT_FAMILY;
-use storm_git::TextDiff;
+use storm_git::{Hunk, TextDiff};
 
 // Diff rows have no horizontal scrolling. Bound the text sent to GPUI even for a
 // minified line near the Git diff byte limit. Keep the untruncated source for diffing.
@@ -76,6 +76,21 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
 pub(crate) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     let before: Vec<_> = diff.before.as_deref().unwrap_or("").lines().collect();
     let after: Vec<_> = diff.after.as_deref().unwrap_or("").lines().collect();
+    align_lines(&before, &after, diff.hunks)
+}
+
+pub(crate) fn align_history(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
+    fn lines(text: &str) -> Vec<&str> {
+        TextDiff::snapshot_lines(text)
+            .map(|line| line.trim_end_matches(['\r', '\n']))
+            .collect()
+    }
+    let before = lines(diff.before.as_deref().unwrap_or(""));
+    let after = lines(diff.after.as_deref().unwrap_or(""));
+    align_lines(&before, &after, diff.hunks)
+}
+
+fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, Option<usize>) {
     let mut rows = Vec::with_capacity(before.len().max(after.len()));
     let mut first_change = None;
     let mut before_end = 0;
@@ -96,17 +111,17 @@ pub(crate) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
             rows.push(Row {
                 before: before_range
                     .contains(&left)
-                    .then(|| side(&before, left))
+                    .then(|| side(before, left))
                     .flatten(),
                 after: after_range
                     .contains(&right)
-                    .then(|| side(&after, right))
+                    .then(|| side(after, right))
                     .flatten(),
                 kind,
             });
         }
     };
-    for hunk in diff.hunks {
+    for hunk in hunks {
         push(
             before_end..hunk.before.start as usize,
             after_end..hunk.after.start as usize,
@@ -138,7 +153,25 @@ fn preview(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use storm_git::Hunk;
+
+    #[test]
+    fn history_cr_tokens_match_editor_boundaries_without_changing_git_rows() {
+        for text in ["", "\r", "\r\n", "λ\r\r\n\nα", "a\n\rb\r", "x\u{2028}y"] {
+            let expected = storm_buffer::RopeSlice::from(text)
+                .lines()
+                .map(|line| line.as_str().unwrap())
+                .filter(|line| !line.is_empty());
+            assert!(TextDiff::snapshot_lines(text).eq(expected), "{text:?}");
+        }
+        let (rows, first) = align(TextDiff {
+            before: Some("left\rright\n".into()),
+            after: Some("left\rright\n".into()),
+            hunks: Vec::new(),
+        });
+        assert_eq!(first, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].before.as_ref().unwrap().text, "left\rright");
+    }
 
     #[test]
     fn minified_unicode_diff_rows_have_bounded_paint_text() {

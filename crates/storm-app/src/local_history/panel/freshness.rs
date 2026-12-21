@@ -34,16 +34,20 @@ struct Mounted {
 
 impl Mounted {
     async fn open(fixture: &Path, cx: &mut TestAppContext) -> Self {
+        Self::with_text(fixture, "disk\n", "older\n", cx).await
+    }
+
+    async fn with_text(fixture: &Path, disk: &str, saved: &str, cx: &mut TestAppContext) -> Self {
         let root = fixture.join("project");
         fs::create_dir(&root).unwrap();
         let path = root.join("notes.txt");
-        fs::write(&path, "disk\n").unwrap();
+        fs::write(&path, disk).unwrap();
         fs::write(root.join("other.txt"), "other\n").unwrap();
         let history = Arc::new(LocalHistory::new(&root, &fixture.join("history")));
         let (older, newer) = history
             .with_history(|stored| {
                 let file = Path::new("notes.txt");
-                let older = stored.saved(file, b"older\n")?.unwrap();
+                let older = stored.saved(file, saved.as_bytes())?.unwrap();
                 let newer = stored.saved(file, b"newer\n")?.unwrap();
                 Ok((older.id, newer.id))
             })
@@ -222,4 +226,80 @@ async fn history_compare_current(cx: &mut TestAppContext) {
         "disk\n"
     );
     fs::remove_dir_all(fixture).unwrap();
+}
+
+#[gpui_kit::test]
+async fn history_cr_preview(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let prefix = "x".repeat(512);
+    let current = format!("{prefix}\rλ new\r\nend");
+    let saved = format!("{prefix}\rλ old\r\nend");
+    let disk = format!("\u{feff}{current}");
+    let snapshot = format!("\u{feff}{saved}");
+    let mut run = Mounted::with_text(&root, &disk, &snapshot, cx).await;
+    run.act(HistoryAction::Compare(run.older));
+    run.panel.read_with(&run.cx, |panel, _| {
+        let changed = |row: &diff_rows::Row| row.kind == diff_rows::Kind::Changed;
+        assert_eq!(panel.rows.iter().position(changed), Some(1));
+        assert_eq!(panel.rows.len(), 3);
+        for (index, row) in panel.rows.iter().enumerate() {
+            assert_eq!(changed(row), index == 1);
+            let before = row.before.as_ref().unwrap();
+            let after = row.after.as_ref().unwrap();
+            assert_eq!((before.number, after.number), (index + 1, index + 1));
+            assert_eq!(before.text, [prefix.as_str(), "λ new", "end"][index]);
+            assert_eq!(after.text, [prefix.as_str(), "λ old", "end"][index]);
+        }
+    });
+    let check = |run: &Mounted, expected: &str| {
+        assert_eq!(run.text(), expected);
+        run.editor.read_with(&run.cx, |editor, _| {
+            assert!(editor.buffer().has_bom());
+        });
+        let bytes = fs::read(root.join("project/notes.txt")).unwrap();
+        assert_eq!(bytes, disk.as_bytes());
+    };
+    check(&run, &current);
+    run.act(HistoryAction::Restore);
+    check(&run, &saved);
+    run.cx.simulate_keystrokes("cmd-z");
+    check(&run, &current);
+}
+
+#[gpui_kit::test]
+async fn history_cr_hunks(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let current = "a\rold\r\rkept\r\nanchor\nbreak\rend\r";
+    let saved = "a\r\rkept\r\nnew\rmore\ranchor\nbreak\nend";
+    let mut run = Mounted::with_text(&root, current, saved, cx).await;
+    run.act(HistoryAction::Compare(run.older));
+    run.panel.read_with(&run.cx, |panel, _| {
+        let line = |number, text: &str| Some((number, text.to_owned()));
+        let rows: Vec<_> = panel
+            .rows
+            .iter()
+            .map(|row| {
+                let info = |side: &diff_rows::Side| (side.number, side.text.clone());
+                let left = row.before.as_ref().map(info);
+                let right = row.after.as_ref().map(info);
+                (left, right, row.kind == diff_rows::Kind::Changed)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (line(1, "a"), line(1, "a"), false),
+                (line(2, "old"), None, true),
+                (line(3, ""), line(2, ""), false),
+                (line(4, "kept"), line(3, "kept"), false),
+                (None, line(4, "new"), true),
+                (None, line(5, "more"), true),
+                (line(5, "anchor"), line(6, "anchor"), false),
+                (line(6, "break"), line(7, "break"), true),
+                (line(7, "end"), line(8, "end"), true),
+            ]
+        );
+    });
 }

@@ -395,7 +395,7 @@ impl MainWindow {
             let ContentDiff::Text(diff) = diff else {
                 return Err("The selected versions cannot be compared".into());
             };
-            let (rows, first_change) = diff_rows::align(diff);
+            let (rows, first_change) = diff_rows::align_history(diff);
             let restore = (bom_unchanged && first_change.is_some()).then_some(Restore {
                 original,
                 version,

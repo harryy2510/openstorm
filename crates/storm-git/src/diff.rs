@@ -224,16 +224,47 @@ pub fn compare_text_versions(
     cancel: &AtomicBool,
 ) -> Result<ContentDiff> {
     check_cancelled(cancel)?;
-    let bounded = |text: String| {
-        if text.len() > MAX_COMPARISON_BYTES || exceeds_line_limit(&text) {
-            Err(ContentDiff::TooLarge)
-        } else if text.contains('\0') {
-            Err(ContentDiff::Binary)
-        } else {
-            Ok(Some(text))
+    for text in [&before, &after] {
+        if text.len() > MAX_COMPARISON_BYTES
+            || TextDiff::snapshot_lines(text).nth(MAX_LINES).is_some()
+        {
+            return Ok(ContentDiff::TooLarge);
         }
-    };
-    compare_content(bounded(before), bounded(after), cancel)
+        if text.contains('\0') {
+            return Ok(ContentDiff::Binary);
+        }
+    }
+    check_cancelled(cancel)?;
+    let mut input = InternedInput::default();
+    input.update_before(TextDiff::snapshot_lines(&before));
+    input.update_after(TextDiff::snapshot_lines(&after));
+    check_cancelled(cancel)?;
+    let hunks = interned_hunks(&input);
+    check_cancelled(cancel)?;
+    Ok(ContentDiff::Text(TextDiff {
+        before: Some(before),
+        after: Some(after),
+        hunks,
+    }))
+}
+
+impl TextDiff {
+    /// Match Find's editor_lines. Keep each terminator in the token, but
+    /// don't emit a phantom empty row after a final line break.
+    pub fn snapshot_lines(mut text: &str) -> impl Iterator<Item = &str> {
+        std::iter::from_fn(move || {
+            if text.is_empty() {
+                return None;
+            }
+            let end = match text.find(['\r', '\n']) {
+                Some(at) => at + 1 + usize::from(text[at..].starts_with("\r\n")),
+                None => text.len(),
+            };
+            let (line, rest) = text.split_at(end);
+            text = rest;
+            Some(line)
+        })
+    }
 }
 
 fn compare_content(
@@ -263,9 +294,12 @@ pub(super) fn exceeds_line_limit(text: &str) -> bool {
 }
 
 pub(super) fn text_hunks(before: &str, after: &str) -> Vec<Hunk> {
-    let input = InternedInput::new(before, after);
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
+    interned_hunks(&InternedInput::new(before, after))
+}
+
+fn interned_hunks(input: &InternedInput<&str>) -> Vec<Hunk> {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
     diff.hunks()
         .map(|hunk| Hunk {
             before: hunk.before,
@@ -352,5 +386,36 @@ mod tests {
         );
         cancel.store(true, Ordering::Release);
         assert!(matches!(compare("b"), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn history_cr_ending_only_changes_keep_the_original_bytes() {
+        let cancel = AtomicBool::new(false);
+        let before = "kept\rline\r";
+        for after in ["kept\rline\n", "kept\rline\r\n", "kept\rline"] {
+            let result = compare_text_versions(before.into(), after.into(), &cancel).unwrap();
+            let ContentDiff::Text(diff) = result else {
+                panic!("expected a text comparison");
+            };
+            assert_eq!(diff.before.as_deref(), Some(before));
+            assert_eq!(diff.after.as_deref(), Some(after));
+            assert_eq!(diff.hunks.len(), 1);
+            assert_eq!(diff.hunks[0].before, 1..2);
+            assert_eq!(diff.hunks[0].after, 1..2);
+            assert_eq!(text_hunks(before, after)[0].before, 0..1);
+        }
+    }
+
+    #[test]
+    fn history_cr_limits() {
+        let cancel = AtomicBool::new(false);
+        let full = "x\r".repeat(25_000);
+        let over = format!("{full}x\r");
+        let equal = compare_text_versions(full.clone(), full.clone(), &cancel).unwrap();
+        assert!(matches!(equal, ContentDiff::Text(diff) if diff.hunks.is_empty()));
+        for (left, right) in [(&full, &over), (&over, &full)] {
+            let result = compare_text_versions(left.clone(), right.clone(), &cancel).unwrap();
+            assert!(matches!(result, ContentDiff::TooLarge));
+        }
     }
 }

@@ -231,6 +231,8 @@ For repeated separators, compare the editor path as an `OsStr` and reopen histor
 
 For comparison races, hold the publisher after the worker returns and signal whether it succeeded. Retain the suspended task with `Task::ready` as its replacement, then require cancellation before release and `is_ready` afterwards (gpui-pre-scheduler 0.3.16 `src/executor.rs:577,600`, futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). See `crates/storm-app/src/local_history/panel/freshness.rs:15-23,87-113`. Observe the source editor directly (gpui-pre 0.3.16 `src/app/context.rs:63`). Split edits notify it even for plain text (`crates/storm-editor/src/editor.rs:571-618`). Match the version and Ropey 1.6.1 root pointer (`src/rope.rs:1193-1197`) to distinguish reloads from caret motion in constant time.
 
+For Local History, compare borrowed tokens against Ropey 1.6.1 `RopeSlice::lines` on the same text, excluding only the zero-byte final slice (`src/slice.rs:615,808,1737`). Keep original endings in gix-imara-diff 0.3.4 `update_before` and `update_after` (`src/intern.rs:139-152`). Check both sides after a full 512-character row so clipping cannot hide a missed CR boundary (`crates/storm-app/src/local_history/panel/freshness.rs:232-267`).
+
 ## Project replacement history
 
 Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` before adding the tab. This keeps undo history while matching disk. Order the mounted preview plans before Apply so directory enumeration cannot hide partial staging (`crates/storm-app/src/project_find.rs:771-856`). Check the complete group after no-op filtering with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`).
