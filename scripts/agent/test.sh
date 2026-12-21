@@ -53,6 +53,8 @@ python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs
 python3 -IB "$here/../perf/typing-pairs/test_tail.py" -v || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_collect.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-live/test_timeline.py" -v || exit 1
+rustc --edition=2024 "$here/../perf/scroll-live/record_controls.rs" -o "$tmp/live-record" || exit 1
+python3 -IB "$here/../perf/scroll-live/test_recorder.py" "$tmp/live-record" || exit 1
 
 # Exercise the XML fixtures on every revision without recording a trace.
 (
