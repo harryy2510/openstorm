@@ -247,7 +247,11 @@ fn run_esm_location() {
         fs::write(&decoy, "").unwrap();
         assert_eq!(resolve(&format!("{source}:2:9")).unwrap().path, decoy);
         assert_eq!(resolve(&format!("at {source}:2:9")), None, "{source}");
-        assert_eq!(resolve(&format!("at start ({source}:2:9)")), None, "{source}");
+        assert_eq!(
+            resolve(&format!("at start ({source}:2:9)")),
+            None,
+            "{source}"
+        );
     }
 
     fs::write(cwd.join("plain.mjs"), "").unwrap();
