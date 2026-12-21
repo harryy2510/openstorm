@@ -929,6 +929,7 @@ mod tests {
 
     #[cfg(unix)]
     mod path;
+    mod resume;
     mod stale;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
