@@ -39,6 +39,8 @@ mod project_replace;
 mod project_runtime;
 mod quick_fixes;
 mod refactor;
+#[cfg(test)]
+mod reload_tests;
 mod run_panel;
 mod search_picker;
 mod terminal_panel;
@@ -661,6 +663,8 @@ pub struct MainWindow {
     /// Files being re-read after a change on disk. The value is whether
     /// another change came in meanwhile, so the file is read once more.
     reloading: HashMap<PathBuf, bool>,
+    #[cfg(test)]
+    reload_probe: reload_tests::Probe,
     /// The roots this window registered with the app's file watcher.
     watched: Vec<(PathBuf, bool)>,
     _appearance: Subscription,
@@ -740,6 +744,8 @@ impl MainWindow {
             closing_after_save: HashMap::new(),
             close_after_save: false,
             reloading: HashMap::new(),
+            #[cfg(test)]
+            reload_probe: reload_tests::Probe::default(),
             watched: Vec::new(),
             _appearance: appearance,
             _release: release,
@@ -1346,6 +1352,10 @@ impl MainWindow {
             return;
         }
         self.reloading.insert(path.to_path_buf(), false);
+        #[cfg(test)]
+        {
+            self.reload_probe.reads += 1;
+        }
         self.refresh_test_gutter(path, cx);
         let editor = editor.clone();
         let path = path.to_path_buf();
@@ -1363,6 +1373,10 @@ impl MainWindow {
             this.update(cx, |this, cx| {
                 if this.editors.get(&path) != Some(&editor) {
                     return;
+                }
+                #[cfg(test)]
+                if editor.read(cx).is_saving() && matches!(result, Ok(None)) {
+                    this.reload_probe.unchanged_during_save += 1;
                 }
                 if this.reloading.remove(&path).unwrap_or(false) {
                     this.reload_path(&path, cx);
