@@ -568,3 +568,41 @@ async fn history_compare_move(cx: &mut TestAppContext) {
     show(&mut cx, FROM, Some(earlier.id));
     fs::remove_dir_all(fixture).unwrap();
 }
+
+#[test]
+fn history_move_atomic() {
+    let root = crate::tests::temp_project("history-move-atomic");
+    let directory = root.join("history");
+    let history = LocalHistory::new(&root, &directory);
+    let source = root.join(FROM);
+    fs::create_dir(root.join("lib")).unwrap();
+    fs::create_dir(root.join("deep")).unwrap();
+    fs::write(&source, DISK).unwrap();
+    let movement = FileMove::new(&root, source.clone(), TO).unwrap();
+    history
+        .with_history(|stored| {
+            stored.saved(Path::new(FROM), EARLIER)?;
+            stored.saved(Path::new(TO), ENTRY.as_bytes())?;
+            Ok(())
+        })
+        .unwrap();
+    let disk = Buffer::load(&source).unwrap().text_snapshot();
+    rename(&history, &movement, disk);
+    // Inject an invalid history key after the real rename. The alias still
+    // names the same file, but the store must reject its parent component.
+    {
+        let mut state = history.state.lock().unwrap();
+        let pending = state.pending.as_mut().unwrap();
+        pending.movement.to = root.join("lib/../deep/renamed.ts");
+    }
+    history.committed.store(true, Ordering::Release);
+    drop(history.serialized());
+    assert!(history.state.lock().unwrap().pending.is_none());
+    drop(history);
+    assert!(!source.exists());
+    assert_eq!(fs::read(root.join(TO)).unwrap(), DISK.as_bytes());
+    let reopened = LocalHistory::new(&root, &directory);
+    versions(&reopened, FROM, &[Some(EARLIER)]);
+    versions(&reopened, TO, &[Some(ENTRY.as_bytes())]);
+    fs::remove_dir_all(root).unwrap();
+}
