@@ -1556,7 +1556,7 @@ Use T184 for T139's live input. Keep [T142 blocked on #159](https://github.com/h
   - `round_driver_frames` binds each validated raw scroll event and end to invocation, sequence, role, position, round, executable, PID, ticket, path and report slice. Preserve 1,000 attempts including middle and final misses. Reject switched or reused journals even with equal binaries, aliases with reports, truncation and overflow. Retain bounded events and failure details without overwriting evidence. Require both named mounted passes in agent-scripts. Leave schedule execution and actual journal analysis to T145 and T162.
 
 ### T184 Observe natural highlight delivery in the disposable editor
-- status: todo
+- status: done
 - needs: T181, T182
 - crates: scripts/perf/scroll-live (source adapter, mounted preflight and patch tests), scripts/agent/test.sh
 - scope: Compose T181 and T182 with T130's transplant and T131's R/U switch on disposable P, M and B sources. Observe [request, job.run, foreground receipt, finish, resync and notification](https://github.com/harryy2510/openstorm/blob/294326bbce595180d01e0ad97c4cfcf3101b7e6d/crates/storm-editor/src/editor.rs#L1504-L1562) in place, keeping T134's gap queue out of live mode.
