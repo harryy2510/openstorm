@@ -18,6 +18,7 @@ pub(super) struct Source {
     // A move or external reload supersedes the last successful save.
     reset_at: u64,
     waiting: bool,
+    conflict_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -85,13 +86,28 @@ impl MainWindow {
             });
         source.reset_at = source.writes.serial();
         source.waiting = false;
+        source.conflict_at = None;
         cx.observe(editor, move |this, owner, cx| {
-            if this.reloading.contains_key(&path)
-                && this.editors.get(&path) == Some(&owner)
-                && !owner.read(cx).is_saving()
-                && let Some(source) = this.reload_sources.get_mut(&owner.entity_id())
-                && std::mem::take(&mut source.waiting)
-            {
+            if this.editors.get(&path) != Some(&owner) {
+                return;
+            }
+            let Some(source) = this.reload_sources.get_mut(&owner.entity_id()) else {
+                return;
+            };
+            let saving = owner.read(cx).is_saving();
+            // The earlier tab observer clears warnings on a clean transition.
+            // Undo can make the buffer clean without reconciling disk.
+            if let Some(serial) = source.conflict_at {
+                if !saving && source.writes.serial() != serial {
+                    source.conflict_at = None;
+                    this.panes.set_conflict(&path, false);
+                    cx.notify();
+                } else if !this.panes.all_tabs().any(|tabs| tabs.has_conflict(&path)) {
+                    this.panes.set_conflict(&path, true);
+                    cx.notify();
+                }
+            }
+            if !saving && std::mem::take(&mut source.waiting) {
                 this.reloading.remove(&path);
                 this.reload_path(&path, cx);
             }
@@ -182,6 +198,8 @@ impl MainWindow {
                     Ok(None) => false,
                     Err(_) => true,
                 };
+                let source = this.reload_sources.get_mut(&id).unwrap();
+                source.conflict_at = conflict.then_some(serial);
                 this.panes.set_conflict(&path, conflict);
                 this.git_gutter(&path, cx);
                 if !conflict {

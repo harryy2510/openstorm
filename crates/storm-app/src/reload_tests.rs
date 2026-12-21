@@ -342,8 +342,27 @@ async fn reload_save_order_dirty_and_pending_splits(cx: &mut TestAppContext) {
             assert_eq!(fs::read(&file.path).unwrap(), disk.as_bytes());
             file.key(cx, "cmd-z");
             file.settled(cx, "ba", false, external);
+            if external {
+                let reads = file.reads(cx);
+                fs::write(&file.path, "ba").unwrap();
+                file.change(cx);
+                assert_eq!(file.settled(cx, "ba", false, false), reads + 1);
+            }
         }
     }
+}
+
+#[gpui_kit::test]
+async fn reload_save_order_conflict_clears_on_save(cx: &mut TestAppContext) {
+    cx.update(init);
+    let file = File::split(cx).await;
+    file.key(cx, "b");
+    fs::write(&file.path, "external").unwrap();
+    file.change(cx);
+    file.settled(cx, "ba", true, true);
+    file.key(cx, "cmd-s");
+    file.settled(cx, "ba", false, false);
+    assert_eq!(fs::read(&file.path).unwrap(), b"ba");
 }
 
 #[gpui_kit::test]

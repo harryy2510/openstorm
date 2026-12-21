@@ -100,6 +100,8 @@ Use `TestAppContext::dispatch_keystroke` and a bounded loop of `dispatcher.tick(
 
 Use `Context::observe` for settlement (gpui-pre 0.3.16 `src/app/context.rs:63-76`). Check Ropey 1.6.1 root identity with `is_instance` and compare bytes on a worker with `bytes` (`src/rope.rs:984,1195`). Include the BOM separately. See `crates/storm-app/src/reload_tests.rs`.
 
+When asserting split warnings after Undo, drain notifications before delivering the matching disk event. GPUI runs the tab observer before the later reload observer. In gpui-pre 0.3.16, `src/app.rs:2526-2531` dispatches via `retain` on subscriptions ordered by increasing ID (`src/subscription.rs:24-26,69-78,128-143`).
+
 ## Closing a source editor
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).
