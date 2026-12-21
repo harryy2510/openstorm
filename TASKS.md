@@ -1598,7 +1598,7 @@ Start T188, T189 and T190 independently, one PR each under about 800 changed lin
 For each fix link the named regression failing on the old behavior and passing through production code in Linux and macOS Actions. Use controlled futures or barriers with bounded cleanup, no sleeps, live watcher timing or foreground waits. Link the exact PR head, tested merge, supplying main, run and attempt, named results and ordinary paired Mac report. Check typing, scroll, idle, RSS and saved-file indexing against unchanged D14 and D15. Keep all workloads, reference budgets and exact-head reviews. No new diagnostic captures.
 
 ### T188 Preserve a save link after its target disappears
-- status: todo
+- status: done
 - needs: T12
 - crates: storm-buffer (lib.rs and tests.rs)
 - scope: [File open keeps the link path](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L470-L480), and as [#1 noted](https://github.com/harryy2510/openstorm/pull/1#issuecomment-7676010105), [Snapshot::save](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-buffer/src/lib.rs#L136-L170) falls back to that path when [canonicalize](https://doc.rust-lang.org/std/fs/fn.canonicalize.html) returns NotFound and [rename](https://doc.rust-lang.org/std/fs/fn.rename.html) can replace the link. Use [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) to allow that fallback only for an absent entry, propagating other lookup errors before creating a temp file.
