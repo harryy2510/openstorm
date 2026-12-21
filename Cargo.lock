@@ -8912,6 +8912,7 @@ name = "storm-lsp"
 version = "0.0.1"
 dependencies = [
  "lsp-types",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
