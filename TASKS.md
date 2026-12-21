@@ -1584,7 +1584,7 @@ Start T185, T186 and T187 independently. T185 owns the shared pipe transport. T1
   - `language_restart_guards` holds the worker across an edit and last-tab close. Require latest snapshots, no stale publication and no reopened closed or over-limit file. Suspend before recovery and require no launch until active. Repeated startup failure must settle without spinning, then recover on fresh demand. A live server's request error must leave its PID intact. Retain the eight-request queue, 2 MiB limit, five-minute grace, cancellation and pinned TypeScript checks. Use normal EOF independently of T185's retained peers.
 
 ### T187 Show the changed Local History row after a lone carriage return
-- status: todo
+- status: done
 - needs: T61, T163
 - crates: storm-git (diff.rs and tests), storm-app (git_panel/diff_rows.rs, local_history/panel.rs and mounted tests)
 - scope: [Snapshot comparisons](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-git/src/diff.rs#L221-L270) and [row alignment](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-app/src/git_panel/diff_rows.rs#L76-L80) treat lone CR as text, so a change beyond the first 512 characters can show identical clipped sides. Use the editor's LF, CRLF and lone CR boundaries for Local History line limits, hunk tokens and row numbers off the UI thread, retaining terminators for comparison and original bytes for Restore while preserving Git file diffs.
