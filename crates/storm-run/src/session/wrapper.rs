@@ -58,6 +58,29 @@ impl Input<'_> {
         Some(())
     }
 
+    // Called at the '[' after a space. V8 appends " [as " + a nonempty
+    // method + "]" before the next group. Consume even a truncated method
+    // once, so repeated "[as " prefixes cannot rescan the tail.
+    fn alias(&mut self, i: &mut usize) -> bool {
+        if self.byte(*i + 1) != Some(b'a')
+            || self.byte(*i + 2) != Some(b's')
+            || self.byte(*i + 3) != Some(b' ')
+        {
+            return false;
+        }
+        *i += 4;
+        let method = *i;
+        while let Some(byte) = self.byte(*i) {
+            *i += 1;
+            if byte == b']' {
+                return *i > method + 1
+                    && self.byte(*i) == Some(b' ')
+                    && self.byte(*i + 1) == Some(b'(');
+            }
+        }
+        false
+    }
+
     // The cursor only advances. Slashes inside a complete name group
     // are not separators in the surrounding text.
     fn group(&mut self, i: &mut usize) -> Option<Group> {
@@ -113,20 +136,11 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
         if byte != b' ' {
             continue;
         }
-        // An alias continues the name, even after several groups. Skip its
-        // contents so a slash or another group inside cannot start a path.
-        if input.byte(i) == Some(b'[')
-            && input.byte(i + 1) == Some(b'a')
-            && input.byte(i + 2) == Some(b's')
-            && input.byte(i + 3) == Some(b' ')
-        {
-            i += 4;
-            while input.byte(i)? != b']' {
-                i += 1;
+        if input.byte(i) == Some(b'[') {
+            if input.alias(&mut i) {
+                path = None;
+                wrapper = None;
             }
-            i += 1;
-            path = None;
-            wrapper = None;
             continue;
         }
         if input.byte(i) != Some(b'(') {
@@ -140,25 +154,35 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
             break;
         };
 
-        // Explicit paths (/, ./, ../ or a scheme) survive a literal ") (".
-        // Only a dotted member can still win over that source.
         let slash = group != Group::Plain;
         if group == Group::Explicit {
             path = None;
-            if input.byte(i) != Some(b'.') {
-                incomplete = true;
-                break;
-            }
         }
-
-        // A dotted member followed by another wrapper wins even if this
-        // group contained a slash. A terminal suffix like (copy).mjs or
-        // (copy)/file instead belongs to an already started path.
-        if input.byte(i) == Some(b'.') {
+        let dotted = input.byte(i) == Some(b'.');
+        if dotted {
             while !matches!(input.byte(i), None | Some(b' ' | b'/')) {
                 i += 1;
             }
-            if input.byte(i) == Some(b' ') && matches!(input.byte(i + 1), Some(b'(' | b'[')) {
+        }
+
+        // Check the same alias boundary after a group and after a member.
+        // Ordinary bracket text belongs to the source, including its suffix.
+        if input.byte(i) == Some(b' ') && input.byte(i + 1) == Some(b'[') {
+            i += 1;
+            if input.alias(&mut i) {
+                path = None;
+                wrapper = None;
+                continue;
+            }
+            wrapper = path.or(wrapper);
+            incomplete = slash || path.is_some();
+            break;
+        }
+
+        // Only a dotted member followed by a wrapper can still override
+        // an explicit path. Keep a literal ") (" or terminal suffix intact.
+        if dotted || group == Group::Explicit {
+            if dotted && input.byte(i) == Some(b' ') && input.byte(i + 1) == Some(b'(') {
                 path = None;
                 continue;
             }
@@ -205,6 +229,24 @@ mod tests {
 
     #[test]
     fn run_wrapper_choice() {
+        let url = "https://example.org/start.mjs";
+        for prefix in ["", "async "] {
+            for group in [
+                "preview",
+                "preview/v2",
+                "./preview/v2",
+                "../preview/v2",
+                "/preview/v2",
+            ] {
+                for member in ["", ".paint.layer"] {
+                    let name = format!("{prefix}render ({group}){member} [as draw]");
+                    named(&name, url);
+                    named(&name, "a).mjs");
+                    named(&name, "/project/a) (copy).mjs");
+                    assert_eq!(select(&format!("{name} ({url}"), false), None, "{name}");
+                }
+            }
+        }
         for name in [
             "render (preview/v2).draw",
             "paint (before (draft/v3)).show",
@@ -247,6 +289,36 @@ mod tests {
 
     #[test]
     fn run_wrapper_literals() {
+        for name in [
+            "start",
+            "async start",
+            "render (preview/v2).draw [as start]",
+            "async render (./preview/v2) [as start]",
+        ] {
+            for path in [
+                "https://example.org/a)",
+                "/project/a)",
+                "./src/a)",
+                "../src/a)",
+                "src/a)",
+            ] {
+                for suffix in ["", ".mjs"] {
+                    for text in [
+                        "[draft]",
+                        "[as ]",
+                        "[as draw",
+                        "[as draw]more",
+                        "[aside]",
+                        "[as draw] extra",
+                    ] {
+                        let source = format!("{path}{suffix} {text} (copy).mjs");
+                        named(name, &source);
+                        let body = format!("{name} ({source}");
+                        assert_eq!(select(&body, false), None, "{body}");
+                    }
+                }
+            }
+        }
         for name in ["start", "render (preview/v2)", "render (preview/v2).draw"] {
             for source in [
                 "https://example.org/a) (b.mjs",
@@ -338,6 +410,13 @@ mod tests {
         ] {
             assert_eq!(select(body, false), None, "{body}");
         }
+
+        let malformed = format!("/a).mjs {} (copy).mjs", "[as ".repeat(1000));
+        let body = format!("{} ({malformed}", "x".repeat(4096 - malformed.len() - 2));
+        let mut visits = 0;
+        let expected = Some(Wrapper::Named(&malformed));
+        assert_eq!(scan(&body, true, &mut visits), expected);
+        assert!((4096..=8 * 4096).contains(&visits), "{visits}");
 
         let alias = Wrapper::Named("a).mjs");
         let rooted = Wrapper::Named("/project/a) (b.mjs");
