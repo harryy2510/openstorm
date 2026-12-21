@@ -1499,7 +1499,7 @@ Start T178 and T179 independently. T180 follows T178. Use one ready PR per task 
 - [Later Find](https://github.com/harryy2510/openstorm/actions/runs/50657954491/artifacts/17379168691) failed without extra attempts. T179 narrows that finding using existing records only. No new capture, rerun or change to #191, T166 or T169. Preserve every workload, control, D14, D15, reference budget and gate. A passing head cannot explain a historical failure.
 
 ### T178 Stop interrupted Find reads at the same boundaries as successful reads
-- status: todo
+- status: done
 - needs: T111, T113, T120, T155, T159, T164, T174
 - crates: storm-search (find.rs and find/cancellation.rs), .claude/skills/testing
 - scope: Both [inline reads](https://github.com/harryy2510/openstorm/blob/5322d09d808c083d485fa17483aad73dcc49ecd7/crates/storm-search/src/find.rs#L348-L392) propagate Interrupted into the skip path before T174's successful return checks. Keep one concrete open per file and both inline read sites, time each staged attempt separately, enter recovery only on [Interrupted](https://doc.rust-lang.org/std/io/trait.Read.html#errors), check cancellation before each retry and extend T174's Controlled reader behind cfg(test) instead of replacing run or injecting a production opener.

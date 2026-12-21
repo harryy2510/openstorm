@@ -356,13 +356,21 @@ impl Probe<'_> {
             #[cfg(test)]
             observe(Event::ReadSource);
             // Request only the expected bytes plus one for growth.
-            n = self.time(
-                || file.read(&mut small[..=len as usize]),
-                |s, cost| {
-                    s.initial_read.record(s.visited, cost);
-                    s.open_read += cost;
-                },
-            )?;
+            n = loop {
+                let result = self.time(
+                    || file.read(&mut small[..=len as usize]),
+                    |s, cost| {
+                        s.initial_read.record(s.visited, cost);
+                        s.open_read += cost;
+                    },
+                );
+                match result {
+                    Ok(size) => break size,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+                check_cancel(sink.cancel)?;
+            };
             if let Some(s) = &mut self.stages {
                 s.bytes_read += n as u64;
             }
@@ -372,13 +380,21 @@ impl Probe<'_> {
             if n != 0 && n as u64 == len {
                 #[cfg(test)]
                 observe(Event::Lookahead);
-                let extra = self.time(
-                    || file.read(&mut small[n..=n]),
-                    |s, cost| {
-                        s.eof_check.record(s.visited, cost);
-                        s.open_read += cost;
-                    },
-                )?;
+                let extra = loop {
+                    let result = self.time(
+                        || file.read(&mut small[n..=n]),
+                        |s, cost| {
+                            s.eof_check.record(s.visited, cost);
+                            s.open_read += cost;
+                        },
+                    );
+                    match result {
+                        Ok(size) => break size,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                    check_cancel(sink.cancel)?;
+                };
                 if let Some(s) = &mut self.stages {
                     s.bytes_read += extra as u64;
                 }
