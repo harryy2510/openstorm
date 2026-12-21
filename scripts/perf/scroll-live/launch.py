@@ -17,6 +17,8 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "scroll-syntax"), str(HERE.parent /
 import contrasts
 import mount
 import report as syntax
+sys.path.insert(0, str(HERE.parent / "editor-order"))
+from prefix import exact
 from sources import decode, digest, require
 from timeline import Binding
 
@@ -37,8 +39,11 @@ JOURNAL = 128 << 20
 TAPE = 64 << 20
 
 
-def file_id(path):
+def file_id(path, opened=None):
     info = path.lstat()
+    if opened is not None:
+        require(os.path.samestat(opened, info) and opened.st_size == info.st_size,
+                "replaced or resized output")
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve() == path,
             "linked or non-regular input")
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -152,6 +157,33 @@ def observe(row, pid, binding, key, argv, settings, replay_hash, journal_hash):
     return actual
 
 
+def bind_journal(path, ticket, pid, tag, run):
+    identity = file_id(path)
+    size = identity[2]
+    require(0 < size <= JOURNAL, "journal size")
+    with path.open("rb") as stream:
+        data = stream.read(size + 1)
+        require(len(data) == size and file_id(path, os.fstat(stream.fileno())) == identity,
+                "changed journal")
+    envelope = decode(data)
+    require(type(envelope) is dict and envelope.get("journal"), "empty journal")
+    exact(envelope, dict(ticket=ticket, pid=pid, tag=tag, run=run, journal=envelope["journal"]),
+          "switched journal")
+    return identity, digest(data)
+
+
+def save_log(log, record):
+    require(os.fstat(log.fileno()).st_size == 0, "unexpected log bytes")
+    data = (json.dumps(record) + "\n").encode()
+    log.write(data)
+    log.flush()
+    log.seek(0)
+    require(log.read(len(data) + 1) == data, "wrong log bytes")
+    info = os.fstat(log.fileno())
+    require(info.st_size == len(data), "wrong log size")
+    return file_id(Path(log.name), info)
+
+
 def drive(work, inputs, binaries, fixture, canvas, encode, *, timeout=120):
     """inputs supplies opening() arguments. Return complete observed slots and independent bindings."""
     work.mkdir(mode=0o700)
@@ -197,7 +229,8 @@ def drive(work, inputs, binaries, fixture, canvas, encode, *, timeout=120):
             require(not os.path.lexists(path), "occupied output")
             argv = [str(root / target), str(fixture_path)]
             settings = settings_for(key, binding, ticket, path, tape, head, run_id)
-            with (work / f"{n}.log").open("x") as log:
+            log_path = work / f"{n}.log"
+            with log_path.open("x+b") as log:
                 for p in (root / target, fixture_path):
                     require(file_id(p) == files[p], "changed input")
                 pid, row = receive(argv, settings, timeout)
@@ -205,7 +238,7 @@ def drive(work, inputs, binaries, fixture, canvas, encode, *, timeout=120):
                 seen.add(pid)
                 for p in (root / target, fixture_path):
                     require(file_id(p) == files[p], "changed input")
-                files[path], journal_hash = fingerprint(path, JOURNAL)
+                files[path], journal_hash = bind_journal(path, ticket, pid, tag, run)
                 require(journal_hash not in journals, "reused journal envelope")
                 journals.add(journal_hash)
                 actual = observe(row, pid, binding, key, argv, settings, replay_hash, journal_hash)
@@ -222,11 +255,10 @@ def drive(work, inputs, binaries, fixture, canvas, encode, *, timeout=120):
                     bindings[tag], tapes[tag] = binding, value
                 else:
                     require(fingerprint(tape, TAPE) == (files[tape], replay_hash), "replay modified tape")
-                print(json.dumps(dict(key=actual, pid=pid, ticket=ticket, tag=tag, head=head,
-                                      merge=merge, run=run_id, tape=tapes[tag], journal=journal_hash)),
-                      file=log)
+                files[log_path] = save_log(log, dict(key=actual, pid=pid, ticket=ticket, tag=tag,
+                                                     head=head, merge=merge, run=run_id,
+                                                     tape=tapes[tag], journal=journal_hash))
                 observed.append((actual, pid, path))
-            files[work / f"{n}.log"] = file_id(work / f"{n}.log")
         require(set(work.iterdir()) == set(files) - set(source_files)
                 and all(file_id(p) == identity for p, identity in files.items()), "evidence drift")
         return observed, bindings

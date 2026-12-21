@@ -26,7 +26,8 @@ def sha(path):
 
 
 def encode(path, binding):
-    tag, run, _, _ = json.loads(path.read_bytes())
+    envelope = json.loads(path.read_bytes())
+    tag, run = envelope["tag"], envelope["run"]
     if run != "live" or tag != binding.launch:
         raise ValueError("not a live result")
     return b"\x00opaque\xff" + tag.encode()
@@ -77,9 +78,11 @@ class Controls(unittest.TestCase):
         self.work = self.root / str(self.count)
         return launch.drive(self.work, self.inputs, self.binaries, self.fixture_hash, CANVAS, encode, **kw)
 
-    def rejected(self, complete=0, **kw):
-        with self.assertRaises((Invalid, OSError, ValueError, subprocess.TimeoutExpired)):
+    def rejected(self, complete=0, *, reason=None, **kw):
+        with self.assertRaises((Invalid, OSError, ValueError, subprocess.TimeoutExpired)) as failure:
             self.drive(**kw)
+        if reason is not None:
+            self.assertEqual(str(failure.exception), reason)
         data = (self.work / "failure.json").read_bytes()
         self.assertLess(len(data), 256)
         self.assertNotIn(str(self.root).encode(), data)
@@ -106,7 +109,8 @@ class Controls(unittest.TestCase):
             log = json.loads((self.work / f"{n}.log").read_bytes())
             self.assertEqual(log["key"], list(key))
             self.assertEqual((log["pid"], log["tag"], log["journal"]), (pid, tag, sha(path)))
-            self.assertEqual(json.loads(path.read_bytes()), [tag, run, pid, log["ticket"]])
+            self.assertEqual(json.loads(path.read_bytes()), dict(tag=tag, run=run, pid=pid,
+                             ticket=log["ticket"], journal="opaque"))
             self.assertNotIn(log["ticket"], bindings)
             tickets.add(log["ticket"])
             if run == "live":
@@ -139,6 +143,27 @@ class Controls(unittest.TestCase):
                       ("TimeoutError", "TimeoutExpired"))
         self.targets("fixture drift")
         self.rejected()
+
+    def test_live_launch_order_envelopes(self):
+        for run, slot in (("live", 0), ("first", 2)):
+            for field in ("ticket", "pid", "tag", "run"):
+                with self.subTest(run=run, field=field):
+                    self.targets(f"envelope {run} {field}")
+                    with patch.object(launch, "receive", wraps=launch.receive) as child:
+                        self.rejected(slot, reason="switched journal")
+                    self.assertEqual(child.call_count, slot + 1)
+                    self.assertEqual((self.work / f"{slot}.log").read_bytes(), b"")
+                    if run == "live":
+                        self.assertFalse(list(self.work.glob("*.tape")))
+
+    def test_live_launch_order_log_identity(self):
+        for fault, reason in (("replace log", "replaced or resized output"),
+                              ("write log", "unexpected log bytes")):
+            with self.subTest(fault=fault):
+                self.targets(fault)
+                self.rejected(reason=reason)
+                self.assertEqual((self.work / "0.log").read_bytes(), b"fake")
+                self.assertFalse((self.work / "1.log").exists())
 
     def test_live_launch_order_preflight(self):
         rows = list(expected_order())

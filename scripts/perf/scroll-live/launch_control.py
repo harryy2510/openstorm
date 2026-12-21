@@ -34,6 +34,11 @@ if FAULT == "overflow":
     sys.exit(0)
 if FAULT == "alias" and output.name == "1.journal":
     (output.parent / "2.log").symlink_to(output.parent / "0.journal")
+if FAULT in ("replace log", "write log"):
+    log = output.with_suffix(".log")
+    if FAULT == "replace log":
+        log.unlink()
+    log.write_bytes(b"fake")
 if FAULT == "swap " + pair and replay:
     replay = str(output.parent / (tag[:-1] + str(1 - int(pos)) + ".tape"))
 if FAULT == "drift" and replay:
@@ -43,8 +48,14 @@ if FAULT == "fixture drift":
     fixture.write_bytes(b"changed")
 if FAULT == "duplicate output" and output.name == "0.journal":
     output.with_name("1.journal").write_bytes(b"earlier")
+ticket = env["OPENSTORM_SCROLL_TICKET"]
+envelope = dict(tag=tag, run=run, pid=os.getpid(), ticket=ticket, journal="opaque")
+for field, wrong in dict(tag=tag[:-1] + "1", run="second", pid=os.getpid() + 1,
+                         ticket=ticket.rsplit("-", 1)[0] + "-3").items():
+    if FAULT == f"envelope {run} {field}":
+        envelope[field] = wrong
 with output.open("xb") as stream:
-    stream.write(json.dumps([tag, run, os.getpid(), env["OPENSTORM_SCROLL_TICKET"]]).encode())
+    stream.write(json.dumps(envelope).encode())
 if FAULT == "copied" and output.name == "1.journal":
     output.write_bytes(output.with_name("0.journal").read_bytes())
 binding = dict(launch=tag, source=SOURCE, side=side, mode=env["OPENSTORM_SCROLL_WORK"],

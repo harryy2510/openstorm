@@ -237,9 +237,11 @@ In `scripts/perf/idle-source/selection.py:66-102`, both `debug-id` and `kdebug-i
 
 ## Live scroll launch order (T193)
 
-Use the independently reviewed opening head for checkout. [GitHub sets GITHUB_SHA to the merge](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). Supply both to `scripts/perf/scroll-live/launch.py:61-83`, together with the actual source history, dependency hashes and independently pinned patches. T139 collects these inputs. Put P, M, B and 10000.ts beside the patch directory. Reserve a new private work path on each run.
+Use the independently reviewed opening head for checkout. [GitHub sets GITHUB_SHA to the merge](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). Supply both to `scripts/perf/scroll-live/launch.py:68-89`, together with the actual source history, dependency hashes and independently pinned patches. T139 collects these inputs. Put P, M, B and 10000.ts beside the patch directory. Reserve a new private work path on each run.
 
-Keep the capture tag in SYNTAX_SLOT for all three launches. Only playbacks get REPLAY_FILE. Every child gets a distinct OPENSTORM_SCROLL_TICKET. Emit one bounded JSON observation on stdout and create a fresh journal envelope with the ticket and PID. Verify the journal digest before encoding. The driver returns observed keys, PIDs and journal paths with the independent T140 bindings only after the full schedule (`launch.py:153-233`). The caller joins those journals in T139. Never publish raw child output or partial comparisons.
+Keep the capture tag in SYNTAX_SLOT for all three launches. Only playbacks get REPLAY_FILE. Every child gets a distinct OPENSTORM_SCROLL_TICKET. Emit one bounded JSON observation on stdout. For live and playback, check the envelope's ticket, pid, tag and run against the launch and hash those same bytes. Leave the journal payload to T139 (`launch.py:160-172`).
+
+Require the exclusive log to remain empty until the parent writes. Flush and read back the exact bytes. Compare the open descriptor from [fstat](https://docs.python.org/3/library/os.html#os.fstat) with the path using [samestat](https://docs.python.org/3/library/os.path.html#os.path.samestat) and check size separately (`launch.py:42-49,175-184`). Keep that identity through the final directory check. Return observed keys, PIDs, paths and independent T140 bindings only after the full schedule (`launch.py:187-264`). Never publish raw child output or partial comparisons.
 
 ## Recorded scroll replay (T134)
 
