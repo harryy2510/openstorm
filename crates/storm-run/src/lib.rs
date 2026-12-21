@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 mod discovery;
 mod session;
+#[cfg(test)]
+mod source_path;
 pub use discovery::RunTools;
 pub use session::{RunOutput, RunSession, RunStatus, SourceLocation};
 
