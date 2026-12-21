@@ -1733,7 +1733,7 @@ Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named 
   - `run_frame_bounds` rejects empty sources, missing, zero, nonnumeric or overflowing positions on either axis, malformed wrappers and `at async Promise.all (index 0)`. Exercise a 4,096-byte line with many colons and parse the final pair without repeated scans.
 
 ### T202 Resolve a classified Run source within its project
-- status: todo
+- status: done
 - needs: T54, T98
 - crates: storm-run (lib.rs declaration, source_path.rs, unit tests and Cargo.toml), Cargo.lock
 - scope: Given the source and frame flag directly, resolve one canonical regular file under the project or return no path. Use [url 2.5.9](https://docs.rs/url/2.5.9/url/struct.Url.html#method.to_file_path) for [Node file URLs](https://nodejs.org/api/esm.html#urls), converting once with local authority checks and no fallback after rejection.
