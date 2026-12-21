@@ -239,7 +239,9 @@ With BOM sniffing disabled, grep-searcher 0.1.18 passes marks through unchanged 
 
 ## Move File and Local History
 
-For move rollback, leave one or two IDs in the store's counter. The next append then fails at the destination snapshot or its deletion. Reopen and inspect both indexes, blob references and metadata before writing again (`crates/storm-history/src/lib.rs:366-434`). redb 5.0.1 aborts an unfinished transaction on ordinary error return. Drop tables before commit and propagate commit errors, which can occur after durability (`src/transactions.rs:1641-1658,2645-2666`). Inject an invalid destination key after the real rename to catch separate app writes (`crates/storm-app/src/local_history/panel/moves.rs:573-608`).
+For move deduplication, seed the matching destination first and the source second. Reopen after the move with two entries to check replacement after eviction and three to check ID reuse (`crates/storm-history/src/lib.rs:440-472`).
+
+For move rollback, leave one or two IDs in the store's counter. The next append then fails at the destination snapshot or its deletion. Reopen and inspect both indexes, blob references and metadata before writing again (`crates/storm-history/src/lib.rs:368-436`). redb 5.0.1 aborts an unfinished transaction on ordinary error return. Drop tables before commit and propagate commit errors, which can occur after durability (`src/transactions.rs:1641-1658,2645-2666`). Inject an invalid destination key after the real rename to catch separate app writes (`crates/storm-app/src/local_history/panel/moves.rs:573-608`).
 
 Confirm a preview and request a save in the same window update to queue it before the rename completion. The editor can start that save as soon as its path changes (`crates/storm-editor/src/editor.rs:1705-1746`). To drive rollback, dismiss the preview in that update instead. Drain with `VisualTestContext::run_until_parked` (gpui-pre 0.3.16, `src/app/test_context.rs:914-916`). See `crates/storm-app/src/local_history/panel/moves.rs:189-256`.
 

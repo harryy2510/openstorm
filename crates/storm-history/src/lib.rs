@@ -123,6 +123,8 @@ impl History {
         self.write(|store, now| {
             if let Some(path) = source {
                 store.delete(path_key(path)?, now)?;
+                // The tombstone can evict the snapshot that save would reuse.
+                store.prune(now, self.limits)?;
             }
             if let Some((path, bytes)) = destination
                 && self.accepts(bytes)
@@ -431,6 +433,40 @@ mod tests {
             assert!(blobs.get(Sha256::digest(old).as_slice())?.is_none());
             let meta = read.open_table(META)?;
             assert_eq!(meta.get(())?.unwrap().value(), (saved.id, 13));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_move_reuses_only_surviving_snapshots() -> Result<()> {
+        let source = Path::new("source.ts");
+        let target = Path::new("target.ts");
+        let disk = b"\xef\xbb\xbfnew\r\n".as_slice();
+        for entries in [2, 3] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("history.redb");
+            let limits = Limits {
+                entries,
+                ..Limits::default()
+            };
+            let history = History::open(&path, limits)?;
+            let original = history.saved(target, disk)?.unwrap();
+            history.saved(source, b"old")?.unwrap();
+            history.moved(Some(source), Some((target, disk)), || false)?;
+            drop(history);
+
+            let history = History::open(&path, limits)?;
+            let deleted = history.versions(source, 1)?[0];
+            assert!(deleted.deleted);
+            let snapshots = history.versions(target, 10)?;
+            assert_eq!(snapshots.len(), 1);
+            let id = snapshots[0].id;
+            if entries == 2 {
+                assert!(id > deleted.id);
+            } else {
+                assert_eq!(id, original.id);
+            }
+            assert_eq!(history.content(target, id)?.as_deref(), Some(disk));
         }
         Ok(())
     }
