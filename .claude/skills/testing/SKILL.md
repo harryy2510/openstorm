@@ -263,6 +263,10 @@ For comparison races, hold the publisher after the worker returns and signal whe
 
 For Local History, compare borrowed tokens against Ropey 1.6.1 `RopeSlice::lines` on the same text, excluding only the zero-byte final slice (`src/slice.rs:615,808,1737`). Keep original endings in gix-imara-diff 0.3.4 `update_before` and `update_after` (`src/intern.rs:139-152`). Check both sides after a full 512-character row so clipping cannot hide a missed CR boundary (`crates/storm-app/src/local_history/panel/freshness.rs:232-267`).
 
+## Local History excerpts (T205)
+
+Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-112,170-179`).
+
 ## Project replacement history
 
 Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` before adding the tab. This keeps undo history while matching disk. Order the mounted preview plans before Apply so directory enumeration cannot hide partial staging (`crates/storm-app/src/project_find.rs:771-856`). Check the complete group after no-op filtering with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`).
@@ -276,7 +280,3 @@ For a resume with no continued event, read through the output marker after inspe
 ## Delayed tab reads (T198)
 
 Hold the foreground continuation after the worker returns. Signal the load outcome and wait on a separate release channel (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). Drain the mounted window before inspecting the first signal (gpui-pre 0.3.16 `src/app/test_context.rs:629`). Use a weak editor handle across close (`src/app/entity_map.rs:550,874`) and check the surviving focus handle (`src/window.rs:622`). Ropey 1.6.1 `src/rope.rs:1195` compares snapshot identity without scanning the text.
-
-## Local History excerpts (T205)
-
-Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-112,170-179`).
