@@ -107,7 +107,10 @@ echo finished
             if self.panel.read_with(cx, |panel, _| ready(panel)) {
                 break;
             }
-            assert!(Instant::now() < deadline, "Run did not reach expected state");
+            assert!(
+                Instant::now() < deadline,
+                "Run did not reach expected state"
+            );
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -115,9 +118,52 @@ echo finished
     fn click(&self, row: usize, cx: &mut TestAppContext) {
         self.panel.update(cx, |panel, cx| {
             let line = panel.output.as_ref().unwrap().lines[row].clone();
-            panel.open_location(line, cx);
+            panel.open_location(panel.row_target(line), cx);
         });
         cx.run_until_parked();
+    }
+
+    fn replace_with_decoy(&self, cx: &mut TestAppContext) {
+        let retired = self.panel.read_with(cx, |panel, _| {
+            let line = panel.output.as_ref().unwrap().lines[0].clone();
+            assert_eq!(line.as_ref(), "first.js:1:2");
+            panel.row_target(line)
+        });
+        let cwd = self.root.join("b");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("first.js"), "decoy").unwrap();
+        fs::write(cwd.join("second.js"), "one\nsecond\n").unwrap();
+        fs::write(cwd.join("output.js"), "echo second.js:2:4\n").unwrap();
+        self.panel.update(cx, |panel, cx| {
+            let mut config = panel.configuration.clone().unwrap();
+            config.cwd = "b".into();
+            config.target = storm_run::Target::Node {
+                file: "b/output.js".into(),
+            };
+            panel.start(config, cx);
+        });
+        self.wait_for(cx, |panel| {
+            panel.status == "Exit code 0" && panel.cwd.as_ref() == Some(&cwd)
+        });
+        self.panel.update(cx, |panel, cx| {
+            panel.open_location(retired.clone(), cx);
+            assert!(panel.click_task.is_none());
+        });
+        cx.run_until_parked();
+        assert!(self.events.borrow().is_empty());
+        self.window
+            .update(cx, |view, _, _| assert!(view.tabs().paths().is_empty()))
+            .unwrap();
+
+        // A second stale event must not cancel the fresh click before delivery.
+        self.panel.update(cx, |panel, cx| {
+            let line = panel.output.as_ref().unwrap().lines[0].clone();
+            assert_eq!(line.as_ref(), "second.js:2:4");
+            panel.open_location(panel.row_target(line), cx);
+            panel.open_location(retired, cx);
+        });
+        cx.run_until_parked();
+        self.assert_second(&cwd, cx);
     }
 
     fn running(&self, cx: &mut TestAppContext) {
@@ -155,7 +201,11 @@ echo finished
     }
 
     fn second_only(&self, cx: &mut TestAppContext) {
-        let path = self.root.join("second.js");
+        self.assert_second(&self.root, cx);
+    }
+
+    fn assert_second(&self, cwd: &Path, cx: &mut TestAppContext) {
+        let path = cwd.join("second.js");
         let events = self.events.borrow();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].path, path);
@@ -198,6 +248,10 @@ async fn run_click_order(cx: &mut TestAppContext) {
 async fn run_click_generation(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(crate::init);
+    let replacement = Project::mount("run-click-replacement", cx).await;
+    replacement.replace_with_decoy(cx);
+    fs::remove_dir_all(replacement.root).unwrap();
+
     let project = Project::mount("run-click-generation", cx).await;
     let other = Project::mount("run-click-other", cx).await;
     let old = project.hold(cx);
@@ -218,7 +272,7 @@ async fn run_click_generation(cx: &mut TestAppContext) {
         panel.rerun(cx);
         assert!(panel.queued.is_some());
         let line = panel.output.as_ref().unwrap().lines[0].clone();
-        panel.open_location(line, cx);
+        panel.open_location(panel.row_target(line), cx);
         assert!(panel.click_task.is_none());
     });
     queued.deliver(cx);

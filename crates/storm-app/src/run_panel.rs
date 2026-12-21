@@ -29,7 +29,14 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+#[derive(Clone)]
+struct RowTarget {
+    run: Arc<()>,
+    line: Arc<str>,
+}
+
 pub(super) struct RunPanel {
+    displayed_run: Arc<()>,
     root: PathBuf,
     #[cfg(test)]
     launches: usize,
@@ -61,6 +68,7 @@ impl RunPanel {
             root,
             #[cfg(test)]
             launches: 0,
+            displayed_run: Arc::new(()),
             tools: RunTools::new(path, node),
             pending: None,
             #[cfg(test)]
@@ -139,6 +147,7 @@ impl RunPanel {
             if entity
                 .update(cx, |panel, cx| {
                     panel.pending = None;
+                    panel.displayed_run = Arc::new(());
                     panel.cwd = Some(cwd);
                     panel.session = Some(session);
                     panel.refresh(cx);
@@ -209,12 +218,21 @@ impl RunPanel {
         self.click_task = None;
     }
 
-    fn open_location(&mut self, line: Arc<str>, cx: &mut Context<Self>) {
-        self.cancel_click();
-        if self.queued.is_some() {
+    fn row_target(&self, line: Arc<str>) -> RowTarget {
+        RowTarget {
+            run: self.displayed_run.clone(),
+            line,
+        }
+    }
+
+    fn open_location(&mut self, target: RowTarget, cx: &mut Context<Self>) {
+        // GPUI can still dispatch a mouse event to the previous frame.
+        if self.queued.is_some() || !Arc::ptr_eq(&target.run, &self.displayed_run) {
             return;
         }
         let Some(cwd) = self.cwd.clone() else { return };
+        self.cancel_click();
+        let line = target.line;
         let root = self.root.clone();
         let click = Arc::downgrade(self.click.insert(Arc::new(())));
         let worker = click.clone();
@@ -257,7 +275,7 @@ impl Render for RunPanel {
                         range
                             .filter_map(|index| output.lines.get(index))
                             .map(|line| {
-                                let target = line.clone();
+                                let target = panel.row_target(line.clone());
                                 div()
                                     .h(px(20.))
                                     .px_3()
@@ -1062,7 +1080,9 @@ exit 7
         });
         panel.update(&mut cx, RunPanel::stop);
         let navigation = "main.js:2:1".into();
-        panel.update(&mut cx, |panel, cx| panel.open_location(navigation, cx));
+        panel.update(&mut cx, |panel, cx| {
+            panel.open_location(panel.row_target(navigation), cx);
+        });
         loop {
             cx.run_until_parked();
             let status = panel.read_with(&cx, |panel, _| {

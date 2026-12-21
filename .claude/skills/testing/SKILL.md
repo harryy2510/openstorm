@@ -280,3 +280,5 @@ Hold the foreground continuation after the worker returns. Signal the load outco
 ## Run click cancellation (T204)
 
 Check both paths with a suspended delivery. Leave its task in the panel and drain after replacement to verify the receiver was dropped with `Sender::is_canceled` (futures-channel 0.3.34 `src/oneshot.rs:376`). Separately take the task before replacement, release it and check `is_ready` so cancellation cannot hide a missing delivery guard (gpui-pre-scheduler 0.3.16 `src/executor.rs:437,600`). Subscribe to the panel itself to count events before tab selection can mask them (gpui-pre 0.3.16 `src/app.rs:1660`, `crates/storm-app/src/run_panel/tests/click.rs:78-84`).
+
+GPUI 0.3.16 dispatches mouse events through the last rendered frame (`src/window.rs:6683-6685,6892-6904`). Test mode can draw immediately where a platform window schedules a frame (`src/app.rs:2436-2460`). Retain the same row target the listener captures, replace the run and invoke that target before and during a fresh lookup. A matching decoy under the new cwd exposes accidental retargeting.
