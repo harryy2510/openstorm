@@ -1703,7 +1703,7 @@ Start T198, T199 and T200 in parallel from main. Each owns a separate module and
   - `open_same_path_splits` keeps independent locations in two panes sharing one document. Cover a pending read overtaken by a synchronous reopen from the other pane's owner, a removed pane, a read error followed by success and unrelated concurrent files. Retire completed and abandoned requests without retaining closed owners or accumulating per-path history. Keep file reads off the foreground thread.
 
 ### T199 Discard stale definition and usage results after reload
-- status: todo
+- status: done
 - needs: T38, T186, T189
 - crates: storm-app (navigation.rs and its tests)
 - scope: [Both navigation checks](https://github.com/harryy2510/openstorm/blob/5019407253b8d9278e3f1e25e48423d3a7099c08/crates/storm-app/src/navigation.rs#L265-L314) accept a matching path, point and version after [a new buffer replaces the old one](https://github.com/harryy2510/openstorm/blob/5019407253b8d9278e3f1e25e48423d3a7099c08/crates/storm-editor/src/editor.rs#L958-L985). Bind the Oxc result, type-server fallback and final publication to the originating editor and immutable source as well.

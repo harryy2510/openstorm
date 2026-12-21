@@ -7,6 +7,10 @@ description: Verified patterns for building OpenStorm UI with GPUI and gpui-kit 
 
 GPUI changes fast upstream, so blog posts, Zed's own code and older examples are often wrong for our pinned version. Every pattern here was checked against the pinned source.
 
+## Navigation after reload
+
+Capture the active editor ID and a clone of its buffer rope before analysis. Recheck both before fallback and publication. GPUI 0.3.16 returns the entity ID without retaining the editor (`src/app/entity_map.rs:544`). Ropey 1.6.1 checks root identity in constant time with `Arc::ptr_eq` (`src/rope.rs:1195-1196`). A split shares the rope and a reload can reuse a version (`crates/storm-editor/src/editor.rs:545,972`).
+
 ## Mounted Quit requests
 
 In gpui-pre 0.3.16, `App::quit` delegates to the platform (`src/app.rs:1456`). The test platform ignores it (`src/platform/test/platform.rs:536`). Count calls at the production request with a test-only app global (`src/app.rs:2810,2829`). Check actual window removal separately. The test prompt takes the first pending prompt and resolves its button by label (`src/platform/test/platform.rs:319-333`).

@@ -88,6 +88,11 @@ pub(super) struct ProjectLanguage {
 }
 
 impl ProjectLanguage {
+    #[cfg(test)]
+    pub(super) fn set_test_server(&mut self, root: PathBuf, executable: PathBuf) {
+        self.configuration = Some(Arc::new(Configuration { root, executable }));
+    }
+
     pub(super) fn configured(root: Option<&Path>) -> Self {
         let configuration = root.and_then(|root| {
             Some(Arc::new(Configuration {

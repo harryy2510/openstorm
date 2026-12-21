@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::{AppContext as _, Context, KeyBinding, Task, Window, actions};
+use gpui_kit::{AppContext as _, Context, EntityId, KeyBinding, Task, Window, actions};
 use storm_analysis::{Name, SymbolLocation};
-use storm_buffer::{Buffer, Point};
+use storm_buffer::{Buffer, Point, Rope};
 use storm_lsp::lsp_types::{
     GotoDefinitionParams, GotoDefinitionResponse, Location, PartialResultParams, Position,
     PositionEncodingKind, ReferenceContext, ReferenceParams, Uri, WorkDoneProgressParams,
@@ -43,6 +43,14 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
 struct Bookmark {
     path: PathBuf,
     point: Point,
+}
+
+// A reload can reuse the version and a split can share the rope.
+struct Origin {
+    bookmark: Bookmark,
+    editor: EntityId,
+    source: Rope,
+    version: u64,
 }
 
 #[derive(Clone)]
@@ -99,6 +107,8 @@ pub(super) struct Navigation {
     back: VecDeque<Bookmark>,
     forward: VecDeque<Bookmark>,
     cancellation: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold: Option<reload::Hold>,
 }
 
 impl Drop for Navigation {
@@ -225,24 +235,29 @@ impl MainWindow {
         self.navigation.cancellation.store(true, Ordering::Release);
         let cancellation = Arc::new(AtomicBool::new(false));
         self.navigation.cancellation = cancellation.clone();
-        let Some(origin) = self.bookmark(cx) else {
+        let Some(bookmark) = self.bookmark(cx) else {
             return;
         };
         let Some(editor) = self.editor() else { return };
         let buffer = editor.read(cx).buffer();
-        if !storm_analysis::is_supported(&origin.path)
+        if !storm_analysis::is_supported(&bookmark.path)
             || buffer.rope().len_bytes() > MAX_SOURCE_BYTES
         {
             return;
         }
         let byte = buffer
             .rope()
-            .char_to_byte(buffer.point_to_offset(origin.point));
+            .char_to_byte(buffer.point_to_offset(bookmark.point));
         let snapshot = buffer.text_snapshot();
-        let version = buffer.version();
+        let origin = Origin {
+            bookmark,
+            editor: editor.entity_id(),
+            source: buffer.rope().clone(),
+            version: buffer.version(),
+        };
         drop(buffer);
         let index = self.project_navigation();
-        let path = origin.path.clone();
+        let path = origin.bookmark.path.clone();
         let cancel_analysis = cancellation.clone();
         let local = cx.background_spawn(async move {
             let Some(facts) = storm_analysis::analyze(&path, &snapshot.text()) else {
@@ -262,17 +277,21 @@ impl MainWindow {
                     .collect()
             }
         });
+        #[cfg(test)]
+        let mut hold = self.navigation.hold.take();
         cx.spawn_in(window, async move |entity, cx| {
             let mut destinations = local.await;
+            #[cfg(test)]
+            reload::pause(&mut hold, false, &destinations).await;
             if destinations.is_empty() && !cancellation.load(Ordering::Acquire) {
                 let fallback = cx
                     .update(|_, cx| {
                         entity
                             .update(cx, |view, cx| {
-                                view.navigation_is_current(&origin, version, cx)
+                                view.navigation_is_current(&origin, cx)
                                     .then(|| {
                                         view.request_navigation(
-                                            origin.path.clone(),
+                                            origin.bookmark.path.clone(),
                                             byte,
                                             usages,
                                             cx,
@@ -287,12 +306,14 @@ impl MainWindow {
                     .flatten();
                 if let Some(fallback) = fallback {
                     destinations = fallback.await;
+                    #[cfg(test)]
+                    reload::pause(&mut hold, true, &destinations).await;
                 }
             }
             if !cancellation.load(Ordering::Acquire) {
                 let _ = cx.update(|window, cx| {
                     entity.update(cx, |view, cx| {
-                        if view.navigation_is_current(&origin, version, cx) {
+                        if view.navigation_is_current(&origin, cx) {
                             if usages {
                                 view.show_usages(destinations, window, cx);
                             } else if let Some(destination) = destinations.into_iter().next() {
@@ -306,11 +327,20 @@ impl MainWindow {
         .detach();
     }
 
-    fn navigation_is_current(&self, origin: &Bookmark, version: u64, cx: &Context<Self>) -> bool {
-        self.bookmark(cx).as_ref() == Some(origin)
-            && self
-                .editor()
-                .is_some_and(|editor| editor.read(cx).buffer().version() == version)
+    fn navigation_is_current(&self, origin: &Origin, cx: &Context<Self>) -> bool {
+        let Some(editor) = self.editor() else {
+            return false;
+        };
+        if editor.entity_id() != origin.editor
+            || self.tabs().active_path() != Some(origin.bookmark.path.as_path())
+        {
+            return false;
+        }
+        let editor = editor.read(cx);
+        let buffer = editor.buffer();
+        buffer.version() == origin.version
+            && buffer.rope().is_instance(&origin.source)
+            && buffer.offset_to_point(editor.caret()) == origin.bookmark.point
     }
 
     fn request_navigation(
@@ -390,6 +420,9 @@ impl MainWindow {
 fn protocol_location(location: Location, encoding: &PositionEncodingKind) -> Option<Destination> {
     Destination::protocol(location.uri, location.range.start, encoding)
 }
+
+#[cfg(test)]
+mod reload;
 
 #[cfg(test)]
 mod tests {
