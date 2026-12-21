@@ -39,6 +39,7 @@ mod project_replace;
 mod project_runtime;
 mod quick_fixes;
 mod refactor;
+mod reload;
 #[cfg(test)]
 mod reload_tests;
 mod run_panel;
@@ -660,7 +661,8 @@ pub struct MainWindow {
     closing_after_save: HashMap<PathBuf, PaneId>,
     /// Close this window once every modified tab has been saved.
     close_after_save: bool,
-    /// Files being re-read after a change on disk. The value is whether
+    reload_sources: HashMap<gpui_kit::EntityId, reload::Source>,
+    /// Files waiting for save or being read. The value is whether
     /// another change came in meanwhile, so the file is read once more.
     reloading: HashMap<PathBuf, bool>,
     #[cfg(test)]
@@ -743,6 +745,7 @@ impl MainWindow {
             prompt_open: false,
             closing_after_save: HashMap::new(),
             close_after_save: false,
+            reload_sources: HashMap::new(),
             reloading: HashMap::new(),
             #[cfg(test)]
             reload_probe: reload_tests::Probe::default(),
@@ -937,7 +940,8 @@ impl MainWindow {
                 });
             });
         });
-        let mut subscriptions = vec![observer, breakpoint, run];
+        let reload = self.watch_reload(path.clone(), editor, cx);
+        let mut subscriptions = vec![observer, breakpoint, run, reload];
         subscriptions.extend(language);
         self.observers.insert(path, subscriptions);
     }
@@ -1193,7 +1197,9 @@ impl MainWindow {
             self.observers.remove(&path);
             self.reloading.remove(&path);
             self.closing_after_save.remove(&path);
-            self.editors.remove(&path);
+            if let Some(owner) = self.editors.remove(&path) {
+                self.reload_sources.remove(&owner.entity_id());
+            }
         }
         self.close_requested = self.editors.is_empty();
         self.focus_editor = true;
@@ -1329,83 +1335,6 @@ impl MainWindow {
         for dir in refresh {
             self.load_dir(dir, cx);
         }
-    }
-
-    fn reload_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.moving_file(path) {
-            return;
-        }
-        let Some(editor) = self.editors.get(path) else {
-            return;
-        };
-        if editor.read(cx).is_saving() {
-            return;
-        }
-        let moved_disk = self.moved_disk_text(path);
-        if editor.read(cx).has_unsaved_changes(cx) && moved_disk.is_none() {
-            self.panes.set_conflict(path, true);
-            cx.notify();
-            return;
-        }
-        if let Some(again) = self.reloading.get_mut(path) {
-            *again = true;
-            return;
-        }
-        self.reloading.insert(path.to_path_buf(), false);
-        #[cfg(test)]
-        {
-            self.reload_probe.reads += 1;
-        }
-        self.refresh_test_gutter(path, cx);
-        let editor = editor.clone();
-        let path = path.to_path_buf();
-        let read_path = path.clone();
-        let current = editor.read(cx).buffer();
-        let version = current.version();
-        let (rope, bom) = moved_disk.unwrap_or_else(|| (current.rope().clone(), current.has_bom()));
-        drop(current);
-        let read = cx.background_executor().spawn(async move {
-            Buffer::load(&read_path)
-                .map(|buffer| (buffer.has_bom() != bom || buffer.rope() != &rope).then_some(buffer))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = read.await;
-            this.update(cx, |this, cx| {
-                if this.editors.get(&path) != Some(&editor) {
-                    return;
-                }
-                #[cfg(test)]
-                if editor.read(cx).is_saving() && matches!(result, Ok(None)) {
-                    this.reload_probe.unchanged_during_save += 1;
-                }
-                if this.reloading.remove(&path).unwrap_or(false) {
-                    this.reload_path(&path, cx);
-                    return;
-                }
-                if editor.read(cx).is_saving() {
-                    return;
-                }
-                if editor.read(cx).buffer().version() != version {
-                    this.reload_path(&path, cx);
-                    return;
-                }
-                let conflict = match result {
-                    Ok(Some(buffer)) => {
-                        !editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx))
-                    }
-                    Ok(None) => false,
-                    Err(_) => true,
-                };
-                this.panes.set_conflict(&path, conflict);
-                this.git_gutter(&path, cx);
-                if !conflict {
-                    this.refresh_test_gutter(&path, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn set_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {

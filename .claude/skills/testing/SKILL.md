@@ -94,6 +94,12 @@ For a reload race, start the action and call `editor.reload_from_disk` in the sa
 
 For a real CRLF checkout, commit a file with `*.ts text eol=crlf` in `.gitattributes`, remove the file and restore it from the index. Assert LF bytes in `git show HEAD:lines.ts` and CRLF bytes on disk. `gix-imara-diff` 0.3.4 includes terminators in its string tokens (`src/sources.rs:15-20,48-55`). Normalize CRLF only for blame mapping, preserving lone carriage returns and missing final newlines.
 
+## Watcher events during save
+
+Use `TestAppContext::dispatch_keystroke` and a bounded loop of `dispatcher.tick(true)` to run a real save while holding its foreground completion (gpui-pre 0.3.16 `src/app/test_context.rs:35-42,682-687`, `src/platform/test/dispatcher.rs:68-74`). Assert both disk bytes and `is_saving()`. Inject the single batch through `apply_changes`. A foreground session runs in queue order (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:314-365`). To hold read delivery through a later save, gate it after the worker with futures-channel 0.3.34 `src/oneshot.rs:104,341`.
+
+Use `Context::observe` for settlement (gpui-pre 0.3.16 `src/app/context.rs:63-76`). Check Ropey 1.6.1 root identity with `is_instance` and compare bytes on a worker with `bytes` (`src/rope.rs:984,1195`). Include the BOM separately. See `crates/storm-app/src/reload_tests.rs`.
+
 ## Closing a source editor
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).

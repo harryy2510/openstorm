@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D29 File changes across a save (2026-12-21)
+
+- A replacement can produce just one watcher batch before foreground save completion. Keep one pending read per document through the entire save queue. A later batch invalidates an outstanding read.
+- Count successful writes separately from edit versions. A save can start and finish during a read without changing that version. Compare dirty text's disk baseline against the last successful snapshot on a worker. A move or external reload invalidates that baseline.
+- Close retires the owner. Never apply an earlier owner's read to a reopened path, even if the versions match.
+
 ## D27 Snapshot lint in Problems (2026-12-16)
 
 - A project runs one Problems job at a time. An edit or final tab close signals cancellation immediately. Keep the slot until the worker has reaped its helper. Dropping the project also signals cancellation.
