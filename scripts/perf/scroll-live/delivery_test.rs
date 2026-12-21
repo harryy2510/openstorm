@@ -62,6 +62,9 @@ fn live_mount_delivery(cx: &mut TestAppContext) {
         e.sync_highlights(cx);
     });
     cx.run_until_parked();
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let seen = notifications.clone();
+    let _watch = editor.update(cx, |_, cx| cx.observe_self(move |_, _| seen.set(seen.get() + 1)));
     let pending = live::Gate::arm();
     editor.update(cx, |e, cx| {
         let stale = e.held.take().unwrap().unwrap();
@@ -76,8 +79,22 @@ fn live_mount_delivery(cx: &mut TestAppContext) {
         Receive(3, 2, Some(_)), Resync(3, 3, Stale, child), Request(4, 3, _, _, 3),
         Invalidate(3, false), Start(4)
     ] if child.get() == Some(&true))));
-    assert_eq!(live::view()[0], 2);
+    assert_eq!(notifications.get(), 0);
+    // Discard any incidental paint. Only this draw can supply the pending frame.
+    let _ = live::take_view();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    assert_eq!(live::take_view().unwrap()[0], 2);
+    assert_eq!(notifications.get(), 0);
+    // Leave the slot empty. Acceptance must notify and paint without another refresh.
     pending.release();
     cx.run_until_parked();
-    assert_eq!(live::view()[0], 4);
+    assert_eq!(notifications.get(), 1);
+    live::inspect(|v| assert!(matches!(v.as_slice(), [
+        .., Finish(4, true), Receive(4, 3, Some(_)), Resync(4, 3, Accepted, child),
+        Invalidate(4, true)
+    ] if child.get() == Some(&false))));
+    assert_eq!(live::take_view().unwrap()[0], 4);
 }

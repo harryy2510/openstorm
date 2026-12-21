@@ -71,14 +71,15 @@ fn main() {
             }
         }
         tick(1200);
-        if step == 502 && early { cancel(&fourth); }
+        let deliver_stale = || {
+            cancel(&fourth);
+            worker(deliver(1, 2, false, Some(flag())).unwrap(), true);
+        };
+        if step == 502 && early { deliver_stale(); }
         let source = prepare().unwrap();
         prepared();
-        if step == 502 && !early { cancel(&fourth); }
+        if step == 502 && !early { deliver_stale(); }
         if step == 8 { miss(); continue; }
-        if step == 502 {
-            worker(deliver(1, 2, false, Some(flag())).unwrap(), true);
-        }
         if step == 1000 { deliver(2, 2, true, None); }
         tick(1500);
         paint();

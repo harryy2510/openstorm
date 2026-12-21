@@ -106,8 +106,18 @@ class Mount(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mount.require_pass(bad)
 
+    def check_delivery(self, projection, order):
+        delivery = [("cancel", 4), ("receive", 4), ("decision", 4),
+                    ("request", 5), ("invalidate", 4)]
+        preparation = [("enter", "preparation"), ("leave", "preparation")]
+        sequence = [(kind, args[0]) for step, stage, kind, args in projection
+                    if step == 502 and stage == "prepaint" and args and args != ["sync"]]
+        self.assertEqual(sequence, delivery + preparation if order == "early"
+                         else preparation + delivery)
+
     def live_mount_events(self):
         from itertools import product
+        early = {}
         for order, path in product(["early", "late"], ["R", "U"]):
             projections = []
             for mode in ["on", "off"]:
@@ -131,10 +141,23 @@ class Mount(unittest.TestCase):
                 self.assertEqual([r[7][0] for r in rows if r[5] == "painted"][-2:], [2, 5])
                 self.assertEqual([(r[3], r[4]) for r in rows if r[5] == "miss"],
                                  [(7, "dispatch"), (8, "prepaint")])
-                self.assertEqual([r[5] for r in rows if r[3] == 502 and
-                                  (r[5] == "cancel" or r[7] == ["preparation"])],
-                                 ["cancel", "enter", "leave"] if order == "early"
-                                 else ["enter", "leave", "cancel"])
+                self.check_delivery(data["projection"], order)
+                paints = [e for e in data["projection"] if e[2] == "painted"]
+                if order == "early":
+                    early[path, mode] = data["tape"], data["identities"], paints
+                else:
+                    tape, identities, first_paints = early[path, mode]
+                    self.assertNotEqual(tape, data["tape"])
+                    self.assertEqual([i for i, pair in enumerate(zip(identities, data["identities"]), 1)
+                                      if pair[0] != pair[1]], [502])
+                    self.assertEqual(first_paints, paints)
+                    # Reproduce the old early control. Only cancellation moved.
+                    shifted = list(data["projection"])
+                    cancel = shifted.index([502, "prepaint", "cancel", [4]])
+                    prepare = shifted.index([502, "prepaint", "enter", ["preparation"]])
+                    shifted.insert(prepare, shifted.pop(cancel))
+                    with self.assertRaises(AssertionError):
+                        self.check_delivery(shifted, "early")
                 projections.append([(r[3:6], r[7]) for r in rows if r[7] != ["sync"]])
                 for step, kind, value in [(1000, "painted", 5), (1001, "painted", 2),
                                           (1000, "receive", 6)]:

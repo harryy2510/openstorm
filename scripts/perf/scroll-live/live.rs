@@ -229,6 +229,7 @@ mod controls {
     pub fn inspect(f: impl FnOnce(Vec<&Event>)) {
         with(|s| f(s.sink.rec.observed()));
     }
+    pub fn take_view() -> Option<View> { with(|s| s.view.take()) }
     pub fn view() -> View { with(|s| s.view.unwrap()) }
 }
 #[cfg(test)]
