@@ -43,6 +43,8 @@ pub struct Terminal {
     dragging: bool,
     scroll_lines: f32,
     _events: Task<()>,
+    #[cfg(test)]
+    release: async_channel::Sender<()>,
 }
 
 impl Terminal {
@@ -62,6 +64,8 @@ impl Terminal {
                 Session::login(&root, INITIAL)
             }
         });
+        #[cfg(test)]
+        let (release, start) = async_channel::bounded(1);
         let events = cx.spawn(async move |entity, cx| {
             let rx = match open.await {
                 Ok((session, rx)) => {
@@ -87,7 +91,12 @@ impl Terminal {
             };
             // Native PTY threads cannot wake GPUI's deterministic test executor.
             // Headless integration checks the real screen directly from the test thread.
+            #[cfg(not(test))]
             if headless {
+                return;
+            }
+            #[cfg(test)]
+            if headless && start.recv().await.is_err() {
                 return;
             }
             while let Ok(event) = rx.recv().await {
@@ -121,6 +130,8 @@ impl Terminal {
             dragging: false,
             scroll_lines: 0.,
             _events: events,
+            #[cfg(test)]
+            release,
         }
     }
 

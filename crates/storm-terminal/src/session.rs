@@ -70,6 +70,8 @@ impl EventListener for TerminalEvents {
 pub(crate) struct Session {
     term: Arc<FairMutex<Term<TerminalEvents>>>,
     sender: EventLoopSender,
+    #[cfg(test)]
+    listener: TerminalEvents,
     #[cfg(unix)]
     _shutdown: shutdown::Close,
 }
@@ -98,7 +100,11 @@ impl Session {
     }
 
     pub fn headless(root: &Path, size: Size) -> io::Result<(Self, Receiver<Event>)> {
-        Self::open(root, size, Some(Shell::new("/bin/sh".into(), vec![])))
+        #[cfg(not(test))]
+        let args = vec![];
+        #[cfg(test)]
+        let args = vec!["-c".into(), "read line; printf 'FINAL\\n'; exit 37".into()];
+        Self::open(root, size, Some(Shell::new("/bin/sh".into(), args)))
     }
 
     pub fn visible_text(&self) -> Option<String> {
@@ -142,6 +148,8 @@ impl Session {
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, events.clone())));
+        #[cfg(test)]
+        let listener = events.clone();
         let event_loop = EventLoop::new(term.clone(), events, pty, options.drain_on_exit, false)?;
         let sender = event_loop.channel();
         // The handle owns the returned loop and PTY once the reader finishes.
@@ -151,6 +159,8 @@ impl Session {
             Self {
                 term,
                 sender,
+                #[cfg(test)]
+                listener,
                 #[cfg(unix)]
                 _shutdown: shutdown,
             },
@@ -239,6 +249,9 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
     use super::*;
+
+    #[cfg(unix)]
+    mod exit;
 
     pub(super) const INITIAL: Size = Size {
         rows: 8,
