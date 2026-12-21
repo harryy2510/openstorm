@@ -43,6 +43,8 @@ mod ink;
 mod reformat;
 mod rows;
 #[cfg(all(feature = "scroll-work", test))]
+mod scroll_frame;
+#[cfg(all(feature = "scroll-work", test))]
 mod scroll_work_tests;
 mod structure;
 mod wrap;
@@ -383,6 +385,8 @@ pub struct Editor {
     scroll_control: bool,
     #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
+    #[cfg(all(feature = "scroll-work", test))]
+    observation: Option<scroll_frame::Observer>,
     #[cfg(test)]
     palettes: Option<highlight_return::Palettes>,
     #[cfg(test)]
@@ -504,6 +508,8 @@ impl Editor {
             scroll_control: false,
             #[cfg(feature = "scroll-work")]
             work: None,
+            #[cfg(all(feature = "scroll-work", test))]
+            observation: None,
             #[cfg(test)]
             palettes: None,
             #[cfg(test)]
@@ -1521,6 +1527,10 @@ impl Editor {
         if let Some(output) = output {
             match highlighter.finish_visible(output, buffer.rope(), regions) {
                 Delivery::Accepted => {
+                    #[cfg(all(feature = "scroll-work", test))]
+                    if let Some(observer) = &mut self.observation {
+                        observer.accept(highlighter.scroll_coverage());
+                    }
                     #[cfg(feature = "scroll-work")]
                     if let Some(probe) = &self.work {
                         probe.job(true);
@@ -1547,6 +1557,10 @@ impl Editor {
         if let Some(palettes) = &self.palettes {
             let incremental = job.incremental_edit();
             palettes.incremental.borrow_mut().push(incremental);
+        }
+        #[cfg(all(feature = "scroll-work", test))]
+        if let Some(observer) = &mut self.observation {
+            observer.launched += 1;
         }
         let work = cx.background_executor().spawn(async move { job.run() });
         #[cfg(feature = "scroll-work")]
@@ -2140,6 +2154,8 @@ impl Editor {
 
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
+    #[cfg(all(feature = "scroll-work", test))]
+    prepared: Option<scroll_frame::Prepared>,
     #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
     layout: Layout,
@@ -2246,6 +2262,8 @@ impl Editor {
 /// one run and coloring the glyphs at paint time keeps the cost of a line to one shape, cached
 /// by its text alone.
 struct ColoredLine {
+    #[cfg(all(feature = "scroll-work", test))]
+    trace: Option<scroll_frame::Trace>,
     layout: Arc<LineLayout>,
     colors: Vec<(usize, Hsla)>,
 }
@@ -2322,6 +2340,11 @@ impl Editor {
 
         let theme = syntax_theme(appearance);
 
+        #[cfg(all(feature = "scroll-work", test))]
+        let mut prepared = self
+            .observation
+            .as_ref()
+            .map(|observer| observer.prepare(self.bounds, &layout, window));
         let mut lines = Vec::with_capacity(visible.len());
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
@@ -2367,6 +2390,8 @@ impl Editor {
             run[0].len = text.len();
             run[0].color = colors.text;
             let shaped = ColoredLine {
+                #[cfg(all(feature = "scroll-work", test))]
+                trace: prepared.as_mut().map(|sample| sample.shape(line, &text)),
                 layout: text_system.layout_line(text.as_str(), font_size, &run, None),
                 colors: line_colors,
             };
@@ -2501,6 +2526,8 @@ impl Editor {
             ))
         });
         Frame {
+            #[cfg(all(feature = "scroll-work", test))]
+            prepared,
             #[cfg(feature = "scroll-work")]
             work: self.work.clone(),
             view: self.view_probe.clone().map(|probe| {
@@ -2558,6 +2585,10 @@ fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
+    #[cfg(all(feature = "scroll-work", test))]
+    if frame.prepared.as_ref().is_some_and(|s| s.deliver) {
+        entity.update(cx, scroll_work_tests::release);
+    }
     #[cfg(feature = "scroll-work")]
     let painting = Probe::time(&frame.work, Phase::Paint);
     #[cfg(test)]
@@ -2579,6 +2610,8 @@ fn paint(
         }
     });
     let Frame {
+        #[cfg(all(feature = "scroll-work", test))]
+            prepared: mut captured,
         #[cfg(feature = "scroll-work")]
             work: _,
         layout,
@@ -2674,6 +2707,8 @@ fn paint(
         let gutter_right = layout.fold_marker_span().start;
         for (line, text, number) in lines {
             let y = px(layout.line_y(line));
+            #[cfg(all(feature = "scroll-work", test))]
+            let gutter = number.as_ref().map(|n| n.text.parse::<usize>().unwrap());
             if let Some(number) = number {
                 let number_x = px(gutter_right) - number.width();
                 report(number.paint(
@@ -2697,6 +2732,10 @@ fn paint(
                 view = None;
                 report(Err(error));
             }
+            #[cfg(all(feature = "scroll-work", test))]
+            if let Some(sample) = &mut captured {
+                sample.row(line, text, gutter);
+            }
         }
         for (position, hint) in inlay_hints {
             report(hint.paint(
@@ -2717,6 +2756,10 @@ fn paint(
     });
     #[cfg(feature = "scroll-work")]
     drop(painting);
+    #[cfg(all(feature = "scroll-work", test))]
+    if let Some(sample) = captured {
+        sample.finish(bounds);
+    }
     if let Some((probe, painted)) = probe {
         probe(painted);
     }
@@ -2770,6 +2813,10 @@ fn paint_colored(
                 window.paint_emoji(at, run.font_id, glyph.id, layout.font_size)?;
             } else {
                 window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color)?;
+            }
+            #[cfg(all(feature = "scroll-work", test))]
+            if let Some(trace) = &line.trace {
+                trace.glyph(glyph.index, at, color);
             }
         }
     }

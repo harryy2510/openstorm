@@ -326,6 +326,11 @@ impl Drop for Highlighter {
 }
 
 impl Highlighter {
+    #[cfg(all(feature = "scroll-work", test))]
+    pub(super) fn scroll_coverage(&self) -> &[Range<usize>] {
+        self.covered.ranges()
+    }
+
     pub fn new(language: Language) -> Self {
         Self {
             language,

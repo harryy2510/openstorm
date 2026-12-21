@@ -1540,7 +1540,7 @@ Use T184 for T139's live input. Keep [T142 blocked on #159](https://github.com/h
   - `live_record_limits` accepts exact capacity and refuses one over for 500,000 events, 2,004 jobs, 1,000,000 spans and 256 KiB per requested window. Freeze one launch once, exclude later callbacks from the next launch and reject incomplete data. `live_record_off` checks identical ordered work under identical stimuli with no added clock reads, CPU values or phase costs off. Reuse D14 endpoints and preceding stamps for untimed boundaries. Keep both preparation boundaries even on ties.
 
 ### T182 Carry the prepared scroll view through canvas paint
-- status: todo
+- status: done
 - needs: T121, T132, T158
 - crates: storm-editor (test-only scroll_work_tests and frame hooks in editor.rs, reusable frame observer)
 - scope: Under the existing scroll-work test configuration, carry a compact record from [frame construction through canvas paint](https://github.com/harryy2510/openstorm/blob/caaf537fc10cecba411941556e5a6f5798516631/crates/storm-editor/src/editor.rs#L2904-L2927). Keep the observer reusable in T184's disposable sources without changing ordinary or T121 release builds.
