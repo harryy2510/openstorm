@@ -96,6 +96,16 @@ For a reload race, start the action and call `editor.reload_from_disk` in the sa
 
 For a real CRLF checkout, commit a file with `*.ts text eol=crlf` in `.gitattributes`, remove the file and restore it from the index. Assert LF bytes in `git show HEAD:lines.ts` and CRLF bytes on disk. `gix-imara-diff` 0.3.4 includes terminators in its string tokens (`src/sources.rs:15-20,48-55`). Normalize CRLF only for blame mapping, preserving lone carriage returns and missing final newlines.
 
+## Watcher events during save
+
+Use `TestAppContext::dispatch_keystroke` and a bounded loop of `dispatcher.tick(true)` to run a real save while holding its foreground completion (gpui-pre 0.3.16 `src/app/test_context.rs:35-42,682-687`, `src/platform/test/dispatcher.rs:68-74`). Assert both disk bytes and `is_saving()`. Inject the single batch through `apply_changes`. A foreground session runs in queue order (gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:314-365`). To hold read delivery through a later save, gate it after the worker with futures-channel 0.3.34 `src/oneshot.rs:104,341`.
+
+Use `Context::observe` for settlement (gpui-pre 0.3.16 `src/app/context.rs:63-76`). Check Ropey 1.6.1 root identity with `is_instance` and compare bytes on a worker with `bytes` (`src/rope.rs:984,1195`). Include the BOM separately. See `crates/storm-app/src/reload_tests.rs`.
+
+Delete the first character of `x\u{feff}a` to expose a leading U+FEFF without setting the BOM flag. Saving and loading those bytes changes the representation (`crates/storm-buffer/src/lib.rs:228-234,350-363,529-535`). Check both the rope and flag after the watcher settles, then Undo the deletion (`crates/storm-app/src/reload_tests.rs:398`).
+
+When asserting split warnings after Undo, drain notifications before delivering the matching disk event. GPUI runs the tab observer before the later reload observer. In gpui-pre 0.3.16, `src/app.rs:2526-2531` dispatches via `retain` on subscriptions ordered by increasing ID (`src/subscription.rs:24-26,69-78,128-143`).
+
 ## Closing a source editor
 
 To hold a real format, call `Editor::hold_next_format` before Save. Drain GPUI, delay the split's next row and use `dispatch_keystroke` for Down and text. It leaves replay pending (gpui-pre 0.3.16 `src/app/test_context.rs:682-687`). Check the advanced edit generation and unchanged buffer before `Editor::release_format` delivers the worker result. Then drain and check disk, writer count and both views (`crates/storm-app/src/close_tests.rs:426-477`).

@@ -1606,7 +1606,7 @@ For each fix link the named regression failing on the old behavior and passing t
   - `save_new_entry` writes a genuinely absent leaf under an existing directory, including a non-UTF-8 name. Require a regular file and exact bytes. Check a missing parent, link loop and read-only referent fail without replacement. Retain T12's valid link, planted temp link, concurrent saves, permissions and snapshot undo controls. Keep D12 sync and atomic replacement. Concurrent path swaps during lookup are outside this case.
 
 ### T189 Recheck file changes received during save
-- status: todo
+- status: done
 - needs: T17, T25, T60, T80, T157
 - crates: storm-app (lib.rs watcher and reload paths, reload helpers and tests)
 - scope: [reload_path](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L1328-L1395) drops both events and read results during save, even after the write has landed. Coalesce them per live owner and path into a fresh background read after saving settles, using the actual successful snapshot for self-write comparison when newer input exists.
