@@ -37,6 +37,91 @@ def observer(test=False):
     return core + "\npub fn prepare(" + functions
 
 
+def check_layout(source, shared):
+    # Counts alone cannot bind a cost to the operation or the retry loop.
+    flat = " ".join(source.split())
+
+    def site(block):
+        if flat.count(block) != 1:
+            raise ValueError(("unexpected visit layout", block))
+
+    if "storm_open_clock::" in source:
+        raise ValueError("observer already present")
+    site("probe.time( || fs::metadata(&path), |s, cost| { s.visited += 1; s.metadata += cost; }, );")
+    site("self.time(open, |s, cost| { s.open.record(s.visited, cost); s.open_read += cost; })?;")
+    opener = "open" if shared else "fs::File::open"
+    site(f"probe.search( || {opener}(&path), len,")
+    site("fs::metadata(&path)")
+    site(f"{opener}(&path)")
+    if flat.count("s.open_read += cost;") != (2 if shared else 3):
+        raise ValueError("unexpected aggregate cost")
+    if shared:
+        site("fn read_small( &mut self, file: &mut impl Read, buffer: &mut [u8], "
+             "sink: &mut Collector<'_>, operation: impl Fn(&mut FindStages) -> &mut IoCost, ) "
+             "-> io::Result<usize> { loop { let result = self.time( || file.read(buffer), |s, cost| { "
+             "let visit = s.visited; operation(s).record(visit, cost); "
+             "s.open_read += cost; }, ); match result {")
+        site("let initial = &mut small[..=len as usize]; "
+             "n = self.read_small(&mut file, initial, sink, |s| &mut s.initial_read)?;")
+        site("let spare = &mut small[n..=n]; "
+             "n += self.read_small(&mut file, spare, sink, |s| &mut s.eof_check)?;")
+        return
+
+    retry = "n = loop {" in flat or "let extra = loop {" in flat
+    for target, span, field in (("n", "..=len as usize", "initial_read"),
+                                ("let extra", "n..=n", "eof_check")):
+        timed = (f"self.time( || file.read(&mut small[{span}]), |s, cost| {{ "
+                 f"s.{field}.record(s.visited, cost); s.open_read += cost; }}, )")
+        if retry:
+            site(target + " = loop { let result = " + timed + "; match result {")
+        else:
+            site(target + " = " + timed + "?;")
+
+
+def instrument(source):
+    # T146 A reads inline. T133 shares one loop, so carry the operation
+    # from the call site and record the outer cost inside each attempt.
+    inline = {
+        "|| fs::File::open(&path),": "|| storm_open_clock::open(&path, || fs::File::open(&path)),",
+        "file.read(&mut small[..=len as usize])": "storm_open_clock::read(1, &mut file, &mut small[..=len as usize])",
+        "file.read(&mut small[n..=n])": "storm_open_clock::read(2, &mut file, &mut small[n..=n])",
+    }
+    shared = {
+        "|| open(&path),": "|| storm_open_clock::open(&path, || open(&path)),",
+        "operation: impl Fn(&mut FindStages) -> &mut IoCost,":
+            "op: i128, operation: impl Fn(&mut FindStages) -> &mut IoCost,",
+        "|| file.read(buffer),": "|| storm_open_clock::read(op, file, buffer),",
+        "operation(s).record(visit, cost);":
+            "operation(s).record(visit, cost); storm_open_clock::outer(visit, cost);",
+    }
+    for op, (buf, field) in enumerate((("initial", "initial_read"), ("spare", "eof_check")), 1):
+        call = f"self.read_small(&mut file, {buf}, sink, |s| &mut s.{field})"
+        shared[call] = call.replace("sink, ", f"sink, {op}, ")
+    common = {
+        "|| fs::metadata(&path),":
+            "|| storm_open_clock::metadata(&path, |m: &fs::Metadata| m.len() as usize, || fs::metadata(&path)),",
+        "record(stages, diagnostic_now() - start);":
+            "record(stages, diagnostic_now().checked_duration_since(start).unwrap());",
+    }
+    for field in ("metadata", *OPS):
+        anchor = "s.metadata += cost;" if field == "metadata" else f"s.{field}.record(s.visited, cost);"
+        sites = common if field in ("metadata", "open") else inline
+        sites[anchor] = anchor + " storm_open_clock::outer(s.visited, cost);"
+
+    helpers = source.count("fn read_small(")
+    if helpers > 1:
+        raise ValueError("duplicate read_small helper")
+    check_layout(source, helpers)
+    selected, excluded = (shared, inline) if helpers else (inline, shared)
+    replacements = common | selected
+    for anchor in (*replacements, *excluded):
+        if source.count(anchor) != int(anchor in replacements):
+            raise ValueError(("find.rs", anchor, source.count(anchor)))
+    for anchor, replacement in replacements.items():
+        source = source.replace(anchor, replacement)
+    return source
+
+
 def patch(root):
     root = Path(root).resolve()
     require(not root.is_relative_to(HERE.parents[2]), "expected disposable tree")
@@ -47,6 +132,8 @@ def patch(root):
         require(path.resolve() == path and path.stat().st_nlink == 1, "linked visit patch site")
     crates = root / "crates"
     search = crates / "storm-search"
+    engine = search / "src/find.rs"
+    instrumented = instrument(engine.read_text())
     clock = crates / "storm-open-clock"
     require(not clock.exists() and not clock.is_symlink(), "expected a new visit crate")
     (clock / "src").mkdir(parents=True)
@@ -66,18 +153,7 @@ libc = "=0.2.191"
     with (root / "Cargo.lock").open("a") as out:
         out.write('\n[[package]]\nname = "storm-open-clock"\nversion = "0.0.1"\ndependencies = [\n "libc",\n]\n')
     edit(search / "src/lib.rs", "mod find;", "mod find;\npub use storm_open_clock as isolated;")
-    engine = search / "src/find.rs"
-    edit(engine, "|| fs::metadata(&path),",
-         "|| storm_open_clock::metadata(&path, |m: &fs::Metadata| m.len() as usize, || fs::metadata(&path)),")
-    edit(engine, "|| fs::File::open(&path),",
-         "|| storm_open_clock::open(&path, || fs::File::open(&path)),")
-    for op, span in enumerate(("..=len as usize", "n..=n"), 1):
-        edit(engine, f"file.read(&mut small[{span}])",
-             f"storm_open_clock::read({op}, &mut file, &mut small[{span}])")
-    for anchor in ["s.metadata += cost;", *(f"s.{op}.record(s.visited, cost);" for op in OPS)]:
-        edit(engine, anchor, anchor + " storm_open_clock::outer(s.visited, cost);")
-    edit(engine, "record(stages, diagnostic_now() - start);",
-         "record(stages, diagnostic_now().checked_duration_since(start).unwrap());")
+    engine.write_text(instrumented)
     app = crates / "storm-app/src/perf/search.rs"
     bracket = "let (result, record) = worker::measure(|| first_text_hit(&root, &files, delay));"
     edit(app, bracket, """use storm_search::isolated;

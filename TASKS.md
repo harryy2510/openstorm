@@ -1516,7 +1516,7 @@ Start T178 and T179 independently. T180 follows T178. Use one ready PR per task 
   - `find_gap_bounds` shows signed first-hit, metadata, open, initial, EOF, slice and uninstrumented remainder for all nine contrasts, marking the three same-round pairs. Bound the remainder and the difference outside both reads allowing for each truncated microsecond and the joint open_read total. Never add nested totals, CPU or overlap to elapsed. Test rounding boundaries, reversals, a read-only excess and a gap that survives outside reads. For 94,250 versus 84,175 µs require a 10,075 µs gap, metadata +6,952, open +252, initial +2,459 and EOF -216 µs from displayed values. Link the Actions table and identify which intervals exclude zero across all contrasts. Leave per-file identity, scheduling and causality unknown. Never adjust a gated sample.
 
 ### T180 Check the disposable observer across cancellation and recovery
-- status: todo
+- status: done
 - needs: T151, T154, T174, T178
 - crates: scripts/perf/find-isolation (observer.py, test_observer.py and visit_tests.rs), .claude/skills/perf
 - scope: Exercise the [observer](https://github.com/harryy2510/openstorm/blob/5322d09d808c083d485fa17483aad73dcc49ecd7/scripts/perf/find-isolation/observer.py#L69-L82) on T178's actual patched open and read paths through the first match boundary in the existing offline Actions harness. Preserve [#146's repair](https://github.com/harryy2510/openstorm/pull/146#issuecomment-7891419691) and controls for pinned T146 A, archived shared retries and current inline sites without running historical builds.
