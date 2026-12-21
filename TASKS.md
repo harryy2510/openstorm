@@ -1630,7 +1630,7 @@ Start T191, T192 and T193 independently, one PR each under about 800 changed lin
 T139 must still wait for [T142 on #159](https://github.com/harryy2510/openstorm/pull/159#issuecomment-7891748076) and T158. There, compose the adapters on P, M and B, run [all four T184 preflights](https://github.com/harryy2510/openstorm/pull/210) and the corresponding native and playback checks before measurement. T139 alone connects the T191 loader, T192 native evidence, T193 driver and T194 delivery to the full T142 join. Require native matching without changing foreground tape identity. Keep T139 before T144, T145 and T162 with all their prerequisites. Leave every finding, attempt, D14 endpoint, D15 comparison, workload, published build, reference budget and gate intact.
 
 ### T191 Prepare one immutable playback input from a live journal
-- status: todo
+- status: done
 - needs: T158, T184
 - crates: scripts/perf/scroll-live (tape encoder, Rust loader and tests), scripts/agent/test.sh
 - scope: Convert [T140's validated foreground projection](https://github.com/harryy2510/openstorm/blob/1c5c1aae0d0cc2fabbcfd7f1f90c7ddce467bfad/scripts/perf/scroll-live/timeline.py#L283-L304) into bounded playback input for T194. Preserve the capture Binding and tape digest, ordered request and receipt positions, actual results and pending job without worker events or timing.
