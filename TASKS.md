@@ -1654,7 +1654,7 @@ T139 must still wait for [T142 on #159](https://github.com/harryy2510/openstorm/
   - `live_launch_inputs` tests T134's opening checks offline for agent/T139-scroll-live. Distinguish the independently reviewed [PR head from the merge SHA](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). Reject wrong checkout, repository, branch, event, attempt, source parents, dependency or patch hashes before launch. Keep actual retrieval, builds and workflow in T139.
 
 ### T194 Deliver recorded results at their original foreground boundaries
-- status: todo
+- status: done
 - needs: T191, T184
 - crates: scripts/perf/scroll-live (playback patch, mounted preflight and tests), scripts/agent/test.sh
 - scope: Layer playback on T184 in disposable sources. Match real [requests and finish_highlight](https://github.com/harryy2510/openstorm/blob/294326bbce595180d01e0ad97c4cfcf3101b7e6d/crates/storm-editor/src/editor.rs#L1504-L1562) to T191, suppressing worker launch only in playback and leaving acceptance, resync, viewport invalidation and notification to the editor.
