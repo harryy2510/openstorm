@@ -120,6 +120,8 @@ Alacritty 0.26.0 sends an optional ChildExit before its final read, then Exit an
 
 Hold the headless receiver before its first recv. Release it from the test thread after the reader relinquishes its grid reference. Observe the actual view with gpui-pre 0.3.16 App::observe (src/app.rs:1578-1590). To test the batch limit, refill from a TextAreaSizeRequest formatter (Alacritty src/event.rs:43-44) after reader exit. One request plus 32 wakeups must give two notifications.
 
+After the last drain, close the channel on the GPUI test thread while the view is alive. Park the executor and require the receiver count to drop from one to zero without another notification. Otherwise the PTY reader can drop the final sender and wake the pending receive on the wrong thread (async-channel 2.5.0 `src/lib.rs:95-101,389,504,557`, gpui-pre-scheduler 0.3.16 `src/test_scheduler.rs:609`). Keep the full-queue tab drop separate to exercise receiver cancellation.
+
 ## PTY shutdown
 
 On macOS enable IXON on the slave before printing. Setting attributes on the master can discard queued bytes (XNU `bsd/kern/tty_dev.c` master ioctl, lines 1060-1067). Read a marker byte and require level readiness again before writing VSTOP. Check IXON and VSTOP via rustix 1.1.6 `src/termios/tc.rs:30` and `types.rs:284,1284`. Expect WouldBlock without resuming output (XNU `tty.c:651-657`, `tty_ptmx.c:864-866`, `tty_dev.c:680-689`).

@@ -69,6 +69,18 @@ impl Tab {
         assert_eq!(self.updates.get(), before + 1);
     }
 
+    fn finish(self, cx: &mut TestAppContext) {
+        // Wake the parked receive here, before dropping the view can make
+        // the native PTY reader the last sender on the channel.
+        let updates = self.updates.get();
+        assert!(self.listener.0.is_empty());
+        assert_eq!(self.listener.0.receiver_count(), 1);
+        assert!(self.listener.0.close());
+        cx.run_until_parked();
+        assert_eq!(self.listener.0.receiver_count(), 0);
+        assert_eq!(self.updates.get(), updates);
+    }
+
     fn status(&self, cx: &TestAppContext) -> Option<String> {
         self.view
             .read_with(cx, |view, _| view.status.as_ref().map(ToString::to_string))
@@ -99,6 +111,7 @@ async fn terminal_exit_burst(cx: &mut TestAppContext) {
             tab.release(cx);
         }
         tab.assert_code(cx);
+        tab.finish(cx);
     }
 }
 
@@ -123,6 +136,7 @@ async fn terminal_exit_fallback(cx: &mut TestAppContext) {
     tab.listener.send_event(Event::Exit);
     tab.drain(cx);
     tab.assert_code(cx);
+    tab.finish(cx);
 }
 
 #[gpui_kit::test]
@@ -172,4 +186,5 @@ async fn terminal_exit_pty(cx: &mut TestAppContext) {
     assert_eq!(tab.updates.get(), before + 2);
     assert!(tab.listener.0.is_empty());
     tab.assert_code(cx);
+    tab.finish(cx);
 }
