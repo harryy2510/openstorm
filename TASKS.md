@@ -1770,7 +1770,7 @@ Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named 
 Start T206, T207 and T208 independently. Each fits one ready PR under about 800 changed lines. Use controlled delivery without sleeps in GitHub Actions. Link the named regression on the old behavior and its passing correction on Linux and macOS, exact head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve D14, D15, workloads, controls, reference budgets, blocked tasks and existing evidence. No diagnostic capture or rerun.
 
 ### T206 Retire debugger inspection when the paused thread exits
-- status: todo
+- status: done
 - needs: T59, T176, T195
 - crates: storm-debug (client.rs, client/tests and mock_adapter.py)
 - scope: [Pinned js-debug emits a thread exit](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/threads.ts#L1309-L1315), but [the client ignores it](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-debug/src/client.rs#L632-L654) and can still step that thread. On a matching session and thread exit, retire the pause immediately while keeping the target available for later events and disconnect.
