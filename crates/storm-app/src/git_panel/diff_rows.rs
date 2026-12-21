@@ -155,6 +155,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_excerpt_edges() {
+        let context = "λ".repeat(600);
+        let suffix = "z".repeat(600);
+        for count in [511, 512, 513] {
+            let prefix = "λ".repeat(count);
+            let (rows, first) = align_history(TextDiff {
+                before: Some(format!("{context}\r\n{prefix}a{suffix}\r{prefix}\n")),
+                after: Some(format!("{context}\r\n{prefix}b{suffix}\r{prefix}\tmore\n")),
+                hunks: vec![Hunk {
+                    before: 1..3,
+                    after: 1..3,
+                }],
+            });
+            assert_eq!(first, Some(1));
+            assert_eq!(rows.len(), 3);
+            let clipped = format!("{}…", "λ".repeat(512));
+            assert_eq!(rows[0].before.as_ref().unwrap().text, clipped);
+            assert_eq!(rows[0].after.as_ref().unwrap().text, clipped);
+            for (side, letter) in [(&rows[1].before, 'a'), (&rows[1].after, 'b')] {
+                let text = &side.as_ref().unwrap().text;
+                assert!(text.starts_with('…') && text.ends_with('…'));
+                assert!(text.chars().take(10).any(|ch| ch == letter));
+                assert!(text.chars().count() <= 513);
+            }
+            let end = &rows[2].before.as_ref().unwrap().text;
+            assert!(end.starts_with('…') && end.chars().count() <= 9);
+            assert_eq!(rows[2].after.as_ref().unwrap().text, format!("{end}\tmore"));
+        }
+
+        let prefix = "x".repeat(520);
+        let (rows, first) = align_history(TextDiff {
+            before: Some(format!("{prefix}e\u{301}\rold\rkeep")),
+            after: Some(format!("{prefix}e\u{300}\rkeep\rnew")),
+            hunks: vec![
+                Hunk {
+                    before: 0..2,
+                    after: 0..1,
+                },
+                Hunk {
+                    before: 3..3,
+                    after: 2..3,
+                },
+            ],
+        });
+        assert_eq!(first, Some(0));
+        assert!(rows[0].before.as_ref().unwrap().text.ends_with("e\u{301}"));
+        assert!(rows[0].after.as_ref().unwrap().text.ends_with("e\u{300}"));
+        assert_eq!(rows[1].before.as_ref().unwrap().text, "old");
+        assert!(rows[1].after.is_none());
+        assert_eq!(rows[2].after.as_ref().unwrap().number, 2);
+        assert!(rows[3].before.is_none());
+        assert_eq!(rows[3].after.as_ref().unwrap().text, "new");
+    }
+
+    #[test]
     fn history_cr_tokens_match_editor_boundaries_without_changing_git_rows() {
         for text in ["", "\r", "\r\n", "λ\r\r\n\nα", "a\n\rb\r", "x\u{2028}y"] {
             let expected = storm_buffer::RopeSlice::from(text)
