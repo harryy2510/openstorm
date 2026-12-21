@@ -183,3 +183,72 @@ fn run_path_cleanup() {
     assert_eq!(output.status, RunStatus::Exited(Some(0)));
     assert_eq!(&*output.lines[0], "success");
 }
+
+#[test]
+fn run_esm_location() {
+    use storm_run::SourceLocation;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("project");
+    let cwd = root.join("src");
+    fs::create_dir_all(&cwd).unwrap();
+    let resolve = |text: &str| SourceLocation::resolve(text, &cwd, &root);
+    let path = cwd.join("my λ#?%20.mjs");
+    fs::write(&path, "").unwrap();
+    let url = format!("file://{}/my%20%CE%BB%23%3F%2520.mjs", cwd.display());
+    for line in [
+        format!("at {url}:2:9"),
+        format!("    at start ({url}:2:9)"),
+        format!("{}:2:9", path.display()),
+        "my λ#?%20.mjs:2:9".into(),
+    ] {
+        assert_eq!(
+            resolve(&line),
+            Some(SourceLocation {
+                path: path.clone(),
+                line: 1,
+                column: 8,
+            }),
+            "{line}"
+        );
+    }
+
+    let literal = "part:one%20.mjs";
+    fs::write(cwd.join(literal), "").unwrap();
+    for file in [literal.to_owned(), cwd.join(literal).display().to_string()] {
+        assert_eq!(
+            resolve(&format!("{file}:1:1")).unwrap().path,
+            cwd.join(literal)
+        );
+    }
+
+    fs::write(cwd.join("plain.mjs"), "").unwrap();
+    fs::write(base.join("outside.mjs"), "").unwrap();
+    symlink(base.join("outside.mjs"), cwd.join("escape.mjs")).unwrap();
+    for invalid in [
+        format!("file://remote{}/plain.mjs", cwd.display()),
+        format!("https://localhost{}/plain.mjs", cwd.display()),
+        format!("file://{}/missing.mjs", cwd.display()),
+        "webpack://host/code.mjs".into(),
+        "node:internal/modules".into(),
+    ] {
+        // Even a matching local file must not rescue a rejected URL.
+        let decoy = cwd.join(&invalid);
+        fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        fs::write(decoy, "").unwrap();
+        assert_eq!(resolve(&format!("at {invalid}:1:1")), None, "{invalid}");
+    }
+    for suffix in ["", "/../../outside.mjs", "/escape.mjs"] {
+        let line = format!("file://{}{suffix}:1:1", cwd.display());
+        assert_eq!(resolve(&line), None, "{line}");
+    }
+    for coordinates in [
+        "0:1",
+        "1:0",
+        "18446744073709551616:1",
+        "1:18446744073709551616",
+    ] {
+        assert_eq!(resolve(&format!("{url}:{coordinates}")), None);
+    }
+}
