@@ -340,3 +340,7 @@ For the mounted stale result, count editor notifications with `observe_self` (gp
 ## Foreground playback (T194)
 
 After T184 preflight, call `playback.preflight(root, side)` once per disposable tree. It runs both R and U for B. Supply the original T191 bytes on stdin, the candidate path in `REPLAY_FILE`, the retained ASCII identity in `REPLAY_IDENTITY` and the decimal fixture size in `REPLAY_SIZE`. Leave these unset for live runs. The foreground cursor (`scripts/perf/scroll-live/playback.rs:34-105`) checks each event against its own position, including preparation with clocks off. Use the original T140 live result to verify all observed paint fields. A miss changes the boundary inside Driver::next, so visit both sides of that call before starting another movement (`playback.py:43-52`).
+
+## Scroll transitions for #234 (T210)
+
+Pass 24 T143 records in BA, AA, BB, AB launch order to `scripts/perf/scroll-history/history.py:78-103`. The round uses the same eight-session work intersection for all four pairs. Read signed B minus A and actual second minus first separately. Add unmatched late and miss differences to newly late minus recovered to recover the full drop difference (lines 23-36). Null unmatched positions mean the stream has no ordinal evidence. Worker overlap is separate from exclusive phase wall time. The archived counts have no phase data.
