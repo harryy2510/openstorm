@@ -29,7 +29,14 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+#[derive(Clone)]
+struct RowTarget {
+    run: Arc<()>,
+    line: Arc<str>,
+}
+
 pub(super) struct RunPanel {
+    displayed_run: Arc<()>,
     root: PathBuf,
     #[cfg(test)]
     launches: usize,
@@ -37,6 +44,10 @@ pub(super) struct RunPanel {
     pending: Option<Arc<()>>,
     #[cfg(test)]
     hold_discovery: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    hold_click: Option<tests::click::Hold>,
+    click: Option<Arc<()>>,
+    click_task: Option<Task<()>>,
     cwd: Option<PathBuf>,
     configuration: Option<Configuration>,
     queued: Option<Configuration>,
@@ -57,10 +68,15 @@ impl RunPanel {
             root,
             #[cfg(test)]
             launches: 0,
+            displayed_run: Arc::new(()),
             tools: RunTools::new(path, node),
             pending: None,
             #[cfg(test)]
             hold_discovery: None,
+            #[cfg(test)]
+            hold_click: None,
+            click: None,
+            click_task: None,
             cwd: None,
             configuration: None,
             queued: None,
@@ -77,6 +93,8 @@ impl RunPanel {
         {
             self.launches += 1;
         }
+        // Retire the displayed run immediately, even when its child must stop first.
+        self.cancel_click();
         if let Some(session) = &self.session {
             self.queued = Some(configuration);
             session.stop();
@@ -129,6 +147,7 @@ impl RunPanel {
             if entity
                 .update(cx, |panel, cx| {
                     panel.pending = None;
+                    panel.displayed_run = Arc::new(());
                     panel.cwd = Some(cwd);
                     panel.session = Some(session);
                     panel.refresh(cx);
@@ -194,18 +213,50 @@ impl RunPanel {
         }
     }
 
-    fn open_location(&self, line: std::sync::Arc<str>, cx: &mut Context<Self>) {
+    fn cancel_click(&mut self) {
+        self.click = None;
+        self.click_task = None;
+    }
+
+    fn row_target(&self, line: Arc<str>) -> RowTarget {
+        RowTarget {
+            run: self.displayed_run.clone(),
+            line,
+        }
+    }
+
+    fn open_location(&mut self, target: RowTarget, cx: &mut Context<Self>) {
+        // GPUI can still dispatch a mouse event to the previous frame.
+        if self.queued.is_some() || !Arc::ptr_eq(&target.run, &self.displayed_run) {
+            return;
+        }
         let Some(cwd) = self.cwd.clone() else { return };
+        self.cancel_click();
+        let line = target.line;
         let root = self.root.clone();
-        let locate = cx
-            .background_executor()
-            .spawn(async move { SourceLocation::resolve(&line, &cwd, &root) });
-        cx.spawn(async move |entity, cx| {
-            if let Some(location) = locate.await {
-                entity.update(cx, |_, cx| cx.emit(location)).ok();
+        let click = Arc::downgrade(self.click.insert(Arc::new(())));
+        let worker = click.clone();
+        let locate = cx.background_executor().spawn(async move {
+            worker.upgrade()?;
+            SourceLocation::resolve(&line, &cwd, &root)
+        });
+        #[cfg(test)]
+        let hold = self.hold_click.take();
+        self.click_task = Some(cx.spawn(async move |entity, cx| {
+            let Some(location) = locate.await else { return };
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.wait(&location).await;
             }
-        })
-        .detach();
+            // Dropping the task cannot interrupt an in-flight filesystem call.
+            entity
+                .update(cx, |_, cx| {
+                    if click.upgrade().is_some() {
+                        cx.emit(location);
+                    }
+                })
+                .ok();
+        }));
     }
 }
 
@@ -224,7 +275,7 @@ impl Render for RunPanel {
                         range
                             .filter_map(|index| output.lines.get(index))
                             .map(|line| {
-                                let target = line.clone();
+                                let target = panel.row_target(line.clone());
                                 div()
                                     .h(px(20.))
                                     .px_3()
@@ -506,6 +557,7 @@ mod tests {
 
     use super::*;
 
+    pub(super) mod click;
     mod discovery;
 
     fn isolated(directory: &Path) -> RunTools {
@@ -1028,7 +1080,9 @@ exit 7
         });
         panel.update(&mut cx, RunPanel::stop);
         let navigation = "main.js:2:1".into();
-        panel.update(&mut cx, |panel, cx| panel.open_location(navigation, cx));
+        panel.update(&mut cx, |panel, cx| {
+            panel.open_location(panel.row_target(navigation), cx);
+        });
         loop {
             cx.run_until_parked();
             let status = panel.read_with(&cx, |panel, _| {
