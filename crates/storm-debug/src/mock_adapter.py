@@ -94,14 +94,16 @@ def inspection(held, mode):
         reply(stack, stackFrames=[{"id": 2, "name": "main", "line": 1, "column": 1}])
         scopes = request("scopes")
         assert scopes["arguments"]["frameId"] == 2
-        if delay == "scopes":
-            return scopes
-        reply(scopes, scopes=[{"variablesReference": 3}])
-        if held == "evaluate" or mode.startswith("resume-"):
+        if delay != "scopes":
+            reply(scopes, scopes=[{"variablesReference": 3}])
+        if held == "evaluate" or mode.startswith(("resume-", "exit-")):
             watch = request("evaluate")
             assert watch["arguments"]["frameId"] == 2
-            if not delay:
+            assert watch["arguments"]["expression"] == "x"
+            if delay != "evaluate":
                 reply(watch, result="42")
+        if delay == "scopes":
+            return scopes
         variables = request("variables")
         assert variables["arguments"]["variablesReference"] == 3
         if delay == "variables":
@@ -119,6 +121,15 @@ def inspection(held, mode):
         send("event", event="output", body={"output": "ready"})
         if scenario == "entry":
             reply(internal)
+            return
+        if scenario == "exit":
+            send("event", event="thread", body={"reason": "started", "threadId": 1})
+            send("event", event="thread", body={"reason": "exited", "threadId": 2})
+            write(dict(type="event", seq=100, sessionId="other", event="thread",
+                       body={"reason": "exited", "threadId": 1}))
+            for _ in range(2):
+                send("event", event="thread", body={"reason": "exited", "threadId": 1})
+            send("event", event="terminated", body={})
             return
         if scenario.startswith("thread"):
             write(dict(type="event", seq=100, sessionId="other", event="continued",
@@ -150,13 +161,30 @@ def inspection(held, mode):
             reply(step)
         return
 
-    if mode in ("late-success", "late-error"):
+    if mode in ("late-success", "late-error", "exit-success", "exit-error"):
         old = stop(held)
         send("event", event="output", body={"output": "ready"})
-        reply(request("continue"))
-        reply(old, mode == "late-success", error={"format": "obsolete"}, result="obsolete",
+        success = mode.endswith("-success")
+        if mode.startswith("exit-"):
+            step = request("next")
+            assert step["arguments"]["threadId"] == 1
+            send("event", event="thread", body={"reason": "exited", "threadId": 1})
+            stop(None)
+            send("event", event="output", body={"output": "again"})
+        else:
+            reply(request("continue"))
+        reply(old, success, error={"format": "obsolete"}, result="obsolete",
               stackFrames=[{"id": 2, "name": "old", "line": 1, "column": 1}],
               scopes=[{"variablesReference": 3}], variables=[{"name": "x", "value": "old"}])
+        if mode.startswith("exit-"):
+            reply(step, success, error={"format": "obsolete step"})
+            child_stop = request("disconnect")
+            assert child_stop["arguments"]["terminateDebuggee"]
+            reply(child_stop)
+            root_stop = read()
+            assert root_stop["command"] == "disconnect" and "sessionId" not in root_stop
+            assert root_stop["arguments"]["terminateDebuggee"]
+            respond(root_stop)
         return
 
     if mode == "startup":

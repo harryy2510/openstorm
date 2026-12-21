@@ -639,6 +639,14 @@ impl<'a> Client<'a> {
                     self.running();
                 }
             }
+            "thread" if body["reason"] == "exited" => {
+                if let Some(pause) = &self.pause
+                    && pause.target == session
+                    && body["threadId"].as_u64() == Some(pause.thread)
+                {
+                    self.running();
+                }
+            }
             "terminated" | "exited" if session.is_none() => self.ended = true,
             "terminated" => {
                 self.targets.remove(&session);
