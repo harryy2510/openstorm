@@ -1695,7 +1695,7 @@ Start T195, T196 and T197 independently. Each fits one ready PR under about 800 
 Start T198, T199 and T200 in parallel from main. Each owns a separate module and its tests. Keep each ready PR under about 800 changed lines. Use controlled barriers for races and run all checks in Actions. Link the named regression failing before the fix and passing through production code on Linux and macOS, with the head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve D14, D15, all workloads, budgets, prior findings and blocked branches. No new diagnostic captures or retries.
 
 ### T198 Retire superseded reads of the same tab
-- status: todo
+- status: done
 - needs: T17, T25, T189, T190
 - crates: storm-app (lib.rs and dedicated open tests)
 - scope: Two [opens of an unloaded path](https://github.com/harryy2510/openstorm/blob/5019407253b8d9278e3f1e25e48423d3a7099c08/crates/storm-app/src/lib.rs#L1042-L1078) can finish in reverse order. A late read can select the earlier location or [recreate a closed tab](https://github.com/harryy2510/openstorm/blob/5019407253b8d9278e3f1e25e48423d3a7099c08/crates/storm-app/src/lib.rs#L1235-L1264). Keep only the current open for each pane and path eligible to publish, including when a newer open reuses an existing editor.

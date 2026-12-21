@@ -77,6 +77,7 @@ impl Files {
         self.window
             .update(cx, |view, _, _| {
                 assert_eq!(view.open_probe.language_syncs, before);
+                assert!(view.pending_opens.is_empty());
             })
             .unwrap();
     }
@@ -190,8 +191,32 @@ async fn open_same_path_splits(cx: &mut TestAppContext) {
         switch(cx);
     }
 
+    // An older completion cannot consume the newer request's slot.
+    let old = files.hold(cx, &path);
+    let current = files.hold(cx, &path);
+    old.send(()).unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            assert!(!view.editors.contains_key(&path));
+            assert_eq!(view.pending_opens[&right].len(), 1);
+        })
+        .unwrap();
+    current.send(()).unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            assert!(view.pending_opens.is_empty());
+            assert_eq!(view.tabs().active_path(), Some(path.as_path()));
+        })
+        .unwrap();
+    files.close(cx, &path);
+
     let abandoned = files.hold(cx, &path);
     files.close(cx, &files.keep);
+    window
+        .update(cx, |view, _, _| assert!(view.pending_opens.is_empty()))
+        .unwrap();
     files.release(cx, abandoned);
     window
         .update(cx, |view, _, _| {
@@ -205,6 +230,7 @@ async fn open_same_path_splits(cx: &mut TestAppContext) {
     window
         .update(cx, |view, _, _| {
             assert!(!view.editors.contains_key(&missing));
+            assert!(view.pending_opens.is_empty());
         })
         .unwrap();
     fs::write(&missing, "created").unwrap();
@@ -214,6 +240,7 @@ async fn open_same_path_splits(cx: &mut TestAppContext) {
     cx.run_until_parked();
     window
         .update(cx, |view, _, cx| {
+            assert!(view.pending_opens.is_empty());
             assert_eq!(view.editors[&missing].read(cx).caret(), 5);
             assert_eq!(view.editors[&path].read(cx).caret(), 1);
         })
