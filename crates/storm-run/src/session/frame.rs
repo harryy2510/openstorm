@@ -34,56 +34,37 @@ fn position(value: &str) -> Option<usize> {
     value.parse::<usize>().ok()?.checked_sub(1)
 }
 
-fn explicit_path(source: &str) -> bool {
-    source.starts_with('/')
-        || source.starts_with("./")
-        || source.starts_with("../")
-        || source
-            .get(.."file:/".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:/"))
-}
-
-fn named_location(body: &str, index: usize) -> Option<&str> {
-    // The name can itself be "async".
-    let name = body[..index].strip_suffix(' ')?;
-    if name.trim().is_empty() {
-        return None;
-    }
-    body[index + 1..].strip_suffix(')')
-}
-
 fn frame_location(body: &str) -> Option<&str> {
-    // Node leaves parentheses literal in paths. Once the source is unambiguous,
-    // only the final ')' of a named frame belongs to the wrapper.
-    let anonymous = body.strip_prefix("async ").unwrap_or(body);
-    if explicit_path(anonymous) {
-        return Some(anonymous);
+    // V8 writes "name (location)" or just "location". The name can be
+    // "async", so recognize a complete wrapper before stripping that marker.
+    if let Some(named) = body.strip_suffix(')') {
+        let (name, location) = named.split_once(" (")?;
+        if name.trim().is_empty() {
+            return None;
+        }
+        return checked_location(location);
     }
 
-    let mut depth = 0usize;
-    let mut opening = None;
-    for (index, byte) in body.bytes().enumerate() {
-        match byte {
-            b'(' => {
-                if depth == 0 {
-                    opening = Some(index);
-                    if body[..index].ends_with(' ') && explicit_path(&body[index + 1..]) {
-                        return named_location(body, index);
-                    }
-                }
-                depth += 1;
-            }
-            b')' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-    }
-    if depth != 0 {
+    let location = body.strip_prefix("async ").unwrap_or(body);
+    // A space-open after a possible function name suggests a missing close.
+    // Once inside a path, or in a group like "my (copy).js", it is literal.
+    if let Some((name, rest)) = location.split_once(" (")
+        && !name.contains('/')
+        && !rest.split('/').next()?.contains(')')
+    {
         return None;
     }
-    if body.ends_with(')') {
-        return named_location(body, opening?);
+    checked_location(location)
+}
+
+// Reject an unclosed wrapper at the source boundary, including a doubled
+// opening, but allow a parenthesized component like "(copy)/main.mjs".
+fn checked_location(location: &str) -> Option<&str> {
+    let first = location.trim_start().split('/').next()?;
+    if first.starts_with('(') && !first.contains(')') {
+        return None;
     }
-    Some(anonymous)
+    Some(location)
 }
 
 #[cfg(test)]
@@ -116,6 +97,14 @@ mod tests {
             "./src/a)b.mjs",
             "../src/a(b.mjs",
             "../src/a)b.mjs",
+            "src/a(b.mjs",
+            "src/a)b.mjs",
+            "a(b.mjs",
+            "a)b.mjs",
+            "src/a (b.mjs",
+            "my (copy).mjs",
+            "(copy)/a)b.mjs",
+            "src/a)b (copy)/a(b.mjs",
         ] {
             check(&format!("    at {source}:2:9"), source, true);
             check(&format!("    at start ({source}:2:9)"), source, true);
@@ -142,6 +131,11 @@ mod tests {
             "main.mjs",
             "main.mjs:2",
             "at f (main.mjs:2:9",
+            "at f (src/a)b.mjs:2:9",
+            "at async (main.mjs:2:9",
+            "at (main.mjs:2:9",
+            "at async f (a(b.mjs:2:9",
+            "at f (a)b.mjs:2:9))",
             "at f (file:///project/a(b.mjs:2:9",
             "at f (/project/a)b.mjs:2:9",
             "at f (/project/a)b.mjs:2:9))",
