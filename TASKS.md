@@ -1778,7 +1778,7 @@ Start T206, T207 and T208 independently. Each fits one ready PR under about 800 
   - `debug_thread_exit_late` holds inspection and step replies across exit and a fresh stop reusing thread and frame IDs. Deliver old successes and errors separately. Check both request maps retire those entries without follow-up, console errors, notifications or changes to the new inspection. Verify fresh watches, child then root disconnect, T195 resume ordering and real Node, Chrome and packaged Debug checks.
 
 ### T207 Keep completion suggestions and resolved imports in their original editor
-- status: todo
+- status: done
 - needs: T25, T41, T186, T199
 - crates: storm-app (completion.rs and dedicated completion tests)
 - scope: [CompletionOrigin](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-app/src/completion.rs#L30-L48) accepts the other split at the same caret, and [a resolved item](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-app/src/completion.rs#L133-L198) can apply after a newer completion request. Bind publication, acceptance and final edit to the originating editor ID and request generation alongside existing snapshot checks.
