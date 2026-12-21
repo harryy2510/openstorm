@@ -94,29 +94,46 @@ impl History {
     /// Record the bytes captured by a successful save, including its original newline and BOM.
     pub fn saved(&self, path: &Path, bytes: &[u8]) -> Result<Option<Version>> {
         let path = path_key(path)?;
-        if self.limits.entries == 0
-            || bytes.len() > MAX_FILE_BYTES
-            || bytes.len() as u64 > self.limits.bytes
-        {
+        if !self.accepts(bytes) {
             return Ok(None);
         }
         let digest = Sha256::digest(bytes);
-        self.write(|store, now| {
-            if store.previous(path)?.flatten().as_deref() == Some(digest.as_slice()) {
-                return Ok(None);
-            }
-            store.add_blob(&digest, bytes)?;
-            store.append(path, Some(&digest), now).map(Some)
-        })
+        self.write(|store, now| store.save(path, &digest, bytes, now))
+    }
+
+    fn accepts(&self, bytes: &[u8]) -> bool {
+        self.limits.entries > 0
+            && bytes.len() <= MAX_FILE_BYTES
+            && bytes.len() as u64 <= self.limits.bytes
     }
 
     pub fn deleted(&self, path: &Path) -> Result<Option<Version>> {
         let path = path_key(path)?;
+        self.write(|store, now| store.delete(path, now))
+    }
+
+    /// Commit the eligible ends of a move using the verified disk snapshot.
+    /// Check for removal after recording the snapshot, before committing.
+    pub fn moved(
+        &self,
+        source: Option<&Path>,
+        destination: Option<(&Path, &[u8])>,
+        removed: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.write(|store, now| {
-            if store.previous(path)?.flatten().is_none() {
-                return Ok(None);
+            if let Some(path) = source {
+                store.delete(path_key(path)?, now)?;
             }
-            store.append(path, None, now).map(Some)
+            if let Some((path, bytes)) = destination
+                && self.accepts(bytes)
+            {
+                let key = path_key(path)?;
+                store.save(key, &Sha256::digest(bytes), bytes, now)?;
+                if removed() {
+                    store.delete(key, now)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -230,6 +247,27 @@ impl<'txn> Store<'txn> {
         Ok(Some(row.value().2.map(<[u8]>::to_vec)))
     }
 
+    fn save(
+        &mut self,
+        path: &[u8],
+        digest: &[u8],
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<Option<Version>> {
+        if self.previous(path)?.flatten().as_deref() == Some(digest) {
+            return Ok(None);
+        }
+        self.add_blob(digest, bytes)?;
+        self.append(path, Some(digest), now).map(Some)
+    }
+
+    fn delete(&mut self, path: &[u8], now: u64) -> Result<Option<Version>> {
+        if self.previous(path)?.flatten().is_none() {
+            return Ok(None);
+        }
+        self.append(path, None, now).map(Some)
+    }
+
     fn append(&mut self, path: &[u8], digest: Option<&[u8]>, timestamp: u64) -> Result<Version> {
         self.next_id = self.next_id.checked_add(1).ok_or_else(missing)?;
         let id = self.next_id;
@@ -323,6 +361,79 @@ fn missing() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_move_atomic() -> Result<()> {
+        let source = Path::new("source.ts");
+        let target = Path::new("target.ts");
+        let old = b"old".as_slice();
+        let other = b"other".as_slice();
+        let disk = b"\xef\xbb\xbfnew\r\n".as_slice();
+        let limits = Limits {
+            entries: 2,
+            ..Limits::default()
+        };
+        for remaining in [1, 2] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("history.redb");
+            let history = History::open(&path, limits)?;
+            let first = history.saved(source, old)?.unwrap();
+            let second = history.saved(target, other)?.unwrap();
+            // Exhaust the real ID allocator on the destination insert or
+            // on its following deletion, after the source has been mutated.
+            let last = u64::MAX - remaining;
+            history.write(|store, _| {
+                store.next_id = last;
+                Ok(())
+            })?;
+            let mut inserted = false;
+            let result = history.moved(Some(source), Some((target, disk)), || {
+                inserted = true;
+                true
+            });
+            assert!(result.is_err());
+            assert_eq!(inserted, remaining == 2);
+            drop(history);
+
+            let history = History::open(&path, limits)?;
+            assert_eq!(history.versions(source, 10)?, [first]);
+            assert_eq!(history.versions(target, 10)?, [second]);
+            let read = history.db.begin_read()?;
+            let paths = read.open_table(BY_PATH)?;
+            let blobs = read.open_table(BLOBS)?;
+            let versions = read.open_table(VERSIONS)?;
+            let meta = read.open_table(META)?;
+            assert_eq!(paths.len()?, 2);
+            assert_eq!(versions.len()?, 2);
+            assert_eq!(blobs.len()?, 2);
+            assert_eq!(meta.get(())?.unwrap().value(), (last, 8));
+            for (file, version, bytes) in [(source, first, old), (target, second, other)] {
+                let key = path_key(file)?;
+                let digest = Sha256::digest(bytes);
+                assert!(paths.get((key, version.id))?.is_some());
+                assert_eq!(
+                    versions.get(version.id)?.unwrap().value(),
+                    (key, version.timestamp, Some(digest.as_slice()))
+                );
+                assert_eq!(blobs.get(digest.as_slice())?.unwrap().value(), (1, bytes));
+                assert_eq!(history.content(file, version.id)?.as_deref(), Some(bytes));
+            }
+            assert!(blobs.get(Sha256::digest(disk).as_slice())?.is_none());
+
+            let saved = history.saved(target, disk)?.unwrap();
+            assert_eq!(saved.id, last + 1);
+            assert!(history.versions(source, 10)?.is_empty());
+            assert_eq!(history.versions(target, 10)?, [saved, second]);
+            assert_eq!(history.content(target, saved.id)?.as_deref(), Some(disk));
+            let read = history.db.begin_read()?;
+            let blobs = read.open_table(BLOBS)?;
+            assert_eq!(blobs.len()?, 2);
+            assert!(blobs.get(Sha256::digest(old).as_slice())?.is_none());
+            let meta = read.open_table(META)?;
+            assert_eq!(meta.get(())?.unwrap().value(), (saved.id, 13));
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_update_rolls_back_blobs_and_metadata_together() {

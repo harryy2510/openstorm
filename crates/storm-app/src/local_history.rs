@@ -140,18 +140,23 @@ impl LocalHistory {
             disk,
             destination_removed,
         } = pending;
-        if let Some(from) = self.relative(&movement.from) {
-            self.store(state)?.deleted(from)?;
+        let source = self.relative(&movement.from);
+        let target = self
+            .relative(&movement.to)
+            .filter(|_| disk.len_bytes() <= MAX_FILE_BYTES);
+        if source.is_none() && target.is_none() {
+            return Ok(());
         }
-        if let Some(to) = self.relative(&movement.to)
-            && disk.len_bytes() <= MAX_FILE_BYTES
-        {
-            let mut bytes = Vec::with_capacity(disk.len_bytes());
+        let mut bytes;
+        let destination = if let Some(path) = target {
+            bytes = Vec::with_capacity(disk.len_bytes());
             disk.write_to(&mut bytes)?;
-            let history = self.store(state)?;
-            record_saved(history, to, &movement.to, &bytes, destination_removed)?;
-        }
-        Ok(())
+            Some((path, bytes.as_slice()))
+        } else {
+            None
+        };
+        let removed = || destination_removed || missing(&movement.to);
+        self.store(state)?.moved(source, destination, removed)
     }
 
     fn saved(&self, snapshot: &Snapshot, path: &Path) -> storm_history::Result<()> {
@@ -163,7 +168,13 @@ impl LocalHistory {
         }
         let mut bytes = Vec::with_capacity(snapshot.len_bytes());
         snapshot.write_to(&mut bytes)?;
-        self.with_history(|history| record_saved(history, relative, path, &bytes, false))
+        self.with_history(|history| {
+            history.saved(relative, &bytes)?;
+            if missing(path) {
+                history.deleted(relative)?;
+            }
+            Ok(())
+        })
     }
 
     fn removed(&self, paths: &[PathBuf]) -> storm_history::Result<()> {
@@ -190,20 +201,6 @@ impl LocalHistory {
         }
         Ok(())
     }
-}
-
-fn record_saved(
-    history: &History,
-    relative: &Path,
-    path: &Path,
-    bytes: &[u8],
-    removed: bool,
-) -> storm_history::Result<()> {
-    history.saved(relative, bytes)?;
-    if removed || missing(path) {
-        history.deleted(relative)?;
-    }
-    Ok(())
 }
 
 fn missing(path: &Path) -> bool {
