@@ -139,3 +139,9 @@ Trace the platform call after both cache lookups in gpui-pre 0.3.16 `src/text_sy
 Trim both ends on UTF-8 boundaries before converting offsets. Ropey 1.6.1 `src/rope.rs:619-635` maps an interior byte to its containing character. For bounded expansion, compare emitted pieces with regex 1.13.2 `Captures::expand` (`src/regex/string.rs:1933`). Its parser handles escaped dollars, names and numeric references in regex-automata 0.4.19 `src/util/interpolate.rs:94-134,260-325`. Check the final character range and insertion with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`) to include record overhead.
 
 For full-content checks in mounted tests, compare the rope directly with the expected string. Ropey 1.6.1 implements `PartialEq<String>` through a full slice (`src/rope.rs:2032-2037`), so the assertion needs no copy of the document.
+
+## Prepared scroll frames (T182)
+
+In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`src/elements/canvas.rs:10-12,54-79`). Capture the accepted job and byte window in that value. Read the host with `Window::bounds` and scale with `scale_factor` (`src/window.rs:3474,3751`). The canvas bounds are local to the window. Vary both host height and scale with `VisualTestContext` (`src/app/test_context.rs:1045-1057`).
+
+The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
