@@ -9,7 +9,7 @@ use std::{
 };
 
 use gpui_kit::{App, AppContext as _, Context, Task};
-use storm_buffer::Snapshot;
+use storm_buffer::{Rope, Snapshot};
 use storm_lsp::{
     DocumentRequest, ProjectSession,
     lsp_types::{PositionEncodingKind, TextDocumentPositionParams, request::Request},
@@ -21,7 +21,24 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUEUED_REQUESTS: usize = 8;
 
-type LanguageJob = Box<dyn FnOnce(&mut ProjectSession) + Send>;
+struct LanguageJob {
+    path: PathBuf,
+    source: Rope,
+    dispatch: Box<dyn FnOnce(&mut ProjectSession) + Send>,
+}
+
+enum BatchError {
+    // Only jobs that have never been dispatched can cross a restart.
+    Disconnected(VecDeque<LanguageJob>),
+    Failed(storm_lsp::Error),
+}
+
+impl From<storm_lsp::Error> for BatchError {
+    fn from(error: storm_lsp::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 type Started<T> = Result<(DocumentRequest<T>, PositionEncodingKind), storm_lsp::Error>;
 
 #[cfg(any(target_os = "macos", test))]
@@ -111,6 +128,12 @@ impl ProjectLanguage {
             && storm_analysis::is_supported(path)
     }
 
+    fn queue_close(&mut self, path: &Path) {
+        if self.versions.remove(path).is_some() {
+            self.pending.insert(path.to_path_buf(), None);
+        }
+    }
+
     fn sync_ready(&mut self, path: &Path, version: u64, force: bool) -> bool {
         let previous = self.versions.insert(path.to_path_buf(), version);
         force || previous != Some(version)
@@ -146,10 +169,7 @@ impl MainWindow {
         }
         let resume = std::mem::take(&mut self.language.sync_on_focus);
         if resume || self.language.has_work() {
-            let paths: Vec<_> = self.editors.keys().cloned().collect();
-            for path in paths {
-                self.sync_language(&path, false, cx);
-            }
+            self.collect_language_documents(cx);
             self.flush_language(cx);
         }
     }
@@ -190,18 +210,36 @@ impl MainWindow {
         if self.language.requests.len() == MAX_QUEUED_REQUESTS {
             self.language.requests.pop_front();
         }
-        self.language.requests.push_back(Box::new(move |session| {
-            if !sender.is_canceled() {
-                let encoding = session.position_encoding().clone();
-                let reply = request(session, &path).map(|request| (request, encoding));
-                let _ = sender.send(reply);
-            }
-        }));
+        let source = self.editors.get(&path)?.read(cx).buffer().rope().clone();
+        self.language.requests.push_back(LanguageJob {
+            path: path.clone(),
+            source,
+            dispatch: Box::new(move |session| {
+                if !sender.is_canceled() {
+                    let encoding = session.position_encoding().clone();
+                    let reply = request(session, &path).map(|request| (request, encoding));
+                    let _ = sender.send(reply);
+                }
+            }),
+        });
         self.run_language(cx);
         Some(receiver)
     }
 
     pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
+        self.queue_language_document(path, force, cx);
+        self.flush_language(cx);
+    }
+
+    // Collect owner buffers as one batch. A split has no separate open state.
+    fn collect_language_documents(&mut self, cx: &App) {
+        let paths: Vec<_> = self.editors.keys().cloned().collect();
+        for path in paths {
+            self.queue_language_document(&path, false, cx);
+        }
+    }
+
+    fn queue_language_document(&mut self, path: &Path, force: bool, cx: &App) {
         if !self.language.handles(path) {
             return;
         }
@@ -210,23 +248,19 @@ impl MainWindow {
         };
         let buffer = editor.read(cx).buffer();
         if buffer.rope().len_bytes() > MAX_SOURCE_BYTES {
-            drop(buffer);
-            self.close_language_document(path, cx);
+            self.language.queue_close(path);
         } else if self.language.sync_ready(path, buffer.version(), force) {
             let snapshot = buffer.text_snapshot();
             drop(buffer);
             self.language
                 .pending
                 .insert(path.to_path_buf(), Some(snapshot));
-            self.run_language(cx);
         }
     }
 
     pub(super) fn close_language_document(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.language.versions.remove(path).is_some() {
-            self.language.pending.insert(path.to_path_buf(), None);
-            self.run_language(cx);
-        }
+        self.language.queue_close(path);
+        self.flush_language(cx);
     }
 
     fn run_language(&mut self, cx: &mut Context<Self>) {
@@ -237,12 +271,28 @@ impl MainWindow {
             return;
         };
         let current = self.language.server.take();
+        if current.is_none() && self.language.pending.values().any(Option::is_some) {
+            // A failed startup cleared versions. Use fresh demand to rebuild
+            // the entire project, without scheduling retries on failure.
+            self.collect_language_documents(cx);
+        }
         let changes = std::mem::take(&mut self.language.pending);
-        let requests = std::mem::take(&mut self.language.requests);
+        let mut requests = std::mem::take(&mut self.language.requests);
+        requests.retain(|job| {
+            let Some(editor) = self.editors.get(&job.path) else {
+                return false;
+            };
+            editor.read(cx).buffer().rope().is_instance(&job.source)
+        });
+        let demand = !requests.is_empty() || changes.values().any(Option::is_some);
         let stopped = Arc::clone(&self.language.stopped);
         let invalidated = Arc::clone(&stopped);
         let work = cx.background_spawn(async move {
+            let reused = current.is_some();
             let mut session = match current {
+                Some(session) if session.is_closed() => {
+                    return Err(BatchError::Disconnected(requests));
+                }
                 Some(session) => session,
                 None if changes.values().any(Option::is_some)
                     && !stopped.load(Ordering::Acquire) =>
@@ -260,20 +310,31 @@ impl MainWindow {
                     let _ = session.shutdown(IO_TIMEOUT);
                     return Ok(None);
                 }
-                match snapshot {
-                    Some(snapshot) => session.sync(&path, snapshot.text())?,
-                    None => session.close(&path)?,
+                let result = match snapshot {
+                    Some(snapshot) => session.sync(&path, snapshot.text()),
+                    None => session.close(&path),
+                };
+                if reused && matches!(result, Err(storm_lsp::Error::Closed)) {
+                    return Err(BatchError::Disconnected(requests));
                 }
+                result?;
                 session.drain_notifications().for_each(drop);
             }
             if stopped.load(Ordering::Acquire) {
                 let _ = session.shutdown(IO_TIMEOUT);
                 return Ok(None);
             }
-            for request in requests {
-                request(&mut session);
+            if reused && !requests.is_empty() && session.is_closed() {
+                return Err(BatchError::Disconnected(requests));
             }
-            Ok::<_, storm_lsp::Error>(Some(session))
+            for request in requests {
+                if stopped.load(Ordering::Acquire) {
+                    let _ = session.shutdown(IO_TIMEOUT);
+                    return Ok(None);
+                }
+                (request.dispatch)(&mut session);
+            }
+            Ok(Some(session))
         });
         self.language.running = Some(cx.spawn(async move |entity, cx| {
             let result = work.await;
@@ -290,7 +351,19 @@ impl MainWindow {
                     }
                     match result {
                         Ok(session) => view.language.server = session,
-                        Err(error) => {
+                        Err(BatchError::Disconnected(mut unsent)) => {
+                            // Drop on the worker has reaped the previous child.
+                            // Include edits and closes that arrived meanwhile.
+                            unsent.append(&mut view.language.requests);
+                            let excess = unsent.len().saturating_sub(MAX_QUEUED_REQUESTS);
+                            unsent.drain(..excess);
+                            view.language.requests = unsent;
+                            view.language.versions.clear();
+                            if demand {
+                                view.collect_language_documents(cx);
+                            }
+                        }
+                        Err(BatchError::Failed(error)) => {
                             eprintln!("openstorm: TypeScript service: {error}");
                             view.language.versions.clear();
                         }

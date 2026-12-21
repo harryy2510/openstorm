@@ -188,12 +188,15 @@ async fn language_restart_guards(cx: &mut TestAppContext) {
     app.open("closed.ts", "close me");
     app.open("large.ts", &"x".repeat(MAX_SOURCE_BYTES + 1));
     app.disconnect();
-    app.hold();
+    // The forced sync owns the failed session. Keep its worker parked
+    // while the request queues, another tab closes and the source changes.
     let mut stale = app.queue();
-    app.edit("a.ts", "// dirty\r\n/*🚀λ*/ latest");
     let closed = app.root.join("closed.ts");
-    app.update(|view, cx| view.close_path(view.panes.active(), closed, cx));
-    app.release();
+    app.update(|view, cx| {
+        assert!(view.language.running.is_some());
+        view.close_path(view.panes.active(), closed, cx);
+    });
+    app.edit("a.ts", "// dirty\r\n/*🚀λ*/ latest");
     assert!(matches!(
         stale.try_recv(),
         Err(_) | Ok(Some(Err(Error::Stale)))
@@ -203,15 +206,21 @@ async fn language_restart_guards(cx: &mut TestAppContext) {
     assert_eq!(events.len(), 4);
     assert_eq!(
         events[3][3],
-        json!([["a.ts", "// dirty\r\n/*🚀λ*/ latest"], ["b.ts", "unsaved second"]])
+        json!([
+            ["a.ts", "// dirty\r\n/*🚀λ*/ latest"],
+            ["b.ts", "unsaved second"]
+        ])
     );
 
     app.disconnect();
+    let mut suspended = app.queue();
     app.update(|view, cx| {
+        assert!(view.language.running.is_some());
         view.project_activation_changed(false, cx);
         view.suspend_project_language(cx);
     });
     app.cx.run_until_parked();
+    assert!(suspended.try_recv().is_err());
     assert_eq!(app.events().len(), 5);
     app.mode("fail");
     app.update(|view, cx| view.project_activation_changed(true, cx));

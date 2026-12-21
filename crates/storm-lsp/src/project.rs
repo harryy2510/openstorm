@@ -94,6 +94,12 @@ impl ProjectSession {
         self.session.child.id()
     }
 
+    /// A transport disconnect, independent of individual JSON-RPC errors.
+    /// Check on the project worker before reusing a session.
+    pub fn is_closed(&self) -> bool {
+        self.session.state.lock().expect("LSP state lock").closed
+    }
+
     pub fn start(executable: &Path, root: &Path, timeout: Duration) -> Result<Self, Error> {
         Self::initialize(Session::start(executable, root)?, root, timeout)
     }

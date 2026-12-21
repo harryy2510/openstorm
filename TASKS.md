@@ -1576,7 +1576,7 @@ Start T185, T186 and T187 independently. T185 owns the shared pipe transport. T1
   - `lsp_shutdown_full_stdin` holds the stdin reader without draining, proves write backpressure on a legal frame and separately exercises Drop and unacknowledged shutdown returning Timeout. Hold both peers and check both worker exits before cleanup, including buffered flush. Bound and clean up helpers even on failure. Retain the D18 full-pipe test, spawn failure cleanup, framing, cancellation, queue limits, malformed-message restart, pinned TypeScript 7 hover and shutdown and real Debug launches. No detached workers, busy polling or new app processes.
 
 ### T186 Recover type requests on unchanged documents after server exit
-- status: todo
+- status: done
 - needs: T36, T41, T65
 - crates: storm-lsp (project.rs), storm-app (language.rs and controlled server tests)
 - scope: After disconnect, [identical text skips sync](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-lsp/src/project.rs#L162-L168), [the job sends Closed only to its caller](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-app/src/language.rs#L185-L201) and [the worker returns the dead server for reuse](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-app/src/language.rs#L239-L299). Retire a known closed session off the foreground and re-open current eligible documents on the next active demand before dispatching queued requests, without replaying failed requests or requiring an edit or refocus.
