@@ -276,3 +276,7 @@ For a resume with no continued event, read through the output marker after inspe
 ## Delayed tab reads (T198)
 
 Hold the foreground continuation after the worker returns. Signal the load outcome and wait on a separate release channel (futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). Drain the mounted window before inspecting the first signal (gpui-pre 0.3.16 `src/app/test_context.rs:629`). Use a weak editor handle across close (`src/app/entity_map.rs:550,874`) and check the surviving focus handle (`src/window.rs:622`). Ropey 1.6.1 `src/rope.rs:1195` compares snapshot identity without scanning the text.
+
+## Run file URLs
+
+Plant both the decoded target and a cwd file named by the full URL before asserting rejection in plain output and frames. Check the encoded pathname alone for [Node's separator rule](https://github.com/nodejs/node/blob/v22.14.0/lib/internal/modules/esm/resolve.js#L216-L240). In url 2.5.9, `Url::path` excludes query and fragment and Unix file conversion decodes each segment once (`src/lib.rs:1390-1397,3087-3089`). Keep a literal `%2F` file for the `%252F` control in `run_source_local`.

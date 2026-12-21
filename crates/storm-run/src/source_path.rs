@@ -12,6 +12,12 @@ pub(crate) fn resolve(source: &str, frame: bool, cwd: &Path, project: &Path) -> 
                 if !matches!(url.host_str(), None | Some("localhost")) {
                     return None;
                 }
+                // Node rejects encoded separators before decoding the pathname once.
+                for escape in ["%2F", "%2f", "%5C", "%5c"] {
+                    if url.path().contains(escape) {
+                        return None;
+                    }
+                }
                 url.to_file_path().ok()?
             }
             "node" | "data" | "blob" => return None,
@@ -61,6 +67,16 @@ mod tests {
         plant(&cwd, &url);
         symlink(&target, cwd.join("link.mjs")).unwrap();
 
+        plant(&cwd, "dir/main.mjs");
+        plant(&cwd, r"dir\main.mjs");
+        for escape in ["%2F", "%2f", "%5C", "%5c"] {
+            let source = format!("file://{}/dir{escape}main.mjs", cwd.display());
+            reject(&cwd, &root, &source);
+        }
+        let literal = plant(&cwd, "dir%2Fmain.mjs");
+        let escaped = format!("file://{}/dir%252Fmain.mjs", cwd.display());
+        plant(&cwd, &escaped);
+
         let outside = plant(&base, "project-other/outside.mjs");
         symlink(&outside, cwd.join("escape.mjs")).unwrap();
         fs::create_dir(cwd.join("directory")).unwrap();
@@ -68,6 +84,7 @@ mod tests {
             let lookup = |source: &str| resolve(source, frame, &cwd, &root);
             for source in [
                 url.as_str(),
+                &format!("{url}?q=%2F#%5C"),
                 &format!("FiLe://LOCALHOST{encoded}"),
                 &format!("file://{}/link.mjs", cwd.display()),
                 target.to_str().unwrap(),
@@ -76,6 +93,7 @@ mod tests {
             ] {
                 assert_eq!(lookup(source).as_ref(), Some(&target), "{source}");
             }
+            assert_eq!(lookup(&escaped).as_ref(), Some(&literal));
             assert_eq!(lookup("2026:/start.mjs").as_ref(), Some(&numeric));
             assert_eq!(lookup("../../../project-other/outside.mjs"), None);
             assert_eq!(lookup("escape.mjs"), None);
