@@ -1508,7 +1508,7 @@ Start T178 and T179 independently. T180 follows T178. Use one ready PR per task 
   - `find_interrupted_costs` checks request and controlled clock at each attempt including cancellation and hard failure, counts, totals, maxima and first maximum visit, disjoint T113 open_read, successful bytes once and zero ordinary clocks. Keep `test_isolated_visit_patch` green with both original sites. Link old failure and corrected Actions results, head, tested merge, supplying main, all six ordinary paired Mac first hits, stage, I/O and worker logs with CPU and overlap, 2,501 files, 114,494 bytes, zero skips or streams and both T120 orders and controls.
 
 ### T179 Bound the contribution of read time to the original #146 Find gap
-- status: todo
+- status: done
 - needs: T107, T108, T113, T120
 - crates: scripts/perf/find-gap (offline report and tests), scripts/agent/test.sh
 - scope: Use only the two reports and six Find logs from [run 50657954491 attempt 1](https://github.com/harryy2510/openstorm/actions/runs/50657954491/job/156314195178), artifact 17379168691. Retain the bounded numeric inputs with source links and archive digest for offline Actions tests and compare every candidate with every baseline to distinguish excess inside the two read timers from excess elsewhere.
