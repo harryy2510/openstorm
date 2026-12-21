@@ -1,8 +1,8 @@
 use super::*;
 
-const LIMIT: Duration = Duration::from_secs(5);
+pub(super) const LIMIT: Duration = Duration::from_secs(5);
 
-enum Defer {}
+pub(super) enum Defer {}
 enum Reverse {}
 enum BadMessage {}
 enum Stop {}
@@ -22,13 +22,13 @@ mock_request!(Reverse, "test/reverse");
 mock_request!(BadMessage, "test/malformed");
 mock_request!(Stop, "test/exit");
 
-fn mock() -> Session {
+pub(super) fn mock() -> Session {
     let mut command = Command::new("python3");
     command.args(["-u", "-c", include_str!("mock_server.py")]);
     Session::spawn(&mut command).unwrap()
 }
 
-fn check_replies(session: &Session) {
+pub(super) fn check_replies(session: &Session) {
     let first = session.request::<Defer>("first".to_owned()).unwrap();
     let second = session.request::<Reverse>("second".to_owned()).unwrap();
     assert_eq!(second.wait(LIMIT).unwrap(), "second");

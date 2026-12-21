@@ -129,6 +129,8 @@ impl Session {
         let out = Arc::new(out);
         let (events, notifications) = mpsc::sync_channel(MAX_QUEUED);
 
+        #[cfg(all(test, unix))]
+        let stdin = shutdown::probe(stdin);
         let writer_state = state.clone();
         let writer = move || {
             let mut writer = BufWriter::new(stdin);
@@ -269,7 +271,9 @@ impl Drop for Session {
         let (closed, _) = mpsc::sync_channel(0);
         self.out = Arc::new(closed);
         for worker in self.workers.drain(..).rev() {
-            let _ = worker.join();
+            let _joined = worker.join();
+            #[cfg(all(test, unix))]
+            shutdown::joined(_joined.is_ok());
         }
     }
 }
@@ -422,5 +426,7 @@ fn invalid_message() -> Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid LSP message").into()
 }
 
+#[cfg(all(test, unix))]
+mod shutdown;
 #[cfg(test)]
 mod tests;
