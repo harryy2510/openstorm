@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 mod discovery;
 #[cfg(test)]
 mod frame_fields;
+#[cfg(test)]
+mod name_groups;
 mod session;
 #[cfg(test)]
 mod source_path;
