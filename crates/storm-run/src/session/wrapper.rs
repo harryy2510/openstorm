@@ -15,7 +15,7 @@ pub(super) fn select(body: &str, closed: bool) -> Option<Wrapper<'_>> {
 enum Group {
     Plain,
     Slash,
-    Rooted,
+    Explicit,
 }
 
 struct Input<'a> {
@@ -81,8 +81,13 @@ impl Input<'_> {
                         && slash > start
                         && self.byte(slash - 1) == Some(b':')
                         && self.byte(*i) == Some(b'/');
-                    kind = if slash == start || scheme {
-                        Group::Rooted
+                    let relative = match slash - start {
+                        1 => self.byte(start) == Some(b'.'),
+                        2 => self.byte(start) == Some(b'.') && self.byte(start + 1) == Some(b'.'),
+                        _ => false,
+                    };
+                    kind = if slash == start || relative || scheme {
+                        Group::Explicit
                     } else {
                         Group::Slash
                     };
@@ -105,7 +110,26 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
         if byte == b'/' {
             break;
         }
-        if byte != b' ' || input.byte(i) != Some(b'(') {
+        if byte != b' ' {
+            continue;
+        }
+        // An alias continues the name, even after several groups. Skip its
+        // contents so a slash or another group inside cannot start a path.
+        if input.byte(i) == Some(b'[')
+            && input.byte(i + 1) == Some(b'a')
+            && input.byte(i + 2) == Some(b's')
+            && input.byte(i + 3) == Some(b' ')
+        {
+            i += 4;
+            while input.byte(i)? != b']' {
+                i += 1;
+            }
+            i += 1;
+            path = None;
+            wrapper = None;
+            continue;
+        }
+        if input.byte(i) != Some(b'(') {
             continue;
         }
         i += 1;
@@ -116,10 +140,10 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
             break;
         };
 
-        // A leading / or :// distinguishes a rooted source from a name
-        // group like (preview/v2). Only a dotted member can still win.
+        // Explicit paths (/, ./, ../ or a scheme) survive a literal ") (".
+        // Only a dotted member can still win over that source.
         let slash = group != Group::Plain;
-        if group == Group::Rooted {
+        if group == Group::Explicit {
             path = None;
             if input.byte(i) != Some(b'.') {
                 incomplete = true;
@@ -191,6 +215,8 @@ mod tests {
             "async render (preview/v2).draw",
             "render (preview/v2)",
             "render (/preview/v2).draw",
+            "render (./preview/v2).draw",
+            "render (../preview/v2).draw",
         ] {
             for source in [
                 "a)b.mjs",
@@ -207,6 +233,16 @@ mod tests {
                 assert_eq!(select(&body, false), None, "{body}");
             }
         }
+        for name in [
+            "render (preview/v2) [as draw]",
+            "async render (preview/v2) [as draw]",
+            "render (preview/v2) (draft) [as draw/view] (extra)",
+            "render (preview/v2) [as draw (v2/test)]",
+        ] {
+            named(name, "a).mjs");
+            named(name, "src/a) (copy).mjs");
+            assert_eq!(select(&format!("{name} (main.mjs"), false), None);
+        }
     }
 
     #[test]
@@ -215,6 +251,9 @@ mod tests {
             for source in [
                 "https://example.org/a) (b.mjs",
                 "/project/a) (b.mjs",
+                "./src/a) (b.mjs",
+                "../src/a) (b.mjs",
+                "../../src/a) (copy) (b.mjs",
                 "file:///project/a) (b.mjs",
                 "/project/a) (copy) (b.mjs",
             ] {
@@ -300,9 +339,11 @@ mod tests {
             assert_eq!(select(body, false), None, "{body}");
         }
 
+        let alias = Wrapper::Named("a).mjs");
         let rooted = Wrapper::Named("/project/a) (b.mjs");
         for (tail, closed, expected) in [
             (" (a)b.mjs", true, Some(Wrapper::Named("a)b.mjs"))),
+            (" (a/b) [as c/d] (a).mjs", true, Some(alias)),
             (" (/project/a) (b.mjs", true, Some(rooted)),
             (" (main.mjs", false, None),
             (" ((main.mjs", true, None),
