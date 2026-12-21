@@ -97,7 +97,7 @@ def inspection(held, mode):
         if delay == "scopes":
             return scopes
         reply(scopes, scopes=[{"variablesReference": 3}])
-        if held == "evaluate":
+        if held == "evaluate" or mode.startswith("resume-"):
             watch = request("evaluate")
             assert watch["arguments"]["frameId"] == 2
             if not delay:
@@ -109,6 +109,55 @@ def inspection(held, mode):
         reply(variables, variables=[{"name": "x", "value": "42"}])
         if delay == "evaluate":
             return watch
+
+    if mode.startswith("resume-"):
+        scenario = mode.removeprefix("resume-")
+        if scenario == "entry":
+            send("event", event="stopped", body={"threadId": 1, "reason": "entry"})
+            internal = request("continue")
+        stop(None)
+        send("event", event="output", body={"output": "ready"})
+        if scenario == "entry":
+            reply(internal)
+            return
+        if scenario.startswith("thread"):
+            write(dict(type="event", seq=100, sessionId="other", event="continued",
+                       body={"threadId": 1, "allThreadsContinued": True}))
+            send("event", event="continued", body={"threadId": 2, "allThreadsContinued": False})
+            body = {"threadId": 2}
+            if scenario == "thread-match":
+                body = {"threadId": 1, "allThreadsContinued": False}
+            elif scenario == "thread-all":
+                body["allThreadsContinued"] = True
+            send("event", event="continued", body=body)
+            return
+        step = request(held)
+        assert step["arguments"]["threadId"] == 1
+        if scenario.startswith("event"):
+            send("event", event="continued", body={"threadId": 1})
+        if "again" in scenario:
+            stop(None)
+            send("event", event="output", body={"output": "again"})
+        if scenario.startswith("terminated"):
+            send("event", event="terminated", body={})
+        if scenario.endswith("reject"):
+            reply(step, False, error={"format": "error" + "!" * 1024 + "\nextra"})
+            if scenario == "reject":
+                reply(request(held))
+        elif scenario in ("true", "false"):
+            reply(step, allThreadsContinued=scenario == "true")
+        else:
+            reply(step)
+        return
+
+    if mode in ("late-success", "late-error"):
+        old = stop(held)
+        send("event", event="output", body={"output": "ready"})
+        reply(request("continue"))
+        reply(old, mode == "late-success", error={"format": "obsolete"}, result="obsolete",
+              stackFrames=[{"id": 2, "name": "old", "line": 1, "column": 1}],
+              scopes=[{"variablesReference": 3}], variables=[{"name": "x", "value": "old"}])
+        return
 
     if mode == "startup":
         reply(request(held), False, error={"format": "startup failed"})
@@ -127,11 +176,11 @@ def inspection(held, mode):
         send("event", event=mode, body={"threadId": 1})
     send("event", event="output", body={"output": "real output"})
     reply(old, False, error={"format": "error" + "!" * 1024})
-    sys.stdin.buffer.read()
 
 
 if len(sys.argv) == 3:
     inspection(*sys.argv[1:])
+    sys.stdin.buffer.read()
     sys.exit(0)
 
 
