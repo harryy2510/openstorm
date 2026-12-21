@@ -249,7 +249,9 @@ pub struct SourceLocation {
 impl SourceLocation {
     /// Resolves Node stack frames and plain `path:line:column` output within the project.
     pub fn resolve(text: &str, cwd: &Path, root: &Path) -> Option<Self> {
-        let text = text.trim().strip_prefix("at ").unwrap_or(text.trim());
+        let text = text.trim();
+        let stack_frame = text.strip_prefix("at ");
+        let text = stack_frame.unwrap_or(text);
         let text = if let Some(frame) = text.strip_suffix(')') {
             frame.split_once('(')?.1
         } else {
@@ -265,8 +267,8 @@ impl SourceLocation {
             Ok(url) => match url.scheme() {
                 "file" => url.to_file_path().ok()?,
                 "node" | "data" | "blob" => return None,
-                // Other opaque forms can be literal Unix names like part:one%20.mjs.
-                _ if url.cannot_be_a_base() => cwd.join(source),
+                // Only plain output can use an opaque name like part:one%20.mjs.
+                _ if stack_frame.is_none() && url.cannot_be_a_base() => cwd.join(source),
                 _ => return None,
             },
         };

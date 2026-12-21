@@ -201,6 +201,8 @@ fn run_esm_location() {
         format!("at {url}:2:9"),
         format!("    at start ({url}:2:9)"),
         format!("{}:2:9", path.display()),
+        format!("at {}:2:9", path.display()),
+        "at start (my λ#?%20.mjs:2:9)".into(),
         "my λ#?%20.mjs:2:9".into(),
     ] {
         assert_eq!(
@@ -233,6 +235,19 @@ fn run_esm_location() {
             resolve(&format!("{file}:1:1")).unwrap().path,
             cwd.join(literal)
         );
+    }
+
+    for source in [
+        "about:blank",
+        "mailto:user@example.org",
+        "custom+test.v1:one%20.mjs",
+        literal,
+    ] {
+        let decoy = cwd.join(source);
+        fs::write(&decoy, "").unwrap();
+        assert_eq!(resolve(&format!("{source}:2:9")).unwrap().path, decoy);
+        assert_eq!(resolve(&format!("at {source}:2:9")), None, "{source}");
+        assert_eq!(resolve(&format!("at start ({source}:2:9)")), None, "{source}");
     }
 
     fs::write(cwd.join("plain.mjs"), "").unwrap();

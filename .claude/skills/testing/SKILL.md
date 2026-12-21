@@ -178,6 +178,8 @@ Select the actual `at start (file://...)` line from Run output and send it throu
 
 Pair a nested literal like `2026:/start.mjs` with a decoy for `HtTpS:example.org/start.mjs`. Without a base, only `RelativeUrlWithoutBase` means no scheme (url 2.5.9 `src/parser.rs:374-413`). Special network schemes take an authority even without slashes (`src/parser.rs:175-182,437-458`). Use `cannot_be_a_base` (`src/lib.rs:1027-1029`) to distinguish opaque names from hierarchical URLs. Include malformed hosts to catch fallback on parse errors.
 
+Keep the [Node frame](https://nodejs.org/api/errors.html#errorstack) prefix until classifying the location (`crates/storm-run/src/session.rs:252-272`). An opaque URL can look like a literal Unix name. In `run_esm_location`, use the same local file for plain output, a bare frame and a named frame. Only plain output should open `part:one%20.mjs`.
+
 Check the normalized `blob` scheme before accepting literal colon paths. Both [Node object URLs](https://nodejs.org/api/url.html#urlcreateobjecturlblob) and `blob:https://example.org/<uuid>` have opaque paths even when the latter carries an HTTPS origin (url 2.5.9 `src/parser.rs:398-408`, `src/lib.rs:1027-1029`, `src/origin.rs:20-26`). Test both with matching local files.
 
 ## Run interpreter discovery
