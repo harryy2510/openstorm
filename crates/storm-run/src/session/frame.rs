@@ -59,8 +59,8 @@ fn frame_location(body: &str) -> Option<&str> {
 
 // V8 prints names verbatim. With the final ')' removed, prefer the open
 // top-level group. If a literal ')' in the path closes it early, retain the
-// first candidate with a path separator or attached text. Later complete
-// filename groups must not displace it.
+// latest group with a path separator, or the first with attached text.
+// A plain filename group like "(copy)" must not displace a path.
 fn split_name(text: &str) -> Option<(&str, &str)> {
     let mut wrapper = None;
     let mut literal = None;
@@ -77,7 +77,9 @@ fn split_name(text: &str) -> Option<(&str, &str)> {
             b')' if depth > 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    if component || !text[i + 1..].starts_with(' ') {
+                    if component {
+                        literal = wrapper;
+                    } else if !text[i + 1..].starts_with(' ') {
                         literal = literal.or(wrapper);
                     }
                     component = false;
@@ -169,6 +171,11 @@ mod tests {
         check(
             "at render (preview/v2).draw (https://example.org/start.mjs:2:9)",
             "https://example.org/start.mjs",
+            true,
+        );
+        check(
+            "at render (preview/v2).draw (https://example.org/a)b.mjs:2:9)",
+            "https://example.org/a)b.mjs",
             true,
         );
         check("async main.mjs:2:9", "async main.mjs", false);
