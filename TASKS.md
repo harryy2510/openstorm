@@ -1849,7 +1849,8 @@ D31 settles [T209's collisions](https://github.com/harryy2510/openstorm/blob/b00
 Keep [T201 on #237](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922063156) and [T200 on #229](https://github.com/harryy2510/openstorm/pull/229#issuecomment-7919265020) blocked. Preserve both open PRs, branches, worktrees, tests and findings. No fifth attempt or credit toward either block. T203 alone owns production wiring and mounted clicks after T201, T202 and T204 are done on main. Keep every T203 requirement including #229's real child, decoys, canonical tab, exact caret and no jump on rejection. T66 still requires T200 and T203. Keep the existing T66 and T67 gates, D14, D15, workloads, controls and reference budgets unchanged.
 
 ### T212 Select the location wrapper after a grouped function name
-- status: todo
+- status: blocked
+- reason: [#248](https://github.com/harryy2510/openstorm/pull/248#issuecomment-7926498399) reached four fix rounds. [Review](https://github.com/harryy2510/openstorm/pull/248#issuecomment-7926462525) found that the slash in `render(preview/v2).draw` stops the scan before the location wrapper. The selector rejects the complete HTTPS frame and treats the unclosed one as bare. T214 still requires T212.
 - needs: T54, T98, T209
 - crates: storm-run (session.rs test declaration, session/wrapper.rs and unit tests)
 - scope: Given the body after the frame marker and before the coordinate suffix, plus whether one final wrapper close followed the coordinates, select a borrowed source for a named call, indicate bare input or reject malformed syntax. Skip complete name groups including nested groups, aliases and attached member names before the location, then keep the source verbatim without balancing its filename or trying another split.
