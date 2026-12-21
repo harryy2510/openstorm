@@ -39,7 +39,7 @@ pub(super) struct RunPanel {
     hold_discovery: Option<futures::channel::oneshot::Receiver<()>>,
     #[cfg(test)]
     hold_click: Option<tests::click::Hold>,
-    #[cfg(test)]
+    click: Option<Arc<()>>,
     click_task: Option<Task<()>>,
     cwd: Option<PathBuf>,
     configuration: Option<Configuration>,
@@ -67,7 +67,7 @@ impl RunPanel {
             hold_discovery: None,
             #[cfg(test)]
             hold_click: None,
-            #[cfg(test)]
+            click: None,
             click_task: None,
             cwd: None,
             configuration: None,
@@ -85,6 +85,8 @@ impl RunPanel {
         {
             self.launches += 1;
         }
+        // Retire the displayed run immediately, even when its child must stop first.
+        self.cancel_click();
         if let Some(session) = &self.session {
             self.queued = Some(configuration);
             session.stop();
@@ -202,29 +204,41 @@ impl RunPanel {
         }
     }
 
-    fn open_location(&mut self, line: std::sync::Arc<str>, cx: &mut Context<Self>) {
+    fn cancel_click(&mut self) {
+        self.click = None;
+        self.click_task = None;
+    }
+
+    fn open_location(&mut self, line: Arc<str>, cx: &mut Context<Self>) {
+        self.cancel_click();
+        if self.queued.is_some() {
+            return;
+        }
         let Some(cwd) = self.cwd.clone() else { return };
         let root = self.root.clone();
-        let locate = cx
-            .background_executor()
-            .spawn(async move { SourceLocation::resolve(&line, &cwd, &root) });
-        #[cfg(test)]
-        let hold = self.hold_click.take();
-        let task = cx.spawn(async move |entity, cx| {
-            if let Some(location) = locate.await {
-                #[cfg(test)]
-                if let Some(hold) = hold {
-                    hold.wait(&location).await;
-                }
-                entity.update(cx, |_, cx| cx.emit(location)).ok();
-            }
+        let click = Arc::downgrade(self.click.insert(Arc::new(())));
+        let worker = click.clone();
+        let locate = cx.background_executor().spawn(async move {
+            worker.upgrade()?;
+            SourceLocation::resolve(&line, &cwd, &root)
         });
         #[cfg(test)]
-        if let Some(previous) = self.click_task.replace(task) {
-            previous.detach();
-        }
-        #[cfg(not(test))]
-        task.detach();
+        let hold = self.hold_click.take();
+        self.click_task = Some(cx.spawn(async move |entity, cx| {
+            let Some(location) = locate.await else { return };
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.wait(&location).await;
+            }
+            // Dropping the task cannot interrupt an in-flight filesystem call.
+            entity
+                .update(cx, |_, cx| {
+                    if click.upgrade().is_some() {
+                        cx.emit(location);
+                    }
+                })
+                .ok();
+        }));
     }
 }
 

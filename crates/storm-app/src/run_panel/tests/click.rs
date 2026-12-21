@@ -47,7 +47,13 @@ impl Project {
         fs::create_dir(root.join("bin")).unwrap();
         fs::write(
             &node,
-            "#!/bin/sh\necho first.js:1:2\necho second.js:2:4\necho missing.js:2:4\n",
+            r#"#!/bin/sh
+echo first.js:1:2
+echo second.js:2:4
+echo missing.js:2:4
+while [ -e hold ]; do /bin/sleep 0.02; done
+echo finished
+"#,
         )
         .unwrap();
         fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
@@ -89,15 +95,19 @@ impl Project {
     }
 
     fn wait(&self, cx: &TestAppContext) {
+        self.wait_for(cx, |panel| {
+            panel.status == "Exit code 0" && panel.cwd.as_ref() == Some(&self.root)
+        });
+    }
+
+    fn wait_for(&self, cx: &TestAppContext, ready: impl Fn(&RunPanel) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             cx.run_until_parked();
-            if self.panel.read_with(cx, |panel, _| {
-                panel.status == "Exit code 0" && panel.cwd.as_ref() == Some(&self.root)
-            }) {
+            if self.panel.read_with(cx, |panel, _| ready(panel)) {
                 break;
             }
-            assert!(Instant::now() < deadline, "Run did not exit");
+            assert!(Instant::now() < deadline, "Run did not reach expected state");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -110,7 +120,15 @@ impl Project {
         cx.run_until_parked();
     }
 
-    fn hold(&self, cx: &mut TestAppContext) -> Held {
+    fn running(&self, cx: &mut TestAppContext) {
+        fs::write(self.root.join("hold"), "").unwrap();
+        self.panel.update(cx, RunPanel::rerun);
+        self.wait_for(cx, |panel| {
+            panel.status == "Running" && panel.output.as_ref().unwrap().lines.len() == 3
+        });
+    }
+
+    fn suspend(&self, cx: &mut TestAppContext) -> oneshot::Sender<()> {
         let (resolved, mut ready) = oneshot::channel();
         let (release, wait) = oneshot::channel();
         self.panel.update(cx, |panel, _| {
@@ -123,6 +141,11 @@ impl Project {
         let location = ready.try_recv().unwrap().unwrap();
         assert_eq!(location.path, self.root.join("first.js"));
         assert_eq!((location.line, location.column), (0, 1));
+        release
+    }
+
+    fn hold(&self, cx: &mut TestAppContext) -> Held {
+        let release = self.suspend(cx);
         // Keep the continuation alive to exercise delivery even after cancellation.
         let task = self
             .panel
@@ -163,6 +186,11 @@ async fn run_click_order(cx: &mut TestAppContext) {
     project.click(2, cx);
     first.deliver(cx);
     assert!(project.events.borrow().is_empty());
+    // Also leave the actual task in the panel and verify it gets cancelled.
+    let release = project.suspend(cx);
+    project.click(2, cx);
+    assert!(release.is_canceled());
+    assert!(project.events.borrow().is_empty());
     fs::remove_dir_all(project.root).unwrap();
 }
 
@@ -184,6 +212,33 @@ async fn run_click_generation(cx: &mut TestAppContext) {
     project.click(1, cx);
     project.second_only(cx);
 
+    project.running(cx);
+    let queued = project.hold(cx);
+    project.panel.update(cx, |panel, cx| {
+        panel.rerun(cx);
+        assert!(panel.queued.is_some());
+        let line = panel.output.as_ref().unwrap().lines[0].clone();
+        panel.open_location(line, cx);
+        assert!(panel.click_task.is_none());
+    });
+    queued.deliver(cx);
+    fs::remove_file(project.root.join("hold")).unwrap();
+    project.wait(cx);
+    project.second_only(cx);
+
+    project.running(cx);
+    let current = project.hold(cx);
+    fs::remove_file(project.root.join("hold")).unwrap();
+    project.wait(cx);
+    project.panel.read_with(cx, |panel, _| {
+        let lines = &panel.output.as_ref().unwrap().lines;
+        assert_eq!(lines[3].as_ref(), "finished");
+    });
+    current.deliver(cx);
+    assert_eq!(project.events.borrow().len(), 2);
+    let first = project.root.join("first.js");
+    assert_eq!(project.events.borrow()[1].path, first);
+
     let held = project.hold(cx);
     let weak = project.panel.downgrade();
     drop(project.panel);
@@ -194,7 +249,7 @@ async fn run_click_generation(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(weak.upgrade().is_none());
     held.deliver(cx);
-    assert_eq!(project.events.borrow().len(), 1);
+    assert_eq!(project.events.borrow().len(), 2);
     fs::remove_dir_all(project.root).unwrap();
     fs::remove_dir_all(other.root).unwrap();
 }

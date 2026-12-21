@@ -1749,7 +1749,7 @@ Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named 
   - Mounted `run_esm_frame` selects the actual throwing Node child's captured frame and verifies the canonical tab and exact caret after delivery. Also feed both anonymous async cases through the mounted handler, checking that the HTTPS click opens no tab and leaves the caret unchanged. Preserve T204, ordinary navigation, interpreter, two-project and cleanup tests.
 
 ### T204 Discard superseded Run location lookups
-- status: todo
+- status: done
 - needs: T54, T98
 - crates: storm-app (run_panel.rs and dedicated click tests)
 - scope: [Every completed lookup emits a jump](https://github.com/harryy2510/openstorm/blob/a971a9da56ef9350a79af5cc81df8ce48b5ae073/crates/storm-app/src/run_panel.rs#L197-L208), even after another selection or [replacement run](https://github.com/harryy2510/openstorm/blob/a971a9da56ef9350a79af5cc81df8ce48b5ae073/crates/storm-app/src/run_panel.rs#L75-L92). Cancel obsolete work and allow only the latest click for the displayed run to emit, independently of tab reads in T198.
