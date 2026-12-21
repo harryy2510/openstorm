@@ -1,0 +1,27 @@
+artifact 50657954491 1 17379168691 sha256:b26957de70765fd4ca8e6775f7b534586cbf5bb177594de968724d0261592284
+perf-report.json candidate	098da920abe247273a93496f36364711f60331ac	50657954491	127.68	127.68	94.25	148.079
+target/perf/pr/find-in-files-0.log
+find_worker elapsed_us=127700 thread_cpu_us=120536 process_cpu_us=127048 index_jobs=0 index_overlap_us=0 git_jobs=1 git_overlap_us=17415
+find_stages first_hit_us=127680 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=23086 open_read_us=95574 slice_match_us=1737 streams=0 mixed_stream_us=0
+find_io first_hit_us=127680 open_count=2501 open_total_us=63487 open_max_us=1214 open_first_max_visit=436 initial_read_count=2501 initial_read_total_us=29433 initial_read_max_us=1782 initial_read_first_max_visit=104 eof_check_count=2501 eof_check_total_us=2653 eof_check_max_us=836 eof_check_first_max_visit=1345
+target/perf/pr/find-in-files-1.log
+find_worker elapsed_us=94278 thread_cpu_us=74739 process_cpu_us=78457 index_jobs=0 index_overlap_us=0 git_jobs=0 git_overlap_us=0
+find_stages first_hit_us=94250 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=19835 open_read_us=67136 slice_match_us=1946 streams=0 mixed_stream_us=0
+find_io first_hit_us=94250 open_count=2501 open_total_us=57974 open_max_us=1997 open_first_max_visit=94 initial_read_count=2501 initial_read_total_us=7482 initial_read_max_us=2549 initial_read_first_max_visit=2280 eof_check_count=2501 eof_check_total_us=1679 eof_check_max_us=57 eof_check_first_max_visit=789
+target/perf/pr/find-in-files-2.log
+find_worker elapsed_us=148100 thread_cpu_us=101013 process_cpu_us=114173 index_jobs=0 index_overlap_us=0 git_jobs=1 git_overlap_us=52244
+find_stages first_hit_us=148079 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=30699 open_read_us=99318 slice_match_us=2241 streams=0 mixed_stream_us=0
+find_io first_hit_us=148079 open_count=2501 open_total_us=79513 open_max_us=11573 open_first_max_visit=1328 initial_read_count=2501 initial_read_total_us=16935 initial_read_max_us=985 initial_read_first_max_visit=2190 eof_check_count=2501 eof_check_total_us=2869 eof_check_max_us=87 eof_check_first_max_visit=1421
+perf-main.json baseline	48ecfd02a4c2f60f9d48399cd83dc5aeb702db2d	50656795175	64.13	60.017	64.13	84.175
+target/perf/main/find-in-files-0.log
+find_worker elapsed_us=60036 thread_cpu_us=59253 process_cpu_us=59778 index_jobs=0 index_overlap_us=0 git_jobs=0 git_overlap_us=0
+find_stages first_hit_us=60017 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=9328 open_read_us=45913 slice_match_us=734 streams=0 mixed_stream_us=0
+find_io first_hit_us=60017 open_count=2501 open_total_us=41054 open_max_us=253 open_first_max_visit=244 initial_read_count=2501 initial_read_total_us=3390 initial_read_max_us=29 initial_read_first_max_visit=1849 eof_check_count=2501 eof_check_total_us=1468 eof_check_max_us=33 eof_check_first_max_visit=1542
+target/perf/main/find-in-files-1.log
+find_worker elapsed_us=64147 thread_cpu_us=60110 process_cpu_us=63626 index_jobs=0 index_overlap_us=0 git_jobs=0 git_overlap_us=0
+find_stages first_hit_us=64130 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=10996 open_read_us=48219 slice_match_us=794 streams=0 mixed_stream_us=0
+find_io first_hit_us=64130 open_count=2501 open_total_us=42579 open_max_us=761 open_first_max_visit=121 initial_read_count=2501 initial_read_total_us=4059 initial_read_max_us=163 initial_read_first_max_visit=1495 eof_check_count=2501 eof_check_total_us=1580 eof_check_max_us=86 eof_check_first_max_visit=2461
+target/perf/main/find-in-files-2.log
+find_worker elapsed_us=84256 thread_cpu_us=82388 process_cpu_us=86782 index_jobs=0 index_overlap_us=0 git_jobs=1 git_overlap_us=32232
+find_stages first_hit_us=84175 visited=2501 searched=2501 skipped=0 bytes_read=114494 metadata_us=12883 open_read_us=64641 slice_match_us=1251 streams=0 mixed_stream_us=0
+find_io first_hit_us=84175 open_count=2501 open_total_us=57722 open_max_us=655 open_first_max_visit=219 initial_read_count=2501 initial_read_total_us=5023 initial_read_max_us=169 initial_read_first_max_visit=2473 eof_check_count=2501 eof_check_total_us=1895 eof_check_max_us=93 eof_check_first_max_visit=1946
