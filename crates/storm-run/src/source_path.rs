@@ -8,18 +8,7 @@ pub(crate) fn resolve(source: &str, frame: bool, cwd: &Path, project: &Path) -> 
         Err(ParseError::RelativeUrlWithoutBase) => cwd.join(source),
         Err(_) => return None,
         Ok(url) => match url.scheme() {
-            "file" => {
-                if !matches!(url.host_str(), None | Some("localhost")) {
-                    return None;
-                }
-                // Node rejects encoded separators before decoding the pathname once.
-                for escape in ["%2F", "%2f", "%5C", "%5c"] {
-                    if url.path().contains(escape) {
-                        return None;
-                    }
-                }
-                url.to_file_path().ok()?
-            }
+            "file" => local_file_path(&url)?,
             "node" | "data" | "blob" => return None,
             // Network schemes are hierarchical even when written without slashes.
             _ if !frame && url.cannot_be_a_base() => cwd.join(source),
@@ -29,6 +18,26 @@ pub(crate) fn resolve(source: &str, frame: bool, cwd: &Path, project: &Path) -> 
     let path = candidate.canonicalize().ok()?;
     let root = project.canonicalize().ok()?;
     (path.starts_with(root) && path.is_file()).then_some(path)
+}
+
+fn local_file_path(url: &Url) -> Option<PathBuf> {
+    if !matches!(url.host_str(), None | Some("localhost")) {
+        return None;
+    }
+    // Node requires complete escapes and forbids encoded separators in the pathname.
+    for suffix in url.path().split('%').skip(1) {
+        let pair = suffix.get(..2)?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if matches!(pair, "2F" | "2f" | "5C" | "5c") {
+            return None;
+        }
+    }
+    // Unix file conversion decodes once but accepts arbitrary bytes.
+    let path = url.to_file_path().ok()?;
+    path.to_str()?;
+    Some(path)
 }
 
 #[cfg(unix)]
@@ -77,6 +86,30 @@ mod tests {
         let escaped = format!("file://{}/dir%252Fmain.mjs", cwd.display());
         plant(&cwd, &escaped);
 
+        for bad in ["bad%ZZ.mjs", "bad%2Z.mjs", "bad%", "bad%2"] {
+            let file = plant(&cwd, bad);
+            reject(&cwd, &root, &format!("file://{}/{bad}", cwd.display()));
+            let valid = format!("file://{}/{}", cwd.display(), bad.replace('%', "%25"));
+            plant(&cwd, &valid);
+            for frame in [false, true] {
+                for source in [bad, file.to_str().unwrap(), &valid] {
+                    assert_eq!(resolve(source, frame, &cwd, &root).as_ref(), Some(&file));
+                }
+            }
+        }
+
+        // APFS can refuse to create a non-UTF-8 filename.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            fs::write(cwd.join(OsStr::from_bytes(b"bad\xff.mjs")), "").unwrap();
+        }
+        let invalid = format!("file://{}/bad%FF.mjs", cwd.display());
+        assert_eq!(local_file_path(&Url::parse(&invalid).unwrap()), None);
+        reject(&cwd, &root, &invalid);
+
         let outside = plant(&base, "project-other/outside.mjs");
         symlink(&outside, cwd.join("escape.mjs")).unwrap();
         fs::create_dir(cwd.join("directory")).unwrap();
@@ -85,6 +118,8 @@ mod tests {
             for source in [
                 url.as_str(),
                 &format!("{url}?q=%2F#%5C"),
+                &format!("{url}?q=%ZZ%FF#%2"),
+                &format!("{url}#%ZZ%FF%"),
                 &format!("FiLe://LOCALHOST{encoded}"),
                 &format!("file://{}/link.mjs", cwd.display()),
                 target.to_str().unwrap(),
