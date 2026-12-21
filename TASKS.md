@@ -1548,7 +1548,7 @@ Use T184 for T139's live input. Keep [T142 blocked on #159](https://github.com/h
   - `scroll_work_frame_bounds` checks observed host and canvas bounds, scale, line metrics, clipped text and gutter row identities at two ordinary heights and the fixed 800 by 550 control. Exercise a partial row, ten-line overlap, a disjoint move and EOF at [10000, 10001). Change colors at equal counts. Require zero borrowed rows on uncached main even with overlap. T184 supplies the positive R case. Bound work by visible rows and clipped cells, including a 5 MiB line, without retaining a rope or scheduling a paint. Link both named Linux scroll-work passes.
 
 ### T183 Bind disposable paired launches to the six Scroll children
-- status: todo
+- status: done
 - needs: T165, T170
 - crates: scripts/perf/scroll-rounds (driver adapter and mounted preflight), scripts/agent/test.sh
 - scope: Adapt [T170's pinned driver](https://github.com/harryy2510/openstorm/blob/caaf537fc10cecba411941556e5a6f5798516631/scripts/perf/typing-pairs/driver.py) read-only for T145 and T162. Replace its Type-only output selection and eight-invocation typing mode rule in disposable copies with a unique ticket and fresh private journal destination per Scroll child.
