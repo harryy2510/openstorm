@@ -11,6 +11,13 @@ pub(super) fn select(body: &str, closed: bool) -> Option<Wrapper<'_>> {
     scan(body, closed, &mut 0)
 }
 
+#[derive(PartialEq, Eq)]
+enum Group {
+    Plain,
+    Slash,
+    Rooted,
+}
+
 struct Input<'a> {
     text: &'a str,
     visits: &'a mut usize,
@@ -53,8 +60,9 @@ impl Input<'_> {
 
     // The cursor only advances. Slashes inside a complete name group
     // are not separators in the surrounding text.
-    fn group(&mut self, i: &mut usize) -> Option<bool> {
-        let mut slash = false;
+    fn group(&mut self, i: &mut usize) -> Option<Group> {
+        let start = *i;
+        let mut kind = Group::Plain;
         let mut depth = 1usize;
         loop {
             let byte = self.byte(*i)?;
@@ -64,10 +72,21 @@ impl Input<'_> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(slash);
+                        return Some(kind);
                     }
                 }
-                b'/' => slash = true,
+                b'/' if kind == Group::Plain => {
+                    let slash = *i - 1;
+                    let scheme = depth == 1
+                        && slash > start
+                        && self.byte(slash - 1) == Some(b':')
+                        && self.byte(*i) == Some(b'/');
+                    kind = if slash == start || scheme {
+                        Group::Rooted
+                    } else {
+                        Group::Slash
+                    };
+                }
                 _ => {}
             }
         }
@@ -92,10 +111,21 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
         i += 1;
         let start = i;
         wrapper = Some(start);
-        let Some(slash) = input.group(&mut i) else {
+        let Some(group) = input.group(&mut i) else {
             incomplete = true;
             break;
         };
+
+        // A leading / or :// distinguishes a rooted source from a name
+        // group like (preview/v2). Only a dotted member can still win.
+        let slash = group != Group::Plain;
+        if group == Group::Rooted {
+            path = None;
+            if input.byte(i) != Some(b'.') {
+                incomplete = true;
+                break;
+            }
+        }
 
         // A dotted member followed by another wrapper wins even if this
         // group contained a slash. A terminal suffix like (copy).mjs or
@@ -160,6 +190,7 @@ mod tests {
             "async load (foo/bar).list [as items]",
             "async render (preview/v2).draw",
             "render (preview/v2)",
+            "render (/preview/v2).draw",
         ] {
             for source in [
                 "a)b.mjs",
@@ -180,6 +211,18 @@ mod tests {
 
     #[test]
     fn run_wrapper_literals() {
+        for name in ["start", "render (preview/v2)", "render (preview/v2).draw"] {
+            for source in [
+                "https://example.org/a) (b.mjs",
+                "/project/a) (b.mjs",
+                "file:///project/a) (b.mjs",
+                "/project/a) (copy) (b.mjs",
+            ] {
+                named(name, source);
+                assert_eq!(select(&format!("{name} ({source}"), false), None);
+            }
+        }
+
         for source in [
             "file:///project/my%20app.mjs",
             "file:///project/a(b.mjs",
@@ -257,8 +300,10 @@ mod tests {
             assert_eq!(select(body, false), None, "{body}");
         }
 
+        let rooted = Wrapper::Named("/project/a) (b.mjs");
         for (tail, closed, expected) in [
             (" (a)b.mjs", true, Some(Wrapper::Named("a)b.mjs"))),
+            (" (/project/a) (b.mjs", true, Some(rooted)),
             (" (main.mjs", false, None),
             (" ((main.mjs", true, None),
             (" (draft (file", false, None),
