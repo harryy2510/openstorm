@@ -34,8 +34,10 @@ fn position(value: &str) -> Option<usize> {
     value.parse::<usize>().ok()?.checked_sub(1)
 }
 
-fn rooted(source: &str) -> bool {
+fn explicit_path(source: &str) -> bool {
     source.starts_with('/')
+        || source.starts_with("./")
+        || source.starts_with("../")
         || source
             .get(.."file:/".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:/"))
@@ -54,7 +56,7 @@ fn frame_location(body: &str) -> Option<&str> {
     // Node leaves parentheses literal in paths. Once the source is unambiguous,
     // only the final ')' of a named frame belongs to the wrapper.
     let anonymous = body.strip_prefix("async ").unwrap_or(body);
-    if rooted(anonymous) {
+    if explicit_path(anonymous) {
         return Some(anonymous);
     }
 
@@ -65,7 +67,7 @@ fn frame_location(body: &str) -> Option<&str> {
             b'(' => {
                 if depth == 0 {
                     opening = Some(index);
-                    if body[..index].ends_with(' ') && rooted(&body[index + 1..]) {
+                    if body[..index].ends_with(' ') && explicit_path(&body[index + 1..]) {
                         return named_location(body, index);
                     }
                 }
@@ -110,6 +112,10 @@ mod tests {
             "https://example.org/start.mjs",
             "/tmp/日本語 (copy)/part:one%20.mjs",
             "./relative (a (b))/main.mjs",
+            "./src/a(b.mjs",
+            "./src/a)b.mjs",
+            "../src/a(b.mjs",
+            "../src/a)b.mjs",
         ] {
             check(&format!("    at {source}:2:9"), source, true);
             check(&format!("    at start ({source}:2:9)"), source, true);
@@ -139,6 +145,8 @@ mod tests {
             "at f (file:///project/a(b.mjs:2:9",
             "at f (/project/a)b.mjs:2:9",
             "at f (/project/a)b.mjs:2:9))",
+            "at f (./src/a)b.mjs:2:9",
+            "at async f (../src/a(b.mjs:2:9))",
             "at f main.mjs:2:9)",
             "at f(main.mjs:2:9)",
             "at (main.mjs:2:9)",
