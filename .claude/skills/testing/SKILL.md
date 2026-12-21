@@ -265,7 +265,7 @@ For Local History, compare borrowed tokens against Ropey 1.6.1 `RopeSlice::lines
 
 ## Local History excerpts (T205)
 
-Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-112,170-179`).
+Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-116,174-183`). Check both complete lines when they fit, including a 512-scalar pair (`history_excerpt_edges`, lines 190-207).
 
 ## Project replacement history
 

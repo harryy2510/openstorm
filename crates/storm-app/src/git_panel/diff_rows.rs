@@ -93,6 +93,10 @@ pub(crate) fn align_history(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
 // The comparison worker can scan the shared prefix once. Both sides have the
 // same UTF-8 boundaries there, even when one ends at the first difference.
 fn history_start(left: &str, right: &str) -> usize {
+    let fits = |line: &str| line.chars().nth(MAX_PREVIEW_CHARS).is_none();
+    if fits(left) && fits(right) {
+        return 0;
+    }
     let shared: usize = left
         .chars()
         .zip(right.chars())
@@ -184,6 +188,24 @@ mod tests {
 
     #[test]
     fn history_excerpt_edges() {
+        let prefix = "λ".repeat(511);
+        let before = format!("const primary = 1;\nconst standby = 1;\n{prefix}a");
+        let after = format!("const primary = 2;\nconst standby = 2;\n{prefix}b");
+        let (rows, first) = align_history(TextDiff {
+            before: Some(before.clone()),
+            after: Some(after.clone()),
+            hunks: vec![Hunk {
+                before: 0..3,
+                after: 0..3,
+            }],
+        });
+        assert_eq!(first, Some(0));
+        assert_eq!(rows.len(), 3);
+        for (row, (old, new)) in rows.iter().zip(before.lines().zip(after.lines())) {
+            assert_eq!(row.before.as_ref().unwrap().text, old);
+            assert_eq!(row.after.as_ref().unwrap().text, new);
+        }
+
         let context = "λ".repeat(600);
         let suffix = "z".repeat(600);
         for count in [511, 512, 513] {
