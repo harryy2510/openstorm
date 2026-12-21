@@ -1,5 +1,6 @@
 //! One launch, shared by its editor and worker. Allocate before timing.
 //! Hand Frozen to a background task and decode the emitted rows with timeline.py.
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -185,6 +186,7 @@ impl Frozen {
         let mut previous = 0;
         let mut main_cpu = 0;
         let mut worker = None;
+        let mut last_finish = HashMap::new();
         for (i, slot) in rec.slots[..count].iter().enumerate() {
             let row = slot.get().ok_or_else(invalid)?;
             let t = match row.stamp {
@@ -197,12 +199,19 @@ impl Frozen {
             let cpu = row.cpu.unwrap_or_default();
             match &row.event {
                 Start(id) if worker.is_none() && row.thread != rec.foreground => {
+                    // A pending job may have no finish before clamp.
+                    if last_finish.get(&row.thread).is_some_and(|&last| cpu < last) {
+                        return Err(invalid());
+                    }
                     worker = Some((*id, row.thread, cpu));
                 }
                 Finish(id, _) => {
                     let (job, thread, start) = worker.take().ok_or_else(invalid)?;
                     if job != *id || thread != row.thread || cpu < start {
                         return Err(invalid());
+                    }
+                    if rec.enabled {
+                        last_finish.insert(thread, cpu);
                     }
                 }
                 Start(_) => return Err(invalid()),
