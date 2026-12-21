@@ -141,7 +141,7 @@ def inspection(held, mode):
         if scenario.startswith("terminated"):
             send("event", event="terminated", body={})
         if scenario.endswith("reject"):
-            reply(step, False, error={"format": "error" + "!" * 1024})
+            reply(step, False, error={"format": "error" + "!" * 1024 + "\nextra"})
             if scenario == "reject":
                 reply(request(held))
         elif scenario in ("true", "false"):

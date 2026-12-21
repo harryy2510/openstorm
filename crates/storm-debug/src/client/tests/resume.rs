@@ -10,9 +10,14 @@ fn snapshot(client: &Client<'_>) -> DebugState {
 }
 
 fn until_output(client: &mut Client<'_>, output: &str) {
-    while snapshot(client).console.back().map(AsRef::as_ref) != Some(output) {
+    for _ in 0..10 {
         receive(client);
+        let state = snapshot(client);
+        if state.console.back().map(AsRef::as_ref) == Some(output) {
+            return;
+        }
     }
+    panic!("missing adapter output: {output}");
 }
 
 fn paused(client: &Client<'_>, revision: u64) {

@@ -1666,7 +1666,7 @@ T139 must still wait for [T142 on #159](https://github.com/harryy2510/openstorm/
 Start T195, T196 and T197 independently. Each fits one ready PR under about 800 changed lines. Use controlled barriers and bounded cleanup in GitHub Actions only. Link the named regression failing on the old behavior and passing through production code on Linux and macOS, the exact head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve independent reviews, D14, D15, workloads, controls and reference budgets. Keep all existing findings, blocked work, attempts and evidence intact. No new diagnostic captures or retries.
 
 ### T195 Retire only the debugger pause that resumed
-- status: todo
+- status: done
 - needs: T59, T109, T176
 - crates: storm-debug (client.rs, client/tests and mock_adapter.py)
 - scope: [The client ignores successful step replies](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-debug/src/client.rs#L620-L673) and clears the whole session's pause on any continued event. Bind user resume and step replies to the originating pause and honor [DAP ContinuedEvent and ContinueResponse](https://github.com/microsoft/debug-adapter-protocol/blob/main/debugAdapterProtocol.json) even when no event follows.

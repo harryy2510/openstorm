@@ -308,7 +308,8 @@ enum Reply {
     Launch,
     ConfigurationDone,
     Breakpoints,
-    Step,
+    Entry(u64),
+    Step(u64),
     Stack(u64),
     Scopes(u64),
     Variables(u64),
@@ -529,7 +530,7 @@ impl<'a> Client<'a> {
                 let reply = self.replies.remove(&request_seq);
                 // Retire the request even when its suspension or watch list is gone.
                 if let Some(reply) = &reply
-                    && !self.is_current(reply)
+                    && !self.is_current(reply, &session)
                 {
                     return Ok(());
                 }
@@ -555,7 +556,10 @@ impl<'a> Client<'a> {
                     ) {
                         return Err(io::Error::other(error).into());
                     }
-                    if let Some(Reply::Watch { expression, .. }) = reply {
+                    if let Some(Reply::Step(_)) = reply {
+                        let line = error.lines().find(|line| !line.is_empty());
+                        self.publish.console(line.unwrap_or("Resume rejected"));
+                    } else if let Some(Reply::Watch { expression, .. }) = reply {
                         self.publish.update(|state| {
                             state.watches.push(ValueRow {
                                 name: expression,
@@ -600,7 +604,7 @@ impl<'a> Client<'a> {
                         session.as_deref(),
                         "continue",
                         json!({"threadId": thread}),
-                        Reply::Step,
+                        Reply::Entry(self.pause_revision),
                     );
                 }
                 self.pause_revision += 1;
@@ -625,13 +629,15 @@ impl<'a> Client<'a> {
                     Reply::Stack(revision),
                 )?;
             }
-            "continued"
-                if self
-                    .pause
-                    .as_ref()
-                    .is_some_and(|pause| pause.target == session) =>
-            {
-                self.running()
+            "continued" => {
+                let all = body["allThreadsContinued"] != false;
+                let thread = body["threadId"].as_u64();
+                if let Some(pause) = &self.pause
+                    && pause.target == session
+                    && (all || thread == Some(pause.thread))
+                {
+                    self.running();
+                }
             }
             "terminated" | "exited" if session.is_none() => self.ended = true,
             "terminated" => {
@@ -668,7 +674,9 @@ impl<'a> Client<'a> {
                 }
             }
             Some(Reply::Launch) if self.pause.is_none() => self.running(),
-            Some(Reply::Step) => (),
+            // Even a single-thread continue resumes the thread we requested.
+            // is_current already excluded later stops that reused its thread ID.
+            Some(Reply::Step(_)) => self.running(),
             Some(Reply::Stack(revision)) => {
                 let frames: Vec<SourceFrame> = array(&body, "stackFrames")
                     .take(MAX_ROWS)
@@ -727,8 +735,17 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn is_current(&self, reply: &Reply) -> bool {
+    fn is_current(&self, reply: &Reply, session: &Option<String>) -> bool {
         match reply {
+            Reply::Entry(revision) => {
+                self.pause_revision == *revision && self.targets.contains_key(session)
+            }
+            Reply::Step(revision) => {
+                let Some(pause) = &self.pause else {
+                    return false;
+                };
+                pause.revision == *revision && &pause.target == session
+            }
             Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause) => {
                 self.is_paused(*pause)
             }
@@ -813,7 +830,7 @@ impl<'a> Client<'a> {
                 target.as_deref(),
                 command,
                 json!({"threadId": thread}),
-                Reply::Step,
+                Reply::Step(pause.revision),
             )?;
         }
         Ok(())
