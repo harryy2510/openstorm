@@ -103,6 +103,7 @@ type SharedState = Arc<Mutex<State>>;
 /// One live language server process. Dropping the session stops and reaps it.
 pub struct Session {
     child: Child,
+    backpressure: Option<project::Backpressure>,
     state: SharedState,
     out: Arc<SyncSender<String>>,
     notifications: Receiver<ServerNotification>,
@@ -184,6 +185,7 @@ impl Session {
         };
         Ok(Self {
             child,
+            backpressure: None,
             state,
             out,
             notifications,
@@ -230,7 +232,7 @@ impl Session {
         if let Some(params) = params {
             message["params"] = params;
         }
-        if let Err(error) = enqueue(&self.out, message) {
+        if let Err(error) = self.enqueue(message) {
             self.state
                 .lock()
                 .expect("LSP state lock")
@@ -256,7 +258,19 @@ impl Session {
         if !params.is_null() {
             message["params"] = params;
         }
-        enqueue(&self.out, message)
+        self.enqueue(message)
+    }
+
+    fn enqueue(&self, message: Value) -> Result<(), Error> {
+        let request = message.get("id").is_some();
+        enqueue_with(&self.out, message, || {
+            let wait = self.backpressure.as_ref().ok_or(Error::Busy)?;
+            wait.pause(request)?;
+            if self.state.lock().expect("LSP state lock").closed {
+                return Err(Error::Closed);
+            }
+            Ok(())
+        })
     }
 
     pub fn notifications(&self) -> &Receiver<ServerNotification> {
@@ -371,14 +385,28 @@ impl Cancellation {
 }
 
 fn enqueue(out: &SyncSender<String>, message: Value) -> Result<(), Error> {
-    let message = serde_json::to_string(&message)?;
+    enqueue_with(out, message, || Err(Error::Busy))
+}
+
+fn enqueue_with(
+    out: &SyncSender<String>,
+    message: Value,
+    mut wait: impl FnMut() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut message = serde_json::to_string(&message)?;
     if message.len() > frame::MAX_BODY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "LSP message too large").into());
     }
-    out.try_send(message).map_err(|error| match error {
-        mpsc::TrySendError::Full(_) => Error::Busy,
-        mpsc::TrySendError::Disconnected(_) => Error::Closed,
-    })
+    loop {
+        match out.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(Error::Closed),
+            Err(mpsc::TrySendError::Full(unsent)) => {
+                wait()?;
+                message = unsent;
+            }
+        }
+    }
 }
 
 fn disconnect(state: &SharedState, reason: Option<Error>) {
