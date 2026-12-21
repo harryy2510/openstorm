@@ -116,6 +116,7 @@ jobs:
         run: |
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
+          node --test --test-reporter=tap scripts/release/test-js-debug-esbuild.mjs
           bash scripts/release/build-js-debug.sh "$scratch/dist"
           OPENSTORM_CHROME="$(command -v google-chrome)"
           test -x "$OPENSTORM_CHROME"
@@ -177,6 +178,7 @@ jobs:
       - name: Verify the Mac Nightly bundle
         id: package
         run: |
+          node --test --test-reporter=tap scripts/release/test-js-debug-esbuild.mjs
           bash scripts/release/build-js-debug.sh "$RUNNER_TEMP/js-debug"
           OPENSTORM_JS_DEBUG="$RUNNER_TEMP/js-debug/src/flatSessionLauncher.js" \
             cargo test --locked -p storm-debug js_debug_steps_through_mapped_node -- --ignored
