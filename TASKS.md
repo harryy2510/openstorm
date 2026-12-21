@@ -1899,7 +1899,7 @@ Start both independently on main. One PR each under about 800 changed lines. Lin
 Start T217 and T218 independently. Each gets one ready PR under about 800 changed lines. Link named Linux and macOS Actions results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve all review, D14, D15, workload and reference gates. Retain T218 results alongside T59's launches on the T66 candidate. T67 still requires T66 and two weeks of owner use.
 
 ### T217 Recognize balanced groups in a proposed Run receiver name
-- status: todo
+- status: done
 - needs: T209, T213
 - crates: storm-run (lib.rs test declaration and name_groups.rs only)
 - scope: [Node printed an attached group and a bracketed alias](https://github.com/harryy2510/openstorm/actions/runs/50908084944/job/157145644953#step:17:1) on [#251](https://github.com/harryy2510/openstorm/tree/b3d896b5e6f7b4f4955352eb268c7f06114b2f64). Given only a proposed name prefix ending before a possible space-open separator, report byte ranges of complete outer groups with a following nonempty dotted member or complete [V8 alias](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L824-L849), so a future D31 selector can distinguish slashes inside those groups from path separators.
