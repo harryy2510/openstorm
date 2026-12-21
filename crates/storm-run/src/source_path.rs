@@ -39,7 +39,9 @@ fn local_file_path(url: &Url) -> Option<PathBuf> {
     let decoded = path.to_str()?;
     // url 2.5.9 appends a slash even on Unix for drive-like suffixes such as "report:".
     // The pathname checks above rule out both literal and encoded trailing slashes.
-    if cfg!(unix) && let Some(file) = decoded.strip_suffix('/') {
+    if cfg!(unix)
+        && let Some(file) = decoded.strip_suffix('/')
+    {
         return Some(PathBuf::from(file));
     }
     Some(path)
