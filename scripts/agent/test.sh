@@ -60,6 +60,7 @@ rustc --edition=2024 "$here/../perf/scroll-live/mount_controls.rs" -o "$tmp/live
 rustc --edition=2024 "$here/../perf/scroll-live/tape_controls.rs" -o "$tmp/live-tape" || exit 1
 python3 -IB "$here/../perf/scroll-live/test_tape.py" "$tmp/live-mount" "$tmp/live-tape" || exit 1
 python3 -IB "$here/../perf/scroll-live/test_mount.py" "$tmp/live-mount" || exit 1
+python3 -IB "$here/../perf/scroll-live/test_playback.py" "$tmp/live-mount" || exit 1
 
 # Exercise the XML fixtures on every revision without recording a trace.
 (
