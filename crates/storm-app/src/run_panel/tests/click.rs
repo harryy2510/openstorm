@@ -46,7 +46,7 @@ impl Project {
         let node = root.join("bin/node");
         fs::create_dir(root.join("bin")).unwrap();
         fs::write(
-            &node,
+            root.join("output.js"),
             r#"#!/bin/sh
 echo first.js:1:2
 echo second.js:2:4
@@ -56,7 +56,7 @@ echo finished
 "#,
         )
         .unwrap();
-        fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", node).unwrap();
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         let window = open.await.unwrap();
@@ -68,7 +68,7 @@ echo finished
                     name: "Click".into(),
                     cwd: PathBuf::new(),
                     target: storm_run::Target::Node {
-                        file: "first.js".into(),
+                        file: "output.js".into(),
                     },
                     arguments: vec![],
                 };
