@@ -1806,7 +1806,7 @@ Start T209 and T210 independently. T211 waits for T210 and the ordinary-bounds w
   - `run_async_collision` suspends an anonymous caller awaiting a child that throws after suspension. Require isAsync on the caller and compare its rendered frame to a synchronous anonymous script with literal `async ` before the same filename at the observed coordinates. Check false isAsync there and a named function called async separately. Use the actual CallSite formatter, no mocked stack strings. Fail on missing frames or unequal text. Record Node and V8 versions, the competing source slices and [what reaches Run](https://github.com/harryy2510/openstorm/blob/7c5e36e8e8b107797d3557a3c09ffb216d45c15a/crates/storm-run/src/session.rs#L248-L264). Hand the collisions and retained T201 and T203 expectations to the DM for an explicit precedence decision. No file-existence heuristic, parser change or new navigation policy.
 
 ### T210 Account for late paints that change sides on matched scroll work
-- status: todo
+- status: done
 - needs: T143, T183
 - crates: scripts/perf/scroll-history (report and tests), scripts/agent/test.sh
 - scope: [The #234 count rose from 5 to 21](https://github.com/harryy2510/openstorm/pull/234#issuecomment-7922145970). Reuse [T143's counts, match and costs](https://github.com/harryy2510/openstorm/blob/7c5e36e8e8b107797d3557a3c09ffb216d45c15a/scripts/perf/scroll-rounds/rounds.py) read-only on synthetic T211 inputs to distinguish newly late and recovered paints even when total time or net count stays flat.
