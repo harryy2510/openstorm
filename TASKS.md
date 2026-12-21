@@ -1879,7 +1879,7 @@ Keep [T201 on #237](https://github.com/harryy2510/openstorm/pull/237#issuecommen
 Start both independently on main. One PR each under about 800 changed lines. Link named Actions results, head, tested merge, supplying main, run and attempt. Keep the ordinary paired Mac report, D14, D15, reference budgets and T66 and T67 gates intact. Retain T215's candidate results with T59's real launches for T66. T216 supplies evidence only.
 
 ### T215 Recover rejected Debug breakpoint updates on the next gutter edit
-- status: todo
+- status: done
 - needs: T59, T176, T195, T206
 - crates: storm-debug (client.rs, client/tests and mock_adapter.py)
 - scope: [Each gutter edit sends the full selection](https://github.com/harryy2510/openstorm/blob/8e46f7e158a70494e998c2ade8c730118b6d987f/crates/storm-app/src/debug_panel.rs#L680-L701). [The client records changes before the reply](https://github.com/harryy2510/openstorm/blob/8e46f7e158a70494e998c2ade8c730118b6d987f/crates/storm-debug/src/client.rs#L471-L504) and [advances even on failure](https://github.com/harryy2510/openstorm/blob/8e46f7e158a70494e998c2ade8c730118b6d987f/crates/storm-debug/src/client.rs#L530-L570), so editing B can leave A silently out of sync. Track acknowledged [DAP source replacements](https://microsoft.github.io/debug-adapter-protocol/specification#Requests_SetBreakpoints) per target and distinguish request failure from a successful response with unverified breakpoints.

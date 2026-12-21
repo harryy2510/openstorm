@@ -292,8 +292,69 @@ struct Target {
     configured: bool,
     configuration_sent: bool,
     ready: bool,
-    breakpoints_in_flight: bool,
-    breakpoints: Breakpoints,
+    replacement: Option<Replacement>,
+    acknowledged: Breakpoints,
+    dirty: VecDeque<PathBuf>,
+}
+
+struct Replacement {
+    seq: u64,
+    path: PathBuf,
+    lines: BTreeSet<u32>,
+}
+
+impl Target {
+    fn select(&mut self, desired: &Breakpoints) {
+        // Keep a waiting source ahead of later edits, even if the first
+        // source keeps failing. Read its latest lines only when sending.
+        let mut paths: BTreeSet<_> = self.acknowledged.keys().chain(desired.keys()).collect();
+        if let Some(sent) = &self.replacement {
+            paths.remove(&sent.path);
+        }
+        self.dirty.retain(|path| paths.remove(path));
+        self.dirty.extend(paths.into_iter().cloned());
+        if let Some(sent) = &self.replacement {
+            // An edit before rejection does not retry the same request.
+            // A different selection must follow even if it matches the
+            // previously acknowledged lines and this request succeeds.
+            let pending = (!sent.lines.is_empty()).then_some(&sent.lines);
+            if desired.get(&sent.path) != pending {
+                self.dirty.push_back(sent.path.clone());
+            }
+        }
+    }
+
+    fn settle(&mut self, success: bool) {
+        let sent = self.replacement.take().expect("matched replacement");
+        // A successful response may describe unverified breakpoints. The
+        // adapter still accepted the source replacement in that case.
+        if success {
+            if sent.lines.is_empty() {
+                self.acknowledged.remove(&sent.path);
+            } else {
+                self.acknowledged.insert(sent.path, sent.lines);
+            }
+        }
+    }
+
+    fn next_source(&mut self, desired: &Breakpoints) -> Option<PathBuf> {
+        let known = &self.acknowledged;
+        let changed = |path: &PathBuf| known.get(path) != desired.get(path);
+        self.dirty.retain(changed);
+        // Reserve room for one full selection alongside rejected removals.
+        // Never forget an accepted source to make room. Try reductions even
+        // if earlier work cannot fit, then reconsider the waiting additions.
+        let total: usize = known.values().map(BTreeSet::len).sum();
+        let index = self.dirty.iter().position(|path| {
+            let Some(lines) = desired.get(path) else {
+                return true;
+            };
+            let old = known.get(path);
+            (old.is_some() || known.len() < 2 * MAX_SOURCES)
+                && total - old.map_or(0, BTreeSet::len) + lines.len() <= 2 * MAX_BREAKPOINTS
+        })?;
+        self.dirty.remove(index)
+    }
 }
 
 struct Pause {
@@ -347,7 +408,7 @@ impl<'a> Client<'a> {
             launch,
             targets: HashMap::new(),
             replies: HashMap::new(),
-            breakpoints: bound_breakpoints(breakpoints),
+            breakpoints: bound_breakpoints(breakpoints, publish),
             pause: None,
             pause_revision: 0,
             watch_revision: 0,
@@ -390,23 +451,7 @@ impl<'a> Client<'a> {
                     .ok()
                     .zip(self.pause.as_ref().map(|pause| pause.revision));
             }
-            if step
-                .as_ref()
-                .is_some_and(|(_, revision)| !self.is_paused(*revision))
-            {
-                step = None;
-            }
-            let setting_breakpoints = self
-                .pause
-                .as_ref()
-                .and_then(|pause| self.targets.get(&pause.target))
-                .is_some_and(|target| target.breakpoints_in_flight);
-            if !setting_breakpoints
-                && let Some((command, _)) = step.take()
-                && let Err(error) = self.command(command)
-            {
-                self.publish.console(&error.to_string());
-            }
+            self.dispatch_step(&mut step);
             match self.adapter.receive(POLL) {
                 Ok(message) => self.message(message)?,
                 Err(Error::Timeout) => continue,
@@ -414,6 +459,26 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
+        if step
+            .as_ref()
+            .is_some_and(|(_, revision)| !self.is_paused(*revision))
+        {
+            *step = None;
+        }
+        let setting_breakpoints = self
+            .pause
+            .as_ref()
+            .and_then(|pause| self.targets.get(&pause.target))
+            .is_some_and(|target| target.replacement.is_some());
+        if !setting_breakpoints
+            && let Some((command, _)) = step.take()
+            && let Err(error) = self.command(command)
+        {
+            self.publish.console(&error.to_string());
+        }
     }
 
     fn initialize(&mut self, target: Option<String>, attach: Option<Value>) -> Result<(), Error> {
@@ -465,6 +530,7 @@ impl<'a> Client<'a> {
             .get_mut(&session)
             .expect("target was registered");
         target.configured = true;
+        target.select(&self.breakpoints);
         self.update_breakpoints(&session)
     }
 
@@ -472,32 +538,23 @@ impl<'a> Client<'a> {
         let Some(target) = self.targets.get_mut(session) else {
             return Ok(());
         };
-        if !target.configured || target.breakpoints_in_flight {
+        if !target.configured || target.replacement.is_some() {
             return Ok(());
         }
-        let removed = target
-            .breakpoints
-            .keys()
-            .find(|path| !self.breakpoints.contains_key(*path));
-        let changed = self
-            .breakpoints
-            .iter()
-            .find(|(path, lines)| target.breakpoints.get(*path) != Some(*lines));
         let id = session.as_deref();
-        if let Some((path, lines)) = removed
-            .map(|path| (path, BTreeSet::new()))
-            .or_else(|| changed.map(|(path, lines)| (path, lines.clone())))
-        {
-            let seq = set_breakpoints(self.adapter, id, path, &lines)?;
+        if let Some(path) = target.next_source(&self.breakpoints) {
+            let lines = self.breakpoints.get(&path).cloned().unwrap_or_default();
+            let seq = set_breakpoints(self.adapter, id, &path, &lines)?;
             self.replies.insert(seq, Reply::Breakpoints);
-            target.breakpoints_in_flight = true;
-            if lines.is_empty() {
-                let path = path.clone();
-                target.breakpoints.remove(&path);
-            } else {
-                target.breakpoints.insert(path.clone(), lines);
-            }
-        } else if !target.configuration_sent {
+            target.replacement = Some(Replacement { seq, path, lines });
+            return Ok(());
+        }
+        if !target.dirty.is_empty() {
+            self.publish.console(
+                "Breakpoint capacity reached after rejected updates. Edit again after clearing.",
+            );
+        }
+        if !target.configuration_sent {
             target.configuration_sent = true;
             self.request(id, "configurationDone", json!({}), Reply::ConfigurationDone)?;
         }
@@ -535,9 +592,14 @@ impl<'a> Client<'a> {
                     return Ok(());
                 }
                 if matches!(reply, Some(Reply::Breakpoints)) {
-                    if let Some(target) = self.targets.get_mut(&session) {
-                        target.breakpoints_in_flight = false;
+                    let Some(target) = self.targets.get_mut(&session) else {
+                        return Ok(());
+                    };
+                    // A terminated child may have been replaced under the same ID.
+                    if target.replacement.as_ref().map(|sent| sent.seq) != Some(request_seq) {
+                        return Ok(());
                     }
+                    target.settle(success);
                     self.update_breakpoints(&session)?;
                 }
                 if success {
@@ -810,7 +872,10 @@ impl<'a> Client<'a> {
     fn command(&mut self, command: DebugCommand) -> Result<(), Error> {
         let command = match command {
             DebugCommand::SetBreakpoints(replacement) => {
-                self.breakpoints = bound_breakpoints(replacement);
+                self.breakpoints = bound_breakpoints(replacement, self.publish);
+                for target in self.targets.values_mut() {
+                    target.select(&self.breakpoints);
+                }
                 let sessions: Vec<_> = self.targets.keys().cloned().collect();
                 for session in sessions {
                     self.update_breakpoints(&session)?;
@@ -896,7 +961,8 @@ impl<'a> Client<'a> {
     }
 }
 
-fn bound_breakpoints(breakpoints: Breakpoints) -> Breakpoints {
+fn bound_breakpoints(breakpoints: Breakpoints, publish: &Publish) -> Breakpoints {
+    let mut reported = false;
     let mut bounded = Breakpoints::new();
     let mut remaining = MAX_BREAKPOINTS;
     for (path, mut lines) in breakpoints {
@@ -910,6 +976,15 @@ fn bound_breakpoints(breakpoints: Breakpoints) -> Breakpoints {
         let Ok(path) = path.canonicalize() else {
             continue;
         };
+        // Filter before queuing work for any target, including ones that
+        // will advance their queue from a reply to an earlier edit.
+        if let Err(error) = protocol_path(&path) {
+            if !reported {
+                publish.console(&format!("{error}: {path:?}"));
+                reported = true;
+            }
+            continue;
+        }
         let target = bounded.entry(path).or_default();
         let before = target.len();
         for line in lines {
@@ -952,6 +1027,7 @@ mod tests {
 
     use super::*;
 
+    mod breakpoints;
     #[cfg(unix)]
     mod path;
     mod resume;
