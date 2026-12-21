@@ -140,9 +140,7 @@ impl MainWindow {
         let current = editor.read(cx).buffer();
         let version = current.version();
         let root = current.rope().clone();
-        let compare_baseline =
-            current.is_modified() && (moved.is_none() || serial != source.reset_at);
-        let (rope, bom) = moved.unwrap_or_else(|| (root.clone(), current.has_bom()));
+        let moved = moved.filter(|_| serial == source.reset_at);
         drop(current);
         let path = path.to_path_buf();
         let read_path = path.clone();
@@ -150,10 +148,11 @@ impl MainWindow {
         let hold = self.reload_probe.start();
         let read = cx.background_executor().spawn(async move {
             Buffer::load(&read_path).map(|buffer| {
-                let same = if compare_baseline {
-                    writes.matches(&buffer)
-                } else {
+                let same = if let Some((rope, bom)) = moved {
                     buffer.has_bom() == bom && buffer.rope() == &rope
+                } else {
+                    // A leading U+FEFF in the saved text decodes as a BOM on load.
+                    writes.matches(&buffer)
                 };
                 (!same).then_some(buffer)
             })

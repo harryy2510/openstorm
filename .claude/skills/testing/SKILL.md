@@ -102,6 +102,8 @@ Use `TestAppContext::dispatch_keystroke` and a bounded loop of `dispatcher.tick(
 
 Use `Context::observe` for settlement (gpui-pre 0.3.16 `src/app/context.rs:63-76`). Check Ropey 1.6.1 root identity with `is_instance` and compare bytes on a worker with `bytes` (`src/rope.rs:984,1195`). Include the BOM separately. See `crates/storm-app/src/reload_tests.rs`.
 
+Delete the first character of `x\u{feff}a` to expose a leading U+FEFF without setting the BOM flag. Saving and loading those bytes changes the representation (`crates/storm-buffer/src/lib.rs:228-234,350-363,529-535`). Check both the rope and flag after the watcher settles, then Undo the deletion (`crates/storm-app/src/reload_tests.rs:398`).
+
 When asserting split warnings after Undo, drain notifications before delivering the matching disk event. GPUI runs the tab observer before the later reload observer. In gpui-pre 0.3.16, `src/app.rs:2526-2531` dispatches via `retain` on subscriptions ordered by increasing ID (`src/subscription.rs:24-26,69-78,128-143`).
 
 ## Closing a source editor

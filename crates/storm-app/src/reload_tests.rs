@@ -415,6 +415,32 @@ async fn reload_save_order_equal_keeps_carets_and_history(cx: &mut TestAppContex
         .unwrap();
     file.key(cx, "cmd-z");
     file.settled(cx, "a", true, false);
+
+    let file = File::with_text(cx, "x\u{feff}a").await;
+    file.key(cx, "delete");
+    file.window
+        .update(cx, |view, _, cx| {
+            let owner = &view.editors[&file.path];
+            owner.update(cx, |editor, cx| editor.select_to(2, false, cx));
+        })
+        .unwrap();
+    file.key(cx, "cmd-s");
+    workers(cx);
+    assert_eq!(fs::read(&file.path).unwrap(), "\u{feff}a".as_bytes());
+    file.saving(cx);
+    file.change(cx);
+    assert_eq!(file.settled(cx, "\u{feff}a", false, false), 1);
+    file.window
+        .update(cx, |view, _, cx| {
+            let owner = view.editors[&file.path].read(cx);
+            assert!(!owner.buffer().has_bom());
+            assert_eq!(owner.buffer().rope(), "\u{feff}a");
+            assert_eq!(owner.caret(), 2);
+            assert_eq!(view.editor().unwrap().read(cx).caret(), 0);
+        })
+        .unwrap();
+    file.key(cx, "cmd-z");
+    file.settled(cx, "x\u{feff}a", true, false);
 }
 
 #[gpui_kit::test]
