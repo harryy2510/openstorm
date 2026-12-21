@@ -49,7 +49,9 @@ Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key
 
 Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
 
-Concurrent save test (`crates/storm-buffer/src/tests.rs:200`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.
+For a disappearing save target, load through the link and remove only its referent after editing. [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) inspects the final entry even when following it fails. Compare the [read_link](https://doc.rust-lang.org/std/fs/fn.read_link.html) result as an OsStr to catch changes to the exact spelling. Restore the referent and retry the original snapshot (`crates/storm-buffer/src/tests.rs:155-209`).
+
+Concurrent save test (`crates/storm-buffer/src/tests.rs:303`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.
 
 Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that builds its own input, times several runs, and prints one JSON line (`{"bench":"buffer_load","median_ms":...}`) for the perf harness to collect. No benchmark framework dependency.
 
