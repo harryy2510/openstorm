@@ -214,6 +214,18 @@ fn run_esm_location() {
         );
     }
 
+    let nested = cwd.join("2026:/start.mjs");
+    fs::create_dir(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, "").unwrap();
+    assert_eq!(
+        resolve("2026:/start.mjs:2:9"),
+        Some(SourceLocation {
+            path: nested.canonicalize().unwrap(),
+            line: 1,
+            column: 8,
+        })
+    );
+
     let literal = "part:one%20.mjs";
     fs::write(cwd.join(literal), "").unwrap();
     for file in [literal.to_owned(), cwd.join(literal).display().to_string()] {
@@ -230,14 +242,24 @@ fn run_esm_location() {
         format!("file://remote{}/plain.mjs", cwd.display()),
         format!("https://localhost{}/plain.mjs", cwd.display()),
         format!("file://{}/missing.mjs", cwd.display()),
+        "https:example.org/start.mjs".into(),
+        "HtTpS:example.org/start.mjs".into(),
+        "http:example.org/start.mjs".into(),
+        "Ws:example.org/start.mjs".into(),
+        "wss:example.org/start.mjs".into(),
+        "ftp:example.org/start.mjs".into(),
+        "https:[broken/start.mjs".into(),
+        "file://[broken/start.mjs".into(),
+        "webpack://[broken/start.mjs".into(),
         "webpack://host/code.mjs".into(),
+        "data:text/javascript,throw".into(),
         "node:internal/modules".into(),
     ] {
         // Even a matching local file must not rescue a rejected URL.
         let decoy = cwd.join(&invalid);
         fs::create_dir_all(decoy.parent().unwrap()).unwrap();
         fs::write(decoy, "").unwrap();
-        assert_eq!(resolve(&format!("at {invalid}:1:1")), None, "{invalid}");
+        assert_eq!(resolve(&format!("at {invalid}:2:9")), None, "{invalid}");
     }
     for suffix in ["", "/../../outside.mjs", "/escape.mjs"] {
         let line = format!("file://{}{suffix}:1:1", cwd.display());

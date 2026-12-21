@@ -176,6 +176,8 @@ Test both sides of watch ownership. Inject `AppWatcher` to count one add and rem
 
 Select the actual `at start (file://...)` line from Run output and send it through `RunPanel::open_location` (`crates/storm-app/src/run_panel.rs:197-208`). In url 2.5.9, check `Url::scheme` after parsing (`src/lib.rs:340,902`). On Unix `to_file_path` checks the host and decodes each segment once (`src/lib.rs:2725-2733,3087-3089`). Put local decoys under cwd for rejected URLs so a fallback cannot silently open the wrong file.
 
+Pair a nested literal like `2026:/start.mjs` with a decoy for `HtTpS:example.org/start.mjs`. Without a base, only `RelativeUrlWithoutBase` means no scheme (url 2.5.9 `src/parser.rs:374-413`). Special network schemes take an authority even without slashes (`src/parser.rs:175-182,437-458`). Use `cannot_be_a_base` (`src/lib.rs:1027-1029`) to distinguish opaque names from hierarchical URLs. Include malformed hosts to catch fallback on parse errors.
+
 ## Run interpreter discovery
 
 Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:349,361`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).
