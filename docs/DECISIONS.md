@@ -7,7 +7,7 @@ Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a
 ## D29 File changes across a save (2026-12-21)
 
 - A replacement can produce just one watcher batch before foreground save completion. Keep one pending read per document through the entire save queue. A later batch invalidates an outstanding read.
-- Count successful writes separately from edit versions. A save can start and finish during a read without changing that version. Compare dirty text's disk baseline against the last successful snapshot on a worker. A move or external reload invalidates that baseline.
+- Count successful writes separately from edit versions. A save can start and finish during a read without changing that version. Compare disk on a worker against the snapshot from load, accepted reload or successful save. Move File supplies its own disk text until the next save.
 - Keep a watcher conflict through Undo until a successful write, a matching read or an accepted reload resolves it. Clean history alone says nothing about disk equality.
 - Close retires the owner. Never apply an earlier owner's read to a reopened path, even if the versions match.
 

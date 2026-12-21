@@ -73,6 +73,17 @@ impl File {
             .unwrap()
     }
 
+    fn save_error(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.window
+            .update(cx, |view, _, cx| {
+                view.editors[&self.path]
+                    .read(cx)
+                    .save_error()
+                    .map(str::to_owned)
+            })
+            .unwrap()
+    }
+
     fn saving(&self, cx: &mut TestAppContext) {
         self.window
             .update(cx, |view, _, cx| {
@@ -418,25 +429,70 @@ async fn reload_save_errors_failed_write(cx: &mut TestAppContext) {
     file.saving(cx);
     file.change(cx);
     assert_eq!(file.settled(cx, "ba", true, true), 1);
-    let error = |cx: &mut TestAppContext| {
-        file.window
-            .update(cx, |view, _, cx| {
-                view.editors[&file.path]
-                    .read(cx)
-                    .save_error()
-                    .map(str::to_owned)
-            })
-            .unwrap()
-    };
-    let failure = error(cx).unwrap();
+    let failure = file.save_error(cx).unwrap();
     fs::remove_dir(&file.path).unwrap();
     fs::write(&file.path, "external").unwrap();
     file.change(cx);
     assert_eq!(file.settled(cx, "ba", true, true), 2);
-    assert_eq!(error(cx), Some(failure));
+    assert_eq!(file.save_error(cx), Some(failure));
     file.key(cx, "cmd-s");
     file.change(cx);
     assert_eq!(file.settled(cx, "ba", false, false), 3);
-    assert_eq!(error(cx), None);
+    assert_eq!(file.save_error(cx), None);
     assert_eq!(fs::read(&file.path).unwrap(), b"ba");
+}
+
+#[gpui_kit::test]
+async fn reload_save_errors_undo_after_failed_first_save(cx: &mut TestAppContext) {
+    cx.update(init);
+    let file = File::split(cx).await;
+    fs::remove_file(&file.path).unwrap();
+    fs::create_dir(&file.path).unwrap();
+    file.key(cx, "b");
+    file.key(cx, "cmd-s");
+    file.change(cx);
+    assert_eq!(file.settled(cx, "ba", true, true), 1);
+    let failure = file.save_error(cx).unwrap();
+    fs::remove_dir(&file.path).unwrap();
+    fs::write(&file.path, "ba").unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, "ba", true, true), 2);
+    assert_eq!(file.save_error(cx).unwrap(), failure);
+    file.key(cx, "cmd-z");
+    assert_eq!(file.settled(cx, "a", false, true), 2);
+    assert_eq!(fs::read(&file.path).unwrap(), b"ba");
+    assert_eq!(file.save_error(cx).unwrap(), failure);
+    fs::write(&file.path, "a").unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, "a", false, false), 3);
+    assert_eq!(file.save_error(cx).unwrap(), failure);
+}
+
+#[gpui_kit::test]
+async fn reload_save_order_undo_after_accepted_reload(cx: &mut TestAppContext) {
+    cx.update(init);
+    let file = File::with_text(cx, "x").await;
+    let baseline = "\u{feff}a";
+    let dirty = "\u{feff}ba";
+    fs::write(&file.path, baseline).unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, baseline, false, false), 1);
+    file.key(cx, "b");
+    file.change(cx);
+    assert_eq!(file.settled(cx, dirty, true, false), 2);
+    fs::write(&file.path, "a").unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, dirty, true, true), 3);
+    fs::write(&file.path, baseline).unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, dirty, true, false), 4);
+    fs::write(&file.path, dirty).unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, dirty, true, true), 5);
+    file.key(cx, "cmd-z");
+    assert_eq!(file.settled(cx, baseline, false, true), 5);
+    assert_eq!(fs::read(&file.path).unwrap(), dirty.as_bytes());
+    fs::write(&file.path, baseline).unwrap();
+    file.change(cx);
+    assert_eq!(file.settled(cx, baseline, false, false), 6);
 }

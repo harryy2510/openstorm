@@ -15,7 +15,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Source {
     writes: Arc<Writes>,
-    // A move or external reload supersedes the last successful save.
+    // Move File supplies its own comparison until the next successful save.
     reset_at: u64,
     waiting: bool,
     conflict_at: Option<u64>,
@@ -24,7 +24,7 @@ pub(super) struct Source {
 #[derive(Default)]
 struct Writes {
     serial: AtomicU64,
-    // Only workers touch the lock. Keep one shared rope root, even for a burst.
+    // One shared root from load, accepted reload or successful write.
     latest: Mutex<Option<Snapshot>>,
 }
 
@@ -80,6 +80,7 @@ impl MainWindow {
                 let source = Source::default();
                 let writes = source.writes.clone();
                 editor.update(cx, |editor, _| {
+                    *writes.latest.lock().unwrap() = Some(editor.buffer().text_snapshot());
                     editor.observe_saved(move |snapshot, _| writes.record(snapshot));
                 });
                 source
@@ -139,7 +140,8 @@ impl MainWindow {
         let current = editor.read(cx).buffer();
         let version = current.version();
         let root = current.rope().clone();
-        let compare_write = current.is_modified() && serial != source.reset_at;
+        let compare_baseline =
+            current.is_modified() && (moved.is_none() || serial != source.reset_at);
         let (rope, bom) = moved.unwrap_or_else(|| (root.clone(), current.has_bom()));
         drop(current);
         let path = path.to_path_buf();
@@ -148,7 +150,7 @@ impl MainWindow {
         let hold = self.reload_probe.start();
         let read = cx.background_executor().spawn(async move {
             Buffer::load(&read_path).map(|buffer| {
-                let same = if compare_write {
+                let same = if compare_baseline {
                     writes.matches(&buffer)
                 } else {
                     buffer.has_bom() == bom && buffer.rope() == &rope
@@ -187,8 +189,15 @@ impl MainWindow {
                 }
                 let conflict = match result {
                     Ok(Some(buffer)) => {
+                        let baseline = buffer.text_snapshot();
                         if editor.update(cx, |editor, cx| editor.reload_from_disk(buffer, cx)) {
                             let source = this.reload_sources.get_mut(&id).unwrap();
+                            // The read finished and no save is active. Release the old
+                            // tree on a worker even if it shares nothing with the new one.
+                            let old = source.writes.latest.lock().unwrap().replace(baseline);
+                            cx.background_executor()
+                                .spawn(async move { drop(old) })
+                                .detach();
                             source.reset_at = serial;
                             false
                         } else {
