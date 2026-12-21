@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,8 @@ pub(super) struct Formatting {
     version: u64,
     cancel: Arc<AtomicBool>,
     save_to: Option<PathBuf>,
+    close: Option<Weak<u64>>,
+    close_only: bool,
     _task: Task<()>,
 }
 
@@ -28,7 +31,7 @@ struct Edit {
     chars: usize,
 }
 
-struct Formatted {
+pub(super) struct Formatted {
     edits: Vec<Edit>,
     anchor: (usize, usize),
     head: (usize, usize),
@@ -84,6 +87,8 @@ impl Editor {
             version,
             cancel,
             save_to,
+            close: None,
+            close_only: false,
             _task: cx.spawn(async move |entity, cx| {
                 let result = work.await;
                 entity
@@ -93,6 +98,27 @@ impl Editor {
         });
         cx.notify();
         true
+    }
+
+    pub(super) fn bind_format_close(&mut self, accepted: &Rc<u64>, close_only: bool) {
+        if let Some(job) = &mut self.formatting
+            && job.save_to.is_some()
+        {
+            job.close = Some(Rc::downgrade(accepted));
+            job.close_only |= close_only;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_next_format(&mut self) {
+        self.held_format = Some(None);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn release_format(&mut self, cx: &mut Context<Self>) {
+        let result = self.held_format.take().unwrap().expect("format returned");
+        let cancel = self.formatting.as_ref().unwrap().cancel.clone();
+        self.finish_format(cancel, result, cx);
     }
 
     pub(super) fn cancel_edited_format(&mut self) {
@@ -115,10 +141,22 @@ impl Editor {
         else {
             return;
         };
+        #[cfg(feature = "test-support")]
+        if let Some(slot) = &mut self.held_format {
+            *slot = Some(result);
+            self.formatting = Some(job);
+            return;
+        }
         let save_to = job.save_to.clone();
+        let live = job
+            .close
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|accepted| **accepted == self.edit_generation());
         // An accepted split edit has no new version until its layout is ready.
         let pending = !self.input_order.borrow().is_empty();
         let current = !pending
+            && (!job.close_only || live.is_some() || self.save_again)
             && job.version == self.buffer.borrow().version()
             && !cancel.load(Ordering::Relaxed);
         if current {
@@ -139,9 +177,14 @@ impl Editor {
             if current {
                 // A formatting error must not prevent an explicit save of the source.
                 self.start_save(path, cx);
-            } else if pending || self.save_again {
-                self.save_again = false;
-                self.save(cx);
+            } else {
+                // Pending input restarts an ordinary format. A close response
+                // can only follow the generation that the user accepted.
+                if let Some(accepted) = live {
+                    self.close_again = Rc::downgrade(&accepted);
+                }
+                let explicit = std::mem::take(&mut self.save_again);
+                self.resume_save(explicit || (pending && job.close.is_none()), cx);
             }
         }
         cx.notify();

@@ -4,7 +4,7 @@ use std::fs;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::TestAppContext;
+use gpui_kit::{Keystroke, TestAppContext};
 
 use super::*;
 
@@ -386,4 +386,116 @@ async fn close_save_superseded_by_reopen(cx: &mut TestAppContext) {
     cx.run_until_parked();
     file.check(cx, "ya", true);
     assert_eq!(fs::read(&file.path).unwrap(), b"a");
+}
+
+async fn quit_replaces_save(cx: &mut TestAppContext, close: Close) {
+    cx.update(init);
+    let file = File::open(cx).await;
+    cx.simulate_keystrokes(file.window.into(), "x cmd-s cmd-z");
+    file.prompt(cx, close, "Save");
+    file.prompt(cx, Close::Quit, "Cancel");
+    file.release(cx, Ok(()));
+    assert_eq!(fs::read(&file.path).unwrap(), b"xa");
+    assert!(file.writes.borrow().is_empty());
+    assert_eq!(quits(cx), 0);
+    file.check(cx, "a", true);
+    file.owner.read_with(cx, |owner, _| {
+        assert_eq!(owner.buffer().version(), file.original);
+        assert!(!owner.is_saving());
+    });
+}
+
+#[gpui_kit::test]
+async fn tab_save_then_quit_cancel(cx: &mut TestAppContext) {
+    quit_replaces_save(cx, Close::Tab).await;
+}
+
+#[gpui_kit::test]
+async fn window_save_then_quit_cancel(cx: &mut TestAppContext) {
+    quit_replaces_save(cx, Close::Window).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatSave {
+    Ordinary,
+    ThenClose,
+    Close,
+    ThenOrdinary,
+}
+
+async fn held_format(cx: &mut TestAppContext, source: FormatSave, queued: bool) {
+    let file = File::with_source(cx, "a.ts", "a=1;\n").await;
+    fs::write(file.path.with_file_name(".prettierrc.json"), "{}").unwrap();
+    cx.dispatch_action(file.window.into(), ToggleFormatOnSave);
+    file.owner.update(cx, |editor, _| editor.hold_next_format());
+    cx.simulate_keystrokes(file.window.into(), "x");
+    if matches!(source, FormatSave::Ordinary | FormatSave::ThenClose) {
+        cx.simulate_keystrokes(file.window.into(), "cmd-s");
+    }
+    if source != FormatSave::Ordinary {
+        file.prompt(cx, Close::Window, "Save");
+    }
+    assert!(file.owner.read_with(cx, |editor, _| editor.is_saving()));
+    assert!(file.writes.borrow().is_empty());
+    cx.dispatch_action(file.window.into(), SplitVertically);
+    let split = file
+        .window
+        .update(cx, |view, _, _| view.editor().unwrap().clone())
+        .unwrap();
+    assert_ne!(split.entity_id(), file.owner.entity_id());
+    let accepted = split.read_with(cx, |editor, _| editor.edit_generation());
+    if queued {
+        split.update(cx, |editor, _| editor.delay_next_row(1));
+        cx.dispatch_keystroke(file.window.into(), Keystroke::parse("down").unwrap());
+    }
+    cx.dispatch_keystroke(file.window.into(), Keystroke::parse("y").unwrap());
+    let before = if queued { "xa=1;\n" } else { "xya=1;\n" };
+    file.check(cx, before, true);
+    file.owner.read_with(cx, |editor, _| {
+        assert!(editor.edit_generation() > accepted);
+    });
+    if source == FormatSave::ThenOrdinary {
+        cx.dispatch_keystroke(file.window.into(), Keystroke::parse("cmd-s").unwrap());
+    }
+    file.owner.update(cx, Editor::release_format);
+    cx.run_until_parked();
+    if matches!(source, FormatSave::ThenClose | FormatSave::Close) {
+        assert_eq!(fs::read(&file.path).unwrap(), b"a=1;\n");
+        let edited = if queued { "xay=1;\n" } else { "xya=1;\n" };
+        file.check(cx, edited, true);
+    } else {
+        let saved = if queued { "xay = 1;\n" } else { "xya = 1;\n" };
+        file.release(cx, Ok(()));
+        assert_eq!(fs::read(&file.path).unwrap(), saved.as_bytes());
+        file.check(cx, saved, false);
+    }
+    assert!(file.writes.borrow().is_empty());
+    assert!(!file.owner.read_with(cx, |editor, _| editor.is_saving()));
+    assert_eq!(quits(cx), 0);
+    file.remove(cx);
+}
+
+#[gpui_kit::test]
+async fn held_ordinary_format_then_close(cx: &mut TestAppContext) {
+    cx.update(init);
+    for queued in [false, true] {
+        held_format(cx, FormatSave::ThenClose, queued).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn held_close_format(cx: &mut TestAppContext) {
+    cx.update(init);
+    for queued in [false, true] {
+        held_format(cx, FormatSave::Close, queued).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn held_format_ordinary_save_controls(cx: &mut TestAppContext) {
+    cx.update(init);
+    held_format(cx, FormatSave::Ordinary, true).await;
+    for queued in [false, true] {
+        held_format(cx, FormatSave::ThenOrdinary, queued).await;
+    }
 }

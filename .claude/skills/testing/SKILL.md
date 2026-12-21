@@ -96,6 +96,8 @@ For a real CRLF checkout, commit a file with `*.ts text eol=crlf` in `.gitattrib
 
 ## Closing a source editor
 
+To hold a real format, call `Editor::hold_next_format` before Save. Drain GPUI, delay the split's next row and use `dispatch_keystroke` for Down and text. It leaves replay pending (gpui-pre 0.3.16 `src/app/test_context.rs:682-687`). Check the advanced edit generation and unchanged buffer before `Editor::release_format` delivers the worker result. Then drain and check disk, writer count and both views (`crates/storm-app/src/close_tests.rs:426-477`).
+
 To hold a real save, use `Editor::before_write` in a mounted test. Give each write its own futures-channel 0.3.34 oneshot (`src/oneshot.rs:104,341,458`). Release one sender and drain GPUI before inspecting disk, the tab and the next pending writer. The gate runs before the existing saver so success exercises normal snapshot writing and save observers (`crates/storm-app/src/close_tests.rs:36-62`).
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).

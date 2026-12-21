@@ -318,7 +318,9 @@ fn quit(cx: &mut App) {
     cx.set_global(QuitState::Idle);
     if open_windows(cx).into_iter().any(|handle| {
         handle
-            .update(cx, |view, _, _| view.file_move_pending() || view.prompt_open)
+            .update(cx, |view, _, _| {
+                view.file_move_pending() || view.prompt_open
+            })
             .unwrap_or(false)
     }) {
         return;
@@ -332,6 +334,9 @@ fn quit(cx: &mut App) {
         request_quit(cx);
         return;
     };
+    for window in open_windows(cx) {
+        window.update(cx, |view, _, _| view.cancel_close()).ok();
+    }
     cx.set_global(QuitState::Prompt);
     let answer = handle.update(cx, |_, window, cx| {
         window.prompt(
@@ -1202,9 +1207,12 @@ impl MainWindow {
         }
     }
 
-    fn save_for_close(&mut self, writes: &mut CloseWrites, cx: &mut Context<Self>) {
+    fn cancel_close(&mut self) {
         self.closing_after_save.clear();
         self.close_after_save = None;
+    }
+
+    fn save_for_close(&mut self, writes: &mut CloseWrites, cx: &mut Context<Self>) {
         for owner in self.editors.values() {
             let editor = owner.read(cx);
             if editor.has_unsaved_changes(cx) {
@@ -1304,8 +1312,7 @@ impl MainWindow {
             return;
         }
         cx.set_global(QuitState::Idle);
-        self.close_after_save = None;
-        self.closing_after_save.clear();
+        self.cancel_close();
         self.prompt_open = true;
         let (target, message) = match &path {
             Some((_, path)) => (

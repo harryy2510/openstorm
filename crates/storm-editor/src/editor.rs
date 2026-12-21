@@ -380,6 +380,8 @@ pub struct Editor {
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
+    #[cfg(feature = "test-support")]
+    held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
@@ -508,6 +510,8 @@ impl Editor {
             save_error: None,
             format_on_save: false,
             formatting: None,
+            #[cfg(feature = "test-support")]
+            held_format: None,
             format_error: None,
             highlighter,
             highlight_task: None,
@@ -1794,10 +1798,12 @@ impl Editor {
     /// A close response must never redirect a queued write to newer input.
     pub fn save_for_close(&mut self, cx: &mut Context<Self>) -> Rc<u64> {
         let accepted = Rc::new(self.edit_generation());
-        if self.writing.is_some() || self.waiting_for_input() {
-            self.close_again = Rc::downgrade(&accepted);
+        if self.saving && self.writing.is_none() {
+            // Join the formatter without requesting another ordinary Save.
+            self.bind_format_close(&accepted, false);
         } else {
-            self.save(cx);
+            self.close_again = Rc::downgrade(&accepted);
+            self.resume_save(false, cx);
         }
         accepted
     }
@@ -1859,13 +1865,20 @@ impl Editor {
     }
 
     fn resume_save(&mut self, explicit: bool, cx: &mut Context<Self>) {
-        let close = !self.saving
-            && !self.waiting_for_input()
-            && std::mem::take(&mut self.close_again)
-                .upgrade()
-                .is_some_and(|accepted| *accepted == self.edit_generation());
-        if explicit || close {
+        if self.saving || self.waiting_for_input() {
+            if explicit {
+                self.save(cx);
+            }
+            return;
+        }
+        let close = std::mem::take(&mut self.close_again)
+            .upgrade()
+            .filter(|accepted| **accepted == self.edit_generation());
+        if explicit || close.is_some() {
             self.save(cx);
+            if let Some(accepted) = close {
+                self.bind_format_close(&accepted, !explicit);
+            }
         }
     }
 
