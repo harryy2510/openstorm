@@ -254,6 +254,9 @@ fn run_esm_location() {
         "webpack://host/code.mjs".into(),
         "data:text/javascript,throw".into(),
         "node:internal/modules".into(),
+        "blob:nodedata:d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
+        "blob:https://example.org/d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
+        "BlOb:nodedata:d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
     ] {
         // Even a matching local file must not rescue a rejected URL.
         let decoy = cwd.join(&invalid);

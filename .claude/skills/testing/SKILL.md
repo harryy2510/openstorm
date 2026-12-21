@@ -178,6 +178,8 @@ Select the actual `at start (file://...)` line from Run output and send it throu
 
 Pair a nested literal like `2026:/start.mjs` with a decoy for `HtTpS:example.org/start.mjs`. Without a base, only `RelativeUrlWithoutBase` means no scheme (url 2.5.9 `src/parser.rs:374-413`). Special network schemes take an authority even without slashes (`src/parser.rs:175-182,437-458`). Use `cannot_be_a_base` (`src/lib.rs:1027-1029`) to distinguish opaque names from hierarchical URLs. Include malformed hosts to catch fallback on parse errors.
 
+Check the normalized `blob` scheme before accepting literal colon paths. Both [Node object URLs](https://nodejs.org/api/url.html#urlcreateobjecturlblob) and `blob:https://example.org/<uuid>` have opaque paths even when the latter carries an HTTPS origin (url 2.5.9 `src/parser.rs:398-408`, `src/lib.rs:1027-1029`, `src/origin.rs:20-26`). Test both with matching local files.
+
 ## Run interpreter discovery
 
 Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:349,361`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).

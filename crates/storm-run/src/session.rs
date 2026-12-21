@@ -264,7 +264,7 @@ impl SourceLocation {
             Err(_) => return None,
             Ok(url) => match url.scheme() {
                 "file" => url.to_file_path().ok()?,
-                "node" | "data" => return None,
+                "node" | "data" | "blob" => return None,
                 // Other opaque forms can be literal Unix names like part:one%20.mjs.
                 _ if url.cannot_be_a_base() => cwd.join(source),
                 _ => return None,
