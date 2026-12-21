@@ -292,3 +292,7 @@ Plant both the decoded target and a cwd file named by the full URL before assert
 For malformed paths, keep both a real `bad%ZZ.mjs` and a valid `bad%25ZZ.mjs` URL. percent-encoding 2.3.2 preserves malformed escapes (`src/lib.rs:252-267`) and url 2.5.9 builds Unix paths from raw bytes (`src/lib.rs:3087-3101`). Check invalid UTF-8 before filesystem access on both runners and create the raw byte target on Linux (`crates/storm-run/src/source_path.rs`, `run_source_local`).
 
 In `run_source_local`, pair `report%3A` and `report%7C` with real Unix files ending in a colon or pipe. The Unix conversion in url 2.5.9 (`src/lib.rs:3087-3101`) adds a slash after a decoded ASCII letter followed by either character. Reject explicit trailing slashes in the URL pathname before removing a slash added by conversion. Keep double-encoded controls for literal percent names.
+
+## Run frame evidence
+
+Use [Node's runInThisContext](https://github.com/nodejs/node/blob/v24.24.0/lib/vm.js#L314-L319) with an explicit filename. Return the [V8 CallSites](https://v8.dev/docs/stack-trace-api) from Error.prepareStackTrace and restore the hook immediately after reading the stack. Compare structured fields before comparing CallSite.toString() bytes (`crates/storm-run/tests/frame-collisions.mjs:8-42`). V8 can infer a name from assignment. Use a standalone anonymous function expression and suspend the child before throwing to expose the caller's async await frame (lines 60-80).
