@@ -13,6 +13,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 mod discovery;
+#[cfg(test)]
+mod frame_fields;
 mod session;
 #[cfg(test)]
 mod source_path;

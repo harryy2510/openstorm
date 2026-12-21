@@ -304,3 +304,5 @@ Hold suggestions and resolved items after the worker finishes, using separate te
 ## Run frame evidence
 
 Use [Node's runInThisContext](https://github.com/nodejs/node/blob/v24.24.0/lib/vm.js#L314-L319) with an explicit filename. Return the [V8 CallSites](https://v8.dev/docs/stack-trace-api) from Error.prepareStackTrace and restore the hook immediately after reading the stack. Compare structured fields before comparing CallSite.toString() bytes (`crates/storm-run/tests/frame-collisions.mjs:8-42`). V8 can infer a name from assignment. Use a standalone anonymous function expression and suspend the child before throwing to expose the caller's async await frame (lines 60-80).
+
+For Run frame fields, compare the body and bare source with the expected text and use `std::ptr::eq` on slices of the input to check their origin. Derive the bare range from the end of the body so a repeated async prefix cannot hide the wrong offset (`crates/storm-run/src/frame_fields.rs:64-81`).

@@ -1857,7 +1857,7 @@ Keep [T201 on #237](https://github.com/harryy2510/openstorm/pull/237#issuecommen
   - `run_wrapper_literals` keeps `my (first) (second (copy)).mjs`, `src/a) (copy).mjs`, `(copy)/a)b.mjs`, `file:///project/a)b (copy).mjs` and `src/a (b.mjs` intact in named and anonymous frames. A group within a path or a filename suffix cannot become the wrapper. Check either literal parenthesis alone, doubled opens at the wrapper boundary, empty names, missing separators and extra closes. Count linear byte visits on 4,096-byte inputs with repeated groups, including malformed endings. No recursion, URL parsing or I/O.
 
 ### T213 Distinguish frame markers from literal async paths
-- status: todo
+- status: done
 - needs: T54, T98, T209
 - crates: storm-run (lib.rs test declaration, frame_fields.rs and unit tests)
 - scope: Split the final coordinate pair once, retaining a borrowed body, frame flag and final-close flag for T212. Provide the bare-frame rule separately so T214 can check for a named wrapper before consuming one async marker.
