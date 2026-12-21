@@ -23,6 +23,8 @@ use storm_workspace::{
 };
 
 mod analysis_index;
+#[cfg(test)]
+mod close_tests;
 mod completion;
 mod debug_panel;
 mod editor_panes;

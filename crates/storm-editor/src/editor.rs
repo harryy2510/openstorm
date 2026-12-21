@@ -670,6 +670,23 @@ impl Editor {
         self.save_error.as_deref()
     }
 
+    /// Suspend a mounted test's write before running the normal saver and observers.
+    #[cfg(feature = "test-support")]
+    pub fn before_write<F>(&mut self, gate: impl Fn() -> F + 'static)
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let saver = Rc::clone(&self.saver);
+        self.saver = Rc::new(move |snapshot, path| {
+            let wait = gate();
+            let write = saver(snapshot, path);
+            Box::pin(async move {
+                wait.await?;
+                write.await
+            })
+        });
+    }
+
     /// Observe the exact snapshot after a successful disk write, on the save worker.
     pub fn observe_saved(&mut self, observer: impl Fn(&Snapshot, &Path) + Send + Sync + 'static) {
         let saver = Rc::clone(&self.saver);
