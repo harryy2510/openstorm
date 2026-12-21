@@ -135,8 +135,11 @@ fn exercise(mode: &'static str, timeout: bool) {
         let retained = result.is_ok() && finished.recv_timeout(LIMIT).is_ok();
         drop(finished);
         fs::write(root.join("release"), []).unwrap();
-        worker.join().unwrap();
-        wait(&root.join("released"));
+        let outcome = worker.join();
+        if root.join("held").exists() {
+            wait(&root.join("released"));
+        }
+        outcome.unwrap();
         assert!(result.is_ok(), "{mode}: workers failed to join within 5s");
         assert!(retained, "descendant did not retain the requested peers");
     });

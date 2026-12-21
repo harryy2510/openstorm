@@ -1,6 +1,8 @@
 //! TypeScript language server transport. Run session operations off the UI thread.
 
 pub mod frame;
+#[cfg(unix)]
+pub mod pipe;
 mod project;
 
 use std::{
@@ -105,6 +107,8 @@ pub struct Session {
     out: Arc<SyncSender<String>>,
     notifications: Receiver<ServerNotification>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(unix)]
+    shutdown: io::PipeWriter,
 }
 
 impl Session {
@@ -117,13 +121,22 @@ impl Session {
     }
 
     fn spawn(command: &mut Command) -> Result<Self, Error> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        command.stderr(Stdio::null());
+        #[cfg(unix)]
+        let pipe::Transport {
+            mut child,
+            stdin,
+            stdout,
+            mut shutdown,
+        } = pipe::spawn(command)?;
+        #[cfg(not(unix))]
+        let (mut child, stdin, stdout) = {
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            (child, stdin, stdout)
+        };
         let state = SharedState::default();
         let (out, outbound) = mpsc::sync_channel::<String>(MAX_QUEUED);
         let out = Arc::new(out);
@@ -163,6 +176,8 @@ impl Session {
             Err(error) => {
                 drop(out);
                 terminate(&mut child);
+                #[cfg(unix)]
+                pipe::interrupt(&mut shutdown);
                 let _ = writer.join();
                 return Err(error.into());
             }
@@ -173,6 +188,8 @@ impl Session {
             out,
             notifications,
             workers: vec![reader, writer],
+            #[cfg(unix)]
+            shutdown,
         })
     }
 
@@ -267,7 +284,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         disconnect(&self.state, None);
         terminate(&mut self.child);
-        // Release the last writer sender once the reader finishes and drops its clone.
+        // Wake a reader holding the last sender and a writer blocked in frame flush.
+        #[cfg(unix)]
+        pipe::interrupt(&mut self.shutdown);
         let (closed, _) = mpsc::sync_channel(0);
         self.out = Arc::new(closed);
         for worker in self.workers.drain(..).rev() {

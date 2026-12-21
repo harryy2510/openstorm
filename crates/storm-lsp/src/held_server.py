@@ -31,7 +31,7 @@ if not os.fork():
     if mode != "full":
         os.close(0)
     Path("held").touch()
-    while not Path("release").exists():
+    while Path("mode").exists() and not Path("release").exists():
         if Path("probe").exists():
             os.fstat(1)
             if mode == "full":

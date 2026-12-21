@@ -1568,7 +1568,7 @@ Use T184 for T139's live input. Keep [T142 blocked on #159](https://github.com/h
 Start T185, T186 and T187 independently. T185 owns the shared pipe transport. T186 owns project.rs and language.rs. T187 owns separate comparison modules. For each fix link the failing regression on the old behavior and passing correction in Actions, exact head, tested merge, supplying main and ordinary paired Mac report. Use controlled barriers and bounded failure cleanup, without sleeps for ordering. Preserve all earlier findings, blocked work, attempts and evidence, including T133 and T142. Leave T184 on #210 and its downstream work separate. No new diagnostic runs or changes to D14, D15, workloads, controls or reference budgets.
 
 ### T185 Wake both LSP workers when retiring a type server
-- status: todo
+- status: done
 - needs: T34, T36, T65
 - crates: storm-lsp (transport, Cargo.toml and tests), storm-debug (lib.rs and pipe.rs only), Cargo.lock
 - scope: [Drop joins the writer first](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-lsp/src/lib.rs#L264-L280), but [the blocked reader owns a sender](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-lsp/src/lib.rs#L132-L158) and a retained pipe peer can stall [refocus](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-app/src/language.rs#L132-L141) even after reaping the server. Share [D18's interruptible Unix pipes](https://github.com/harryy2510/openstorm/blob/0258d8708d14628c5215d835b711bc2cc218ea82/crates/storm-debug/src/pipe.rs) through storm-lsp using the locked rustix, keep child ends blocking and signal both workers before joining on shutdown, timeout or drop.

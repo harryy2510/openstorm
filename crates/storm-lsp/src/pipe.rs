@@ -1,8 +1,9 @@
-//! Interruptible parent ends of the two DAP pipes.
+//! Interruptible parent ends of LSP and DAP stdio pipes.
 
 use std::{
     io::{self, PipeReader, Read, Write},
     os::fd::AsFd,
+    process::{Child, Command, Stdio},
 };
 
 use rustix::{
@@ -10,13 +11,50 @@ use rustix::{
     io::{ioctl_fionbio, retry_on_intr},
 };
 
-pub(super) struct Pipe<T> {
+/// Blocking child stdio with a common wakeup for the two parent workers.
+pub struct Transport {
+    pub child: Child,
+    pub stdin: Pipe<io::PipeWriter>,
+    pub stdout: Pipe<PipeReader>,
+    pub shutdown: io::PipeWriter,
+}
+
+pub fn spawn(command: &mut Command) -> io::Result<Transport> {
+    let (input, stdin) = io::pipe()?;
+    let (stdout, output) = io::pipe()?;
+    let (stop, shutdown) = io::pipe()?;
+    let stdin = Pipe::new(stdin, stop.try_clone()?)?;
+    let stdout = Pipe::new(stdout, stop)?;
+    let child = command.stdin(input).stdout(output).spawn();
+    // A caller can retain Command past the child's exit, keeping both peers alive.
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    Ok(Transport {
+        child: child?,
+        stdin,
+        stdout,
+        shutdown,
+    })
+}
+
+/// Wake both workers before either join, even with inherited copies of all pipes.
+pub fn interrupt(shutdown: &mut io::PipeWriter) {
+    let _ = shutdown.write_all(&[1]);
+}
+
+pub struct Pipe<T> {
     data: T,
     stop: PipeReader,
 }
 
+#[cfg(test)]
+impl<T: AsFd> AsFd for Pipe<T> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.data.as_fd()
+    }
+}
+
 impl<T: AsFd> Pipe<T> {
-    pub(super) fn new(data: T, stop: PipeReader) -> io::Result<Self> {
+    fn new(data: T, stop: PipeReader) -> io::Result<Self> {
         ioctl_fionbio(&data, true)?;
         Ok(Self { data, stop })
     }
