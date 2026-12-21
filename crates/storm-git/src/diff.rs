@@ -353,4 +353,17 @@ mod tests {
         cancel.store(true, Ordering::Release);
         assert!(matches!(compare("b"), Err(Error::Cancelled)));
     }
+
+    #[test]
+    fn history_cr_limits() {
+        let cancel = AtomicBool::new(false);
+        let full = "x\r".repeat(25_000);
+        let over = format!("{full}x\r");
+        let equal = compare_text_versions(full.clone(), full.clone(), &cancel).unwrap();
+        assert!(matches!(equal, ContentDiff::Text(diff) if diff.hunks.is_empty()));
+        for (left, right) in [(&full, &over), (&over, &full)] {
+            let result = compare_text_versions(left.clone(), right.clone(), &cancel).unwrap();
+            assert!(matches!(result, ContentDiff::TooLarge));
+        }
+    }
 }
