@@ -90,6 +90,18 @@ class Mounted(unittest.TestCase):
             env[leak] = "1"
         result = subprocess.run([self.binary, "--exact", "round_preflight::run_pair"],
                                 env=env, cwd=home, capture_output=True, timeout=120)
+        if leak in ("REUSE_SLOT", "REPLAY_FILE"):
+            launches = len((home / "actual").read_bytes().splitlines()) if (home / "actual").exists() else 0
+            print("round_driver_children", leak, "launches", launches, flush=True)
+            self.assertEqual(launches, 0)
+        if case == "log-alias":
+            first = work / "traces/24.json"
+            self.assertTrue((work / "pr/scroll-2.log").samefile(first))
+            before = (home / "saved").read_bytes()
+            after = first.read_bytes()
+            print("round_driver_frames log-alias bytes", len(before), len(after),
+                  "rejected", result.returncode == 0, flush=True)
+            self.assertTrue(before and before == after, "earlier Scroll journal changed")
         self.assertEqual(result.returncode, 0, f"mounted invocation {invocation} {case}")
         self.assertIn(b"1 passed", result.stdout)
         if case != "ok":
@@ -145,6 +157,14 @@ class Mounted(unittest.TestCase):
                     "PERF_DELAY_US", "PERF_SEARCH_DELAY_US", "PERF_ANALYSIS_DELAY_US"):
             work = self.exercise(case="leak", leak="OPENSTORM_" + key)
             self.assertFalse((work.parent / "actual").exists())
+        for key in ("REUSE_SLOT", "REPLAY_FILE"):
+            with self.subTest(inherited=key):
+                self.exercise(case="leak", leak=key)
+        for role in ("pr", "main"):
+            with self.subTest(startup=role):
+                self.assertEqual(len(list((pair[0] / role).glob("startup*.log"))), 16)
+            with self.subTest(open=role):
+                self.assertEqual(len(list((pair[0] / role).glob("open*.log"))), 15)
         for case in ("override", "alias"):
             self.assertFalse((self.exercise(case=case).parent / "actual").exists())
         for case in ("lost", "truncated"):
@@ -199,6 +219,8 @@ class Mounted(unittest.TestCase):
             first.unlink()
         backup.rename(first)
         self.assertEqual(len(bind(*pair, set())), 6)
+        with self.subTest(case="log-alias"):
+            self.exercise(case="log-alias")
         stale = self.exercise(case="stale")
         self.assertEqual((stale / "traces/24.json").read_text(), "prior journal")
         occupied = self.exercise(case="occupied")

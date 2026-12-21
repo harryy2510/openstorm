@@ -45,6 +45,10 @@ elif kind == "scroll":
         json.dump(dict(ticket=ticket, pid=pid, path=str(path), journal=attempts), out)
         if case == "overflow":
             out.truncate((128 << 20) + 1)
+    if case == "log-alias" and path.name == "26.json":
+        first = path.with_name("24.json")
+        (root / "saved").write_bytes(first.read_bytes())
+        (root / "work/pr/scroll-2.log").hardlink_to(first)
     event("scroll", samples_us=[v for v in attempts if v is not None], missed=2)
     if case == "truncated":
         print('openstorm-perf {"event":"end"}', end="", flush=True)
