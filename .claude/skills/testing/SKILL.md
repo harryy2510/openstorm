@@ -283,6 +283,14 @@ Check both paths with a suspended delivery. Leave its task in the panel and drai
 
 GPUI 0.3.16 dispatches mouse events through the last rendered frame (`src/window.rs:6683-6685,6892-6904`). Test mode can draw immediately where a platform window schedules a frame (`src/app.rs:2436-2460`). Retain the same row target the listener captures, replace the run and invoke that target before and during a fresh lookup. A matching decoy under the new cwd exposes accidental retargeting.
 
+## Run file URLs
+
+Plant both the decoded target and a cwd file named by the full URL before asserting rejection in plain output and frames. Check the encoded pathname alone for [Node's separator rule](https://github.com/nodejs/node/blob/v22.14.0/lib/internal/modules/esm/resolve.js#L216-L240). In url 2.5.9, `Url::path` excludes query and fragment and Unix file conversion decodes each segment once (`src/lib.rs:1390-1397,3087-3089`). Keep a literal `%2F` file for the `%252F` control in `run_source_local`.
+
+For malformed paths, keep both a real `bad%ZZ.mjs` and a valid `bad%25ZZ.mjs` URL. percent-encoding 2.3.2 preserves malformed escapes (`src/lib.rs:252-267`) and url 2.5.9 builds Unix paths from raw bytes (`src/lib.rs:3087-3101`). Check invalid UTF-8 before filesystem access on both runners and create the raw byte target on Linux (`crates/storm-run/src/source_path.rs`, `run_source_local`).
+
+In `run_source_local`, pair `report%3A` and `report%7C` with real Unix files ending in a colon or pipe. The Unix conversion in url 2.5.9 (`src/lib.rs:3087-3101`) adds a slash after a decoded ASCII letter followed by either character. Reject explicit trailing slashes in the URL pathname before removing a slash added by conversion. Keep double-encoded controls for literal percent names.
+
 ## Completion delivery (T207)
 
 Hold suggestions and resolved items after the worker finishes, using separate test app globals for each app (gpui-pre 0.3.16 `src/app.rs:2829`, futures-channel 0.3.34 `src/oneshot.rs:104,341,450`). Start in the mirror because the window keeps the document owner while any split remains (`crates/storm-app/src/lib.rs:1289-1309`). Check the closed mirror through a weak handle before releasing the reply. The [LSP 3.17 completion contract](https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.17/language/completion.md) preserves data for resolve and permits a separate, non-overlapping import. Return only that extra edit on resolve and check both edits with one Undo (`lsp-types` 0.97.0 `src/completion.rs:519,537`).
