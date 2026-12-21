@@ -37,6 +37,10 @@ pub(super) struct RunPanel {
     pending: Option<Arc<()>>,
     #[cfg(test)]
     hold_discovery: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    hold_click: Option<tests::click::Hold>,
+    #[cfg(test)]
+    click_task: Option<Task<()>>,
     cwd: Option<PathBuf>,
     configuration: Option<Configuration>,
     queued: Option<Configuration>,
@@ -61,6 +65,10 @@ impl RunPanel {
             pending: None,
             #[cfg(test)]
             hold_discovery: None,
+            #[cfg(test)]
+            hold_click: None,
+            #[cfg(test)]
+            click_task: None,
             cwd: None,
             configuration: None,
             queued: None,
@@ -194,18 +202,29 @@ impl RunPanel {
         }
     }
 
-    fn open_location(&self, line: std::sync::Arc<str>, cx: &mut Context<Self>) {
+    fn open_location(&mut self, line: std::sync::Arc<str>, cx: &mut Context<Self>) {
         let Some(cwd) = self.cwd.clone() else { return };
         let root = self.root.clone();
         let locate = cx
             .background_executor()
             .spawn(async move { SourceLocation::resolve(&line, &cwd, &root) });
-        cx.spawn(async move |entity, cx| {
+        #[cfg(test)]
+        let hold = self.hold_click.take();
+        let task = cx.spawn(async move |entity, cx| {
             if let Some(location) = locate.await {
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    hold.wait(&location).await;
+                }
                 entity.update(cx, |_, cx| cx.emit(location)).ok();
             }
-        })
-        .detach();
+        });
+        #[cfg(test)]
+        if let Some(previous) = self.click_task.replace(task) {
+            previous.detach();
+        }
+        #[cfg(not(test))]
+        task.detach();
     }
 }
 
@@ -506,6 +525,7 @@ mod tests {
 
     use super::*;
 
+    pub(super) mod click;
     mod discovery;
 
     fn isolated(directory: &Path) -> RunTools {
