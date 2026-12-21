@@ -1786,7 +1786,7 @@ Start T206, T207 and T208 independently. Each fits one ready PR under about 800 
   - Mounted `completion_resolve_order` accepts a server item needing resolution and holds its additional import edit before delivery. Switch splits as above and separately start a newer completion at the unchanged caret in the original view. Release the old response and require no insertion, import, dirty flag, undo entry or disturbance to the newer picker. Resolve a current item after a supplementary character and check exact import and insertion in both panes, one Undo and unchanged disk. Keep reload, edit, selection and size guards. Exercise the real asynchronous continuations without retaining closed editors.
 
 ### T208 Keep streaming a large document across interrupted reads
-- status: todo
+- status: done
 - needs: T12, T71
 - crates: storm-buffer (lib.rs and tests.rs)
 - scope: As [the buffer retro review noted](https://github.com/harryy2510/openstorm/pull/1#issuecomment-7676010105), [Buffer::from_reader](https://github.com/harryy2510/openstorm/blob/df9f027718b485c93c29d0ac1b98a9cc6fae9b8c/crates/storm-buffer/src/lib.rs#L215-L253) retries Interrupted only during the BOM probe. [Ropey 1.6.1](https://docs.rs/ropey/1.6.1/src/ropey/rope.rs.html#186-189) returns subsequent errors directly, so handle [Interrupted](https://doc.rust-lang.org/std/io/trait.Read.html#errors) throughout the same stream without reopening, seeking or buffering a second copy.

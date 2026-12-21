@@ -285,6 +285,10 @@ Check both paths with a suspended delivery. Leave its task in the panel and drai
 
 GPUI 0.3.16 dispatches mouse events through the last rendered frame (`src/window.rs:6683-6685,6892-6904`). Test mode can draw immediately where a platform window schedules a frame (`src/app.rs:2436-2460`). Retain the same row target the listener captures, replace the run and invoke that target before and during a fresh lookup. A matching decoy under the new cwd exposes accidental retargeting.
 
+## Interrupted buffer reads
+
+[Ropey 1.6.1](https://docs.rs/ropey/1.6.1/src/ropey/rope.rs.html#170-189) returns read errors directly and rejects leftover UTF-8 bytes at EOF. To exercise both the BOM probe and the body, queue [interruptions](https://doc.rust-lang.org/std/io/trait.Read.html#errors) by byte offset and cap each successful read at the next offset. Leave readable bytes after a permanent error and check the call count and unread suffix (`crates/storm-buffer/src/tests.rs:599-693`).
+
 ## Run file URLs
 
 Plant both the decoded target and a cwd file named by the full URL before asserting rejection in plain output and frames. Check the encoded pathname alone for [Node's separator rule](https://github.com/nodejs/node/blob/v22.14.0/lib/internal/modules/esm/resolve.js#L216-L240). In url 2.5.9, `Url::path` excludes query and fragment and Unix file conversion decodes each segment once (`src/lib.rs:1390-1397,3087-3089`). Keep a literal `%2F` file for the `%252F` control in `run_source_local`.
