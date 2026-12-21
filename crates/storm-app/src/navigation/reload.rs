@@ -168,6 +168,12 @@ async fn navigation_reload_origin(cx: &mut TestAppContext) {
     let held = app.hold(true, false, std::slice::from_ref(&file));
     app.reload(ONE);
     app.reject(held);
+
+    // Equal text in a newly loaded buffer still has a different origin.
+    let held = app.hold(false, false, std::slice::from_ref(&one));
+    app.reload(ONE);
+    app.reject(held);
+
     let held = app.hold(false, false, std::slice::from_ref(&one));
     app.cx.dispatch_action(crate::CloseTab);
     app.cx.run_until_parked();
