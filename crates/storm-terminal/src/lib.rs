@@ -43,6 +43,8 @@ pub struct Terminal {
     dragging: bool,
     scroll_lines: f32,
     _events: Task<()>,
+    #[cfg(test)]
+    release: async_channel::Sender<()>,
 }
 
 impl Terminal {
@@ -62,6 +64,8 @@ impl Terminal {
                 Session::login(&root, INITIAL)
             }
         });
+        #[cfg(test)]
+        let (release, start) = async_channel::bounded(1);
         let events = cx.spawn(async move |entity, cx| {
             let rx = match open.await {
                 Ok((session, rx)) => {
@@ -87,7 +91,12 @@ impl Terminal {
             };
             // Native PTY threads cannot wake GPUI's deterministic test executor.
             // Headless integration checks the real screen directly from the test thread.
+            #[cfg(not(test))]
             if headless {
+                return;
+            }
+            #[cfg(test)]
+            if headless && start.recv().await.is_err() {
                 return;
             }
             while let Ok(event) = rx.recv().await {
@@ -101,6 +110,10 @@ impl Terminal {
                                 break;
                             };
                             view.terminal_event(event);
+                        }
+                        let exit = view.session.as_ref().and_then(Session::take_exit_message);
+                        if let Some(message) = exit {
+                            view.status = Some(message.into());
                         }
                         cx.notify();
                     })
@@ -121,6 +134,8 @@ impl Terminal {
             dragging: false,
             scroll_lines: 0.,
             _events: events,
+            #[cfg(test)]
+            release,
         }
     }
 
@@ -138,10 +153,6 @@ impl Terminal {
             Event::TextAreaSizeRequest(format) => {
                 session.write(format(self.dimensions.into()).into_bytes());
             }
-            Event::ChildExit(status) => {
-                self.status = Some(format!("Shell exited ({status})").into())
-            }
-            Event::Exit if self.status.is_none() => self.status = Some("Shell exited".into()),
             _ => {}
         }
     }
