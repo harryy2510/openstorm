@@ -14,6 +14,7 @@ use rustix::{
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
 };
+use url::Url;
 
 use crate::Invocation;
 
@@ -257,7 +258,26 @@ impl SourceLocation {
         let mut parts = text.rsplitn(3, ':');
         let column = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
         let line = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
-        let path = cwd.join(parts.next()?).canonicalize().ok()?;
+        let source = parts.next()?;
+        // A colon alone can belong to a Unix filename. Reserve hierarchical
+        // URLs and Node's own module schemes, even if a cwd decoy exists.
+        let is_url = source.split_once(':').is_some_and(|(scheme, rest)| {
+            !scheme.contains('/')
+                && (rest.starts_with('/')
+                    || scheme.eq_ignore_ascii_case("file")
+                    || scheme.eq_ignore_ascii_case("node")
+                    || scheme.eq_ignore_ascii_case("data"))
+        });
+        let candidate = if is_url {
+            let url = Url::parse(source).ok()?;
+            if url.scheme() != "file" {
+                return None;
+            }
+            url.to_file_path().ok()?
+        } else {
+            cwd.join(source)
+        };
+        let path = candidate.canonicalize().ok()?;
         (path.starts_with(root) && path.is_file()).then_some(Self { path, line, column })
     }
 }
