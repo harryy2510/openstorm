@@ -356,13 +356,21 @@ impl Probe<'_> {
             #[cfg(test)]
             observe(Event::ReadSource);
             // Request only the expected bytes plus one for growth.
-            n = self.time(
-                || file.read(&mut small[..=len as usize]),
-                |s, cost| {
-                    s.initial_read.record(s.visited, cost);
-                    s.open_read += cost;
-                },
-            )?;
+            n = loop {
+                let result = self.time(
+                    || file.read(&mut small[..=len as usize]),
+                    |s, cost| {
+                        s.initial_read.record(s.visited, cost);
+                        s.open_read += cost;
+                    },
+                );
+                match result {
+                    Ok(size) => break size,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+                check_cancel(sink.cancel)?;
+            };
             if let Some(s) = &mut self.stages {
                 s.bytes_read += n as u64;
             }
@@ -372,13 +380,21 @@ impl Probe<'_> {
             if n != 0 && n as u64 == len {
                 #[cfg(test)]
                 observe(Event::Lookahead);
-                let extra = self.time(
-                    || file.read(&mut small[n..=n]),
-                    |s, cost| {
-                        s.eof_check.record(s.visited, cost);
-                        s.open_read += cost;
-                    },
-                )?;
+                let extra = loop {
+                    let result = self.time(
+                        || file.read(&mut small[n..=n]),
+                        |s, cost| {
+                            s.eof_check.record(s.visited, cost);
+                            s.open_read += cost;
+                        },
+                    );
+                    match result {
+                        Ok(size) => break size,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                    check_cancel(sink.cancel)?;
+                };
                 if let Some(s) = &mut self.stages {
                     s.bytes_read += extra as u64;
                 }
@@ -453,13 +469,24 @@ struct EditorReader<'a, R> {
     cancel: &'a Cancel,
 }
 
+// Keep retries below grep, inside the same stream timer and raw limit.
+fn read_stream(reader: &mut impl Read, buf: &mut [u8], cancel: &Cancel) -> io::Result<usize> {
+    loop {
+        check_cancel(cancel)?;
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => {
+                check_cancel(cancel)?;
+                return result;
+            }
+        }
+    }
+}
+
 impl<R: Read> Read for EditorReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
-        }
-        if self.cancel.is_cancelled() {
-            return Err(io::Error::other("find cancelled"));
         }
         let prefix = if let Some(byte) = self.pending {
             buf[0] = byte;
@@ -467,25 +494,19 @@ impl<R: Read> Read for EditorReader<'_, R> {
         } else {
             0
         };
-        let n = prefix + self.inner.read(&mut buf[prefix..])?;
+        let n = if prefix == buf.len() {
+            check_cancel(self.cancel)?;
+            prefix
+        } else {
+            prefix + read_stream(&mut self.inner, &mut buf[prefix..], self.cancel)?
+        };
         self.pending = None;
         // A CR at the end of a read might belong to the next LF. Look
         // ahead below grep, but above the raw byte limit and counters.
         if buf[..n].last() == Some(&b'\r') {
             let mut next = [0];
-            loop {
-                if self.cancel.is_cancelled() {
-                    return Err(io::Error::other("find cancelled"));
-                }
-                match self.inner.read(&mut next) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        self.pending = Some(next[0]);
-                        break;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
+            if read_stream(&mut self.inner, &mut next, self.cancel)? != 0 {
+                self.pending = Some(next[0]);
             }
         }
         normalize_cr(&mut buf[..n], self.pending);
@@ -506,15 +527,11 @@ fn stream_prefix<'a>(
     cancel: &Cancel,
 ) -> io::Result<&'a [u8]> {
     while n < UTF8_BOM.len() && UTF8_BOM.starts_with(&small[..n]) {
-        if cancel.is_cancelled() {
-            return Err(io::Error::other("find cancelled"));
+        let read = read_stream(tail, &mut small[n..], cancel)?;
+        if read == 0 {
+            break;
         }
-        match tail.read(&mut small[n..]) {
-            Ok(0) => break,
-            Ok(read) => n += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
+        n += read;
     }
     Ok(without_bom(&small[..n]))
 }
