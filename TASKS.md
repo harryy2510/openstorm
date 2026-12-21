@@ -1725,7 +1725,7 @@ Keep [T200 blocked](https://github.com/harryy2510/openstorm/pull/229#issuecommen
 Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Show each regression failing on the old behavior and passing through the fix, using T203 for the joined path. Retain the Linux formatting check, D14, D15, all workloads, evidence and thresholds. No new capture or retry.
 
 ### T201 Separate Node frame syntax from plain Run output
-- status: todo
+- status: done
 - needs: T54, T98
 - crates: storm-run (session.rs declaration, session/frame.rs and unit tests)
 - scope: [Run strips the frame marker](https://github.com/harryy2510/openstorm/blob/a971a9da56ef9350a79af5cc81df8ce48b5ae073/crates/storm-run/src/session.rs#L248-L260) before interpreting the source. Extract the source, frame flag and zero-based coordinates without URL parsing or I/O, following [V8's async, anonymous and named branches](https://github.com/nodejs/node/blob/v22.14.0/deps/v8/src/objects/call-site-info.cc#L768-L800).
