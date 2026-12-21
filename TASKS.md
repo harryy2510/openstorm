@@ -1711,7 +1711,7 @@ Start T198, T199 and T200 in parallel from main. Each owns a separate module and
   - `navigation_reload_fallback` holds an empty local result across replacement and verifies no request with the old byte offset reaches the server. Separately hold a completed member response before publication, replace the source, then release it. Reject stale definitions and references, including empty results. Keep current UTF-16 navigation, cancellation by a newer request and the existing result limits. Avoid full-text equality on the main thread.
 
 ### T200 Open Node ES module stack frames from Run
-- status: todo
+- status: blocked
 - needs: T54, T98
 - crates: storm-run (session.rs and tests), storm-app (run_panel.rs and its tests), Cargo.lock if needed
 - scope: [Run treats every frame as a path relative to the process](https://github.com/harryy2510/openstorm/blob/5019407253b8d9278e3f1e25e48423d3a7099c08/crates/storm-run/src/session.rs#L248-L262), so clicking `at start (file:///project/my%20app.mjs:2:1)` fails. Resolve [Node file URLs](https://nodejs.org/api/esm.html#urls) on the existing worker with the workspace's [url crate](https://docs.rs/url/2.5.9/url/struct.Url.html#method.to_file_path), keeping the canonical project and regular-file checks.
