@@ -33,6 +33,8 @@ mod git_panel;
 mod language;
 mod local_history;
 mod navigation;
+#[cfg(test)]
+mod open_tests;
 pub mod perf;
 mod preferences;
 mod problems;
@@ -671,7 +673,11 @@ pub struct MainWindow {
     /// How many row elements `render_rows` has built (tests only).
     #[cfg(test)]
     rows_built: usize,
+    #[cfg(test)]
+    open_probe: open_tests::Probe,
     panes: Panes,
+    // Only outstanding reads own slots. A request never holds an editor alive.
+    pending_opens: HashMap<PaneId, HashMap<PathBuf, std::rc::Rc<()>>>,
     /// The original view owns document saves even if its own tab closes first.
     editors: HashMap<PathBuf, Entity<Editor>>,
     pane_editors: HashMap<PaneId, HashMap<PathBuf, Entity<Editor>>>,
@@ -764,7 +770,10 @@ impl MainWindow {
             tree_scroll: UniformListScrollHandle::new(),
             #[cfg(test)]
             rows_built: 0,
+            #[cfg(test)]
+            open_probe: open_tests::Probe::default(),
             panes: Panes::default(),
+            pending_opens: HashMap::new(),
             editors: HashMap::new(),
             pane_editors: HashMap::new(),
             observers: HashMap::new(),
@@ -926,6 +935,8 @@ impl MainWindow {
     }
 
     fn activate_file(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
+        // This also covers synchronous opens that reuse another pane's owner.
+        self.retire_open(pane, &path);
         self.panes
             .tabs_mut(pane)
             .expect("pane exists")
@@ -933,6 +944,10 @@ impl MainWindow {
         self.search.opened(&path);
         self.start_analysis(&path, cx);
         self.refresh_test_gutter(&path, cx);
+        #[cfg(test)]
+        {
+            self.open_probe.language_syncs += 1;
+        }
         self.sync_language(&path, false, cx);
         self.queue_problems(&path, cx);
         self.git_gutter(&path, cx);
@@ -1029,6 +1044,15 @@ impl MainWindow {
         }
     }
 
+    fn retire_open(&mut self, pane: PaneId, path: &Path) {
+        if let Some(reads) = self.pending_opens.get_mut(&pane) {
+            reads.remove(path);
+            if reads.is_empty() {
+                self.pending_opens.remove(&pane);
+            }
+        }
+    }
+
     /// Opens `path` in a tab, or activates its tab when it is open. The file
     /// is read on a background thread.
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1053,13 +1077,33 @@ impl MainWindow {
             self.select_location(pane, location, cx);
             return;
         }
+        let request = std::rc::Rc::new(());
+        self.pending_opens
+            .entry(pane)
+            .or_default()
+            .insert(path.clone(), request.clone());
+        #[cfg(test)]
+        let hold = self.open_probe.hold.take();
         let read_path = path.clone();
         let read = cx
             .background_executor()
             .spawn(async move { Buffer::load(&read_path) });
         cx.spawn(async move |this, cx| {
             let result = read.await;
+            #[cfg(test)]
+            if let Some((loaded, release)) = hold {
+                loaded.send(result.is_ok()).unwrap();
+                release.await.unwrap();
+            }
             this.update(cx, |this, cx| {
+                let current = this
+                    .pending_opens
+                    .get(&pane)
+                    .and_then(|reads| reads.get(&path));
+                if !current.is_some_and(|open| std::rc::Rc::ptr_eq(open, &request)) {
+                    return;
+                }
+                this.retire_open(pane, &path);
                 if this.panes.tabs(pane).is_none() || this.moving_file(&path) {
                     return;
                 }
@@ -1235,6 +1279,11 @@ impl MainWindow {
     fn close_path(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
         if self.moving_file(&path) || !self.panes.close(pane, &path) {
             return;
+        }
+        if self.panes.tabs(pane).is_none() {
+            self.pending_opens.remove(&pane);
+        } else {
+            self.retire_open(pane, &path);
         }
         self.close_history_for_tab(pane, &path, cx);
         if let Some(editors) = self.pane_editors.get_mut(&pane) {
