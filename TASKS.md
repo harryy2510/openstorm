@@ -1683,7 +1683,7 @@ Start T195, T196 and T197 independently. Each fits one ready PR under about 800 
   - Mounted `history_move_commit` checks apply and undo, reopening the store to inspect each result, with a disk snapshot different from source history and unsaved import edits. Require exact BOM and CRLF bytes, ordered deletions, deduplication and a later queued save remaining newest. Keep T157 watcher races, cancellation, rollback, store failure, excluded endpoints and 8 MiB including BOM plus one-byte-over controls. No foreground database access or new retry loop.
 
 ### T197 Keep shell exit status when terminal output fills the queue
-- status: todo
+- status: done
 - needs: T23, T24, T65
 - crates: storm-terminal (session.rs, lib.rs and tests)
 - scope: [The 32-event queue](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-terminal/src/session.rs#L57-L68) drops even [Alacritty's final events](https://docs.rs/alacritty_terminal/0.26.0/src/alacritty_terminal/event_loop.rs.html#258-270) when full. Preserve the shell's exit status through the [view's bounded drain](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-terminal/src/lib.rs#L84-L146) without blocking the PTY reader or growing the queue with output.

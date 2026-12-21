@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -56,13 +58,28 @@ impl Dimensions for Size {
     }
 }
 
+#[derive(Default)]
+struct ShellExit {
+    status: OnceLock<ExitStatus>,
+    pending: AtomicBool,
+}
+
 #[derive(Clone)]
-struct TerminalEvents(Sender<Event>);
+struct TerminalEvents(Sender<Event>, Arc<ShellExit>);
 
 impl EventListener for TerminalEvents {
     fn send_event(&self, event: Event) {
-        // Output can arrive faster than the UI paints. Once the queue is full,
-        // an already queued event will still refresh the latest visible grid.
+        // Publish before trying to wake the view. If the queue is full, an
+        // existing event will drive a drain that checks this session's exit.
+        // Never evict queued PTY replies to make room for an exit.
+        match &event {
+            Event::ChildExit(status) => {
+                let _ = self.1.status.set(*status);
+                self.1.pending.store(true, Ordering::SeqCst);
+            }
+            Event::Exit => self.1.pending.store(true, Ordering::SeqCst),
+            _ => {}
+        }
         let _ = self.0.try_send(event);
     }
 }
@@ -70,6 +87,7 @@ impl EventListener for TerminalEvents {
 pub(crate) struct Session {
     term: Arc<FairMutex<Term<TerminalEvents>>>,
     sender: EventLoopSender,
+    exit: Arc<ShellExit>,
     #[cfg(test)]
     listener: TerminalEvents,
     #[cfg(unix)]
@@ -141,7 +159,8 @@ impl Session {
         #[cfg(unix)]
         let (pty, shutdown) = SessionPty::open(&options, size.into())?;
         let (events, receiver) = bounded(32);
-        let events = TerminalEvents(events);
+        let exit = Arc::new(ShellExit::default());
+        let events = TerminalEvents(events, exit.clone());
         let config = Config {
             scrolling_history: HISTORY_LINES,
             osc52: Osc52::Disabled,
@@ -159,6 +178,7 @@ impl Session {
             Self {
                 term,
                 sender,
+                exit,
                 #[cfg(test)]
                 listener,
                 #[cfg(unix)]
@@ -166,6 +186,16 @@ impl Session {
             },
             receiver,
         ))
+    }
+
+    pub fn take_exit_message(&self) -> Option<String> {
+        if !self.exit.pending.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        Some(match self.exit.status.get() {
+            Some(status) => format!("Shell exited ({status})"),
+            None => "Shell exited".into(),
+        })
     }
 
     pub fn screen(&self) -> Option<Screen> {

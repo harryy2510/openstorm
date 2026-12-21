@@ -111,6 +111,10 @@ impl Terminal {
                             };
                             view.terminal_event(event);
                         }
+                        let exit = view.session.as_ref().and_then(Session::take_exit_message);
+                        if let Some(message) = exit {
+                            view.status = Some(message.into());
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -149,10 +153,6 @@ impl Terminal {
             Event::TextAreaSizeRequest(format) => {
                 session.write(format(self.dimensions.into()).into_bytes());
             }
-            Event::ChildExit(status) => {
-                self.status = Some(format!("Shell exited ({status})").into())
-            }
-            Event::Exit if self.status.is_none() => self.status = Some("Shell exited".into()),
             _ => {}
         }
     }

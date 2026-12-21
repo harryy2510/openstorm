@@ -137,6 +137,7 @@ async fn terminal_exit_pty(cx: &mut TestAppContext) {
     cx.update(|_| drop(closed));
     cx.run_until_parked();
     assert!(listener.0.is_closed());
+    listener.send_event(Event::ChildExit(ExitStatus::from_raw(19 << 8)));
     listener.send_event(Event::Exit);
     await_condition("closed reader release", || old.upgrade().is_none());
 
@@ -153,5 +154,22 @@ async fn terminal_exit_pty(cx: &mut TestAppContext) {
     });
     assert_eq!(tab.listener.0.len(), 32);
     tab.release(cx);
+    tab.assert_code(cx);
+
+    // Refill in the middle of the first drain. With the reader gone, no
+    // echo or native wake can distort the number of foreground updates.
+    let events = tab.listener.clone();
+    let request = Event::TextAreaSizeRequest(Arc::new(move |size| {
+        assert_eq!(size.num_cols, 80);
+        for _ in 0..32 {
+            events.send_event(Event::Wakeup);
+        }
+        "80".into()
+    }));
+    let before = tab.updates.get();
+    tab.listener.send_event(request);
+    cx.run_until_parked();
+    assert_eq!(tab.updates.get(), before + 2);
+    assert!(tab.listener.0.is_empty());
     tab.assert_code(cx);
 }
