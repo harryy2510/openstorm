@@ -19,7 +19,14 @@ def event(name, **fields):
     print("openstorm-perf", json.dumps(dict(event=name, **fields)), flush=True)
 
 
+if case == "ok" and kind in ("startup", "open"):
+    print(pid, file=sys.stderr, flush=True)
+
 if kind == "startup":
+    if case == "directory-alias" and not (root / "redirect").exists():
+        directory = root / "work/measured/pr"
+        directory.rename(root / "redirect")
+        directory.symlink_to(root / "redirect", target_is_directory=True)
     if case == "occupied" and not (root / "work/pr.json").exists():
         with (root / "work/pr.json").open("x") as out:
             out.write("prior report")

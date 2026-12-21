@@ -60,11 +60,19 @@ fn ticket(j: &Journal, sequence: usize) -> String {
         && namespace.bytes().all(|b| b.is_ascii_hexdigit())''')
     main = edit(main, '"mode":mode,', '"mode":"on",')
     main = edit(main, 'mode: mode.into(),', 'namespace: namespace.into(),')
-    # Warmup keeps startup.log. Repeated measured calls have a unique T165 sequence.
+    # T165 scans pr/ and main/ for warmup and indexed logs only.
+    main = edit(main, 'let mut events = Log::new(work.join("events.jsonl"))?;', '''let measured = work.join("measured");
+    fs::DirBuilder::new().mode(0o700).create(&measured)?;
+    for role in ["pr", "main"] {
+        fs::DirBuilder::new().mode(0o700).create(measured.join(role))?;
+    }
+    let mut events = Log::new(work.join("events.jsonl"))?;''')
     main = edit(main, 'let sequence = n + 1;', '''let sequence = n + 1;
         let measured_log;
         let log = if matches!(session, "startup" | "open") {
-            measured_log = log.with_file_name(format!("{session}-{sequence}.log"));
+            let directory = j.work.join("measured").join(name);
+            check(directory.canonicalize()? == directory)?;
+            measured_log = directory.join(format!("{session}-{sequence}.log"));
             measured_log.as_path()
         } else {
             log

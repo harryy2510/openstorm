@@ -116,6 +116,28 @@ class Mounted(unittest.TestCase):
                         invocation=invocation)
         return work, namespace, targets, prepared
 
+    def check_logs(self, work, events, actual):
+        measured = work / "measured"
+        self.assertEqual({p.name for p in measured.iterdir()}, {"pr", "main"})
+        self.assertEqual(measured.stat().st_mode & 0o077, 0)
+        # T165 has independently checked every launch against its schedule.
+        for role, name in zip(ROLES, ("pr", "main")):
+            directory = measured / name
+            self.assertEqual(directory.resolve(), directory)
+            self.assertEqual(directory.stat().st_mode & 0o077, 0)
+            expected = {}
+            for kind in ("startup", "open"):
+                sequences = [e["sequence"] for e in events[1::2]
+                             if e["role"] == role and e["session"] == kind]
+                self.assertEqual(len(sequences), 15)
+                expected.update({f"{kind}-{seq}.log": seq for seq in sequences})
+            self.assertEqual({p.name for p in directory.iterdir()}, set(expected))
+            for filename, seq in expected.items():
+                self.assertEqual((directory / filename).read_text(), f"{actual[seq-1][1]}\n")
+            warmup = work / name / "startup.log"
+            self.assertEqual(warmup.read_text(), f"{actual[ROLES.index(role)][1]}\n")
+            self.assertFalse((work / name / "open.log").exists())
+
     def round_driver_children(self):
         seen = set()
         for invocation, same in [(1, False), (9, True)]:
@@ -124,6 +146,7 @@ class Mounted(unittest.TestCase):
             bound = bind(*pair, seen)
             actual = records(work.parent / "actual", 94)
             events = records(work / "events.jsonl", 150)
+            self.check_logs(work, events, actual)
             self.assertEqual(len([e for e in events if e["event"] == "complete"]), 74)
             self.assertEqual(events[-1]["session"], "search")
             self.assertEqual([r["role"] for r in bound], list(ROLES + ROLES[::-1] + ROLES))
@@ -160,11 +183,10 @@ class Mounted(unittest.TestCase):
         for key in ("REUSE_SLOT", "REPLAY_FILE"):
             with self.subTest(inherited=key):
                 self.exercise(case="leak", leak=key)
-        for role in ("pr", "main"):
-            with self.subTest(startup=role):
-                self.assertEqual(len(list((pair[0] / role).glob("startup*.log"))), 16)
-            with self.subTest(open=role):
-                self.assertEqual(len(list((pair[0] / role).glob("open*.log"))), 15)
+        redirected = self.exercise(case="directory-alias")
+        self.assertTrue((redirected / "measured/pr").is_symlink())
+        self.assertEqual(list((redirected.parent / "redirect").iterdir()), [])
+        self.assertEqual(len(records(redirected.parent / "actual", 2)), 2)
         for case in ("override", "alias"):
             self.assertFalse((self.exercise(case=case).parent / "actual").exists())
         for case in ("lost", "truncated"):
