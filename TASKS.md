@@ -1675,7 +1675,7 @@ Start T195, T196 and T197 independently. Each fits one ready PR under about 800 
   - `debug_resume_thread` keeps a pause for another session's event and for another thread in the same session with allThreadsContinued false. Resume for the matching thread or a same-session all-thread event, including an omitted flag. Retain D18 response correlation, breakpoint ordering, Stop with pending requests and the pinned Node, Chrome and packaged Debug checks.
 
 ### T196 Commit a file move's Local History records together
-- status: todo
+- status: done
 - needs: T60, T157, T189
 - crates: storm-history (lib.rs and tests), storm-app (local_history.rs and local_history/panel/moves.rs)
 - scope: [Apply and Undo](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-app/src/refactor.rs#L1165-L1185) drain a [pending move](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-app/src/local_history.rs#L137-L156) through separate [commits](https://github.com/harryy2510/openstorm/blob/d6bf6460f82ddc21727fadf8a22e8617bd9d5a17/crates/storm-history/src/lib.rs#L92-L137). Use one background redb write transaction for the eligible source deletion, verified disk snapshot at destination and any remembered or observed destination deletion, preserving independent filesystem success.
