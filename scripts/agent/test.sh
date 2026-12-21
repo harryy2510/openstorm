@@ -61,6 +61,7 @@ rustc --edition=2024 "$here/../perf/scroll-live/tape_controls.rs" -o "$tmp/live-
 python3 -IB "$here/../perf/scroll-live/test_tape.py" "$tmp/live-mount" "$tmp/live-tape" || exit 1
 python3 -IB "$here/../perf/scroll-live/test_mount.py" "$tmp/live-mount" || exit 1
 python3 -IB "$here/../perf/scroll-live/test_playback.py" "$tmp/live-mount" || exit 1
+python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
 
 # Exercise the XML fixtures on every revision without recording a trace.
 (
@@ -308,6 +309,7 @@ check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@githu
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-live/test_launch.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/test_gap.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/gap.py" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
 python3 -B "$here/../reference/test_reference.py" || exit 1
