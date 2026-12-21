@@ -38,7 +38,7 @@ fn frame_location(body: &str) -> Option<&str> {
     // V8 writes "name (location)" or just "location". The name can be
     // "async", so recognize a complete wrapper before stripping that marker.
     if let Some(named) = body.strip_suffix(')') {
-        let (name, location) = named.split_once(" (")?;
+        let (name, location) = split_name(named)?;
         if name.trim().is_empty() {
             return None;
         }
@@ -48,13 +48,48 @@ fn frame_location(body: &str) -> Option<&str> {
     let location = body.strip_prefix("async ").unwrap_or(body);
     // A space-open after a possible function name suggests a missing close.
     // Once inside a path, or in a group like "my (copy).js", it is literal.
-    if let Some((name, rest)) = location.split_once(" (")
+    if let Some((name, rest)) = split_name(location)
         && !name.contains('/')
         && !rest.split('/').next()?.contains(')')
     {
         return None;
     }
     checked_location(location)
+}
+
+// V8 prints names verbatim. With the final ')' removed, prefer the open
+// top-level group. If a literal ')' in the path closes it early, retain the
+// first candidate with a path separator or attached text. Later complete
+// filename groups must not displace it.
+fn split_name(text: &str) -> Option<(&str, &str)> {
+    let mut wrapper = None;
+    let mut literal = None;
+    let mut component = false;
+    let mut depth = 0usize;
+    for (i, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' if depth == 0 && text[..i].ends_with(' ') => {
+                wrapper = Some((&text[..i - 1], &text[i + 1..]));
+                depth = 1;
+            }
+            b'(' if depth > 0 => depth += 1,
+            b'/' if depth > 0 => component = true,
+            b')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if component || !text[i + 1..].starts_with(' ') {
+                        literal = literal.or(wrapper);
+                    }
+                    component = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        return wrapper;
+    }
+    literal.or(wrapper)
 }
 
 // Reject an unclosed wrapper at the source boundary, including a doubled
@@ -101,20 +136,41 @@ mod tests {
             "src/a)b.mjs",
             "a(b.mjs",
             "a)b.mjs",
+            "a)b (copy).mjs",
             "src/a (b.mjs",
             "my (copy).mjs",
+            "my (first) (second (copy)).mjs",
+            "file:///project/a)b (copy).mjs",
             "(copy)/a)b.mjs",
             "src/a)b (copy)/a(b.mjs",
+            "src/a) (copy).mjs",
         ] {
             check(&format!("    at {source}:2:9"), source, true);
             check(&format!("    at start ({source}:2:9)"), source, true);
             check(&format!("    at async {source}:2:9"), source, true);
             check(&format!("    at async start ({source}:2:9)"), source, true);
             check(&format!("    at async ({source}:2:9)"), source, true);
+            let name = "render (preview) (draft (local)) [as draw] (extra)";
+            check(&format!("    at {name} ({source}:2:9)"), source, true);
             check(&format!("{source}:2:9"), source, false);
             let literal = format!("async {source}");
             check(&format!("{literal}:2:9"), &literal, false);
         }
+        check(
+            "at render (preview) (https://example.org/start.mjs:2:9)",
+            "https://example.org/start.mjs",
+            true,
+        );
+        check(
+            "at async render (preview) (file:///project/main.mjs:2:9)",
+            "file:///project/main.mjs",
+            true,
+        );
+        check(
+            "at render (preview/v2).draw (https://example.org/start.mjs:2:9)",
+            "https://example.org/start.mjs",
+            true,
+        );
         check("async main.mjs:2:9", "async main.mjs", false);
         check("  a (b):c%23:2:9", "  a (b):c%23", false);
         check("at async (copy)/main.mjs:2:9", "(copy)/main.mjs", true);
@@ -131,6 +187,8 @@ mod tests {
             "main.mjs",
             "main.mjs:2",
             "at f (main.mjs:2:9",
+            "at render (preview) (main.mjs:2:9",
+            "at async render (preview) (file:///project/main.mjs:2:9",
             "at f (src/a)b.mjs:2:9",
             "at async (main.mjs:2:9",
             "at (main.mjs:2:9",
