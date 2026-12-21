@@ -1887,7 +1887,7 @@ Start both independently on main. One PR each under about 800 changed lines. Lin
   - `debug_breakpoint_progress` holds A's reply across newer selections. Apply only the latest desired lines after it settles, including a change back to the acknowledged set. A persistent rejection cannot starve B, loop, stall configurationDone or strand a queued step. Check one outstanding replacement per target, independent child and root results, bounded source and line state under repeated churn, both request maps drained and clean disconnect. Keep T195 and T206 and real Node, Chrome and packaged launches passing.
 
 ### T216 Compare receiver-generated Run names with the actual Node stack line
-- status: todo
+- status: done
 - needs: T209
 - crates: storm-run (tests/frame-collisions.mjs only), docs (run-frame-collisions.md)
 - scope: [T209 calls a renamed function without a receiver](https://github.com/harryy2510/openstorm/blob/8e46f7e158a70494e998c2ade8c730118b6d987f/crates/storm-run/tests/frame-collisions.mjs#L32-L38). Use the existing Linux Node 24.24.0 step to establish whether [V8's receiver, method and alias formatting](https://v8.dev/docs/stack-trace-api#appendix-stack-trace-format) produces [#248's attached group](https://github.com/harryy2510/openstorm/pull/248#issuecomment-7926462525) without putting the entire display name in the function.
