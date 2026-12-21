@@ -1,4 +1,4 @@
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -367,13 +367,21 @@ pub struct Editor {
     /// A save is writing. Saves of one buffer never overlap, so the saved
     /// version follows the order of the writes on disk.
     saving: bool,
+    /// An actual disk write can replace the version Undo just restored.
+    writing: Option<u64>,
+    /// Shared by splits. Unlike a buffer version this never rewinds on Undo.
+    edit_generation: Rc<Cell<u64>>,
     /// Cmd+S was pressed while a save was writing: save again when it ends.
     save_again: bool,
+    /// A queued close response expires with its request or any newer edit.
+    close_again: std::rc::Weak<u64>,
     path_move_pending: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
+    #[cfg(feature = "test-support")]
+    held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
@@ -493,12 +501,17 @@ impl Editor {
             focus_handle: cx.focus_handle(),
             saver: Rc::new(write_snapshot),
             saving: false,
+            writing: None,
+            edit_generation: Rc::default(),
             save_again: false,
+            close_again: std::rc::Weak::new(),
             path_move_pending: false,
             save_task: None,
             save_error: None,
             format_on_save: false,
             formatting: None,
+            #[cfg(feature = "test-support")]
+            held_format: None,
             format_error: None,
             highlighter,
             highlight_task: None,
@@ -531,6 +544,7 @@ impl Editor {
         cx.new(|cx| {
             let mut view = Self::with_document(self.buffer.clone(), self.path.clone(), cx);
             view.save_owner = Some(owner);
+            view.edit_generation = self.edit_generation.clone();
             view.input_order = self.input_order.clone();
             view.anchor = self.anchor;
             view.head = self.head;
@@ -651,14 +665,27 @@ impl Editor {
 
     /// Whether a save is writing or waiting for accepted input.
     pub fn is_saving(&self) -> bool {
-        self.saving || self.save_after_input
+        self.saving || self.save_after_input || self.close_again.strong_count() != 0
     }
 
     /// Check the document owner, including edits still waiting on a split's layout.
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
         let queued = |view: &Entity<Editor>| view.read(cx).queued_edit;
         let pending = self.pending_splits.iter().any(queued);
-        self.buffer.borrow().is_modified() || self.queued_edit || pending
+        let buffer = self.buffer.borrow();
+        let writing_other = self.writing.is_some_and(|v| v != buffer.version());
+        buffer.is_modified() || writing_other || self.queued_edit || pending
+    }
+
+    /// Identifies the input accepted by a close prompt, including queued edits.
+    pub fn edit_generation(&self) -> u64 {
+        self.edit_generation.get()
+    }
+
+    fn record_edit(&self) {
+        if !self.replaying {
+            self.edit_generation.set(self.edit_generation.get() + 1);
+        }
     }
 
     fn waiting_for_input(&self) -> bool {
@@ -668,6 +695,23 @@ impl Editor {
     /// Why the last save failed, until a save succeeds.
     pub fn save_error(&self) -> Option<&str> {
         self.save_error.as_deref()
+    }
+
+    /// Suspend a mounted test's write before running the normal saver and observers.
+    #[cfg(feature = "test-support")]
+    pub fn before_write<F>(&mut self, gate: impl Fn() -> F + 'static)
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let saver = Rc::clone(&self.saver);
+        self.saver = Rc::new(move |snapshot, path| {
+            let wait = gate();
+            let write = saver(snapshot, path);
+            Box::pin(async move {
+                wait.await?;
+                write.await
+            })
+        });
     }
 
     /// Observe the exact snapshot after a successful disk write, on the save worker.
@@ -905,6 +949,7 @@ impl Editor {
             self.publish_document(DocumentChange::Edit(edit), cx);
         }
         if let Some(range) = changed {
+            self.record_edit();
             self.horizontal.finish_edit(self.buffer.borrow().rope());
             self.set_caret(range.end, cx);
         }
@@ -1059,6 +1104,9 @@ impl Editor {
             ),
             _ => false,
         };
+        if edit {
+            self.record_edit();
+        }
         self.input.push_back(input);
         if !first && (!edit || self.queued_edit) {
             return;
@@ -1078,8 +1126,9 @@ impl Editor {
     }
 
     fn finish_input(&mut self, cx: &mut Context<Self>) {
-        if !self.waiting_for_input() && std::mem::take(&mut self.save_after_input) {
-            self.save(cx);
+        if !self.waiting_for_input() {
+            let save = std::mem::take(&mut self.save_after_input);
+            self.resume_save(save, cx);
         }
         cx.notify();
     }
@@ -1470,9 +1519,12 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Range<usize> {
+        let changed = !range.is_empty() || !text.is_empty();
+        if changed {
+            self.record_edit();
+        }
         let mut buffer = self.buffer.borrow_mut();
         let track = self.document_changes.is_some() || self.horizontal.has_index();
-        let changed = !range.is_empty() || !text.is_empty();
         let record = changed && (self.highlighter.is_some() || track);
         let coordinates = record.then(|| {
             let syntax = text_edit(buffer.rope(), range.clone(), text);
@@ -1742,6 +1794,20 @@ impl Editor {
         self.start_save(path, cx);
     }
 
+    /// Keep the returned input generation alive while closing this owner.
+    /// A close response must never redirect a queued write to newer input.
+    pub fn save_for_close(&mut self, cx: &mut Context<Self>) -> Rc<u64> {
+        let accepted = Rc::new(self.edit_generation());
+        if self.saving && self.writing.is_none() {
+            // Join the formatter without requesting another ordinary Save.
+            self.bind_format_close(&accepted, false);
+        } else {
+            self.close_again = Rc::downgrade(&accepted);
+            self.resume_save(false, cx);
+        }
+        accepted
+    }
+
     /// Keeps a save from writing the old path while the project moves this document.
     pub fn begin_path_move(&mut self) {
         debug_assert!(self.save_owner.is_none() && !self.saving && !self.path_move_pending);
@@ -1770,6 +1836,7 @@ impl Editor {
         self.save_again = false;
         let snapshot = self.buffer.borrow_mut().snapshot();
         let version = snapshot.version();
+        self.writing = Some(version);
         let write = cx.background_executor().spawn((self.saver)(snapshot, path));
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = write.await;
@@ -1780,6 +1847,7 @@ impl Editor {
 
     fn finish_save(&mut self, version: u64, result: io::Result<()>, cx: &mut Context<Self>) {
         self.saving = false;
+        self.writing = None;
         match result {
             Ok(()) => {
                 self.buffer.borrow_mut().mark_saved(version);
@@ -1790,11 +1858,28 @@ impl Editor {
                 self.save_error = Some(error.to_string());
             }
         }
-        if self.save_again {
-            self.save(cx);
-        }
+        let save = std::mem::take(&mut self.save_again);
+        self.resume_save(save, cx);
         self.publish_document(DocumentChange::Save, cx);
         cx.notify();
+    }
+
+    fn resume_save(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if self.saving || self.waiting_for_input() {
+            if explicit {
+                self.save(cx);
+            }
+            return;
+        }
+        let close = std::mem::take(&mut self.close_again)
+            .upgrade()
+            .filter(|accepted| **accepted == self.edit_generation());
+        if explicit || close.is_some() {
+            self.save(cx);
+            if let Some(accepted) = close {
+                self.bind_format_close(&accepted, !explicit);
+            }
+        }
     }
 
     #[cfg(feature = "scroll-work")]
