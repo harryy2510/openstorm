@@ -1598,7 +1598,7 @@ Start T188, T189 and T190 independently, one PR each under about 800 changed lin
 For each fix link the named regression failing on the old behavior and passing through production code in Linux and macOS Actions. Use controlled futures or barriers with bounded cleanup, no sleeps, live watcher timing or foreground waits. Link the exact PR head, tested merge, supplying main, run and attempt, named results and ordinary paired Mac report. Check typing, scroll, idle, RSS and saved-file indexing against unchanged D14 and D15. Keep all workloads, reference budgets and exact-head reviews. No new diagnostic captures.
 
 ### T188 Preserve a save link after its target disappears
-- status: todo
+- status: done
 - needs: T12
 - crates: storm-buffer (lib.rs and tests.rs)
 - scope: [File open keeps the link path](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L470-L480), and as [#1 noted](https://github.com/harryy2510/openstorm/pull/1#issuecomment-7676010105), [Snapshot::save](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-buffer/src/lib.rs#L136-L170) falls back to that path when [canonicalize](https://doc.rust-lang.org/std/fs/fn.canonicalize.html) returns NotFound and [rename](https://doc.rust-lang.org/std/fs/fn.rename.html) can replace the link. Use [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) to allow that fallback only for an absent entry, propagating other lookup errors before creating a temp file.
@@ -1615,7 +1615,7 @@ For each fix link the named regression failing on the old behavior and passing t
   - `reload_save_errors` checks missing and invalid UTF-8 files, failed save and recovery on the next event. Preserve save errors and local edits, flag unreadable disk and settle without polling. Keep one read and bounded pending state per owner, no retained snapshot per event or foreground file comparison even for a 5 MiB row. Retain T17 reload, tree and exclusion checks, Git and test gutter refresh and Local History ordering.
 
 ### T190 Protect Undo while a different snapshot is writing
-- status: todo
+- status: done
 - needs: T12, T17, T25, T27, T80
 - crates: storm-editor (editor.rs save state and tests), storm-app (lib.rs close, quit and editor_changed paths, mounted close tests)
 - scope: [Undo restores the old version](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-buffer/src/lib.rs#L458-L485) before [finish_save marks the written version](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-editor/src/editor.rs#L1768-L1798), so [the owner can report clean](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-editor/src/editor.rs#L653-L663) and bypass [close](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L1197-L1296) or [quit](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L265-L349). Protect that owner until settlement and consume a Save response only for its live close request.

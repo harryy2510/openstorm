@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D30 Close after a save (2026-12-21)
+
+- Undo can return to the last saved version while another snapshot is writing. Keep the owner protected until that write settles. Only successful writes advance the saved version.
+- A close response belongs to the accepted input across all splits. Count queued edits on receipt and include formatting requested by that save. Retire the request on new input, failure or a replacement prompt. An ordinary Save remains independent.
+- Track outstanding owners for window close and Quit. Each notification settles only its own entry. The final successful owner releases the request.
+
 ## D29 File changes across a save (2026-12-21)
 
 - A replacement can produce just one watcher batch before foreground save completion. Keep one pending read per document through the entire save queue. A later batch invalidates an outstanding read.

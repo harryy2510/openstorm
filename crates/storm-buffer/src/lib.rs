@@ -132,11 +132,19 @@ impl Snapshot {
 
     /// Writes to a temporary file beside the target, syncs it, then renames it
     /// over the target. Existing symlinks to files are saved through.
+    /// A dangling symlink returns an error and stays in place.
     /// This performs blocking I/O and belongs on a background executor.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let target = match fs::canonicalize(path) {
             Ok(target) => target,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Renaming over a dangling link would replace the link itself.
+                match fs::symlink_metadata(path) {
+                    Ok(_) => return Err(error),
+                    Err(lookup) if lookup.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+                    Err(lookup) => return Err(lookup),
+                }
+            }
             Err(error) => return Err(error),
         };
         let permissions = match fs::metadata(&target) {

@@ -49,7 +49,9 @@ Other calls verified there: `cx.dispatch_action(window.into(), Action)`, `cx.key
 
 Model-based property test (`crates/storm-buffer/tests/props.rs:47`): apply generated edits and group boundaries to the buffer and a plain `String` model. Keep a model state per undo group and compare the text after each edit, each undo and each redo. Check that both stacks are exhausted at the expected points.
 
-Concurrent save test (`crates/storm-buffer/src/tests.rs:200`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.
+For a disappearing save target, load through the link and remove only its referent after editing. [symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html) inspects the final entry even when following it fails. Compare the [read_link](https://doc.rust-lang.org/std/fs/fn.read_link.html) result as an OsStr to catch changes to the exact spelling. Restore the referent and retry the original snapshot (`crates/storm-buffer/src/tests.rs:155-209`).
+
+Concurrent save test (`crates/storm-buffer/src/tests.rs:303`): use `std::thread::scope` and a `Barrier` to release two snapshots onto one path. Require both calls to succeed and the final file to contain one complete version. Use a fresh directory per test to isolate permissions, symlinks and temp files.
 
 Benchmark (storm-buffer, `benches/load.rs`): a `harness = false` binary that builds its own input, times several runs, and prints one JSON line (`{"bench":"buffer_load","median_ms":...}`) for the perf harness to collect. No benchmark framework dependency.
 
@@ -103,6 +105,10 @@ Use `Context::observe` for settlement (gpui-pre 0.3.16 `src/app/context.rs:63-76
 When asserting split warnings after Undo, drain notifications before delivering the matching disk event. GPUI runs the tab observer before the later reload observer. In gpui-pre 0.3.16, `src/app.rs:2526-2531` dispatches via `retain` on subscriptions ordered by increasing ID (`src/subscription.rs:24-26,69-78,128-143`).
 
 ## Closing a source editor
+
+To hold a real format, call `Editor::hold_next_format` before Save. Drain GPUI, delay the split's next row and use `dispatch_keystroke` for Down and text. It leaves replay pending (gpui-pre 0.3.16 `src/app/test_context.rs:682-687`). Check the advanced edit generation and unchanged buffer before `Editor::release_format` delivers the worker result. Then drain and check disk, writer count and both views (`crates/storm-app/src/close_tests.rs:426-477`).
+
+To hold a real save, use `Editor::before_write` in a mounted test. Give each write its own futures-channel 0.3.34 oneshot (`src/oneshot.rs:104,341,458`). Release one sender and drain GPUI before inspecting disk, the tab and the next pending writer. The gate runs before the existing saver so success exercises normal snapshot writing and save observers (`crates/storm-app/src/close_tests.rs:36-62`).
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).
 
