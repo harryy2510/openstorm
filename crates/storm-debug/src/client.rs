@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 use crate::{Error, Message, MessageKind, Session};
 
+mod console;
+
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_BREAKPOINTS: usize = 256;
 pub(super) const MAX_TARGETS: usize = 16;
@@ -269,13 +271,11 @@ impl Publish {
     }
 
     fn console(&self, output: &str) {
+        let rows = console::prepare(output);
         self.update(|state| {
-            for line in output.lines().take(MAX_ROWS) {
-                if state.console.len() == MAX_CONSOLE_LINES {
-                    state.console.pop_front();
-                }
-                state.console.push_back(shorten(line).into());
-            }
+            let excess = (state.console.len() + rows.len()).saturating_sub(MAX_CONSOLE_LINES);
+            state.console.drain(..excess);
+            state.console.extend(rows);
         });
     }
 }

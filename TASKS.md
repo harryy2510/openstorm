@@ -1908,7 +1908,7 @@ Start T217 and T218 independently. Each gets one ready PR under about 800 change
   - Keep this test-only. No wrapper search, source choice, final wrapper close validation, lookup or production wiring. Leave [#248](https://github.com/harryy2510/openstorm/pull/248#issuecomment-7926498399), #237 and #229 open and blocked with branches, worktrees, findings and tests intact. No fifth round. T214 still needs T212, T213 and T202. T203 still needs T201, T202 and T204 and owns mounted clicks. T66 still requires T200 and T203.
 
 ### T218 Keep the newest Debug console lines across output bursts
-- status: todo
+- status: done
 - needs: T59, T176, T195, T206
 - crates: storm-debug (client.rs Publish::console, module declaration and a separate client/console.rs with tests)
 - scope: [The first 100 rows](https://github.com/harryy2510/openstorm/blob/c17f344f5eddb8a51e184f96bad6cd8ed99eec38/crates/storm-debug/src/client.rs#L271-L279) can hide a final diagnostic in one [DAP OutputEvent](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json). Prepare at most the newest 1,000 shortened lines on the worker before locking, then evict the oldest excess and append in order in one update, preserving event-local line semantics and inspection limits.
