@@ -4,6 +4,13 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D31 Choose one source from a Run frame (2026-12-21)
+
+- Run receives text. Different [CallSites](https://v8.dev/docs/stack-trace-api) produce [identical lines](https://github.com/harryy2510/openstorm/actions/runs/50883920436/job/157062400257#step:17:1) on Node 24.24.0, V8 13.6.233.17-node.66. The [formatter](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L864-L897) adds the name wrapper and async marker without escaping the fields. These choices deliberately exclude the competing readings in [#244](https://github.com/harryy2510/openstorm/blob/b005ed4aeedc10fc1430163594027b07af8a510f/docs/run-frame-collisions.md).
+- For `at render (preview/v2).draw (a)b.mjs:2:9)`, take `render (preview/v2).draw` as the name and `a)b.mjs` as the source. Keep literal parentheses and groups within a source. Reject `at render (preview/v2).draw (https://example.org/start.mjs:2:9` even though an anonymous script can print it. With the close, pass the whole HTTPS URL to the resolver for rejection.
+- Only after `at `, prefer the async marker in a bare frame. Keep `at async (source:2:9)` as a function named async. Resolve the file URL to its canonical project file and refuse HTTPS even with matching cwd files. Without the frame marker, keep both async-prefixed paths literal.
+- Choose once from syntax before any filesystem access. Never try another split or a literal fallback if the chosen source fails. The blocked reviews and production integration prerequisites remain in force.
+
 ## D30 Close after a save (2026-12-21)
 
 - Undo can return to the last saved version while another snapshot is writing. Keep the owner protected until that write settles. Only successful writes advance the saved version.

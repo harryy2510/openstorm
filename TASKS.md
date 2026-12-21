@@ -1841,3 +1841,34 @@ Start T209 and T210 independently. T211 waits for T210 and the ordinary-bounds w
 - crates: storm-app, .github/workflows, scripts/agent
 - scope: distinguish the project tree, active editor and tabs in both themes. Show file types, folder state and project-relative breadcrumbs. Give direct access to search, tool windows and file format without scanning the document during paint.
 - done when: pointer tests open search, preserve a dirty background tab on cancel, toggle the project tree and switch tools. Test breadcrumb context and file format. Keep the 50,000-entry tree virtualized and capture the native app in both themes in CI.
+
+### M4 Choose one Run source before file lookup
+
+D31 settles [T209's collisions](https://github.com/harryy2510/openstorm/blob/b005ed4aeedc10fc1430163594027b07af8a510f/docs/run-frame-collisions.md) from [Linux attempt 1](https://github.com/harryy2510/openstorm/actions/runs/50883920436/job/157062400257#step:17:1). Start T212 and T213 independently once T209 is done on main. T214 checks their combined decisions against T202. Use separate test-only modules in storm-run, one ready PR each under about 800 changed lines. No edits to T209's evidence or T210's scroll work. For each task link the named Actions results on Linux and macOS, exact head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Show each regression against the prior behavior and passing through the new helpers.
+
+Keep [T201 on #237](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922063156) and [T200 on #229](https://github.com/harryy2510/openstorm/pull/229#issuecomment-7919265020) blocked. Preserve both open PRs, branches, worktrees, tests and findings. No fifth attempt or credit toward either block. T203 alone owns production wiring and mounted clicks after T201, T202 and T204 are done on main. Keep every T203 requirement including #229's real child, decoys, canonical tab, exact caret and no jump on rejection. T66 still requires T200 and T203. Keep the existing T66 and T67 gates, D14, D15, workloads, controls and reference budgets unchanged.
+
+### T212 Select the location wrapper after a grouped function name
+- status: todo
+- needs: T54, T98, T209
+- crates: storm-run (session.rs test declaration, session/wrapper.rs and unit tests)
+- scope: Given the body after the frame marker and before the coordinate suffix, plus whether one final wrapper close followed the coordinates, select a borrowed source for a named call, indicate bare input or reject malformed syntax. Skip complete name groups including nested groups, aliases and attached member names before the location, then keep the source verbatim without balancing its filename or trying another split.
+- done when: `run_wrapper_choice` covers [both findings](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922017166). For `render (preview/v2).draw (a)b.mjs` with the final close, require exactly `a)b.mjs`. For the same name with `https://example.org/start.mjs`, reject a missing close and return the whole URL with a close. Repeat with changed names, nested slash groups, multiple groups, a different member and an async prefix. A slash inside a name group cannot establish a path. Prefer the later wrapper when the preceding balanced group continues directly into a dotted member and then a wrapper. Once a path starts, later space-open sequences belong to that path.
+  - `run_wrapper_literals` keeps `my (first) (second (copy)).mjs`, `src/a) (copy).mjs`, `(copy)/a)b.mjs`, `file:///project/a)b (copy).mjs` and `src/a (b.mjs` intact in named and anonymous frames. A group within a path or a filename suffix cannot become the wrapper. Check either literal parenthesis alone, doubled opens at the wrapper boundary, empty names, missing separators and extra closes. Count linear byte visits on 4,096-byte inputs with repeated groups, including malformed endings. No recursion, URL parsing or I/O.
+
+### T213 Distinguish frame markers from literal async paths
+- status: todo
+- needs: T54, T98, T209
+- crates: storm-run (lib.rs test declaration, frame_fields.rs and unit tests)
+- scope: Split the final coordinate pair once, retaining a borrowed body, frame flag and final-close flag for T212. Provide the bare-frame rule separately so T214 can check for a named wrapper before consuming one async marker.
+- done when: `run_frame_fields` checks indentation, trailing whitespace, both flags and (1, 8) at 2:9. Preserve the name in `at async (file:///project/main.mjs:2:9)` for wrapper selection. For bare frames strip exactly one `async ` after `at ` from the file and HTTPS cases, `async async main.mjs` and `async (copy)/main.mjs`. Without `at ` preserve the entire source including leading spaces, async, parentheses, Unicode, percent signs and colons.
+  - `run_frame_suffix` rejects missing or empty fields, signs, zero, nondecimal digits and overflow independently on both axes, a second wrapper close and Promise index output. Check the largest valid pair, an empty bare source after stripping and a 4,096-byte line with thousands of colons. Require checked zero-based conversion, original slices, bounded linear work and no lookup.
+
+### T214 Check the selected Run source against competing project files
+- status: todo
+- needs: T212, T213, T202
+- crates: storm-run (session.rs test declaration, session/frame.rs and unit tests)
+- scope: Compose T213 and T212 behind the [test-only parse interface](https://github.com/harryy2510/openstorm/blob/3fb21ff92bfbc25a59fc0654e77e112cc8e15ca3/crates/storm-run/src/session/frame.rs#L1-L28). Exercise the selected slice and flag directly with T202 in tests, leaving SourceLocation::resolve and RunPanel untouched.
+- done when: Retain every #237 `run_frame_syntax` and `run_frame_bounds` assertion and add both exact review lines. Require the selected filename, true and (1, 8), None for the missing close and the complete named HTTPS source before rejection. Check named async calls and the function named async across the same matrix. Retain all T202 controls.
+  - `run_competing_sources` plants both T209 filenames in a nested cwd. Require only canonical `a)b.mjs` at (1, 8), then remove it while leaving the longer file and require no result. Test complete and incomplete HTTPS with decoys for the full body, wrong split and URL. Count zero resolver calls on syntax failure and exactly one on a selected source, even on rejection.
+  - `run_competing_async` plants [both literal async-prefixed decoys](https://github.com/harryy2510/openstorm/pull/229#issuecomment-7919222735) alongside a real module under a project with spaces. Require the canonical module at (1, 8) for the frame file URL, None for framed HTTPS and each decoy's own canonical file without `at `. Repeat with a missing module and an escaping symlink, without fallback. Keep T203's separate end-to-end checks pending.
