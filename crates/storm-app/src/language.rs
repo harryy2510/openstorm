@@ -314,6 +314,10 @@ impl MainWindow {
                     Some(snapshot) => session.sync(&path, snapshot.text()),
                     None => session.close(&path),
                 };
+                #[cfg(all(test, unix))]
+                if matches!(result, Err(storm_lsp::Error::Busy)) {
+                    restart::saturated(&configuration.root, "sync");
+                }
                 if reused && matches!(result, Err(storm_lsp::Error::Closed)) {
                     return Err(BatchError::Disconnected(requests));
                 }

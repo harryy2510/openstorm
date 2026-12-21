@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 
 signal.alarm(30)
@@ -29,6 +30,7 @@ def record(event):
 
 stream = sys.stdin.buffer
 while line := stream.readline():
+    signal.alarm(30)
     length = int(line.split(b":")[1])
     while stream.readline().strip():
         pass
@@ -48,6 +50,11 @@ while line := stream.readline():
             # Make an accidental retry observable without an unbounded crash loop.
             mode.write_text("answer")
             break
+        if mode.read_text() in ("pause", "stuck"):
+            gate = socket.socket(socket.AF_UNIX)
+            Path("gate").unlink(missing_ok=True)
+            gate.bind("gate")
+            gate.listen()
         response["result"] = {"capabilities": {
             "positionEncoding": "utf-16", "textDocumentSync": 1,
         }}
@@ -65,3 +72,6 @@ while line := stream.readline():
     body = json.dumps(response).encode()
     sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
     sys.stdout.buffer.flush()
+    if method == "initialize" and mode.read_text() in ("pause", "stuck"):
+        gate.accept()[0].close()
+        gate.close()

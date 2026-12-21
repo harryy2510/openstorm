@@ -256,3 +256,86 @@ async fn language_restart_guards(cx: &mut TestAppContext) {
     assert_eq!(app.events().len(), 12);
     app.finish();
 }
+
+// Release the peer only after the actual bounded queue refused a message.
+pub(super) fn saturated(root: &Path, operation: &str) {
+    if !root.join("gate").exists() || root.join("full").exists() {
+        return;
+    }
+    fs::write(root.join("full"), operation).unwrap();
+    if fs::read_to_string(root.join("mode")).unwrap() == "pause" {
+        std::os::unix::net::UnixStream::connect(root.join("gate")).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn language_restart_backpressure(cx: &mut TestAppContext) {
+    let mut app = Mounted::new(cx).await;
+    let mut expected = BTreeMap::new();
+    for index in 0..40 {
+        let name = match index {
+            0 => "a.ts".to_owned(),
+            1 => "b.ts".to_owned(),
+            _ => format!("file{index}.ts"),
+        };
+        if index >= 2 {
+            app.open(&name, "");
+        }
+        let mut text = format!("{SOURCE}\n// {name}\n");
+        text.push_str(&" ".repeat(256 * 1024 - text.len()));
+        app.edit(&name, &text);
+        expected.insert(name, text);
+    }
+
+    for (count, operation) in [(40, "sync"), (33, "request")] {
+        if count == 33 {
+            for index in 33..40 {
+                let name = format!("file{index}.ts");
+                expected.remove(&name);
+                let path = app.root.join(name);
+                app.update(|view, cx| view.close_path(view.panes.active(), path, cx));
+            }
+            app.cx.run_until_parked();
+        }
+        app.disconnect();
+        app.mode("pause");
+        let pid = app.answer(true);
+        let full = app.root.join("full");
+        assert_eq!(fs::read_to_string(&full).unwrap(), operation);
+        fs::remove_file(full).unwrap();
+        let events = app.events();
+        let offset = if count == 40 { 2 } else { 5 };
+        assert_eq!(events.len(), offset + 2);
+        assert_eq!(events[offset], json!(["init", pid]));
+        let hover = &events[offset + 1];
+        assert_eq!(hover[0], "hover");
+        assert_eq!(hover[1], pid);
+        assert_eq!(hover[2], json!({"line": 1, "character": 8}));
+        let opens = hover[3].as_array().unwrap();
+        assert_eq!(opens.len(), count);
+        for (open, (name, text)) in opens.iter().zip(&expected) {
+            assert_eq!(open[0].as_str(), Some(name.as_str()));
+            assert!(open[1].as_str() == Some(text.as_str()), "{name}");
+        }
+    }
+
+    app.disconnect();
+    app.mode("stuck");
+    let started = std::time::Instant::now();
+    app.hold();
+    let mut reply = app.queue();
+    app.release();
+    assert!(started.elapsed() < IO_TIMEOUT * 2);
+    assert!(matches!(
+        reply.try_recv(),
+        Err(_) | Ok(Some(Err(Error::Timeout)))
+    ));
+    app.update(|view, _| {
+        assert!(view.language.running.is_none());
+        assert!(!view.language.live());
+    });
+    assert_eq!(app.events().len(), 9);
+    app.mode("answer");
+    app.answer(true); // The next peer checks that the stuck child was reaped.
+    app.finish();
+}
