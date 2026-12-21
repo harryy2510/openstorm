@@ -72,13 +72,34 @@ impl Input<'_> {
         let method = *i;
         while let Some(byte) = self.byte(*i) {
             *i += 1;
-            if byte == b']' {
-                return *i > method + 1
-                    && self.byte(*i) == Some(b' ')
-                    && self.byte(*i + 1) == Some(b'(');
+            // The key is unescaped, so a ']' alone may belong to it.
+            if byte == b']'
+                && *i > method + 1
+                && self.byte(*i) == Some(b' ')
+                && self.byte(*i + 1) == Some(b'(')
+            {
+                return true;
             }
         }
         false
+    }
+
+    // A dotted suffix can extend a name only if every segment has text.
+    fn members(&mut self, i: &mut usize) -> bool {
+        let mut empty = true;
+        *i += 1;
+        for ch in self.text[*i..].chars() {
+            *self.visits += ch.len_utf8();
+            if ch.is_whitespace() || ch == '/' {
+                break;
+            }
+            if ch == '.' && empty {
+                return false;
+            }
+            empty = ch == '.';
+            *i += ch.len_utf8();
+        }
+        !empty
     }
 
     // The cursor only advances. Slashes inside a complete name group
@@ -159,10 +180,10 @@ fn scan<'a>(body: &'a str, closed: bool, visits: &mut usize) -> Option<Wrapper<'
             path = None;
         }
         let dotted = input.byte(i) == Some(b'.');
-        if dotted {
-            while !matches!(input.byte(i), None | Some(b' ' | b'/')) {
-                i += 1;
-            }
+        if dotted && !input.members(&mut i) {
+            wrapper = path.or(wrapper);
+            incomplete = slash || path.is_some();
+            break;
         }
 
         // Check the same alias boundary after a group and after a member.
@@ -239,11 +260,13 @@ mod tests {
                 "/preview/v2",
             ] {
                 for member in ["", ".paint.layer"] {
-                    let name = format!("{prefix}render ({group}){member} [as draw]");
-                    named(&name, url);
-                    named(&name, "a).mjs");
-                    named(&name, "/project/a) (copy).mjs");
-                    assert_eq!(select(&format!("{name} ({url}"), false), None, "{name}");
+                    for key in ["draw", "draw[0]", "a]b]c", "draw] layer"] {
+                        let name = format!("{prefix}render ({group}){member} [as {key}]");
+                        named(&name, url);
+                        named(&name, "a).mjs");
+                        named(&name, "/project/a) (copy).mjs");
+                        assert_eq!(select(&format!("{name} ({url}"), false), None, "{name}");
+                    }
                 }
             }
         }
@@ -259,6 +282,8 @@ mod tests {
             "render (/preview/v2).draw",
             "render (./preview/v2).draw",
             "render (../preview/v2).draw",
+            "render (./preview/v2).paint.layer",
+            "render (preview/v2).描画.layer",
         ] {
             for source in [
                 "a)b.mjs",
@@ -302,6 +327,14 @@ mod tests {
                 "../src/a)",
                 "src/a)",
             ] {
+                for suffix in [".", "..", "..draw", ".draw.", ".draw..layer", ".\t"] {
+                    for alias in ["", " [as draw]", " [as draw[0]]"] {
+                        let source = format!("{path}{suffix}{alias} (b.mjs");
+                        named(name, &source);
+                        let body = format!("{name} ({source}");
+                        assert_eq!(select(&body, false), None, "{body}");
+                    }
+                }
                 for suffix in ["", ".mjs"] {
                     for text in [
                         "[draft]",
@@ -310,6 +343,7 @@ mod tests {
                         "[as draw]more",
                         "[aside]",
                         "[as draw] extra",
+                        "[as draw[0]]more",
                     ] {
                         let source = format!("{path}{suffix} {text} (copy).mjs");
                         named(name, &source);
@@ -415,6 +449,14 @@ mod tests {
         let body = format!("{} ({malformed}", "x".repeat(4096 - malformed.len() - 2));
         let mut visits = 0;
         let expected = Some(Wrapper::Named(&malformed));
+        assert_eq!(scan(&body, true, &mut visits), expected);
+        assert!((4096..=8 * 4096).contains(&visits), "{visits}");
+
+        let brackets = "]".repeat(4000);
+        let tail = format!(" (./v2) [as {brackets}] (a).mjs");
+        let body = format!("{}{tail}", "x".repeat(4096 - tail.len()));
+        let mut visits = 0;
+        let expected = Some(Wrapper::Named("a).mjs"));
         assert_eq!(scan(&body, true, &mut visits), expected);
         assert!((4096..=8 * 4096).contains(&visits), "{visits}");
 
