@@ -34,35 +34,54 @@ fn position(value: &str) -> Option<usize> {
     value.parse::<usize>().ok()?.checked_sub(1)
 }
 
+fn rooted(source: &str) -> bool {
+    source.starts_with('/')
+        || source
+            .get(.."file:/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:/"))
+}
+
+fn named_location(body: &str, index: usize) -> Option<&str> {
+    // The name can itself be "async".
+    let name = body[..index].strip_suffix(' ')?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    body[index + 1..].strip_suffix(')')
+}
+
 fn frame_location(body: &str) -> Option<&str> {
-    // Match the outer wrapper from the right so parentheses in paths stay literal.
-    // Test for a named frame before consuming async, which can itself be the name.
-    let wrapped = body.ends_with(')');
+    // Node leaves parentheses literal in paths. Once the source is unambiguous,
+    // only the final ')' of a named frame belongs to the wrapper.
+    let anonymous = body.strip_prefix("async ").unwrap_or(body);
+    if rooted(anonymous) {
+        return Some(anonymous);
+    }
+
     let mut depth = 0usize;
-    let mut location = None;
-    for (index, byte) in body.bytes().enumerate().rev() {
+    let mut opening = None;
+    for (index, byte) in body.bytes().enumerate() {
         match byte {
-            b')' => depth += 1,
             b'(' => {
-                depth = depth.checked_sub(1)?;
-                if wrapped && depth == 0 && location.is_none() {
-                    let name = body[..index].strip_suffix(' ')?;
-                    if name.trim().is_empty() {
-                        return None;
+                if depth == 0 {
+                    opening = Some(index);
+                    if body[..index].ends_with(' ') && rooted(&body[index + 1..]) {
+                        return named_location(body, index);
                     }
-                    location = Some(&body[index + 1..body.len() - 1]);
                 }
+                depth += 1;
             }
+            b')' => depth = depth.checked_sub(1)?,
             _ => {}
         }
     }
     if depth != 0 {
         return None;
     }
-    if wrapped {
-        return location;
+    if body.ends_with(')') {
+        return named_location(body, opening?);
     }
-    Some(body.strip_prefix("async ").unwrap_or(body))
+    Some(anonymous)
 }
 
 #[cfg(test)]
@@ -83,6 +102,11 @@ mod tests {
     fn run_frame_syntax() {
         for source in [
             "file:///project/my%20app.mjs",
+            "file:///project/a(b.mjs",
+            "file:///project/a)b.mjs",
+            "FiLe:///project/a(b.mjs",
+            "/project/a (b.mjs",
+            "/project/a)b.mjs",
             "https://example.org/start.mjs",
             "/tmp/日本語 (copy)/part:one%20.mjs",
             "./relative (a (b))/main.mjs",
@@ -112,6 +136,9 @@ mod tests {
             "main.mjs",
             "main.mjs:2",
             "at f (main.mjs:2:9",
+            "at f (file:///project/a(b.mjs:2:9",
+            "at f (/project/a)b.mjs:2:9",
+            "at f (/project/a)b.mjs:2:9))",
             "at f main.mjs:2:9)",
             "at f(main.mjs:2:9)",
             "at (main.mjs:2:9)",
