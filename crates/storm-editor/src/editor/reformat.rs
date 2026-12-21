@@ -123,7 +123,14 @@ impl Editor {
             && !cancel.load(Ordering::Relaxed);
         if current {
             match result {
-                Ok(result) => self.apply_format(result, cx),
+                Ok(result) => {
+                    let generation = self.edit_generation();
+                    self.apply_format(result, cx);
+                    if save_to.is_some() {
+                        // Formatting is part of the accepted save, not new input.
+                        self.edit_generation.set(generation);
+                    }
+                }
                 Err(error) => self.format_error = Some(error),
             }
         }

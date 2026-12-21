@@ -255,25 +255,70 @@ fn open_windows(cx: &App) -> Vec<WindowHandle<MainWindow>> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum QuitState {
     Prompt,
-    Saving,
+    Saving(CloseWrites),
     Idle,
 }
 
 impl Global for QuitState {}
 
-fn quit(cx: &mut App) {
-    if cx
-        .try_global::<QuitState>()
-        .is_some_and(|state| *state != QuitState::Idle)
+#[derive(Default, PartialEq, Eq)]
+struct CloseWrites(HashMap<gpui_kit::EntityId, std::rc::Rc<u64>>);
+
+#[derive(Clone, Copy)]
+struct SaveStatus {
+    owner: gpui_kit::EntityId,
+    generation: u64,
+    modified: bool,
+    saving: bool,
+    failed: bool,
+}
+
+impl SaveStatus {
+    // None waits for settlement, false retires the request permanently.
+    fn settled(self, accepted: u64) -> Option<bool> {
+        if self.generation != accepted {
+            Some(false)
+        } else if self.saving {
+            None
+        } else {
+            Some(!self.modified && !self.failed)
+        }
+    }
+}
+
+impl CloseWrites {
+    fn observe(&mut self, status: SaveStatus) -> Option<bool> {
+        let Some(accepted) = self.0.get(&status.owner) else {
+            return status.modified.then_some(false);
+        };
+        if !status.settled(**accepted)? {
+            return Some(false);
+        }
+        self.0.remove(&status.owner);
+        self.0.is_empty().then_some(true)
+    }
+}
+
+fn request_quit(cx: &mut App) {
+    #[cfg(test)]
     {
+        cx.default_global::<close_tests::QuitRequests>().0 += 1;
+    }
+    cx.quit();
+}
+
+fn quit(cx: &mut App) {
+    if cx.try_global::<QuitState>() == Some(&QuitState::Prompt) {
         return;
     }
+    // A repeated Quit asks again. Cancel must supersede the first Save.
+    cx.set_global(QuitState::Idle);
     if open_windows(cx).into_iter().any(|handle| {
         handle
-            .update(cx, |view, _, _| view.file_move_pending())
+            .update(cx, |view, _, _| view.file_move_pending() || view.prompt_open)
             .unwrap_or(false)
     }) {
         return;
@@ -284,7 +329,7 @@ fn quit(cx: &mut App) {
             .unwrap_or(false)
     });
     let Some(handle) = dirty_window else {
-        cx.quit();
+        request_quit(cx);
         return;
     };
     cx.set_global(QuitState::Prompt);
@@ -304,50 +349,27 @@ fn quit(cx: &mut App) {
         };
         cx.update(|cx| match answer {
             Some(0) => {
-                cx.set_global(QuitState::Saving);
+                let mut writes = CloseWrites::default();
                 for handle in open_windows(cx) {
-                    handle.update(cx, |view, _, cx| view.save_modified(cx)).ok();
+                    handle
+                        .update(cx, |view, _, cx| view.save_for_close(&mut writes, cx))
+                        .ok();
                 }
-                finish_quit(cx);
+                if writes.0.is_empty() {
+                    cx.set_global(QuitState::Idle);
+                    request_quit(cx);
+                } else {
+                    cx.set_global(QuitState::Saving(writes));
+                }
             }
-            Some(1) => cx.quit(),
+            Some(1) => {
+                cx.set_global(QuitState::Idle);
+                request_quit(cx);
+            }
             _ => cx.set_global(QuitState::Idle),
         });
     })
     .detach();
-}
-
-fn finish_quit(cx: &mut App) {
-    if cx.try_global::<QuitState>() != Some(&QuitState::Saving) {
-        return;
-    }
-    let mut dirty = false;
-    for handle in open_windows(cx) {
-        let status = handle.update(cx, |view, _, cx| {
-            let mut modified = false;
-            for editor in view.editors.values() {
-                let editor = editor.read(cx);
-                if editor.has_unsaved_changes(cx) {
-                    if !editor.is_saving() {
-                        return (true, true);
-                    }
-                    modified = true;
-                }
-            }
-            (modified, false)
-        });
-        if let Ok((modified, stopped)) = status {
-            if stopped {
-                cx.set_global(QuitState::Idle);
-                return;
-            }
-            dirty |= modified;
-        }
-    }
-    if !dirty {
-        cx.set_global(QuitState::Idle);
-        cx.quit();
-    }
 }
 
 enum WatchRequest {
@@ -657,9 +679,9 @@ pub struct MainWindow {
     /// A save prompt is open, so another one is not stacked on it.
     prompt_open: bool,
     /// Tabs whose close waits for their save to finish.
-    closing_after_save: HashMap<PathBuf, PaneId>,
+    closing_after_save: HashMap<PathBuf, (PaneId, std::rc::Rc<u64>)>,
     /// Close this window once every modified tab has been saved.
-    close_after_save: bool,
+    close_after_save: Option<CloseWrites>,
     /// Files being re-read after a change on disk. The value is whether
     /// another change came in meanwhile, so the file is read once more.
     reloading: HashMap<PathBuf, bool>,
@@ -740,7 +762,7 @@ impl MainWindow {
             close_requested: false,
             prompt_open: false,
             closing_after_save: HashMap::new(),
-            close_after_save: false,
+            close_after_save: None,
             reloading: HashMap::new(),
             watched: Vec::new(),
             _appearance: appearance,
@@ -941,15 +963,17 @@ impl MainWindow {
     /// An editor changed: update its tab's modified state, and finish what
     /// waited for a save.
     fn editor_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let (modified, failed) = match self.editors.get(path) {
-            Some(editor) => {
-                let editor = editor.read(cx);
-                (
-                    editor.has_unsaved_changes(cx),
-                    editor.save_error().is_some(),
-                )
-            }
-            None => return,
+        let Some(owner) = self.editors.get(path) else {
+            return;
+        };
+        let editor = owner.read(cx);
+        let modified = editor.has_unsaved_changes(cx);
+        let status = SaveStatus {
+            owner: owner.entity_id(),
+            generation: editor.edit_generation(),
+            modified,
+            saving: editor.is_saving(),
+            failed: editor.save_error().is_some(),
         };
         // Dirty buffers show only the filename in every breadcrumb. The editor
         // paints each edit itself. Only a dirty transition or a clean buffer's
@@ -960,21 +984,33 @@ impl MainWindow {
         }
         if !modified {
             self.forget_moved_disk_text(path);
-            if let Some(pane) = self.closing_after_save.remove(path) {
+        }
+        if let Some((pane, accepted)) = self.closing_after_save.get(path)
+            && let Some(close) = status.settled(**accepted)
+        {
+            let pane = *pane;
+            self.closing_after_save.remove(path);
+            if close {
                 self.close_path(pane, path.to_path_buf(), cx);
             }
-        } else if failed {
-            // The save failed: the tab stays open and so does the app.
-            self.closing_after_save.remove(path);
-            self.close_after_save = false;
         }
-        if self.close_after_save && !self.has_unsaved_changes(cx) {
-            self.close_after_save = false;
-            self.close_requested = true;
-            cx.notify();
+        if let Some(writes) = &mut self.close_after_save
+            && let Some(close) = writes.observe(status)
+        {
+            self.close_after_save = None;
+            if close {
+                self.close_requested = true;
+                cx.notify();
+            }
         }
-        if cx.try_global::<QuitState>() == Some(&QuitState::Saving) {
-            cx.defer(finish_quit);
+        if matches!(cx.try_global::<QuitState>(), Some(QuitState::Saving(_)))
+            && let QuitState::Saving(writes) = cx.global_mut::<QuitState>()
+            && let Some(done) = writes.observe(status)
+        {
+            cx.set_global(QuitState::Idle);
+            if done {
+                request_quit(cx);
+            }
         }
     }
 
@@ -1166,6 +1202,18 @@ impl MainWindow {
         }
     }
 
+    fn save_for_close(&mut self, writes: &mut CloseWrites, cx: &mut Context<Self>) {
+        self.closing_after_save.clear();
+        self.close_after_save = None;
+        for owner in self.editors.values() {
+            let editor = owner.read(cx);
+            if editor.has_unsaved_changes(cx) {
+                let accepted = owner.update(cx, Editor::save_for_close);
+                writes.0.insert(owner.entity_id(), accepted);
+            }
+        }
+    }
+
     fn close_path(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
         if self.moving_file(&path) || !self.panes.close(pane, &path) {
             return;
@@ -1252,13 +1300,19 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt_open {
+        if self.prompt_open || cx.try_global::<QuitState>() == Some(&QuitState::Prompt) {
             return;
         }
+        cx.set_global(QuitState::Idle);
+        self.close_after_save = None;
+        self.closing_after_save.clear();
         self.prompt_open = true;
-        let message = match &path {
-            Some((_, path)) => format!("Save changes to {}?", path.display()),
-            None => "Save changes before closing the window?".into(),
+        let (target, message) = match &path {
+            Some((_, path)) => (
+                Some(self.editors[path].entity_id()),
+                format!("Save changes to {}?", path.display()),
+            ),
+            None => (None, "Save changes before closing the window?".into()),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -1271,6 +1325,13 @@ impl MainWindow {
             let answer = answer.await.ok();
             this.update(cx, |this, cx| {
                 this.prompt_open = false;
+                if let Some((pane, path)) = &path {
+                    let owner = this.editors.get(path).map(Entity::entity_id);
+                    let tabs = this.panes.tabs(*pane);
+                    if owner != target || !tabs.is_some_and(|tabs| tabs.contains(path)) {
+                        return;
+                    }
+                }
                 match (answer, path) {
                     (Some(0), Some((pane, path)))
                         if this
@@ -1278,13 +1339,14 @@ impl MainWindow {
                             .get(&path)
                             .is_some_and(|editor| editor.read(cx).has_unsaved_changes(cx)) =>
                     {
-                        this.closing_after_save.insert(path.clone(), pane);
-                        this.editors[&path].update(cx, Editor::save);
+                        let accepted = this.editors[&path].update(cx, Editor::save_for_close);
+                        this.closing_after_save.insert(path, (pane, accepted));
                     }
                     (Some(0 | 1), Some((pane, path))) => this.close_path(pane, path, cx),
                     (Some(0), None) if this.has_unsaved_changes(cx) => {
-                        this.close_after_save = true;
-                        this.save_modified(cx);
+                        let mut writes = CloseWrites::default();
+                        this.save_for_close(&mut writes, cx);
+                        this.close_after_save = Some(writes);
                     }
                     (Some(0 | 1), None) => {
                         this.close_requested = true;

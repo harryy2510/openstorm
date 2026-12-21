@@ -1615,7 +1615,7 @@ For each fix link the named regression failing on the old behavior and passing t
   - `reload_save_errors` checks missing and invalid UTF-8 files, failed save and recovery on the next event. Preserve save errors and local edits, flag unreadable disk and settle without polling. Keep one read and bounded pending state per owner, no retained snapshot per event or foreground file comparison even for a 5 MiB row. Retain T17 reload, tree and exclusion checks, Git and test gutter refresh and Local History ordering.
 
 ### T190 Protect Undo while a different snapshot is writing
-- status: todo
+- status: done
 - needs: T12, T17, T25, T27, T80
 - crates: storm-editor (editor.rs save state and tests), storm-app (lib.rs close, quit and editor_changed paths, mounted close tests)
 - scope: [Undo restores the old version](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-buffer/src/lib.rs#L458-L485) before [finish_save marks the written version](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-editor/src/editor.rs#L1768-L1798), so [the owner can report clean](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-editor/src/editor.rs#L653-L663) and bypass [close](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L1197-L1296) or [quit](https://github.com/harryy2510/openstorm/blob/77145d7a653c2d8a5c1c29020a56b217b7ba8425/crates/storm-app/src/lib.rs#L265-L349). Protect that owner until settlement and consume a Save response only for its live close request.
