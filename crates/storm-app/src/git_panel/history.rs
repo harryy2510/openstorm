@@ -3,6 +3,9 @@ use storm_git::{CommitSummary, HistoryCursor, LineBlame, MAX_COMPARISON_BYTES};
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone)]
 pub(super) enum Action {
     Open { file_only: bool },
@@ -230,9 +233,19 @@ impl MainWindow {
         let worker = cx.background_executor().spawn(async move {
             storm_git::history_page(&root, path.as_deref(), cursor, &worker_cancel)
         });
+        let retired = Arc::clone(&cancel);
+        #[cfg(test)]
+        let hold = cx.default_global::<tests::Delivery>().0.take();
         let task = cx.spawn(async move |this, cx| {
             let result = worker.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.pause(result.is_ok()).await;
+            }
             this.update(cx, |this, cx| {
+                if retired.load(Ordering::Acquire) {
+                    return;
+                }
                 this.git.history_request = None;
                 panel.update(cx, |panel, cx| {
                     let Some(history) = &mut panel.history else {
@@ -312,9 +325,19 @@ impl MainWindow {
                 Err(error) => Err(error.to_string()),
             }
         });
+        let retired = Arc::clone(&cancel);
+        #[cfg(test)]
+        let hold = cx.default_global::<tests::Delivery>().0.take();
         let task = cx.spawn(async move |this, cx| {
             let result = worker.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.pause(result.is_ok()).await;
+            }
             this.update(cx, |this, cx| {
+                if retired.load(Ordering::Acquire) {
+                    return;
+                }
                 this.git.diff_request = None;
                 panel.update(cx, |panel, cx| {
                     match result {
@@ -384,11 +407,21 @@ impl MainWindow {
                 .count();
             storm_git::blame_line(&root, &path, &saved_text, line, &worker_cancel)
         });
+        let retired = Arc::clone(&cancel);
+        #[cfg(test)]
+        let hold = cx.default_global::<tests::Delivery>().0.take();
         self.git.blame_request = Some(PendingGit {
             cancel,
             _task: cx.spawn_in(window, async move |this, cx| {
                 let result = worker.await;
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    hold.pause(result.is_ok()).await;
+                }
                 this.update_in(cx, |this, window, cx| {
+                    if retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     this.git.blame_request = None;
                     if this.editor() != Some(&editor)
                         || this.tabs().active_path() != Some(absolute.as_path())
