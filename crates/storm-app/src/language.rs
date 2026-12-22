@@ -169,7 +169,10 @@ impl MainWindow {
     }
 
     fn retire_language(&mut self, server: ProjectSession, cx: &mut Context<Self>) {
-        let shutdown = cx.background_spawn(async move { server.shutdown(IO_TIMEOUT) });
+        let shutdown = async move { server.shutdown(IO_TIMEOUT) };
+        #[cfg(all(test, unix))]
+        let shutdown = demand::schedule(shutdown, self.language.threaded_batch.take());
+        let shutdown = cx.background_spawn(shutdown);
         self.language.running = Some(cx.spawn(async move |entity, cx| {
             let _ = shutdown.await;
             let _ = entity.update(cx, |view, cx| {

@@ -2036,7 +2036,7 @@ Start T224, T225 and T226 independently in separate storm-app modules. Each gets
   - `problems_focus_guards` edits while away and separately closes or reopens the same path at equal version with different text. Only current eligible owners may publish. Verify no duplicate diagnostics or retry loop on repeated focus, persistent server failure or no configured server. Keep lint available, one job per project, the 48 pending and 512 KiB limits and T93 cancellation and teardown.
 
 ### T226 Suspend all background language sessions before evicting indexes
-- status: todo
+- status: done
 - needs: T45, T65, T185, T220, T221
 - crates: storm-app (project_runtime.rs and its tests)
 - scope: The [warning loop](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L46-L50) can [evict both indexes](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L166-L173) before the next background window receives its stop request. Under SPEC Multi-project model, issue every eligible suspension first, then evict background indexes, keeping [shutdown and reaping asynchronous](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/language.rs#L153-L173).
