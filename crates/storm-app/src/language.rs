@@ -26,6 +26,8 @@ type Dispatch = Box<dyn FnOnce(&mut ProjectSession) -> Result<(), storm_lsp::Err
 struct LanguageJob {
     path: PathBuf,
     source: Rope,
+    retry_after_start: bool,
+    cancelled: Box<dyn Fn() -> bool + Send>,
     dispatch: Dispatch,
 }
 
@@ -33,6 +35,19 @@ enum BatchError {
     // Only jobs that have never been dispatched can cross a restart.
     Disconnected(VecDeque<LanguageJob>),
     Failed(storm_lsp::Error),
+}
+
+impl BatchError {
+    fn disconnected(reused: bool, mut unsent: VecDeque<LanguageJob>) -> Self {
+        if !reused {
+            // A successful start gets one further recovery per unsent job.
+            // New arrivals can have a different allowance from this tail.
+            unsent.retain_mut(|job| std::mem::take(&mut job.retry_after_start));
+        }
+        // Forced sync can own no jobs while its caller queues a hover.
+        // Decide whether to reopen only after merging that queue.
+        Self::Disconnected(unsent)
+    }
 }
 
 impl From<storm_lsp::Error> for BatchError {
@@ -230,16 +245,19 @@ impl MainWindow {
             self.language.requests.pop_front();
         }
         let source = self.editors.get(&path)?.read(cx).buffer().rope().clone();
+        let sender = Arc::new(sender);
+        let owner = Arc::downgrade(&sender);
+        let cancelled = move || owner.upgrade().is_none_or(|tx| tx.is_canceled());
         self.language.requests.push_back(LanguageJob {
             path: path.clone(),
             source,
+            retry_after_start: true,
+            cancelled: Box::new(cancelled.clone()),
             dispatch: Box::new(move |session| {
                 if sender.is_canceled() {
                     return Ok(());
                 }
-                let sender = Arc::new(sender);
-                let owner = Arc::downgrade(&sender);
-                session.cancel_wait_if(move || owner.upgrade().is_none_or(|tx| tx.is_canceled()));
+                session.cancel_wait_if(cancelled);
                 let encoding = session.position_encoding().clone();
                 let reply = request(session, &path).map(|request| (request, encoding));
                 let expired = matches!(reply, Err(storm_lsp::Error::Timeout));
@@ -297,6 +315,15 @@ impl MainWindow {
         self.flush_language(cx);
     }
 
+    fn language_job_current(&self, job: &LanguageJob, cx: &App) -> bool {
+        if (job.cancelled)() {
+            return false;
+        }
+        self.editors
+            .get(&job.path)
+            .is_some_and(|editor| editor.read(cx).buffer().rope().is_instance(&job.source))
+    }
+
     fn run_language(&mut self, cx: &mut Context<Self>) {
         if !self.runtime.active || self.language.running.is_some() {
             return;
@@ -312,17 +339,12 @@ impl MainWindow {
         }
         let changes = std::mem::take(&mut self.language.pending);
         let mut requests = std::mem::take(&mut self.language.requests);
-        requests.retain(|job| {
-            let Some(editor) = self.editors.get(&job.path) else {
-                return false;
-            };
-            editor.read(cx).buffer().rope().is_instance(&job.source)
-        });
-        let demand = !requests.is_empty() || changes.values().any(Option::is_some);
+        requests.retain(|job| self.language_job_current(job, cx));
+        let reused = current.is_some();
+        let resume_sync = reused && changes.values().any(Option::is_some);
         let stopped = Arc::clone(&self.language.stopped);
         let invalidated = Arc::clone(&stopped);
         let work = async move {
-            let reused = current.is_some();
             #[cfg(all(test, unix))]
             let probe = held_pipes::Probe::new(&configuration);
             let disconnected = ProjectSession::disconnected;
@@ -364,12 +386,14 @@ impl MainWindow {
                     let _ = session.shutdown(IO_TIMEOUT);
                     return Ok(None);
                 }
+                #[cfg(all(test, unix))]
+                probe.before_sync(&session, &path);
                 let result = match snapshot {
                     Some(snapshot) => session.sync(&path, snapshot.text()),
                     None => session.close(&path),
                 };
-                if reused && matches!(result, Err(storm_lsp::Error::Closed)) {
-                    return Err(BatchError::Disconnected(requests));
+                if matches!(result, Err(storm_lsp::Error::Closed)) {
+                    return Err(BatchError::disconnected(reused, requests));
                 }
                 result?;
                 session.drain_notifications().for_each(drop);
@@ -384,13 +408,11 @@ impl MainWindow {
                     return Ok(None);
                 }
                 #[cfg(all(test, unix))]
-                if reused {
-                    probe.before_dispatch(session.process_id(), requests.len());
-                }
+                probe.before_dispatch(session.process_id(), requests.len());
                 // A previous dispatch can outlive the child. Carry only the
                 // unsent tail back through the editor snapshot checks.
-                if reused && disconnected(&mut session) {
-                    return Err(BatchError::Disconnected(requests));
+                if disconnected(&mut session) {
+                    return Err(BatchError::disconnected(reused, requests));
                 }
                 let request = requests.pop_front().expect("nonempty request queue");
                 (request.dispatch)(&mut session)?;
@@ -427,9 +449,11 @@ impl MainWindow {
                             unsent.append(&mut view.language.requests);
                             let excess = unsent.len().saturating_sub(MAX_QUEUED_REQUESTS);
                             unsent.drain(..excess);
+                            unsent.retain(|job| view.language_job_current(job, cx));
                             view.language.requests = unsent;
                             view.language.versions.clear();
-                            if demand {
+                            view.language.pending.clear();
+                            if resume_sync || !view.language.requests.is_empty() {
                                 view.collect_language_documents(cx);
                             }
                         }

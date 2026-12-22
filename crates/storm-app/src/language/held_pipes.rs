@@ -21,7 +21,11 @@ const SOURCE: &str = "// dirty\r\n/*🚀λ*/ value";
 type Reply = Receiver<Started<Option<Hover>>>;
 
 fn command(root: &Path, send: u8, expect: u8) {
-    let mut socket = UnixStream::connect(root.join("control")).unwrap();
+    exchange(&root.join("control"), send, expect);
+}
+
+fn exchange(path: &Path, send: u8, expect: u8) {
+    let mut socket = UnixStream::connect(path).unwrap();
     socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     socket.write_all(&[send]).unwrap();
     let mut reply = [0];
@@ -31,6 +35,10 @@ fn command(root: &Path, send: u8, expect: u8) {
 
 fn exit(root: &Path, pid: u32, pending: bool) {
     command(root, if pending { b'p' } else { b'x' }, b'h');
+    observe_exit(pid);
+}
+
+fn observe_exit(pid: u32) {
     // Wait for this exact child without consuming its status. The holder's
     // acknowledgement by itself says nothing about whether exit completed.
     let id = WaitId::Pid(Pid::from_raw(pid as i32).unwrap());
@@ -63,8 +71,27 @@ impl Probe {
         }
     }
 
+    pub(super) fn before_sync(&self, session: &ProjectSession, path: &Path) {
+        let Some(root) = &self.root else { return };
+        let barrier = root.join("between-opens");
+        if path.ends_with("b.ts") && barrier.exists() {
+            fs::remove_file(barrier).unwrap();
+            let start = Instant::now();
+            while !session.is_closed() {
+                assert!(start.elapsed() < IO_TIMEOUT);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     pub(super) fn before_dispatch(&self, pid: u32, remaining: usize) {
         let Some(root) = &self.root else { return };
+        let socket = root.join(format!("control-{pid}"));
+        let pending = root.join("pending").exists();
+        if socket.exists() && (!pending || remaining == 1) {
+            exchange(&socket, if pending { b'p' } else { b'x' }, b'h');
+            observe_exit(pid);
+        }
         let trigger = root.join("dispatch");
         if remaining == 1 && trigger.exists() {
             let action = fs::read_to_string(&trigger).unwrap();
@@ -83,7 +110,7 @@ struct Mounted {
 }
 
 impl Mounted {
-    async fn park(cx: &mut TestAppContext, legacy: bool) -> Self {
+    async fn cold(cx: &mut TestAppContext, legacy: bool) -> Self {
         // Keep the control socket within macOS's address length.
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -116,6 +143,11 @@ impl Mounted {
         app.cx.dispatch_action(crate::editor_panes::SplitVertically);
         app.cx.run_until_parked();
         app.update(|view, _| assert_eq!(view.panes.all_tabs().count(), 2));
+        app
+    }
+
+    async fn park(cx: &mut TestAppContext, legacy: bool) -> Self {
+        let mut app = Self::cold(cx, legacy).await;
         let reply = app.queue("a.ts");
         app.drain();
         app.old = app.answer(reply);
@@ -324,13 +356,19 @@ async fn language_exit_suspended(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn language_exit_failed_start(cx: &mut TestAppContext) {
     cx.update(crate::init);
-    let mut app = Mounted::park(cx, false).await;
-    exit(&app.root, app.old, false);
+    failed_start(Mounted::park(cx, false).await, true);
+}
+
+fn failed_start(mut app: Mounted, combined: bool) {
+    app.replace("fail");
     let mode = app.root.join("mode");
-    fs::write(&mode, "fail").unwrap();
-    app.hold();
+    if combined {
+        app.hold();
+    }
     let mut failed = app.queue("a.ts");
-    app.start();
+    if combined {
+        app.start();
+    }
     app.drain();
     assert!(failed.try_recv().is_err());
     app.update(|view, _| assert!(!view.language.live()));
@@ -360,4 +398,312 @@ async fn language_exit_failed_start(cx: &mut TestAppContext) {
     assert_eq!(events[7], json!(["shutdown", pid]));
     assert_eq!(events[8], json!(["exit", pid]));
     app.finish();
+}
+
+impl Mounted {
+    fn replace(&self, mode: &str) {
+        exit(&self.root, self.old, false);
+        fs::write(self.root.join("mode"), mode).unwrap();
+    }
+
+    fn replacement_pid(&self, index: usize) -> u32 {
+        let events = self.events();
+        let pid = u32::try_from(events[index][1].as_u64().unwrap()).unwrap();
+        assert_ne!(pid, self.old);
+        assert_eq!(events[index], json!(["init", pid]));
+        let opens = json!([["a.ts", SOURCE], ["b.ts", "unsaved second"]]);
+        assert_eq!(events[index + 1], json!(["opens", pid, opens]));
+        pid
+    }
+
+    fn release(&self, pid: u32) {
+        let socket = self.root.join(format!("control-{pid}"));
+        exchange(&socket, b'r', b'd');
+    }
+
+    fn recovered(&mut self, reply: Reply, index: usize) {
+        let pid = self.answer(reply);
+        let events = self.events();
+        assert_eq!(events.len(), index + 2);
+        assert_eq!(events[index], json!(["init", pid]));
+        let position = json!({"line": 1, "character": 8});
+        let opens = json!([["a.ts", SOURCE], ["b.ts", "unsaved second"]]);
+        let expected = json!(["hover", pid, "a.ts", position, opens]);
+        assert_eq!(events[index + 1], expected);
+    }
+}
+
+#[gpui_kit::test]
+async fn language_first_sync_disconnect(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "first-open").unwrap();
+    let barrier = app.root.join("between-opens");
+    fs::write(&barrier, []).unwrap();
+    let reply = app.queue("a.ts");
+    app.drain();
+    assert!(!barrier.exists());
+    let events = app.events();
+    let first = &events[0][1];
+    assert_eq!(events[0], json!(["init", first]));
+    assert_eq!(events[1], json!(["opens", first, [["a.ts", SOURCE]]]));
+    app.recovered(reply, 2);
+    assert_ne!(events[2][1], *first);
+    app.finish();
+
+    // A focus sync with no waiting caller must retire without a replacement.
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "first-open").unwrap();
+    fs::write(app.root.join("between-opens"), []).unwrap();
+    app.update(|view, cx| {
+        view.language.sync_on_focus = true;
+        view.resume_project_language(cx);
+    });
+    app.drain();
+    app.update(|view, _| assert!(!view.language.has_work()));
+    assert_eq!(app.events().len(), 2);
+    app.finish();
+
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "fail").unwrap();
+    let mut failed = app.queue("a.ts");
+    app.drain();
+    assert!(failed.try_recv().is_err());
+    app.update(|view, _| assert!(!view.language.has_work()));
+    let events = app.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0][0], "init");
+    app.finish();
+}
+
+#[gpui_kit::test]
+async fn language_replacement_exit(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    app.replace("replace");
+    // Forced sync takes A first. Its continuation collects the queued hover.
+    let reply = app.queue("a.ts");
+    app.drain();
+    let b = app.replacement_pid(2);
+    assert_ne!(app.update(|view, _| view.language.server_pid()), Some(b));
+    app.recovered(reply, 4);
+    app.release(b);
+    command(&app.root, b'r', b'd');
+    app.finish();
+}
+
+#[gpui_kit::test]
+async fn language_replacement_tail(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    app.replace("replace");
+    fs::write(app.root.join("pending"), []).unwrap();
+    let first = app.queue("b.ts");
+    let second = app.queue("a.ts");
+    app.drain();
+    let b = app.replacement_pid(2);
+    let result = dispatched(first).wait(Duration::ZERO);
+    assert!(matches!(result, Err(Error::Closed)));
+    let position = json!({"line": 0, "character": 0});
+    assert_eq!(app.events()[4], json!(["pending", b, position]));
+    app.recovered(second, 5);
+    app.release(b);
+    command(&app.root, b'r', b'd');
+    app.finish();
+
+    for change in ["edit", "close", "suspend"] {
+        let mut app = Mounted::park(cx, false).await;
+        app.replace("replace");
+        let mut obsolete = app.queue("a.ts");
+        // A's sync already owns its batch. Hold B's completion after exit.
+        let (release, hold) = futures::channel::oneshot::channel();
+        app.update(|view, _| view.language.hold_sync = Some(hold));
+        app.cx.run_until_parked();
+        let b = app.replacement_pid(2);
+        assert!(obsolete.try_recv().unwrap().is_none());
+        let current = if change == "suspend" {
+            app.update(|view, cx| {
+                view.project_activation_changed(false, cx);
+                view.suspend_project_language(cx);
+            });
+            None
+        } else {
+            if change == "edit" {
+                app.edit("a.ts", "new first");
+            } else {
+                let path = app.root.join("a.ts");
+                app.update(|view, cx| {
+                    view.close_path(view.panes.active(), path.clone(), cx);
+                    assert!(view.editors.contains_key(&path));
+                    view.close_path(view.panes.active(), path.clone(), cx);
+                    assert!(!view.editors.contains_key(&path));
+                });
+            }
+            Some(app.queue("b.ts"))
+        };
+        release.send(()).unwrap();
+        app.drain();
+        assert!(obsolete.try_recv().is_err());
+        if let Some(current) = current {
+            let pid = app.answer(current);
+            let events = app.events();
+            assert_eq!(events.len(), 6);
+            assert_eq!(events[4], json!(["init", pid]));
+            let opens = if change == "edit" {
+                json!([["a.ts", "new first"], ["b.ts", "unsaved second"]])
+            } else {
+                json!([["b.ts", "unsaved second"]])
+            };
+            let position = json!({"line": 0, "character": 0});
+            assert_eq!(events[5], json!(["hover", pid, "b.ts", position, opens]));
+        } else {
+            cx.background_executor
+                .advance_clock(Duration::from_secs(300));
+            app.drain();
+            assert_eq!(app.events().len(), 4);
+            app.update(|view, _| assert!(!view.language.has_work()));
+        }
+        app.release(b);
+        command(&app.root, b'r', b'd');
+        app.finish();
+    }
+}
+
+#[gpui_kit::test]
+async fn language_replacement_limit(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    app.replace("twice");
+    let mut failed = app.queue("a.ts");
+    app.drain();
+    let b = app.replacement_pid(2);
+    let c = app.replacement_pid(4);
+    assert_ne!(b, c);
+    assert!(failed.try_recv().is_err());
+    app.update(|view, _| {
+        assert!(!view.language.has_work());
+        assert!(view.language.requests.is_empty());
+        assert!(view.language.pending.is_empty());
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(250));
+    app.drain();
+    assert_eq!(app.events().len(), 6);
+    let next = app.queue("a.ts");
+    app.drain();
+    app.recovered(next, 6);
+    app.release(c);
+    app.release(b);
+    command(&app.root, b'r', b'd');
+    app.finish();
+
+    failed_start(Mounted::park(cx, false).await, false);
+}
+
+#[gpui_kit::test]
+async fn language_replacement_queue(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for mode in ["replace", "twice"] {
+        let mut app = Mounted::park(cx, false).await;
+        app.replace(mode);
+        let mut oldest = app.queue("b.ts");
+        let mut tail = app.queue("b.ts");
+        let (release, hold) = futures::channel::oneshot::channel();
+        app.update(|view, _| view.language.hold_sync = Some(hold));
+        app.cx.run_until_parked();
+        let b = app.replacement_pid(2);
+        // Merge seven new jobs with two unsent jobs. Only the newest eight
+        // fit, and only the old tail has spent its recovery on B.
+        let fresh: Vec<_> = (0..7).map(|_| app.queue("a.ts")).collect();
+        release.send(()).unwrap();
+        app.drain();
+        assert!(oldest.try_recv().is_err());
+        let index = if mode == "twice" {
+            let c = app.replacement_pid(4);
+            assert!(tail.try_recv().is_err());
+            app.release(c);
+            6
+        } else {
+            app.answer(tail);
+            4
+        };
+        let pid = app.update(|view, _| view.language.server_pid().unwrap());
+        for reply in fresh {
+            assert_eq!(app.answer(reply), pid);
+        }
+        let events = app.events();
+        assert_eq!(events[index], json!(["init", pid]));
+        let names: Vec<_> = events[index + 1..]
+            .iter()
+            .map(|event| event[2].as_str().unwrap())
+            .collect();
+        let mut expected = vec!["a.ts"; 7];
+        if mode == "replace" {
+            expected.insert(0, "b.ts");
+        }
+        assert_eq!(names, expected);
+        app.release(b);
+        command(&app.root, b'r', b'd');
+        app.finish();
+    }
+}
+
+#[gpui_kit::test]
+async fn language_replacement_cancelled(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for cold in [false, true] {
+        for sibling in [false, true] {
+            let (release, hold) = futures::channel::oneshot::channel();
+            let (mut app, mut abandoned) = if cold {
+                let mut app = Mounted::cold(cx, false).await;
+                fs::write(app.root.join("mode"), "first-open").unwrap();
+                fs::write(app.root.join("between-opens"), []).unwrap();
+                app.update(|view, _| view.language.hold_sync = Some(hold));
+                let reply = app.queue("a.ts");
+                (app, reply)
+            } else {
+                let mut app = Mounted::park(cx, false).await;
+                app.replace("replace");
+                let reply = app.queue("a.ts");
+                // A owns the forced sync. Hold B after both opens.
+                app.update(|view, _| view.language.hold_sync = Some(hold));
+                (app, reply)
+            };
+            let live = sibling.then(|| app.queue("a.ts"));
+            app.cx.run_until_parked();
+            let index = if cold { 2 } else { 4 };
+            let events = app.events();
+            assert_eq!(events.len(), index);
+            let held = if cold {
+                assert!(!app.root.join("between-opens").exists());
+                let first = &events[0][1];
+                assert_eq!(events[1], json!(["opens", first, [["a.ts", SOURCE]]]));
+                None
+            } else {
+                Some(app.replacement_pid(2))
+            };
+            assert!(abandoned.try_recv().unwrap().is_none());
+            drop(abandoned);
+            release.send(()).unwrap();
+            app.drain();
+            if let Some(reply) = live {
+                app.recovered(reply, index);
+            } else {
+                assert_eq!(app.events(), events);
+                app.update(|view, _| {
+                    assert!(!view.language.has_work());
+                    assert!(view.language.requests.is_empty());
+                    assert!(view.language.pending.is_empty());
+                });
+                let fresh = app.queue("a.ts");
+                app.drain();
+                app.recovered(fresh, index);
+            }
+            if let Some(pid) = held {
+                app.release(pid);
+                command(&app.root, b'r', b'd');
+            }
+            app.finish();
+        }
+    }
 }
