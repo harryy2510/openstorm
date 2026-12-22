@@ -401,6 +401,86 @@ def variable_peer(mode):
         reply(fresh[1], variables=[dict(name="x", value="closure")])
 
 
+def siblings(children, live, script):
+    def expect(target, name):
+        req = read()
+        assert req.get("sessionId") == target and req["command"] == name, req
+        return req
+
+    def reply(req, success=True, **body):
+        write(dict(type="response", seq=req["seq"], sessionId=req["sessionId"],
+                   command=req["command"], request_seq=req["seq"], success=success,
+                   body=body, message="denied" if not success else ""))
+
+    for target in children:
+        config = {"sessionId": target}
+        write(dict(type="request", seq=1, command="attachedChildSession",
+                   arguments={"config": config}))
+        reply(expect(target, "initialize"))
+        write(dict(type="event", seq=2, event="initialized", sessionId=target))
+        attach = expect(target, "attach")
+        assert attach["arguments"] == config
+        reply(expect(target, "configurationDone"))
+        reply(attach)
+
+    held = []
+    watch = "x"
+    for token in script.split():
+        target = token[0]
+        if token in ("ok", "deny"):
+            for req, body in held:
+                reply(req, token == "ok", **body)
+            held.clear()
+        elif token[1:] in ("+", ">", "?"):
+            req = expect(target, "next" if token.endswith(">") else "continue")
+            assert req["arguments"]["threadId"] == 1
+            if token.endswith("?"):
+                held.append((req, {"allThreadsContinued": False}))
+            else:
+                reply(req, allThreadsContinued=False)
+        elif token.endswith("="):
+            watch = "y"
+            req = expect(target, "evaluate")
+            assert req["arguments"]["expression"] == watch
+            reply(req, result="changed")
+        else:
+            stack = expect(target, "stackTrace")
+            assert stack["arguments"]["threadId"] == 1
+            reply(stack, stackFrames=[dict(id=2, name=token, line=1, column=1)])
+            scopes = expect(target, "scopes")
+            assert scopes["arguments"]["frameId"] == 2
+            reply(scopes, scopes=[dict(variablesReference=3)])
+            evaluation = expect(target, "evaluate")
+            assert evaluation["arguments"]["frameId"] == 2
+            assert evaluation["arguments"]["expression"] == watch
+            variables = expect(target, "variables")
+            assert variables["arguments"]["variablesReference"] == 3
+            results = [(evaluation, dict(result=token)),
+                       (variables, dict(variables=[dict(name="local", value=token)]))]
+            if token.endswith("*"):
+                held.extend(results)
+            else:
+                for req, body in results:
+                    reply(req, **body)
+
+    assert not held
+    remaining = set(live)
+    while remaining:
+        req = read()
+        assert req["command"] == "disconnect" and req["arguments"]["terminateDebuggee"]
+        remaining.remove(req["sessionId"])
+        reply(req)
+    root = expect(None, "disconnect")
+    assert root["arguments"]["terminateDebuggee"]
+    respond(root)
+    sys.stdin.buffer.read()
+
+
+if len(sys.argv) == 5 and sys.argv[1] == "siblings":
+    siblings(*sys.argv[2:])
+    sys.exit(0)
+
+
 if len(sys.argv) == 3 and sys.argv[1] == "variables-peer":
     variable_peer(sys.argv[2])
     sys.stdin.buffer.read()

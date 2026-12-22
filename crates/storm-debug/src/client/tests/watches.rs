@@ -37,6 +37,8 @@ fn debug_watch_coalescing() {
         state: publish.state.clone(),
     };
     let mut client = Client::new(&mut adapter, &publish, json!({}), Breakpoints::new());
+    let worker = Some("worker".into());
+    client.targets.insert(worker, Target::default());
     let select = |names: &[&str]| {
         let expressions = names.iter().map(|name| name.to_string()).collect();
         session.send(DebugCommand::Watch(expressions)).unwrap();

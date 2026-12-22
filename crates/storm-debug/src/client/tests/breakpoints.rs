@@ -174,9 +174,11 @@ fn debug_breakpoint_progress() {
 
     scenario("progress", |client, project| {
         let child = Some("worker".into());
+        let stop = Stop { id: 1, thread: 1 };
+        client.targets.get_mut(&None).unwrap().stop = Some(stop);
         client.pause = Some(Pause {
             target: None,
-            thread: 1,
+            stop,
             frame: None,
             revision: 1,
             scope_lengths: [0; MAX_SCOPES],

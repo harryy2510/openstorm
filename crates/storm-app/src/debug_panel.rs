@@ -87,6 +87,9 @@ struct DebugPanel {
     adapter: Option<PathBuf>,
     browser: Option<PathBuf>,
     session: Option<DebugSession>,
+    launch_id: u64,
+    #[cfg(test)]
+    hold_refresh: bool,
     state: DebugState,
     watches: Vec<String>,
     watch_revision: u64,
@@ -110,6 +113,9 @@ impl DebugPanel {
             adapter: env::var_os("OPENSTORM_JS_DEBUG").map(PathBuf::from),
             browser: env::var_os("OPENSTORM_CHROME").map(PathBuf::from),
             session: None,
+            launch_id: 0,
+            #[cfg(test)]
+            hold_refresh: false,
             state: DebugState {
                 status: DebugStatus::Stopped,
                 ..DebugState::default()
@@ -142,6 +148,7 @@ impl DebugPanel {
             );
             return;
         }
+        self.launch_id += 1;
         self.state = DebugState::default();
         self.error = None;
         self.pending_breakpoints = None;
@@ -199,6 +206,10 @@ impl DebugPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.hold_refresh {
+            return;
+        }
         let Some(state) = self
             .session
             .as_ref()
@@ -257,8 +268,15 @@ impl DebugPanel {
     }
 
     fn step(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
-        if self.state.status == DebugStatus::Paused && !self.stopping {
-            self.send(command, cx);
+        if self.state.status == DebugStatus::Paused
+            && !self.stopping
+            && let Some(session) = &self.session
+        {
+            self.error = session
+                .send_at_pause(command, self.state.pause_revision)
+                .err()
+                .map(|error| error.to_string());
+            cx.notify();
         }
     }
 
@@ -397,6 +415,7 @@ impl Render for DebugPanel {
                 .child(label)
         };
         let paused = self.state.status == DebugStatus::Paused && !self.stopping;
+        let displayed = (self.launch_id, self.state.pause_revision);
         let controls = [
             ("Continue", DebugCommand::Resume),
             ("Step Over", DebugCommand::StepOver),
@@ -406,10 +425,16 @@ impl Render for DebugPanel {
         .into_iter()
         .map(|(label, command)| {
             if paused {
-                button(label).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _, _, cx| panel.step(command.clone(), cx)),
-                )
+                button(label)
+                    .debug_selector(|| format!("debug-{label}"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, _, _, cx| {
+                            if displayed == (panel.launch_id, panel.state.pause_revision) {
+                                panel.step(command.clone(), cx);
+                            }
+                        }),
+                    )
             } else {
                 button(label).text_color(colors.muted)
             }

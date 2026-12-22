@@ -72,7 +72,53 @@ def gate(name):
         time.sleep(0.005)
 
 
+def siblings():
+    for target in ["A", "B"]:
+        send("request", command="attachedChildSession",
+             arguments={"config": {"sessionId": target}})
+        respond(read("initialize", target))
+        send("event", event="initialized", sessionId=target)
+        respond(read("attach", target))
+        respond(read("configurationDone", target))
+
+    for name in ["A1", "B1", "A2"]:
+        target = name[0]
+        if name != "A2":
+            send("event", event="stopped", sessionId=target, body={"threadId": 1})
+        respond(read("stackTrace", target),
+                stackFrames=[{"id": 2, "name": name, "line": 1, "column": 1}])
+        respond(read("scopes", target), scopes=[{"variablesReference": 3}])
+        respond(read("variables", target), variables=[{"name": "local", "value": name}])
+        if name == "B1":
+            output("show B")
+            respond(read("continue", "B"), allThreadsContinued=False)
+
+    gate("reply-0")
+    # Each incoming request gives the worker another turn to drain stale commands.
+    for _ in range(3):
+        send("request", command="runInTerminal", sessionId="A")
+        reply = frame()
+        assert reply["type"] == "response" and reply["request_seq"] == seq
+    output("show A")
+    respond(read("continue", "A"), allThreadsContinued=False)
+    output("resumed A")
+    remaining = {"A", "B"}
+    while remaining:
+        request = frame()
+        assert request["command"] == "disconnect"
+        remaining.remove(request["sessionId"])
+        respond(request)
+    respond(read("disconnect", None))
+    sys.stdin.buffer.read()
+
+
 def mounted():
+    if Path("siblings").exists():
+        respond(read("initialize", None))
+        send("event", event="initialized")
+        respond(read("launch", None))
+        respond(read("configurationDone", None))
+        return siblings()
     for session, launch in [(None, "launch"), ("worker", "attach")]:
         respond(read("initialize", session))
         send("event", event="initialized", sessionId=session)

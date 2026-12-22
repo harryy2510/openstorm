@@ -138,9 +138,11 @@ pub struct DebugState {
     pub console: VecDeque<Arc<str>>,
 }
 
+type QueuedStep = (DebugCommand, u64);
+
 /// A debug launch owns its debuggee until Stop or the project closes.
 pub struct DebugSession {
-    commands: mpsc::SyncSender<DebugCommand>,
+    commands: mpsc::SyncSender<QueuedStep>,
     settings: Arc<Mutex<Settings>>,
     stop: mpsc::SyncSender<()>,
     changed: async_channel::Receiver<()>,
@@ -220,6 +222,15 @@ impl DebugSession {
     }
 
     pub fn send(&self, command: DebugCommand) -> Result<(), Error> {
+        self.submit(command, None)
+    }
+
+    /// The panel can still show the previous pause while its refresh is pending.
+    pub fn send_at_pause(&self, command: DebugCommand, revision: u64) -> Result<(), Error> {
+        self.submit(command, Some(revision))
+    }
+
+    fn submit(&self, command: DebugCommand, displayed: Option<u64>) -> Result<(), Error> {
         match command {
             DebugCommand::SetBreakpoints(breakpoints) => {
                 self.settings
@@ -230,13 +241,19 @@ impl DebugSession {
             DebugCommand::Watch(watches) => {
                 self.select_watches(watches);
             }
-            command => self
-                .commands
-                .try_send(command)
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(_) => Error::Busy,
-                    mpsc::TrySendError::Disconnected(_) => Error::Closed,
-                })?,
+            command => {
+                // A sibling can become visible before the worker drains this command.
+                let revision = match displayed {
+                    Some(revision) => revision,
+                    None => self.state.lock().expect("debug state lock").pause_revision,
+                };
+                self.commands
+                    .try_send((command, revision))
+                    .map_err(|error| match error {
+                        mpsc::TrySendError::Full(_) => Error::Busy,
+                        mpsc::TrySendError::Disconnected(_) => Error::Closed,
+                    })?;
+            }
         }
         Ok(())
     }
@@ -324,6 +341,7 @@ fn shorten(text: &str) -> &str {
 
 #[derive(Default)]
 struct Target {
+    stop: Option<Stop>,
     initialized: bool,
     capabilities: bool,
     attach: Option<Value>,
@@ -395,9 +413,16 @@ impl Target {
     }
 }
 
+// A stop keeps its original order even when we inspect it again.
+#[derive(Clone, Copy)]
+struct Stop {
+    id: u64,
+    thread: u64,
+}
+
 struct Pause {
     target: Option<String>,
-    thread: u64,
+    stop: Stop,
     frame: Option<u64>,
     revision: u64,
     scope_lengths: [usize; MAX_SCOPES],
@@ -458,7 +483,7 @@ impl<'a> Client<'a> {
 
     fn run(
         &mut self,
-        commands: mpsc::Receiver<DebugCommand>,
+        commands: mpsc::Receiver<QueuedStep>,
         settings: Arc<Mutex<Settings>>,
         stop: mpsc::Receiver<()>,
     ) -> Result<(), Error> {
@@ -472,13 +497,7 @@ impl<'a> Client<'a> {
                 return Err(Error::Timeout);
             }
             self.drain_settings(&settings);
-            if step.is_none() {
-                step = commands
-                    .try_recv()
-                    .ok()
-                    .zip(self.pause.as_ref().map(|pause| pause.revision));
-            }
-            self.dispatch_step(&mut step);
+            self.drain_step(&commands, &mut step);
             match self.adapter.receive(POLL) {
                 Ok(message) => self.message(message)?,
                 Err(Error::Timeout) => continue,
@@ -509,7 +528,14 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
+    fn drain_step(&mut self, inbox: &mpsc::Receiver<QueuedStep>, step: &mut Option<QueuedStep>) {
+        if step.is_none() {
+            *step = inbox.try_recv().ok();
+        }
+        self.dispatch_step(step);
+    }
+
+    fn dispatch_step(&mut self, step: &mut Option<QueuedStep>) {
         if step
             .as_ref()
             .is_some_and(|(_, revision)| !self.is_paused(*revision))
@@ -699,6 +725,9 @@ impl<'a> Client<'a> {
                 let Some(thread) = body["threadId"].as_u64() else {
                     return Ok(());
                 };
+                let Some(target) = self.targets.get_mut(&session) else {
+                    return Ok(());
+                };
                 // js-debug binds mapped Node breakpoints before its initial entry stop.
                 // Resume that internal stop while preserving user breakpoints and steps.
                 if self.launch["type"] == "pwa-node"
@@ -712,57 +741,26 @@ impl<'a> Client<'a> {
                         Reply::Entry(self.pause_revision),
                     );
                 }
-                self.pause_revision += 1;
-                let revision = self.pause_revision;
-                self.pause = Some(Pause {
-                    target: session.clone(),
+                let stop = Stop {
+                    id: self.pause_revision + 1,
                     thread,
-                    frame: None,
-                    revision,
-                    scope_lengths: [0; MAX_SCOPES],
-                });
-                self.publish.update(|state| {
-                    state.status = DebugStatus::Paused;
-                    state.pause_revision = revision;
-                    state.frames.clear();
-                    state.variables.clear();
-                    state.watches.clear();
-                });
-                self.request(
-                    session.as_deref(),
-                    "stackTrace",
-                    json!({"threadId": thread, "levels": MAX_ROWS}),
-                    Reply::Stack(revision),
-                )?;
+                };
+                target.stop = Some(stop);
+                self.inspect_stop(session, stop)?;
             }
-            "continued" => {
-                let all = body["allThreadsContinued"] != false;
+            "continued" | "thread" if event == "continued" || body["reason"] == "exited" => {
+                let all = event == "continued" && body["allThreadsContinued"] != false;
                 let thread = body["threadId"].as_u64();
-                if let Some(pause) = &self.pause
-                    && pause.target == session
-                    && (all || thread == Some(pause.thread))
+                if let Some(stop) = self.stop_for(&session)
+                    && (all || thread == Some(stop.thread))
                 {
-                    self.running();
-                }
-            }
-            "thread" if body["reason"] == "exited" => {
-                if let Some(pause) = &self.pause
-                    && pause.target == session
-                    && body["threadId"].as_u64() == Some(pause.thread)
-                {
-                    self.running();
+                    self.retire(&session)?;
                 }
             }
             "terminated" | "exited" if session.is_none() => self.ended = true,
             "terminated" => {
                 self.targets.remove(&session);
-                if self
-                    .pause
-                    .as_ref()
-                    .is_some_and(|pause| pause.target == session)
-                {
-                    self.running();
-                }
+                self.retire(&session)?;
             }
             _ => (),
         }
@@ -790,7 +788,7 @@ impl<'a> Client<'a> {
             Some(Reply::Launch) if self.pause.is_none() => self.running(),
             // Even a single-thread continue resumes the thread we requested.
             // is_current already excluded later stops that reused its thread ID.
-            Some(Reply::Step(_)) => self.running(),
+            Some(Reply::Step(_)) => self.retire(&session)?,
             Some(Reply::Stack(revision)) => {
                 let frames: Vec<SourceFrame> = array(&body, "stackFrames")
                     .take(MAX_ROWS)
@@ -861,12 +859,7 @@ impl<'a> Client<'a> {
             Reply::Entry(revision) => {
                 self.pause_revision == *revision && self.targets.contains_key(session)
             }
-            Reply::Step(revision) => {
-                let Some(pause) = &self.pause else {
-                    return false;
-                };
-                pause.revision == *revision && &pause.target == session
-            }
+            Reply::Step(id) => self.stop_for(session).is_some_and(|stop| stop.id == *id),
             Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause, _) => {
                 self.is_paused(*pause)
             }
@@ -881,6 +874,56 @@ impl<'a> Client<'a> {
         self.pause
             .as_ref()
             .is_some_and(|pause| pause.revision == revision)
+    }
+
+    fn stop_for(&self, session: &Option<String>) -> Option<Stop> {
+        self.targets.get(session)?.stop
+    }
+
+    fn retire(&mut self, session: &Option<String>) -> Result<(), Error> {
+        if let Some(target) = self.targets.get_mut(session) {
+            target.stop = None;
+        }
+        if self.pause.as_ref().is_none_or(|p| &p.target != session) {
+            return Ok(());
+        }
+        let newest = self
+            .targets
+            .iter()
+            .filter_map(|(id, target)| target.stop.map(|stop| (id, stop)))
+            .max_by_key(|(_, stop)| stop.id);
+        if let Some((id, stop)) = newest {
+            self.inspect_stop(id.clone(), stop)?;
+        } else {
+            self.running();
+        }
+        Ok(())
+    }
+
+    fn inspect_stop(&mut self, session: Option<String>, stop: Stop) -> Result<(), Error> {
+        // Inspection replies belong to this selection, even on a return to the same stop.
+        self.pause_revision += 1;
+        let revision = self.pause_revision;
+        self.pause = Some(Pause {
+            target: session.clone(),
+            stop,
+            frame: None,
+            revision,
+            scope_lengths: [0; MAX_SCOPES],
+        });
+        self.publish.update(|state| {
+            state.status = DebugStatus::Paused;
+            state.pause_revision = revision;
+            state.frames.clear();
+            state.variables.clear();
+            state.watches.clear();
+        });
+        self.request(
+            session.as_deref(),
+            "stackTrace",
+            json!({"threadId": stop.thread, "levels": MAX_ROWS}),
+            Reply::Stack(revision),
+        )
     }
 
     fn running(&mut self) {
@@ -958,12 +1001,12 @@ impl<'a> Client<'a> {
             DebugCommand::StepOut => "stepOut",
         };
         if let Some(pause) = &self.pause {
-            let (target, thread) = (pause.target.clone(), pause.thread);
+            let (target, stop) = (pause.target.clone(), pause.stop);
             self.request(
                 target.as_deref(),
                 command,
-                json!({"threadId": thread}),
-                Reply::Step(pause.revision),
+                json!({"threadId": stop.thread}),
+                Reply::Step(stop.id),
             )?;
         }
         Ok(())
@@ -1091,6 +1134,7 @@ mod tests {
     #[cfg(unix)]
     mod path;
     mod resume;
+    mod siblings;
     mod stale;
     mod variables;
     mod watches;
