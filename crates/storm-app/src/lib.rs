@@ -451,7 +451,7 @@ fn ensure_watcher(cx: &mut App) -> bool {
     if cx.is_test() {
         return false;
     }
-    let (events, mut receiver) = mpsc::unbounded::<Vec<FileChange>>();
+    let (events, receiver) = mpsc::unbounded::<Vec<FileChange>>();
     let (sender, requests) = std::sync::mpsc::channel();
     if let Err(error) = std::thread::Builder::new()
         .name("storm-watch-registration".into())
@@ -461,20 +461,31 @@ fn ensure_watcher(cx: &mut App) -> bool {
         return false;
     }
     cx.set_global(AppWatcher(sender));
+    dispatch_changes(receiver, cx);
+    true
+}
+
+fn dispatch_changes(mut receiver: mpsc::UnboundedReceiver<Vec<FileChange>>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(batch) = receiver.next().await {
             cx.update(|cx| apply_changes(&batch, cx));
         }
     })
     .detach();
-    true
 }
 
 /// Hands one batch of file changes to every open window.
 fn apply_changes(batch: &[FileChange], cx: &mut App) {
+    let arrival = perf::watch::arrival(batch.len());
     for handle in open_windows(cx) {
         handle
-            .update(cx, |view, _, cx| view.apply_changes(batch, cx))
+            .update(cx, |view, _, cx| {
+                let entry = arrival.as_ref().map(|a| a.enter(handle.window_id().as_u64()));
+                view.apply_changes(batch, cx);
+                if let Some(entry) = entry {
+                    entry.returned();
+                }
+            })
             .ok();
     }
 }

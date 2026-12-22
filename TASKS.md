@@ -2025,7 +2025,7 @@ Start T224, T225 and T226 independently in separate storm-app modules. Each gets
 Start T234 independently in one PR under about 800 changed lines. Keep T166's disposable driver, T227 through T230's Scroll work and T233's Type work separate. Preserve every blocker and dependency, D14, D15, all reference budgets, T66 and T67.
 
 ### T234 Measure watcher delivery and window work during Find
-- status: todo
+- status: done
 - needs: T17, T29, T108, T113
 - crates: storm-app (lib.rs watcher dispatch, perf/search.rs, perf/search modules and tests), .claude/skills/perf
 - scope: For ordinary Find only, record [foreground batch delivery](https://github.com/harryy2510/openstorm/blob/1f1390cc43d82fd21c369582adbe9c17bc7c736b/crates/storm-app/src/lib.rs#L464-L480) and each actual MainWindow::apply_changes span against [T108's worker bracket](https://github.com/harryy2510/openstorm/blob/1f1390cc43d82fd21c369582adbe9c17bc7c736b/crates/storm-app/src/perf/search/worker.rs#L165-L190). Reuse the original query start and first callback reading to distinguish work before the hit from the cancellation tail.
