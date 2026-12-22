@@ -341,3 +341,7 @@ Activate two distinct indexed windows and drain the executor after each switch. 
 ## Debug variable order
 
 The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/stackTrace.ts#L471-L547) supplies scope order. Use nonmonotonic references and a reverse request after reading every expected Variables request, before sending any result (`crates/storm-debug/src/mock_adapter.py:312-351`). Compare the full visible prefix after each reply in all six orders (`crates/storm-debug/src/client/tests/variables.rs:60-96`). A full last scope exposes a client that appends until the limit.
+
+## Mounted terminal paste (T242)
+
+Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). In the test, capture bytes at `Session::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:249-257`).

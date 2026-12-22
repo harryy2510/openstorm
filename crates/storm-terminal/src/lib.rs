@@ -1,6 +1,8 @@
 //! The native terminal and its PTY session.
 
 mod input;
+#[cfg(test)]
+mod notice;
 mod session;
 
 use std::path::PathBuf;
@@ -36,6 +38,9 @@ pub struct Terminal {
     focus: FocusHandle,
     session: Option<Session>,
     status: Option<SharedString>,
+    paste_busy: bool,
+    #[cfg(test)]
+    notice: notice::Probe,
     bounds: Bounds<Pixels>,
     cell_width: Pixels,
     dimensions: Size,
@@ -127,6 +132,9 @@ impl Terminal {
             focus: cx.focus_handle(),
             session: None,
             status: Some("Starting terminal…".into()),
+            paste_busy: false,
+            #[cfg(test)]
+            notice: notice::Probe::default(),
             bounds: Bounds::default(),
             cell_width,
             dimensions: INITIAL,
@@ -178,8 +186,11 @@ impl Terminal {
             }
         } else if shortcut && key.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                session.scroll(Scroll::Bottom);
-                session.write(input::paste(text, mode));
+                let busy = !session.paste(text);
+                if self.paste_busy != busy {
+                    self.paste_busy = busy;
+                    cx.notify();
+                }
             }
             cx.stop_propagation();
         } else if let Some(bytes) = input::sequence(key, mode) {
@@ -416,6 +427,8 @@ impl Focusable for Terminal {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::effective(window.appearance(), cx).colors();
+        let retry = self.paste_busy.then_some("Terminal busy. Paste again.");
+        let status = self.status.clone().or_else(|| retry.map(Into::into));
         let prepare = cx.entity();
         let paint = prepare.clone();
         div()
@@ -441,7 +454,9 @@ impl Render for Terminal {
                 )
                 .size_full(),
             )
-            .children(self.status.clone().map(|status| {
+            .children(status.map(|status| {
+                #[cfg(test)]
+                let status = self.notice.child(status);
                 div()
                     .absolute()
                     .bottom_0()

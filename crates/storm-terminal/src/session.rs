@@ -90,6 +90,8 @@ pub(crate) struct Session {
     exit: Arc<ShellExit>,
     #[cfg(test)]
     listener: TerminalEvents,
+    #[cfg(test)]
+    capture: Option<Sender<Vec<u8>>>,
     #[cfg(unix)]
     _shutdown: shutdown::Close,
 }
@@ -181,6 +183,8 @@ impl Session {
                 exit,
                 #[cfg(test)]
                 listener,
+                #[cfg(test)]
+                capture: None,
                 #[cfg(unix)]
                 _shutdown: shutdown,
             },
@@ -229,7 +233,24 @@ impl Session {
         true
     }
 
+    pub fn paste(&self, text: String) -> bool {
+        let mode = {
+            let Some(mut term) = self.term.try_lock_unfair() else {
+                return false;
+            };
+            term.scroll_display(Scroll::Bottom);
+            *term.mode()
+        };
+        self.write(crate::input::paste(text, mode));
+        true
+    }
+
     pub fn write(&self, input: Vec<u8>) {
+        #[cfg(test)]
+        if let Some(capture) = &self.capture {
+            capture.try_send(input).unwrap();
+            return;
+        }
         let _ = self.sender.send(Msg::Input(input.into()));
     }
 
@@ -282,6 +303,8 @@ mod tests {
 
     #[cfg(unix)]
     mod exit;
+    #[cfg(unix)]
+    mod paste;
 
     pub(super) const INITIAL: Size = Size {
         rows: 8,
