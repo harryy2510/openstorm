@@ -64,6 +64,7 @@ impl MainWindow {
         owner.update(cx, |editor, cx| {
             editor.finish_path_move(Some(to.clone()), cx)
         });
+        self.move_breakpoints(from, to, cx);
         self.search.opened(to);
         self.sync_language(to, false, cx);
         self.queue_problems(to, cx);

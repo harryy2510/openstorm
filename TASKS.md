@@ -2232,7 +2232,7 @@ Start T254 and T255 independently, one PR each under about 800 changed lines. Us
 Start T256, T257 and T258 independently, one PR each under about 800 changed lines. Keep T256 in the pane and Debug modules and T257 in analysis and Run tests. Use existing Actions jobs. Link each regression and correction, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require all three results on the T66 candidate. Preserve existing prerequisites, blockers, D14, D15, reference budgets and T67.
 
 ### T256 Keep breakpoints with a moved source through Undo
-- status: todo
+- status: done
 - needs: T40, T59, T196, T215
 - crates: storm-app (editor_panes.rs, debug_panel.rs and dedicated move tests and adapter fixture)
 - scope: [Committed moves and Undo](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-app/src/refactor.rs#L1164-L1184) [rekey editors](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-app/src/editor_panes.rs#L33-L69) but leave [breakpoints under the old path](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-app/src/debug_panel.rs#L704-L741), so [reactivation](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-app/src/lib.rs#L957-L967) drops the markers. Transfer the current lines on commit, refresh every split and send the full updated selection through the existing Debug path.

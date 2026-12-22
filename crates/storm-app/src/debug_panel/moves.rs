@@ -184,14 +184,7 @@ async fn debug_move_gutters(cx: &mut TestAppContext) {
 async fn debug_move_collision(cx: &mut TestAppContext) {
     let mut app = Project::mount(cx).await;
     let from = app.root.join(FROM);
-    let to = app.root.join(TO);
-    fs::write(&to, TEXT).unwrap();
-    app.open(TO);
-    app.toggle(2);
-    app.toggle(3);
-    app.update(|view, _, cx| view.close_path(view.panes.active(), to.clone(), cx));
-    fs::remove_file(&to).unwrap();
-    app.open(FROM);
+    let to = app.closed_destination(&[2, 3]);
     app.toggle(2);
     app.toggle(4);
     let before = Breakpoints::from([(from.clone(), [2, 4].into()), (to.clone(), [2, 3].into())]);
@@ -217,6 +210,19 @@ async fn debug_move_collision(cx: &mut TestAppContext) {
 }
 
 impl Project {
+    fn closed_destination(&mut self, lines: &[u32]) -> PathBuf {
+        let to = self.root.join(TO);
+        fs::write(&to, TEXT).unwrap();
+        self.open(TO);
+        for &line in lines {
+            self.toggle(line);
+        }
+        self.update(|view, _, cx| view.close_path(view.panes.active(), to.clone(), cx));
+        fs::remove_file(&to).unwrap();
+        self.open(FROM);
+        to
+    }
+
     fn rollback(&mut self) {
         self.preview();
         self.update(|view, window, cx| {
@@ -234,6 +240,10 @@ impl Project {
 
 impl Project {
     fn start(&mut self) {
+        self.start_with(|_, _| {});
+    }
+
+    fn start_with(&mut self, commit: impl FnOnce(&mut MainWindow, &mut Context<MainWindow>)) {
         let adapter = self.root.join("adapter.py");
         fs::write(&adapter, include_str!("move_adapter.py")).unwrap();
         self.update(|view, window, cx| {
@@ -242,6 +252,7 @@ impl Project {
                 panel.adapter = Some(adapter);
             });
             view.debug_current_file(&DebugCurrentFile, window, cx);
+            commit(view, cx);
         });
     }
 
@@ -352,5 +363,48 @@ async fn debug_move_adapter(cx: &mut TestAppContext) {
     fs::remove_file(launch).unwrap();
     app.marker("configured");
     app.records(&["移動.ts [4]"]);
+    app.stop();
+}
+
+#[gpui_kit::test]
+async fn debug_move_destination_only(cx: &mut TestAppContext) {
+    let mut app = Project::mount(cx).await;
+    let to = app.closed_destination(&[3]);
+    assert_eq!(app.selection(), Breakpoints::from([(to, [3].into())]));
+    app.cx.dispatch_action(crate::SplitVertically);
+    app.start();
+    app.marker("configured");
+    app.apply();
+    app.records(&["移動.ts [3]"]);
+    app.gutters(TO, &[3]);
+    app.undo();
+    app.records(&["移動.ts [3]", "a.ts [3]", "移動.ts []"]);
+    app.gutters(FROM, &[3]);
+    app.stop();
+}
+
+#[gpui_kit::test]
+async fn debug_move_before_session_install(cx: &mut TestAppContext) {
+    let mut app = Project::mount(cx).await;
+    app.toggle(2);
+    app.open(OTHER);
+    let from = app.root.join(FROM);
+    let movement = crate::file_move::FileMove::new(&app.root, from, TO).unwrap();
+    // Model the completed disk rename before the foreground commit. Launch
+    // another program in the same project before the session can be installed.
+    movement.rename(None).unwrap();
+    let launch = app.root.join("initialize");
+    fs::write(&launch, "").unwrap();
+    app.start_with(|view, cx| {
+        view.move_editor_document(&movement, cx);
+        let panel = view.debug.panel.as_ref().unwrap().0.read(cx);
+        assert!(panel.session.is_none());
+        let pending = panel.pending_breakpoints.as_ref().unwrap();
+        assert_eq!(pending, &view.debug.breakpoints);
+    });
+    app.marker("held initialize");
+    fs::remove_file(launch).unwrap();
+    app.marker("configured");
+    app.records(&["移動.ts [2]"]);
     app.stop();
 }
