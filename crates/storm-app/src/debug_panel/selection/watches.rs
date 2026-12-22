@@ -182,7 +182,11 @@ async fn debug_sibling_panel(cx: &mut TestAppContext) {
         let state = run.panel.read_with(&run.cx, |panel, _| {
             panel.session.as_ref().unwrap().changes_since(None).unwrap()
         });
-        if state.console.back().is_some_and(|s| s.as_ref() == "reply-0") {
+        if state
+            .console
+            .back()
+            .is_some_and(|s| s.as_ref() == "reply-0")
+        {
             assert_eq!(state.status, DebugStatus::Paused);
             assert!(state.pause_revision > b);
             assert_eq!(state.frames[0].name, "A2");
