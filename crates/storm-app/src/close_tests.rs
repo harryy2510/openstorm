@@ -11,7 +11,7 @@ use super::*;
 type Writes = Rc<RefCell<VecDeque<oneshot::Sender<io::Result<()>>>>>;
 
 struct File {
-    _root: tempfile::TempDir,
+    root: Rc<tempfile::TempDir>,
     path: PathBuf,
     window: WindowHandle<MainWindow>,
     owner: Entity<Editor>,
@@ -28,9 +28,32 @@ impl File {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(name);
         fs::write(&path, text).unwrap();
-        let task = cx.update(|cx| open(Some(path.clone()), cx));
+        Self::mount(cx, Rc::new(root), path, false).await
+    }
+
+    async fn mount(
+        cx: &mut TestAppContext,
+        root: Rc<tempfile::TempDir>,
+        path: PathBuf,
+        project: bool,
+    ) -> Self {
+        let target = if project {
+            path.parent().unwrap().to_owned()
+        } else {
+            path.clone()
+        };
+        let task = cx.update(|cx| open(Some(target), cx));
         cx.run_until_parked();
         let window = task.await.unwrap();
+        if project {
+            window
+                .update(cx, |view, _, cx| {
+                    assert_eq!(view.tree().unwrap().root(), path.parent().unwrap());
+                    view.open_file(path.clone(), cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
         let writes = Rc::new(RefCell::new(VecDeque::new()));
         let owner = window
             .update(cx, |view, _, _| view.editors[&path].clone())
@@ -45,7 +68,7 @@ impl File {
             editor.buffer().version()
         });
         Self {
-            _root: root,
+            root,
             path,
             window,
             owner,
@@ -498,4 +521,118 @@ async fn held_format_ordinary_save_controls(cx: &mut TestAppContext) {
     for queued in [false, true] {
         held_format(cx, FormatSave::ThenOrdinary, queued).await;
     }
+}
+
+async fn mount_conflicting_windows(
+    cx: &mut TestAppContext,
+    text: &str,
+    projects: [bool; 2],
+) -> [File; 3] {
+    // Put a third writer ahead of the conflict. Headless windows receive no
+    // watcher batches until we explicitly deliver them through apply_changes.
+    let other = File::with_source(cx, "a.txt", "other").await;
+    cx.simulate_keystrokes(other.window.into(), "z");
+    let root = Rc::new(tempfile::tempdir().unwrap());
+    let path = root.path().canonicalize().unwrap().join("a.txt");
+    fs::write(&path, text).unwrap();
+    let first = File::mount(cx, root.clone(), path.clone(), projects[0]).await;
+    let second = File::mount(cx, root, path, projects[1]).await;
+    assert_ne!(first.owner.entity_id(), second.owner.entity_id());
+    cx.simulate_keystrokes(first.window.into(), "x");
+    cx.simulate_keystrokes(second.window.into(), "y");
+    [other, first, second]
+}
+
+fn reject_quit(cx: &mut TestAppContext, other: &File, first: &File, second: &File, text: &str) {
+    second.prompt(cx, Close::Quit, "Save");
+    let (message, detail) = cx.pending_prompt().unwrap();
+    assert_eq!(message, "Could not save before quitting.");
+    assert!(detail.contains(&first.path.display().to_string()));
+    assert!(detail.contains("unsaved changes in multiple windows"));
+    cx.simulate_prompt_answer("OK");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(quits(cx), 0);
+    assert!(cx.read(|cx| cx.try_global::<QuitState>() == Some(&QuitState::Idle)));
+    for file in [other, first, second] {
+        assert!(file.writes.borrow().is_empty());
+        assert!(!file.owner.read_with(cx, |editor, _| editor.is_saving()));
+    }
+    assert_eq!(fs::read(&first.path).unwrap(), text.as_bytes());
+    assert_eq!(fs::read(&other.path).unwrap(), b"other");
+    first.check(cx, &format!("x{text}"), true);
+    second.check(cx, &format!("y{text}"), true);
+    other.check(cx, "zother", true);
+}
+
+#[gpui_kit::test]
+async fn quit_duplicate_path(cx: &mut TestAppContext) {
+    cx.update(init);
+    let large = "a".repeat(5 * 1024 * 1024);
+    for text in ["a", large.as_str()] {
+        for projects in [[false, false], [true, false], [false, true]] {
+            let [other, first, second] = mount_conflicting_windows(cx, text, projects).await;
+            reject_quit(cx, &other, &first, &second, text);
+            for (file, key) in [(&first, "x"), (&second, "y")] {
+                cx.simulate_keystrokes(file.window.into(), "cmd-z");
+                file.check(cx, text, false);
+                cx.simulate_keystrokes(file.window.into(), "shift-cmd-z");
+                file.check(cx, &format!("{key}{text}"), true);
+            }
+            assert_eq!(quits(cx), 0);
+            for file in [first, second, other] {
+                file.remove(cx);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn quit_distinct_owners(cx: &mut TestAppContext) {
+    cx.update(init);
+    let [other, first, second] = mount_conflicting_windows(cx, "a", [true, false]).await;
+    reject_quit(cx, &other, &first, &second, "a");
+    second.prompt(cx, Close::Window, "Don't Save");
+    assert_eq!(cx.windows().len(), 2);
+    assert!(second.writes.borrow().is_empty());
+    assert_eq!(fs::read(&first.path).unwrap(), b"a");
+    cx.dispatch_action(first.window.into(), SplitVertically);
+    first
+        .window
+        .update(cx, |view, _, _| {
+            assert_ne!(view.editor().unwrap().entity_id(), first.owner.entity_id());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(first.window.into(), "b");
+    first.check(cx, "xba", true);
+    assert_eq!(first.path.file_name(), other.path.file_name());
+    assert_ne!(first.path.parent(), other.path.parent());
+
+    // A clean copy of the same path must neither block nor join the save.
+    let clean = File::mount(cx, first.root.clone(), first.path.clone(), false).await;
+    let mut windows = cx.read(open_windows);
+    windows.retain(|handle| handle.window_id() != clean.window.window_id());
+    first.prompt(cx, Close::Quit, "Save");
+    assert_eq!(quits(cx), 0);
+    assert_eq!(first.writes.borrow().len(), 1);
+    assert_eq!(other.writes.borrow().len(), 1);
+    let (early, late) = if windows[0].window_id() == first.window.window_id() {
+        (&other, &first)
+    } else {
+        (&first, &other)
+    };
+    early.release(cx, Ok(()));
+    assert_eq!(quits(cx), 0);
+    assert!(early.writes.borrow().is_empty());
+    assert_eq!(late.writes.borrow().len(), 1);
+    late.release(cx, Ok(()));
+    assert_eq!(quits(cx), 1);
+    assert!(first.writes.borrow().is_empty());
+    assert!(other.writes.borrow().is_empty());
+    assert_eq!(fs::read(&first.path).unwrap(), b"xba");
+    assert_eq!(fs::read(&other.path).unwrap(), b"zother");
+    first.check(cx, "xba", false);
+    other.check(cx, "zother", false);
+    assert!(clean.writes.borrow().is_empty());
+    clean.check(cx, "a", false);
 }
