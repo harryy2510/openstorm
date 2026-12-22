@@ -11,7 +11,7 @@ use std::{
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
 
-use crate::{Error, Result, check_cancelled, open_for_reading};
+use crate::{Error, Result, check_cancelled, open_at_root, open_for_reading};
 
 pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 25_000;
@@ -196,7 +196,7 @@ pub fn diff_commit_file(
 ) -> Result<ContentDiff> {
     check_cancelled(cancel)?;
     check_path(path)?;
-    let repo = open_for_reading(directory)?;
+    let repo = open_at_root(directory)?;
     let commit = repo.find_commit(commit)?;
     let before = match parent {
         Some(parent) if commit.parent_ids().any(|id| id.detach() == parent) => {

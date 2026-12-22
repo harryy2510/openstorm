@@ -691,3 +691,124 @@ fn commit_uses_the_index_and_leaves_later_edits_on_disk() {
         assert_eq!(changes.unstaged, Some(Status::Modified));
     }
 }
+
+#[test]
+fn git_read_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path();
+    initialize(parent);
+    for _ in 0..49 {
+        run(parent, &["commit", "--allow-empty", "-m", "padding"]);
+    }
+    let file = Path::new("double.txt");
+    fs::write(parent.join(file), "shared\n").unwrap();
+    run(parent, &["commit", "-am", "shared change"]);
+    // The parent can resolve every object, including the cursor's original head.
+    run(parent, &["worktree", "add", "--detach", "nested"]);
+    let nested = parent.join("nested");
+    let root = worktree_status(&nested, Arc::default()).unwrap().root;
+    let cancel = AtomicBool::new(false);
+    let first = history_page(&root, None, None, &cancel).unwrap();
+    let cursor = first.next.unwrap();
+    let shared = &first.commits[0];
+    assert_eq!(shared.subject, "shared change");
+    let base = Some(shared.parents[0]);
+    fs::write(parent.join(file), "parent\n").unwrap();
+    run(parent, &["commit", "-am", "parent only"]);
+    fs::rename(nested.join(".git"), parent.join("saved-git")).unwrap();
+
+    for page in [None, Some(cursor)] {
+        assert!(matches!(
+            history_page(&root, None, page, &cancel),
+            Err(Error::NotRepository)
+        ));
+    }
+    assert!(matches!(
+        history_page(&root, Some(file), None, &cancel),
+        Err(Error::NotRepository)
+    ));
+    assert!(matches!(
+        blame_line(&root, file, "parent\n", 0, &cancel),
+        Err(Error::NotRepository)
+    ));
+    assert!(matches!(
+        diff_commit_file(&root, shared.id, base, file, &cancel),
+        Err(Error::NotRepository)
+    ));
+
+    let parent_page = history_page(parent, None, None, &cancel).unwrap();
+    assert_eq!(parent_page.commits[0].subject, "parent only");
+    assert_eq!(parent_page.commits[1].id, shared.id);
+    let continued = history_page(parent, None, Some(cursor), &cancel).unwrap();
+    assert_eq!(continued.commits.len(), 1);
+    assert_eq!(continued.commits[0].subject, "root");
+    let blame = blame_line(parent, file, "parent\n", 0, &cancel).unwrap();
+    let LineBlame::Committed {
+        commit,
+        source_line,
+    } = blame
+    else {
+        panic!("expected parent attribution");
+    };
+    assert_eq!(commit.id, parent_page.commits[0].id);
+    assert_eq!(source_line, 0);
+    let diff = diff_commit_file(parent, shared.id, base, file, &cancel).unwrap();
+    let ContentDiff::Text(diff) = diff else {
+        panic!("expected shared comparison");
+    };
+    assert_eq!(diff.before.as_deref(), Some("before"));
+    assert_eq!(diff.after.as_deref(), Some("shared\n"));
+}
+
+#[test]
+fn git_read_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    initialize(&repo);
+    let file = Path::new("src/notes.txt");
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(repo.join(file), "tracked\n").unwrap();
+    run(&repo, &["add", "--", "src"]);
+    run(&repo, &["commit", "-m", "add notes"]);
+    let root = worktree_status(&repo, Arc::default()).unwrap().root;
+    let cancel = AtomicBool::new(false);
+    let page = history_page(&root, None, None, &cancel).unwrap();
+    let tip = &page.commits[0];
+    let base = Some(tip.parents[0]);
+    let saved = directory.path().join("saved-git");
+    fs::rename(repo.join(".git"), &saved).unwrap();
+    assert!(history_page(&root, None, None, &cancel).is_err());
+    assert!(blame_line(&root, file, "tracked\n", 0, &cancel).is_err());
+    assert!(diff_commit_file(&root, tip.id, base, file, &cancel).is_err());
+    fs::rename(saved, repo.join(".git")).unwrap();
+
+    run(&repo, &["worktree", "add", "--detach", "../linked"]);
+    for tree in [repo, directory.path().join("linked")] {
+        let src = tree.join("src");
+        fs::write(src.join("inside"), "in").unwrap();
+        fs::write(tree.join("outside"), "out").unwrap();
+        let full = worktree_status(&src, Arc::default()).unwrap();
+        let scoped = worktree_status_in_directory(&src, Arc::default()).unwrap();
+        assert!(full.paths.contains_key(Path::new("outside")));
+        assert!(!scoped.paths.contains_key(Path::new("outside")));
+        for status in [full, scoped] {
+            assert!(status.paths.contains_key(Path::new("src/inside")));
+            let root = &status.root;
+            assert_eq!(root.canonicalize().unwrap(), tree.canonicalize().unwrap());
+            let file_page = history_page(root, Some(file), None, &cancel).unwrap();
+            assert_eq!(file_page.commits.len(), 1);
+            assert_eq!(file_page.commits[0].id, tip.id);
+            assert!(matches!(
+                blame_line(root, file, "tracked\n", 0, &cancel).unwrap(),
+                LineBlame::Committed { commit, source_line: 0 } if commit.id == tip.id
+            ));
+            let diff = diff_commit_file(root, tip.id, base, file, &cancel).unwrap();
+            let ContentDiff::Text(diff) = diff else {
+                panic!("expected new file");
+            };
+            assert_eq!(diff.before, None);
+            assert_eq!(diff.after.as_deref(), Some("tracked\n"));
+        }
+    }
+}
