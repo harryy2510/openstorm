@@ -42,8 +42,10 @@ pub(crate) fn declarations(
             let AstKind::CallExpression(call) = node.kind() else {
                 return None;
             };
-            let Argument::StringLiteral(name) = call.arguments.first()? else {
-                return None;
+            let name = match call.arguments.first()? {
+                Argument::StringLiteral(literal) => literal.value,
+                Argument::TemplateLiteral(template) => template.single_quasi()?,
+                _ => return None,
             };
             let suite = match origin(&call.callee, scoping, &vitest_imports, standard_test_path)? {
                 "describe" | "suite" => true,
@@ -52,7 +54,6 @@ pub(crate) fn declarations(
             };
             Some(TestDeclaration {
                 name: name
-                    .value
                     .chars()
                     .take(200)
                     .map(|character| character.to_char().unwrap_or('\u{fffd}'))
@@ -122,6 +123,14 @@ fn binding<'a>(
         .get_reference(identifier.reference_id.get()?)
         .symbol_id()
     else {
+        // Oxc leaves value references to type-only imports unresolved.
+        // Such an import must not turn into a Vitest global in a test file.
+        if scope
+            .get_root_binding(identifier.name)
+            .is_some_and(|id| scope.symbol_flags(id).is_type_import())
+        {
+            return None;
+        }
         return Some(None);
     };
     let span = byte_range(scope.symbol_span(symbol));
@@ -134,6 +143,60 @@ fn binding<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vitest_static_templates() {
+        let path = Path::new("names.test.ts");
+        let long = "🧪".repeat(200);
+        for delimiter in ['\'', '`'] {
+            let mut source = String::from(
+                "import { test as check } from 'vitest';\nimport * as vt from 'vitest';\n",
+            );
+            let mut expected = Vec::new();
+            let multiline = if delimiter == '`' { "a\r\nb" } else { "a\\nb" };
+            let overflow = format!("{long}x");
+            for (callee, raw, name, suite) in [
+                ("check.only", "🧪 \\u03bb\\t", "🧪 λ\t", false),
+                ("vt.describe.skip", multiline, "a\nb", true),
+                ("vt.suite", "", "", true),
+                ("test.concurrent", overflow.as_str(), long.as_str(), false),
+                ("it.todo", "\\x61", "a", false),
+                ("describe.sequential", "中文", "中文", true),
+                ("suite", "global", "global", true),
+            ] {
+                let start = source.len() as u32;
+                source.push_str(callee);
+                expected.push(TestDeclaration {
+                    name: name.into(),
+                    range: start..source.len() as u32,
+                    suite,
+                });
+                source.push_str(&format!("({delimiter}{raw}{delimiter}, () => {{}});\n"));
+            }
+            assert_eq!(crate::analyze(path, &source).unwrap().tests, expected);
+        }
+
+        let excluded = r#"import type { test } from 'vitest';
+import { type describe } from 'vitest';
+import * as vt from 'vitest';
+test(`type`, fn);
+describe(`inline`, fn);
+it(`dynamic ${value}`, fn);
+it(tag`tagged`, fn);
+function nested(it: Function, vt: any) {
+  it(`shadowed`, fn);
+  vt.test(`shadowed namespace`, fn);
+}"#;
+        assert!(crate::analyze(path, excluded).unwrap().tests.is_empty());
+
+        for row in ["it('a', fn); it(`b`, fn);", "it(`a`, fn); it('b', fn);"] {
+            let mut source = "it('first', fn);\r\n".repeat(511);
+            source.push_str(row);
+            let tests = crate::analyze(path, &source).unwrap().tests;
+            assert_eq!(tests.len(), 511);
+            assert!(tests.iter().all(|test| test.name == "first"));
+        }
+    }
 
     #[test]
     fn marker_limit_does_not_split_an_ambiguous_line() {
