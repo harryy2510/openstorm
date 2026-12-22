@@ -62,6 +62,12 @@ Each editor log keeps up to 65,536 bytes including the final `[stderr truncated]
 
 Use `scripts/perf/typing-pairs/tail.py:125-164` on all 48 bound sessions. Read each comparison as right minus left. Across AB and BA hold actual position fixed, including in the reversed second round. AA and BB compare second minus first. Session and pooled ranks use whole microseconds (nearest rank in `crates/storm-perf/src/lib.rs:394-402`). The traced over-8-ms flag uses exact nanoseconds. A missing or differently ordered callback has no comparable phase delta. Keep synchronous paint to return outside D14.
 
+## Startup delivery (T250)
+
+Pass eight ordered tuples of private work path, expected T165 targets, preparation and parsed reports to `scripts/perf/startup-pairs/balance.py:199-223`. Match all eight startup phases per role, including render1 and paint1 (`crates/storm-app/src/perf.rs:229,243`). Frame1 may interleave with the draw. Recover nanoseconds by round-tripping the harness conversion (`crates/storm-perf/src/main.rs:654-656`).
+
+In `balance.py:32-57`, compare the intervals between pre-writes, reads and receipts. A line can arrive during a flush. Keep both write durations separate and leave the signed change from pre-write to read unattributed. Read cross pairs as B minus A and controls as second minus first. Inspect the two role medians separately from position drift and the 12-of-15 count.
+
 ## Five-project session (T45, T65)
 
 When a PR changes project activation, analysis indexing, the language server lifecycle or the project fixture, the Mac CI job runs `storm-perf projects --app <bundle>/Contents/MacOS/openstorm --out perf-projects.json --budgets show` after the paired measurements. The app resolves the packaged TypeScript server in `crates/storm-app/src/language.rs:28`. For an unpackaged app, provide `--typescript <native-tsc>`.
