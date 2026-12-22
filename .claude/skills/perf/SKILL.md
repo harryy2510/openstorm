@@ -41,6 +41,10 @@ Use `scripts/perf/typing-pairs/driver.py <disposable checkout>` on 6c9cc4c or th
 
 Choose two fresh report paths outside the traces directory. The mount checks the parent directory identity and creates each report exclusively (`scripts/perf/typing-pairs/driver.rs:25-33`). Unset all three injected delay settings before launch (lines 16-21).
 
+## Disposable startup reader (T249)
+
+Mount `scripts/perf/startup-pairs/reader.py` on a separate db9208c checkout. In Actions run `cargo test --locked -p storm-perf --lib --bin storm-perf startup_reader_ -- --test-threads=1` and require both named passes (`reader_test.py:36-45`). Use T170 arguments and fresh paths. Leave `OPENSTORM_STARTUP_RECORD` and `OPENSTORM_STARTUP_TICKET` unset. Read `startup.jsonl` alongside events and both reports. The first stamp travels with the line. The second stays at the original receipt site (`crates/storm-perf/src/session.rs:399-422`). Only then wait for publication (`reader.rs:69-84`). Include render1 and paint1 even when frame1 arrives between them.
+
 ## Ordinary editor evidence
 
 For the offline editor prefix, pass the independently expected preparation, targets and both reports to `scripts/perf/editor-order/prefix.py` with the observed journal through the first picker launch. Read absolute input paths under `--work` (`crates/storm-perf/src/session.rs:444-447`). Startup pairs alternate across round boundaries and open pairs take the opposite order (`crates/storm-perf/src/main.rs:580-622`). Bind frame slices to validated completions before comparing aggregates.

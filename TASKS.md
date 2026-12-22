@@ -2162,7 +2162,7 @@ Start T248, T249 and T250 independently under `scripts/perf/startup-pairs`. Use 
   - `startup_callback_isolation` checks one bounded numeric record with ticket and PID on a separate channel after the final flush. Use fixed storage without added waits, formatting or IO inside timing. Require no probe records or extra clock reads off, for warmups, idle focus, Open or normal editing. Test changed mount sites and clock reversal offline and supply the mounted tests for T251.
 
 ### T249 Follow each startup line from the pipe to the harness
-- status: todo
+- status: done
 - needs: T165, T170
 - crates: scripts/perf/startup-pairs (driver mount, reader and tests), scripts/agent/test.sh
 - scope: Adapt T170 to disposable A. For measured startups when enabled, stamp each [complete line before channel send](https://github.com/harryy2510/openstorm/blob/db9208c743ace8aa0934b6758891cd3ed6618c69/crates/storm-perf/src/session.rs#L315-L329) against the harness start and retain the [original post-receive timestamp](https://github.com/harryy2510/openstorm/blob/db9208c743ace8aa0934b6758891cd3ed6618c69/crates/storm-perf/src/session.rs#L396-L425) on that same line.
