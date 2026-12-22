@@ -1,0 +1,207 @@
+use super::*;
+
+fn limits() -> Limits {
+    Limits {
+        age: Duration::from_secs(60),
+        ..Limits::default()
+    }
+}
+
+// Write only the four original tables, without running any current store code.
+fn legacy(path: &Path, rows: impl Iterator<Item = (String, u64)>) -> Result<()> {
+    let db = Database::create(path)?;
+    let txn = db.begin_write()?;
+    {
+        let mut versions = txn.open_table(VERSIONS)?;
+        let mut paths = txn.open_table(BY_PATH)?;
+        let mut blobs = txn.open_table(BLOBS)?;
+        let mut bytes = 0;
+        let mut id = 0;
+        for (name, time) in rows {
+            let key = name.as_bytes();
+            let hash = Sha256::digest(key);
+            id += 1;
+            bytes += key.len() as u64;
+            versions.insert(id, (key, time, Some(hash.as_slice())))?;
+            paths.insert((key, id), ())?;
+            blobs.insert(hash.as_slice(), (1, key))?;
+        }
+        txn.open_table(META)?.insert((), (id, bytes))?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+fn three(path: &Path) -> Result<History> {
+    NOW.set(Some(100));
+    let history = History::open(path, limits())?;
+    for (name, time, id) in [("a", 100, 1), ("b", 90, 2), ("c", 101, 3)] {
+        NOW.set(Some(time));
+        let saved = history.saved(Path::new(name), name.as_bytes())?.unwrap();
+        assert_eq!((saved.id, saved.timestamp), (id, time));
+    }
+    Ok(history)
+}
+
+fn survivors(history: &History, expected: &[(u64, u64)]) -> Result<()> {
+    let read = history.db.begin_read()?;
+    let paths = read.open_table(BY_PATH)?;
+    let versions = read.open_table(VERSIONS)?;
+    let blobs = read.open_table(BLOBS)?;
+    assert_eq!(versions.len()?, expected.len() as u64);
+    assert_eq!(paths.len()?, versions.len()?);
+    assert_eq!(blobs.len()?, versions.len()?);
+    for &(id, time) in expected {
+        let name = ["", "a", "b", "c", "d"][id as usize];
+        let path = Path::new(name);
+        let rows = history.versions(path, 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].timestamp), (id, time));
+        assert_eq!(history.content(path, id)?.unwrap(), name.as_bytes());
+    }
+    assert!(history.versions(Path::new("b"), 10)?.is_empty());
+    assert_eq!(history.content(Path::new("b"), 2)?, None);
+    assert!(paths.get((b"b".as_slice(), 2))?.is_none());
+    assert!(blobs.get(Sha256::digest(b"b").as_slice())?.is_none());
+    Ok(())
+}
+
+#[test]
+fn history_clock_reversal() -> Result<()> {
+    for mode in ["reopen", "write", "legacy"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history");
+        let history = if mode == "legacy" {
+            let rows = [("a", 100), ("b", 90), ("c", 101)];
+            legacy(&path, rows.into_iter().map(|(s, t)| (s.to_owned(), t)))?;
+            NOW.set(Some(160));
+            History::open(&path, limits())?
+        } else {
+            let history = three(&path)?;
+            NOW.set(Some(160));
+            if mode == "write" {
+                assert_eq!(history.deleted(Path::new("unrelated"))?, None);
+                history
+            } else {
+                drop(history);
+                History::open(&path, limits())?
+            }
+        };
+        survivors(&history, &[(3, 101), (1, 100)])?;
+        NOW.set(Some(161));
+        history.saved(Path::new("d"), b"d")?.unwrap();
+        survivors(&history, &[(4, 161), (3, 101)])?;
+        assert_eq!(history.content(Path::new("a"), 1)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_expiry_order_pressure() -> Result<()> {
+    for byte_limit in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history");
+        drop(three(&path)?);
+        let mut limits = limits();
+        if byte_limit {
+            limits.bytes = 2;
+        } else {
+            limits.entries = 2;
+        }
+        NOW.set(Some(160));
+        survivors(&History::open(&path, limits)?, &[(3, 101), (1, 100)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn history_expiry_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history");
+    let a = Path::new("目录/α");
+    let b = Path::new("目录/β");
+    let c = Path::new("目录/γ");
+    let shared = b"abc".as_slice();
+    NOW.set(Some(100));
+    let history = History::open(&path, limits())?;
+    let first = history.saved(a, shared)?.unwrap();
+    NOW.set(Some(90));
+    history.deleted(a)?.unwrap();
+    history.saved(c, shared)?.unwrap();
+    NOW.set(Some(100));
+    let other = history.saved(b, shared)?.unwrap();
+    let newer = history.saved(b, b"defg")?.unwrap();
+    history.deleted(b)?.unwrap();
+    drop(history);
+
+    NOW.set(Some(160));
+    let history = History::open(&path, limits())?;
+    assert_eq!(history.versions(a, 10)?, [first]);
+    assert!(history.versions(c, 10)?.is_empty());
+    assert_eq!(history.content(c, 3)?, None);
+    assert_eq!(history.deleted(a)?, None);
+    history.deleted_under(vec![Path::new("目录")], |_| panic!("already deleted"))?;
+    drop(history);
+
+    let history = History::open(&path, limits())?;
+    let again = history.saved(a, shared)?.unwrap();
+    assert_eq!(again.id, 7);
+    assert_eq!(history.saved(a, shared)?, None);
+    assert_eq!(history.versions(a, 10)?, [again, first]);
+    let rows = history.versions(b, 10)?;
+    assert!(rows[0].deleted);
+    assert_eq!(rows[0].id, 6);
+    assert_eq!(&rows[1..], &[newer, other]);
+    let read = history.db.begin_read()?;
+    let versions = read.open_table(VERSIONS)?;
+    let paths = read.open_table(BY_PATH)?;
+    assert_eq!(versions.len()?, 5);
+    assert_eq!(paths.len()?, 5);
+    for (file, id) in [(a, 1), (a, 7), (b, 4), (b, 5), (b, 6)] {
+        let key = path_key(file)?;
+        assert!(paths.get((key, id))?.is_some());
+        assert_eq!(versions.get(id)?.unwrap().value().0, key);
+        if id != 6 {
+            let bytes = if id == 5 { b"defg".as_slice() } else { shared };
+            assert_eq!(history.content(file, id)?.unwrap(), bytes);
+        }
+    }
+    let blobs = read.open_table(BLOBS)?;
+    assert_eq!(blobs.len()?, 2);
+    for (bytes, count) in [(shared, 3), (b"defg".as_slice(), 1)] {
+        let hash = Sha256::digest(bytes);
+        assert_eq!(blobs.get(hash.as_slice())?.unwrap().value(), (count, bytes));
+    }
+    let meta = read.open_table(META)?;
+    assert_eq!(meta.get(())?.unwrap().value(), (7, 7));
+    Ok(())
+}
+
+#[test]
+fn history_expiry_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history");
+    let rows = (0..10_000).map(|i| (i.to_string(), if i % 2 == 0 { 100 } else { 90 }));
+    legacy(&path, rows)?;
+    NOW.set(Some(101));
+    EXPIRY_VISITS.set(0);
+    let history = History::open(&path, limits())?;
+    let initial = EXPIRY_VISITS.get();
+    assert!((10_000..=10_010).contains(&initial), "{initial}");
+    for i in 0..10 {
+        EXPIRY_VISITS.set(0);
+        let file = format!("new-{i}");
+        history.saved(Path::new(&file), b"new")?.unwrap();
+        let visits = EXPIRY_VISITS.get();
+        assert!((1..=12).contains(&visits), "{visits}");
+    }
+    EXPIRY_VISITS.set(0);
+    NOW.set(Some(160));
+    history.saved(Path::new("last"), b"last")?.unwrap();
+    let batch = EXPIRY_VISITS.get();
+    assert!((4_995..=20_000).contains(&batch), "{batch}");
+    let read = history.db.begin_read()?;
+    assert_eq!(read.open_table(VERSIONS)?.len()?, 5_006);
+    assert_eq!(read.open_table(BY_PATH)?.len()?, 5_006);
+    Ok(())
+}

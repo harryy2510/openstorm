@@ -58,6 +58,8 @@ pub struct History {
 
 #[cfg(test)]
 thread_local! {
+    static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static EXPIRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -261,6 +263,8 @@ impl History {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        #[cfg(test)]
+        let now = NOW.get().unwrap_or(now);
         let result = {
             let mut store = Store::open(&transaction)?;
             store.prune(now, self.limits)?;
@@ -369,6 +373,8 @@ impl<'txn> Store<'txn> {
             let Some((key, row)) = self.versions.first()? else {
                 break;
             };
+            #[cfg(test)]
+            EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
             let (path, timestamp, digest) = row.value();
             if timestamp >= cutoff
                 && self.bytes <= limits.bytes
@@ -418,6 +424,9 @@ fn missing() -> io::Error {
         "local history index is inconsistent",
     )
 }
+
+#[cfg(test)]
+mod expiry;
 
 #[cfg(test)]
 mod tests {
