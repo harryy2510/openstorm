@@ -2170,7 +2170,7 @@ Start T248, T249 and T250 independently under `scripts/perf/startup-pairs`. Use 
   - `startup_reader_lifetime` uses a controlled T248 producer. Opt in only the 30 measured startups per enabled invocation. Collect one private record per launch before dropping the child, with a bounded wait only after timing. Reject inherited settings, missing, duplicate, stale, oversized or switched records, EOF and a held channel without hanging. Test off with no producer or extra reader stamps. Preserve T165 launch order, both reports and T95. Supply mounted preflight for T251.
 
 ### T250 Separate callback spacing from changes in delivery time
-- status: todo
+- status: done
 - needs: T165, T172
 - crates: scripts/perf/startup-pairs (offline decoder, comparison and tests), scripts/agent/test.sh
 - scope: Join synthetic T248 and T249 evidence to T165 and the two reports. For each enabled launch show frame1 to first_frame spacing at app pre-write, reader and receipt, plus spawn to frame1 receipt and both write durations.
