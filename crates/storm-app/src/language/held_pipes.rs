@@ -21,7 +21,11 @@ const SOURCE: &str = "// dirty\r\n/*🚀λ*/ value";
 type Reply = Receiver<Started<Option<Hover>>>;
 
 fn command(root: &Path, send: u8, expect: u8) {
-    let mut socket = UnixStream::connect(root.join("control")).unwrap();
+    exchange(&root.join("control"), send, expect);
+}
+
+fn exchange(path: &Path, send: u8, expect: u8) {
+    let mut socket = UnixStream::connect(path).unwrap();
     socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     socket.write_all(&[send]).unwrap();
     let mut reply = [0];
@@ -31,6 +35,10 @@ fn command(root: &Path, send: u8, expect: u8) {
 
 fn exit(root: &Path, pid: u32, pending: bool) {
     command(root, if pending { b'p' } else { b'x' }, b'h');
+    observe_exit(pid);
+}
+
+fn observe_exit(pid: u32) {
     // Wait for this exact child without consuming its status. The holder's
     // acknowledgement by itself says nothing about whether exit completed.
     let id = WaitId::Pid(Pid::from_raw(pid as i32).unwrap());
@@ -65,6 +73,12 @@ impl Probe {
 
     pub(super) fn before_dispatch(&self, pid: u32, remaining: usize) {
         let Some(root) = &self.root else { return };
+        let socket = root.join(format!("control-{pid}"));
+        if remaining == 1 && socket.exists() {
+            let pending = root.join("pending").exists();
+            exchange(&socket, if pending { b'p' } else { b'x' }, b'h');
+            observe_exit(pid);
+        }
         let trigger = root.join("dispatch");
         if remaining == 1 && trigger.exists() {
             let action = fs::read_to_string(&trigger).unwrap();
@@ -359,5 +373,54 @@ async fn language_exit_failed_start(cx: &mut TestAppContext) {
     assert_eq!(events.len(), 9);
     assert_eq!(events[7], json!(["shutdown", pid]));
     assert_eq!(events[8], json!(["exit", pid]));
+    app.finish();
+}
+
+impl Mounted {
+    fn replace(&self, mode: &str) {
+        exit(&self.root, self.old, false);
+        fs::write(self.root.join("mode"), mode).unwrap();
+    }
+
+    fn replacement_pid(&self, index: usize) -> u32 {
+        let events = self.events();
+        let pid = u32::try_from(events[index][1].as_u64().unwrap()).unwrap();
+        assert_ne!(pid, self.old);
+        assert_eq!(events[index], json!(["init", pid]));
+        let opens = json!([["a.ts", SOURCE], ["b.ts", "unsaved second"]]);
+        assert_eq!(events[index + 1], json!(["opens", pid, opens]));
+        pid
+    }
+
+    fn release(&self, pid: u32) {
+        let socket = self.root.join(format!("control-{pid}"));
+        exchange(&socket, b'r', b'd');
+    }
+
+    fn recovered(&mut self, reply: Reply, index: usize) {
+        let pid = self.answer(reply);
+        let events = self.events();
+        assert_eq!(events.len(), index + 2);
+        assert_eq!(events[index], json!(["init", pid]));
+        let position = json!({"line": 1, "character": 8});
+        let opens = json!([["a.ts", SOURCE], ["b.ts", "unsaved second"]]);
+        let expected = json!(["hover", pid, "a.ts", position, opens]);
+        assert_eq!(events[index + 1], expected);
+    }
+}
+
+#[gpui_kit::test]
+async fn language_replacement_exit(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    app.replace("replace");
+    // Forced sync takes A first. Its continuation collects the queued hover.
+    let reply = app.queue("a.ts");
+    app.drain();
+    let b = app.replacement_pid(2);
+    assert_ne!(app.update(|view, _| view.language.server_pid()), Some(b));
+    app.recovered(reply, 4);
+    app.release(b);
+    command(&app.root, b'r', b'd');
     app.finish();
 }

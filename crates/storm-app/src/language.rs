@@ -384,9 +384,7 @@ impl MainWindow {
                     return Ok(None);
                 }
                 #[cfg(all(test, unix))]
-                if reused {
-                    probe.before_dispatch(session.process_id(), requests.len());
-                }
+                probe.before_dispatch(session.process_id(), requests.len());
                 // A previous dispatch can outlive the child. Carry only the
                 // unsent tail back through the editor snapshot checks.
                 if reused && disconnected(&mut session) {

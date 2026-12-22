@@ -77,6 +77,7 @@ if previous.exists():
 previous.write_text(str(pid))
 opens = []
 mode = Path("mode")
+replacement = None
 while True:
     message = receive()
     signal.alarm(20)
@@ -87,12 +88,20 @@ while True:
     if method == "textDocument/didOpen":
         doc = message["params"]["textDocument"]
         opens.append([doc["uri"].rsplit("/", 1)[1], doc["text"]])
+        if replacement and len(opens) == 2:
+            record("opens", pid, sorted(opens))
+            park(replacement)
     if "id" not in message:
         continue
     response = {"jsonrpc": "2.0", "id": message["id"], "result": None}
     action = mode.read_text()
     if method == "initialize":
         record("init", pid)
+        if action in ("replace", "twice", "tail"):
+            replacement = socket.socket(socket.AF_UNIX)
+            replacement.bind(f"control-{pid}")
+            replacement.listen()
+            mode.write_text("replace" if action == "twice" else "answer")
         if action == "fail":
             mode.write_text("answer")
             break
