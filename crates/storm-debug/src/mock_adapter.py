@@ -309,6 +309,104 @@ def breakpoint_peer(mode, project):
     respond(stop)
 
 
+def variable_peer(mode):
+    def request(command, target):
+        req = read()
+        assert req["command"] == command and req.get("sessionId") == target
+        return req
+
+    def reply(req, success=True, **body):
+        write(dict(type="response", seq=20, sessionId=req["sessionId"],
+                   command=req["command"], request_seq=req["seq"],
+                   success=success, body=body))
+
+    def event(name, **body):
+        write(dict(type="event", seq=21, sessionId="worker", event=name, body=body))
+
+    def inspect(target, value):
+        write(dict(type="event", seq=22, sessionId=target, event="stopped",
+                   body={"threadId": 1, "reason": "breakpoint"}))
+        stack = request("stackTrace", target)
+        assert stack["arguments"]["threadId"] == 1
+        reply(stack, stackFrames=[dict(id=2, name="main", line=1, column=1)])
+        scopes = request("scopes", target)
+        assert scopes["arguments"]["frameId"] == 2
+        watch = request("evaluate", target)
+        assert watch["arguments"]["expression"] == "x"
+        assert watch["arguments"]["frameId"] == 2
+        reply(watch, result=value)
+        chain = [dict(name="Local", variablesReference=9),
+                 dict(name="Closure", variablesReference=3),
+                 dict(name="Block", variablesReference=7)]
+        refs = [9, 3, 7]
+        if mode == "limits":
+            chain.insert(0, dict(variablesReference=1, expensive=True))
+            chain.insert(2, dict(variablesReference=0))
+            chain.extend([dict(variablesReference=4), dict(variablesReference=5)])
+            refs.append(4)
+        reply(scopes, scopes=chain)
+        pending = []
+        for ref in refs:
+            req = request("variables", target)
+            assert req["arguments"] == {"variablesReference": ref, "count": 100}
+            pending.append(req)
+        barrier(23)
+        return pending
+
+    pending = inspect("worker", "old")
+    if mode.isdigit():
+        for index in map(int, mode):
+            name = ["Local", "Closure", "Block"][index]
+            rows = [dict(name="x" if i == 0 else str(i), value=f"{name}:{i}")
+                    for i in range([2, 3, 1000][index])]
+            reply(pending[index], variables=rows)
+        return
+    if mode == "limits":
+        response = dict(type="response", seq=24, sessionId="worker", success=True,
+                        command="variables", request_seq=pending[0]["seq"])
+        write(dict(response, sessionId="sibling"))
+        write(dict(response, command="scopes"))
+        write(dict(response, request_seq=999))
+        for i in (3, 0):
+            text = str(i) + "🦀" * 1000
+            reply(pending[i], variables=[dict(name=text, value=text)])
+        reply(pending[1], False, error={"format": "closure rejected"})
+        reply(pending[2], variables=[])
+        return
+
+    reply(pending[2], variables=[dict(name="x", value="old")])
+    if mode == "resume":
+        resume = request("continue", "worker")
+        assert resume["arguments"]["threadId"] == 1
+        reply(resume)
+    elif mode == "exit":
+        event("thread", reason="exited", threadId=1)
+    elif mode == "terminated":
+        event("terminated")
+    elif mode in ("again", "sibling"):
+        fresh = inspect("worker" if mode == "again" else "sibling", "fresh")
+        reply(fresh[2], variables=[dict(name="x", value="block")])
+    elif mode == "stop":
+        child_stop = request("disconnect", "worker")
+        root_stop = request("disconnect", None)
+        assert child_stop["arguments"]["terminateDebuggee"]
+        assert root_stop["arguments"]["terminateDebuggee"]
+        respond(child_stop, "worker")
+        respond(root_stop)
+        return
+    reply(pending[0], variables=[dict(name="x", value="obsolete")])
+    reply(pending[1], False, error={"format": "obsolete error"})
+    if mode in ("again", "sibling"):
+        reply(fresh[0], variables=[dict(name="x", value="local")])
+        reply(fresh[1], variables=[dict(name="x", value="closure")])
+
+
+if len(sys.argv) == 3 and sys.argv[1] == "variables-peer":
+    variable_peer(sys.argv[2])
+    sys.stdin.buffer.read()
+    sys.exit(0)
+
+
 if len(sys.argv) == 4 and sys.argv[1] == "breakpoints":
     breakpoint_peer(*sys.argv[2:])
     sys.exit(0)
