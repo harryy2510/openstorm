@@ -252,6 +252,8 @@ With BOM sniffing disabled, grep-searcher 0.1.18 passes marks through unchanged 
 
 ## Move File and Local History
 
+For Move File, drain only background work with bounded `dispatcher.tick(true)` before writing a new importer. This keeps the old preview pending until the shared batch arrives (gpui-pre 0.3.16 `src/platform/test/dispatcher.rs:68-74`, `crates/storm-app/src/refactor/writes.rs:122-142`). Repeat after the final rows appear. Check both the rows passed to the picker and its item count, then confirm. [Path::starts_with](https://doc.rust-lang.org/std/path/struct.Path.html#method.starts_with) compares components. Use sibling roots `app` and `app-old` plus an open nested project inside `app`.
+
 For move deduplication, seed the matching destination first and the source second. Reopen after the move with two entries to check replacement after eviction and three to check ID reuse (`crates/storm-history/src/lib.rs:440-472`).
 
 For move rollback, leave one or two IDs in the store's counter. The next append then fails at the destination snapshot or its deletion. Reopen and inspect both indexes, blob references and metadata before writing again (`crates/storm-history/src/lib.rs:368-436`). redb 5.0.1 aborts an unfinished transaction on ordinary error return. Drop tables before commit and propagate commit errors, which can occur after durability (`src/transactions.rs:1641-1658,2645-2666`). Inject an invalid destination key after the real rename to catch separate app writes (`crates/storm-app/src/local_history/panel/moves.rs:573-608`).
