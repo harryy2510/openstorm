@@ -111,7 +111,7 @@ struct VitestManifest {
     version: String,
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+fn read_json_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_JSON_BYTES as u64 + 1)
@@ -121,7 +121,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
             "JSON file exceeds the run configuration size limit",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(bytes)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_slice(&read_json_bytes(path)?).map_err(io::Error::other)
+}
+
+fn read_manifest(path: &Path) -> io::Result<Manifest> {
+    let bytes = read_json_bytes(path)?;
+    // npm accepts one leading UTF-8 BOM. It still counts toward the raw size limit.
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(json).map_err(io::Error::other)
 }
 
 fn checked_relative(path: &Path) -> io::Result<()> {
@@ -259,7 +270,7 @@ fn scan(
         let path = entry.path();
         if path.file_name() == Some(OsStr::new("package.json")) {
             if let Some(directory) = path.parent()
-                && let Ok(manifest) = read_json(path)
+                && let Ok(manifest) = read_manifest(path)
             {
                 manifests.insert(directory.to_path_buf(), manifest);
             }
@@ -425,7 +436,7 @@ impl Configuration {
         let (program, mut arguments) = match &self.target {
             Target::PackageScript { manager, script } => {
                 let manifest_path = self.cwd.join("package.json");
-                let manifest: Manifest = read_json(&within(&root, &manifest_path)?)?;
+                let manifest = read_manifest(&within(&root, &manifest_path)?)?;
                 if !manifest.scripts.contains_key(script) {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,

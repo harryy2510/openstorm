@@ -2248,7 +2248,7 @@ Start T256, T257 and T258 independently, one PR each under about 800 changed lin
   - Mounted `vitest_modifier_gutter` opens a CRLF test file with separate expected failure and shuffled suite rows. Check both labels and RunCurrentTest launches through a recording child with the canonical file and exact one-based line. Put `test('a', fn); test.fails('b', fn)` on one row and a shuffled suite beside a plain suite on another. After indexing require neither marker nor launch on either ambiguous row. Keep edit invalidation and reload ordering.
 
 ### T258 Discover and launch npm scripts from UTF-8 BOM manifests
-- status: todo
+- status: done
 - needs: T53, T98, T253
 - crates: storm-run (lib.rs and tests/configuration.rs)
 - scope: [npm run](https://github.com/npm/cli/blob/v11.6.2/lib/commands/run.js#L88-L104) uses a [manifest parser](https://github.com/npm/cli/blob/v11.6.2/node_modules/@npmcli/package-json/lib/read-package.js#L5-L19) that [strips one leading BOM](https://github.com/npm/cli/blob/v11.6.2/node_modules/json-parse-even-better-errors/lib/index.js#L113-L116). Run passes [raw bytes](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-run/src/lib.rs#L114-L125) to [serde_json](https://github.com/serde-rs/json/blob/v1.0.157/src/de.rs#L255-L265), so handle that prefix in package manifests during [discovery](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-run/src/lib.rs#L259-L265) and [launch validation](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-run/src/lib.rs#L425-L439).

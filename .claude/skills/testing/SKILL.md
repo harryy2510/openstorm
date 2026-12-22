@@ -180,6 +180,8 @@ For deterministic drains, give the Run reader a byte slice per drain and call fi
 
 ## Run interpreter discovery
 
+For package size limits, pad valid JSON with ASCII spaces after adding the UTF-8 BOM. One more space must fail even though the document still parses without a byte cap. Launch the recorder at the limit and remove its marker before checking that rejected manifests never start it (`crates/storm-run/tests/configuration.rs:805-851`).
+
 When replacing a wrapper, unlink only the temporary name before linking the next checked-in script. Writing or changing permissions through the link would modify the shared fixture. Check both the outer npm link and the resolved script after each replacement (`crates/storm-run/tests/configuration.rs:243-272`, `run_tools_use_checked_in_executables`).
 
 Use a real `#!/usr/bin/env node` launcher with a separate executable named `node` that prints its own path and each argument. Apply the resolved PATH with [Command::env](https://doc.rust-lang.org/std/process/struct.Command.html#method.env) on that child alone (`crates/storm-run/tests/configuration.rs:372,384`, `launch` and `run_interpreter`). Use executable permissions plus the caller's execute access for lookup (`crates/storm-run/src/discovery.rs:84`, rustix 1.1.6 `src/fs/abs.rs:244`).
