@@ -21,6 +21,7 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_BREAKPOINTS: usize = 256;
 pub(super) const MAX_TARGETS: usize = 16;
 const MAX_ROWS: usize = 100;
+const MAX_SCOPES: usize = 4;
 pub const MAX_WATCHES: usize = 16;
 const MAX_CONSOLE_LINES: usize = 1000;
 const MAX_TEXT: usize = 1024;
@@ -399,6 +400,7 @@ struct Pause {
     thread: u64,
     frame: Option<u64>,
     revision: u64,
+    scope_lengths: [usize; MAX_SCOPES],
 }
 
 enum Reply {
@@ -410,7 +412,7 @@ enum Reply {
     Step(u64),
     Stack(u64),
     Scopes(u64),
-    Variables(u64),
+    Variables(u64, usize),
     Watch {
         pause: u64,
         watch: u64,
@@ -717,6 +719,7 @@ impl<'a> Client<'a> {
                     thread,
                     frame: None,
                     revision,
+                    scope_lengths: [0; MAX_SCOPES],
                 });
                 self.publish.update(|state| {
                     state.status = DebugStatus::Paused;
@@ -807,32 +810,42 @@ impl<'a> Client<'a> {
                 }
             }
             Some(Reply::Scopes(revision)) => {
-                for reference in array(&body, "scopes")
+                for (scope, reference) in array(&body, "scopes")
                     .filter(|scope| scope["expensive"] != true)
                     .filter_map(|scope| scope["variablesReference"].as_u64())
                     .filter(|reference| *reference > 0)
-                    .take(4)
+                    .take(MAX_SCOPES)
+                    .enumerate()
                 {
                     self.request(
                         session.as_deref(),
                         "variables",
                         json!({"variablesReference": reference, "count": MAX_ROWS}),
-                        Reply::Variables(revision),
+                        Reply::Variables(revision, scope),
                     )?;
                 }
             }
-            Some(Reply::Variables(_)) => self.publish.update(|state| {
-                state.variables.extend(
-                    array(&body, "variables")
-                        .take(MAX_ROWS.saturating_sub(state.variables.len()))
-                        .filter_map(|row| {
-                            Some(ValueRow {
-                                name: shorten(row["name"].as_str()?).into(),
-                                value: shorten(row["value"].as_str()?).into(),
-                            })
-                        }),
-                );
-            }),
+            Some(Reply::Variables(_, scope)) => {
+                // Earlier replies can only push rows out of the visible prefix.
+                // Keep their lengths, never the displaced rows or response bodies.
+                let pause = self.pause.as_mut().expect("checked paused");
+                let preceding: usize = pause.scope_lengths[..scope].iter().sum();
+                let start = preceding.min(MAX_ROWS);
+                let rows: Vec<_> = array(&body, "variables")
+                    .take(MAX_ROWS - start)
+                    .filter_map(|row| {
+                        Some(ValueRow {
+                            name: shorten(row["name"].as_str()?).into(),
+                            value: shorten(row["value"].as_str()?).into(),
+                        })
+                    })
+                    .collect();
+                pause.scope_lengths[scope] = rows.len();
+                self.publish.update(|state| {
+                    state.variables.truncate(MAX_ROWS - rows.len());
+                    state.variables.splice(start..start, rows);
+                });
+            }
             Some(Reply::Watch { expression, .. }) => {
                 if let Some(result) = body["result"].as_str() {
                     self.publish.watch(self.watch_revision, expression, result);
@@ -854,7 +867,7 @@ impl<'a> Client<'a> {
                 };
                 pause.revision == *revision && &pause.target == session
             }
-            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause) => {
+            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause, _) => {
                 self.is_paused(*pause)
             }
             Reply::Watch { pause, watch, .. } => {
@@ -1079,6 +1092,7 @@ mod tests {
     mod path;
     mod resume;
     mod stale;
+    mod variables;
     mod watches;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
