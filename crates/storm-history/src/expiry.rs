@@ -51,7 +51,10 @@ fn survivors(history: &History, expected: &[(u64, u64)]) -> Result<()> {
     assert_eq!(versions.len()?, expected.len() as u64);
     assert_eq!(paths.len()?, versions.len()?);
     assert_eq!(blobs.len()?, versions.len()?);
+    let times = read.open_table(BY_TIME)?;
+    assert_eq!(times.len()?, versions.len()?);
     for &(id, time) in expected {
+        assert!(times.get((time, id))?.is_some());
         let name = ["", "a", "b", "c", "d"][id as usize];
         let path = Path::new(name);
         let rows = history.versions(path, 10)?;
@@ -93,6 +96,11 @@ fn history_clock_reversal() -> Result<()> {
         survivors(&history, &[(4, 161), (3, 101)])?;
         assert_eq!(history.content(Path::new("a"), 1)?, None);
     }
+    let dir = tempfile::tempdir()?;
+    let history = three(&dir.path().join("history"))?;
+    NOW.set(Some(160));
+    history.saved(Path::new("d"), b"d")?.unwrap();
+    survivors(&history, &[(4, 160), (3, 101), (1, 100)])?;
     Ok(())
 }
 
@@ -157,10 +165,14 @@ fn history_expiry_order() -> Result<()> {
     let paths = read.open_table(BY_PATH)?;
     assert_eq!(versions.len()?, 5);
     assert_eq!(paths.len()?, 5);
+    let times = read.open_table(BY_TIME)?;
+    assert_eq!(times.len()?, 5);
     for (file, id) in [(a, 1), (a, 7), (b, 4), (b, 5), (b, 6)] {
         let key = path_key(file)?;
         assert!(paths.get((key, id))?.is_some());
         assert_eq!(versions.get(id)?.unwrap().value().0, key);
+        let timestamp = if id == 7 { 160 } else { 100 };
+        assert!(times.get((timestamp, id))?.is_some());
         if id != 6 {
             let bytes = if id == 5 { b"defg".as_slice() } else { shared };
             assert_eq!(history.content(file, id)?.unwrap(), bytes);
@@ -203,5 +215,53 @@ fn history_expiry_work() -> Result<()> {
     let read = history.db.begin_read()?;
     assert_eq!(read.open_table(VERSIONS)?.len()?, 5_006);
     assert_eq!(read.open_table(BY_PATH)?.len()?, 5_006);
+    assert_eq!(read.open_table(BY_TIME)?.len()?, 5_006);
+    drop(read);
+    drop(history);
+    EXPIRY_VISITS.set(0);
+    let history = History::open(&path, limits())?;
+    assert_eq!(history.versions(Path::new("last"), 10)?.len(), 1);
+    assert!((1..=4).contains(&EXPIRY_VISITS.get()));
+    Ok(())
+}
+
+#[test]
+fn history_expiry_order_rollback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history");
+    let file = Path::new("α");
+    NOW.set(Some(110));
+    let history = History::open(&path, limits())?;
+    let first = history.saved(file, b"one")?.unwrap();
+    NOW.set(Some(100));
+    let second = history.saved(file, b"two")?.unwrap();
+    NOW.set(Some(90));
+    let deletion = history.deleted(file)?.unwrap();
+    NOW.set(Some(160));
+    let result = history.write(|store, _| {
+        assert_eq!(store.versions.len()?, 2);
+        assert!(store.deleted_after.get(second.id)?.is_some());
+        Err::<(), _>(io::Error::other("abort after expiry").into())
+    });
+    assert!(result.is_err());
+    assert_eq!(history.versions(file, 10)?, [deletion, second, first]);
+    let read = history.db.begin_read()?;
+    assert_eq!(read.open_table(BY_TIME)?.len()?, 3);
+    assert!(read.open_table(DELETED_AFTER)?.is_empty()?);
+    drop(read);
+    drop(history);
+
+    let history = History::open(&path, limits())?;
+    assert_eq!(history.versions(file, 10)?, [second, first]);
+    NOW.set(Some(161));
+    let saved = history.saved(file, b"one")?.unwrap();
+    assert_eq!(saved.id, 4);
+    assert_eq!(history.versions(file, 10)?, [saved, first]);
+    assert_eq!(history.saved(file, b"one")?, None);
+    NOW.set(Some(171));
+    history.deleted(Path::new("unrelated"))?;
+    let read = history.db.begin_read()?;
+    assert!(read.open_table(DELETED_AFTER)?.is_empty()?);
+    assert_eq!(history.versions(file, 10)?, [saved]);
     Ok(())
 }

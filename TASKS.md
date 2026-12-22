@@ -2219,7 +2219,7 @@ Start T254 and T255 independently, one PR each under about 800 changed lines. Us
   - `debug_source_reference` decodes actual stackTrace replies with 1 and 2147483647, zero and omitted references, a missing source and a relative path. Preserve frame order and IDs. Mounted `debug_disk_frame` clicks the caller and checks a later pause with the same absolute path and zero or absent reference automatically opens the right file at the exact UTF-16 position after an emoji. Retain the single navigation per pause, D18 and real Node, Chrome and packaged Debug checks.
 
 ### T255 Prune expired Local History versions after a clock reversal
-- status: todo
+- status: done
 - needs: T60, T196, T244
 - crates: storm-history (lib.rs and store tests)
 - scope: [Writes](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L258-L269) use [nonmonotonic SystemTime](https://github.com/rust-lang/rust/blob/1.90.0/library/std/src/time.rs#L160-L172), but [pruning](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L366-L384) stops at the first unexpired [version ID](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L332-L342) in [redb order](https://github.com/cberner/redb/blob/v5.0.1/src/table.rs#L583-L584). Enforce the existing age cutoff across all IDs at open and write, before evicting survivors by ID for byte and entry limits, without changing timestamps or display order.

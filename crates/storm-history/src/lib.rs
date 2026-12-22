@@ -19,6 +19,9 @@ type BlobRow<'a> = (u64, &'a [u8]);
 type PathKey<'a> = (&'a [u8], u64);
 
 const VERSIONS: TableDefinition<u64, VersionRow<'static>> = TableDefinition::new("versions");
+const BY_TIME: TableDefinition<(u64, u64), ()> = TableDefinition::new("by_time");
+// A deletion expired after this surviving ID, so it cannot stand for a current file.
+const DELETED_AFTER: TableDefinition<u64, ()> = TableDefinition::new("deleted_after");
 const BY_PATH: TableDefinition<PathKey<'static>, ()> = TableDefinition::new("paths");
 const BLOBS: TableDefinition<&[u8], BlobRow<'static>> = TableDefinition::new("blobs");
 const META: TableDefinition<(), (u64, u64)> = TableDefinition::new("meta");
@@ -160,7 +163,10 @@ impl History {
                 }
                 path_key(path)?;
                 let row = store.versions.get(id)?.ok_or_else(missing)?;
-                if row.value().2.is_some() && missing_on_disk(path) {
+                if row.value().2.is_some()
+                    && store.deleted_after.get(id)?.is_none()
+                    && missing_on_disk(path)
+                {
                     deleted.push(bytes.to_vec());
                 }
             }
@@ -282,6 +288,8 @@ impl History {
 
 struct Store<'txn> {
     versions: Table<'txn, u64, VersionRow<'static>>,
+    times: Table<'txn, (u64, u64), ()>,
+    deleted_after: Table<'txn, u64, ()>,
     paths: Table<'txn, PathKey<'static>, ()>,
     blobs: Table<'txn, &'static [u8], BlobRow<'static>>,
     meta: Table<'txn, (), (u64, u64)>,
@@ -293,8 +301,22 @@ impl<'txn> Store<'txn> {
     fn open(transaction: &'txn WriteTransaction) -> Result<Self> {
         let meta = transaction.open_table(META)?;
         let (next_id, bytes) = meta.get(())?.map(|row| row.value()).unwrap_or_default();
+        let versions = transaction.open_table(VERSIONS)?;
+        let mut times = transaction.open_table(BY_TIME)?;
+        // Pre-index databases have only the ID and path indexes. Populate
+        // the time index once, in the same transaction as the first prune.
+        if times.is_empty()? {
+            for item in versions.iter()? {
+                #[cfg(test)]
+                EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
+                let (key, row) = item?;
+                times.insert((row.value().1, key.value()), ())?;
+            }
+        }
         Ok(Self {
-            versions: transaction.open_table(VERSIONS)?,
+            versions,
+            times,
+            deleted_after: transaction.open_table(DELETED_AFTER)?,
             paths: transaction.open_table(BY_PATH)?,
             blobs: transaction.open_table(BLOBS)?,
             meta,
@@ -308,7 +330,11 @@ impl<'txn> Store<'txn> {
         let Some((key, _)) = same_path.next_back().transpose()? else {
             return Ok(None);
         };
-        let row = self.versions.get(key.value().1)?.ok_or_else(missing)?;
+        let id = key.value().1;
+        if self.deleted_after.get(id)?.is_some() {
+            return Ok(Some(None));
+        }
+        let row = self.versions.get(id)?.ok_or_else(missing)?;
         Ok(Some(row.value().2.map(<[u8]>::to_vec)))
     }
 
@@ -338,6 +364,7 @@ impl<'txn> Store<'txn> {
         let id = self.next_id;
         self.versions.insert(id, (path, timestamp, digest))?;
         self.paths.insert((path, id), ())?;
+        self.times.insert((timestamp, id), ())?;
         Ok(Version {
             id,
             timestamp,
@@ -367,37 +394,62 @@ impl<'txn> Store<'txn> {
         Ok((refs, bytes.to_vec()))
     }
 
+    fn earliest(&self) -> Result<Option<(u64, u64)>> {
+        Ok(self.times.first()?.map(|(key, _)| key.value()))
+    }
+
     fn prune(&mut self, now: u64, limits: Limits) -> Result<()> {
         let cutoff = now.saturating_sub(limits.age.as_secs());
-        loop {
-            let Some((key, row)) = self.versions.first()? else {
-                break;
-            };
+        // A clock reversal can put an expired timestamp behind a live ID.
+        // Consume all expired rows before choosing any capacity victims.
+        while let Some((timestamp, id)) = self.earliest()? {
             #[cfg(test)]
             EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
-            let (path, timestamp, digest) = row.value();
-            if timestamp >= cutoff
-                && self.bytes <= limits.bytes
-                && self.versions.len()? <= limits.entries
-            {
+            if timestamp >= cutoff {
                 break;
             }
+            self.evict(id)?;
+        }
+        while self.bytes > limits.bytes || self.versions.len()? > limits.entries {
+            let (key, row) = self.versions.first()?.ok_or_else(missing)?;
+            #[cfg(test)]
+            EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
             let id = key.value();
-            let path = path.to_vec();
-            let digest = digest.map(<[u8]>::to_vec);
-            drop(row);
             drop(key);
-            self.versions.remove(id)?;
-            self.paths.remove((path.as_slice(), id))?;
-            if let Some(digest) = digest {
-                let (refs, bytes) = self.blob(&digest)?;
-                if refs == 1 {
-                    self.blobs.remove(digest.as_slice())?;
-                    self.bytes -= bytes.len() as u64;
-                } else {
-                    self.blobs
-                        .insert(digest.as_slice(), (refs - 1, bytes.as_slice()))?;
-                }
+            drop(row);
+            self.evict(id)?;
+        }
+        Ok(())
+    }
+
+    fn evict(&mut self, id: u64) -> Result<()> {
+        #[cfg(test)]
+        EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
+        let row = self.versions.remove(id)?.ok_or_else(missing)?;
+        let (path, timestamp, digest) = row.value();
+        self.times.remove((timestamp, id))?.ok_or_else(missing)?;
+        self.paths.remove((path, id))?.ok_or_else(missing)?;
+        // Preserve the deletion boundary even across reopen. If this row
+        // carried a boundary itself, pass it to the next older survivor.
+        let deleted_after = self.deleted_after.remove(id)?.is_some();
+        if digest.is_none() || deleted_after {
+            let mut older = self.paths.range((path, 0)..(path, id))?;
+            if let Some((key, _)) = older.next_back().transpose()? {
+                #[cfg(test)]
+                EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
+                self.deleted_after.insert(key.value().1, ())?;
+            }
+        }
+        if let Some(digest) = digest {
+            let digest = digest.to_vec();
+            drop(row);
+            let (refs, bytes) = self.blob(&digest)?;
+            if refs == 1 {
+                self.blobs.remove(digest.as_slice())?;
+                self.bytes -= bytes.len() as u64;
+            } else {
+                self.blobs
+                    .insert(digest.as_slice(), (refs - 1, bytes.as_slice()))?;
             }
         }
         Ok(())
