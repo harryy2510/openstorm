@@ -174,6 +174,10 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
 
+## Run output boundaries
+
+For deterministic drains, give the Run reader a byte slice per drain and call finish only after the last slice (`crates/storm-run/src/session/output_tests.rs:5-16`). Test a complete scalar crossing the cut beside an invalid continuation beyond it. Rust [Utf8Error::error_len](https://doc.rust-lang.org/std/str/struct.Utf8Error.html#method.error_len) returns None for a potentially incomplete sequence. Check the omitted bytes before dropping the partial character (`crates/storm-run/src/session.rs:246-269`). For a real child, consume any coalesced notification before releasing its final unterminated line (async-channel 2.5.0 `src/lib.rs:637-648`).
+
 ## Run interpreter discovery
 
 When replacing a wrapper, unlink only the temporary name before linking the next checked-in script. Writing or changing permissions through the link would modify the shared fixture. Check both the outer npm link and the resolved script after each replacement (`crates/storm-run/tests/configuration.rs:243-272`, `run_tools_use_checked_in_executables`).
