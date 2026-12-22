@@ -157,14 +157,14 @@ fn run(
     }
 }
 
-struct OutputReader {
-    reader: io::PipeReader,
+struct OutputReader<R> {
+    reader: R,
     pending: Vec<u8>,
     clipped: bool,
 }
 
-impl OutputReader {
-    fn new(reader: io::PipeReader) -> Self {
+impl<R: Read> OutputReader<R> {
+    fn new(reader: R) -> Self {
         Self {
             reader,
             pending: Vec::new(),
@@ -289,3 +289,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod output_tests;
