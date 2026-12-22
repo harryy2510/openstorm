@@ -179,6 +179,7 @@ fn debug_breakpoint_progress() {
             thread: 1,
             frame: None,
             revision: 1,
+            scope_lengths: [0; MAX_SCOPES],
         });
         let mut step = Some((DebugCommand::StepOver, 1));
         select(client, project, &[1], &[7]);

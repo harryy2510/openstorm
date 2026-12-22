@@ -337,3 +337,7 @@ Keep Unix datagram names short with a private directory under /tmp (tempfile 3.2
 ## Deferred analysis across windows (T223)
 
 Activate two distinct indexed windows and drain the executor after each switch. Activating the same window skips both callbacks (gpui-pre 0.3.16 `src/platform/test/platform.rs:391-410`). Check both projects immediately after each `crate::apply_changes` and again after draining. Keep the focused project's snapshot and compare its Arc identity to catch a rebuild even if the revision and facts match (`crates/storm-analysis/src/project.rs:115-116,133-135`).
+
+## Debug variable order
+
+The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/stackTrace.ts#L471-L547) supplies scope order. Use nonmonotonic references and a reverse request after reading every expected Variables request, before sending any result (`crates/storm-debug/src/mock_adapter.py:312-351`). Compare the full visible prefix after each reply in all six orders (`crates/storm-debug/src/client/tests/variables.rs:60-96`). A full last scope exposes a client that appends until the limit.

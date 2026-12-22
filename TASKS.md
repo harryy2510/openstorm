@@ -2094,7 +2094,7 @@ Start T242 and T243 independently. Keep each PR under about 800 changed lines. C
   - `terminal_paste_sessions` alternates two sessions with opposite modes and a multiline multibyte clipboard larger than a PTY read buffer. Check exact bytes per session, no cross-tab input and ordinary typing, selection copy, scroll to bottom and T197 teardown.
 
 ### T243 Keep Debug variables in scope order across out-of-order replies
-- status: todo
+- status: done
 - needs: T59, T176, T195, T206, T219
 - crates: storm-debug (client.rs inspection replies, separate variable tests and controlled adapter)
 - scope: [js-debug returns the scope chain in order](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/stackTrace.ts#L471-L547), but [Variables fills its 100 rows in reply order](https://github.com/harryy2510/openstorm/blob/f6478adb38e59efeacf02003237647e55b1ebb4e/crates/storm-debug/src/client.rs#L809-L835). Keep the four concurrent eligible scope requests and publish the first 100 rows of available results in adapter scope order, retaining row order within each scope and bounded storage per pause.
