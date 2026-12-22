@@ -1,7 +1,28 @@
 use alacritty_terminal::term::TermMode;
 use gpui_kit::Keystroke;
 
-pub(crate) fn sequence(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+pub(crate) enum Key {
+    Cursor(u8),
+    Bytes(Vec<u8>),
+}
+
+impl Key {
+    pub fn encode(self, mode: TermMode) -> Vec<u8> {
+        match self {
+            Self::Cursor(code) => {
+                let prefix = if mode.contains(TermMode::APP_CURSOR) {
+                    b'O'
+                } else {
+                    b'['
+                };
+                vec![27, prefix, code]
+            }
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+}
+
+pub(crate) fn sequence(key: &Keystroke) -> Option<Key> {
     let modifiers = key.modifiers;
     if modifiers.platform || modifiers.function {
         return None;
@@ -20,15 +41,17 @@ pub(crate) fn sequence(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(cursor) = cursor {
-        let prefix = if modifier > 1 {
-            format!("\x1b[1;{modifier}")
-        } else if mode.contains(TermMode::APP_CURSOR) {
-            "\x1bO".into()
+        return Some(if modifier > 1 {
+            Key::Bytes(format!("\x1b[1;{modifier}{cursor}").into_bytes())
         } else {
-            "\x1b[".into()
-        };
-        return Some(format!("{prefix}{cursor}").into_bytes());
+            Key::Cursor(cursor as u8)
+        });
     }
+    other_key(key, modifier).map(Key::Bytes)
+}
+
+fn other_key(key: &Keystroke, modifier: u8) -> Option<Vec<u8>> {
+    let modifiers = key.modifiers;
     let function = match key.key.as_str() {
         "insert" => Some(2),
         "delete" => Some(3),
