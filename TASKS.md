@@ -2085,7 +2085,7 @@ Start T235 and T236 independently. A [nested worktree can lose its repository](h
 Start T242 and T243 independently. Keep each PR under about 800 changed lines. Collect the named regression and correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require both sets of passing checks on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T242 Honor bracketed paste before the terminal repaints
-- status: todo
+- status: done
 - needs: T23, T24, T197
 - crates: storm-terminal (lib.rs, session.rs, input.rs and tests)
 - scope: [Paste reads the last painted mode](https://github.com/harryy2510/openstorm/blob/f6478adb38e59efeacf02003237647e55b1ebb4e/crates/storm-terminal/src/lib.rs#L160-L185), which can [survive a failed refresh](https://github.com/harryy2510/openstorm/blob/f6478adb38e59efeacf02003237647e55b1ebb4e/crates/storm-terminal/src/lib.rs#L259-L263) and [turn newlines into returns](https://github.com/harryy2510/openstorm/blob/f6478adb38e59efeacf02003237647e55b1ebb4e/crates/storm-terminal/src/input.rs#L103-L110). Read the receiving session's live [bracketed paste mode](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Bracketed-Paste-Mode) at paste dispatch without waiting on the terminal lock or copying the grid.
