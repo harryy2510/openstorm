@@ -2130,7 +2130,7 @@ Start T245, T246 and T247 independently. Keep each PR under about 800 changed li
   - `language_replacement_limit` repeats B's successful initialization then exit on C. Require prompt retirement without another launch, timeout or idle polling, then success on new demand. Check an actual initialization failure gets no retry and a live request error keeps its PID. Preserve the newest eight jobs, backpressure, T220 focus behavior, T221 reuse and pinned TypeScript 7 checks. Keep process work off GPUI and bound helper cleanup.
 
 ### T246 Send terminal cursor keys in the active application mode
-- status: todo
+- status: done
 - needs: T23, T24, T197, T242
 - crates: storm-terminal (lib.rs, session.rs, input.rs and tests)
 - scope: [Key dispatch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-terminal/src/lib.rs#L160-L196) still feeds the last screen or an empty mode to [cursor encoding](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-terminal/src/input.rs#L13-L31) after [Alacritty changes APP_CURSOR](https://github.com/alacritty/alacritty/blob/94e7c8874e526b1e67b349d9ba30ddf81669119e/alacritty_terminal/src/term/mod.rs#L1952-L2015). Use the receiving session's live [DECCKM mode](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-PC-Style-Function-Keys) without waiting on the grid or copying it on GPUI.

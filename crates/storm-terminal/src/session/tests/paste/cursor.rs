@@ -1,4 +1,7 @@
+use std::sync::atomic::Ordering;
+
 use super::*;
+use crate::session::{KEY_BYTES, KEY_LIMIT};
 
 const APPLICATION: &[u8] = b"\x1b[?1h";
 const NORMAL: &[u8] = b"\x1b[?1l";
@@ -55,6 +58,9 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
     let tab = Tab::open(cx);
     let next = Tab::open(cx);
     tab.show(&host, cx);
+    let pending = tab.view.read_with(cx, |view, _| {
+        view.session.as_ref().unwrap().pending.clone()
+    });
     for (old, change, prefix) in [(false, APPLICATION, "\x1bO"), (true, NORMAL, "\x1b[")] {
         tab.output(change);
         assert_eq!(tab.cursor_mode(cx), Some(old));
@@ -64,7 +70,9 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
             }
             assert!(tab.writes.is_empty());
         });
-        await_condition("ordered cursor input", || tab.writes.len() >= 3);
+        await_condition("ordered cursor input", || {
+            pending.load(Ordering::Acquire) == 0
+        });
         for bytes in [format!("{prefix}A"), "x".into(), format!("{prefix}F")] {
             assert_eq!(tab.writes.try_recv().unwrap(), bytes.as_bytes());
         }
@@ -72,9 +80,34 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
         assert_eq!(tab.frame(cx), None);
     }
 
+    tab.locked(|| {
+        for _ in 0..KEY_LIMIT {
+            shortcut(cx, "home", "home");
+        }
+        shortcut(cx, "end", "end");
+        assert_eq!(pending.load(Ordering::Acquire), KEY_LIMIT);
+        let notice = tab.frame(cx);
+        assert_eq!(notice.as_deref(), Some("Terminal busy. Key not sent."));
+    });
+    await_condition("bounded input drain", || {
+        pending.load(Ordering::Acquire) == 0
+    });
+    for _ in 0..KEY_LIMIT {
+        assert_eq!(tab.writes.try_recv().unwrap(), b"\x1b[H");
+    }
+    assert!(tab.writes.is_empty());
+    shortcut(cx, "x", "x");
+    tab.sent("x");
+    assert_eq!(tab.frame(cx), None);
+
     let reader = Arc::downgrade(&tab.term);
     let writes = tab.writes.clone();
     tab.locked(|| {
+        tab.view.read_with(cx, |view, _| {
+            let session = view.session.as_ref().unwrap();
+            let oversized = crate::input::Key::Bytes(vec![0; KEY_BYTES + 1]);
+            assert!(!session.key(oversized));
+        });
         shortcut(cx, "left", "left");
         tab.view.update(cx, |view, _| drop(view.session.take()));
         next.show(&host, cx);

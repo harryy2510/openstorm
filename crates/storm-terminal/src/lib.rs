@@ -11,7 +11,7 @@ use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{TermMode, point_to_viewport};
+use alacritty_terminal::term::point_to_viewport;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, ContentMask, Context, FocusHandle, Focusable,
@@ -39,6 +39,7 @@ pub struct Terminal {
     session: Option<Session>,
     status: Option<SharedString>,
     paste_busy: bool,
+    key_busy: bool,
     #[cfg(test)]
     notice: notice::Probe,
     bounds: Bounds<Pixels>,
@@ -133,6 +134,7 @@ impl Terminal {
             session: None,
             status: Some("Starting terminal…".into()),
             paste_busy: false,
+            key_busy: false,
             #[cfg(test)]
             notice: notice::Probe::default(),
             bounds: Bounds::default(),
@@ -170,10 +172,6 @@ impl Terminal {
             return;
         };
         let key = &event.keystroke;
-        let mode = self
-            .screen
-            .as_ref()
-            .map_or_else(TermMode::empty, |screen| screen.mode);
         let shortcut = if cx.platform_info().is_mac() {
             key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt
         } else {
@@ -193,9 +191,12 @@ impl Terminal {
                 }
             }
             cx.stop_propagation();
-        } else if let Some(bytes) = input::sequence(key, mode) {
-            session.scroll(Scroll::Bottom);
-            session.write(bytes);
+        } else if let Some(key) = input::sequence(key) {
+            let busy = !session.key(key);
+            if self.key_busy != busy {
+                self.key_busy = busy;
+                cx.notify();
+            }
             cx.stop_propagation();
         }
     }
@@ -427,7 +428,11 @@ impl Focusable for Terminal {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::effective(window.appearance(), cx).colors();
-        let retry = self.paste_busy.then_some("Terminal busy. Paste again.");
+        let retry = if self.key_busy {
+            Some("Terminal busy. Key not sent.")
+        } else {
+            self.paste_busy.then_some("Terminal busy. Paste again.")
+        };
         let status = self.status.clone().or_else(|| retry.map(Into::into));
         let prepare = cx.entity();
         let paint = prepare.clone();

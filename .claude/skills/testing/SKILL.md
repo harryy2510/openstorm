@@ -344,7 +344,9 @@ The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/250922393
 
 ## Mounted terminal paste (T242)
 
-Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). In the test, capture bytes at `Session::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:249-257`).
+Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). For paste and cursor keys, capture bytes at `Output::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:96-104`).
+
+For T246, send CSI ? 1 h or l through that parser to change APP_CURSOR (Alacritty 0.26.0 `src/term/mod.rs:1952,2015`). Dispatch keys with GPUI 0.3.16 `src/window.rs:6503-6525` while a separate thread holds the grid. After release, wait for the pending count to reach zero before comparing writes. A dequeued key can still be waiting in `FairMutex::lock` (`src/sync.rs:33-38`, async-channel 2.5.0 `src/lib.rs:710`, `crates/storm-terminal/src/session.rs:211-227`).
 
 ## Folder removals in Local History
 

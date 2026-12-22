@@ -47,7 +47,7 @@ impl Tab {
         let (sender, writes) = async_channel::unbounded();
         let term = view.update(cx, |view, _| {
             let session = view.session.as_mut().unwrap();
-            session.capture = Some(sender);
+            session.output.capture.set(sender).unwrap();
             session.term.clone()
         });
         Self { view, term, writes }
