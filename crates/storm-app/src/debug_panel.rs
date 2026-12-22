@@ -862,6 +862,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod moves;
+#[cfg(test)]
 mod selection;
 #[cfg(test)]
 mod watch_paint;
