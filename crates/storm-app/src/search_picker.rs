@@ -99,6 +99,16 @@ struct Popup {
     completions: Option<(CompletionOrigin, Vec<Candidate>)>,
 }
 
+impl Popup {
+    fn clear_results(&mut self, cx: &mut Context<MainWindow>) {
+        self.cancel.cancel();
+        self.query_task = None;
+        self.targets.clear();
+        self.picker
+            .update(cx, |picker, cx| picker.set_items(Vec::new(), cx));
+    }
+}
+
 impl Drop for Popup {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -190,11 +200,17 @@ impl MainWindow {
     }
 
     pub(super) fn evict_project_search(&mut self, cx: &mut Context<Self>) {
-        self.pause_project_search();
+        self.search.index_cancel.cancel();
+        if let Some(popup) = &mut self.search.popup
+            && matches!(popup.mode, Mode::Files | Mode::Everywhere)
+        {
+            popup.clear_results(cx);
+        }
         self.search.rebuild = true;
         self.search.pending.clear();
         let index = std::mem::take(&mut self.search.index);
         cx.background_spawn(async move { drop(index) }).detach();
+        self.refresh_project_find(cx);
     }
 
     pub(super) fn update_index_for_changes(
@@ -205,18 +221,28 @@ impl MainWindow {
         let Some(root) = &self.search.root else {
             return;
         };
-        self.search.pending.extend(
-            changes
-                .iter()
-                .filter(|event| event.path.starts_with(root))
-                .filter_map(|event| match event.kind {
-                    ChangeKind::Created => Some(FileEvent::Created(event.path.clone())),
-                    ChangeKind::Removed => Some(FileEvent::Removed(event.path.clone())),
-                    ChangeKind::Modified => None,
-                }),
-        );
-        if self.search.pending.len() > MAX_DEFERRED_FILE_EVENTS {
-            self.evict_project_search(cx);
+        for event in changes {
+            let Ok(relative) = event.path.strip_prefix(root) else {
+                continue;
+            };
+            // A rule can hide or reveal unchanged descendants. The full walk
+            // also covers every other change in this batch.
+            if matches!(
+                relative.file_name().and_then(|name| name.to_str()),
+                Some(".gitignore" | ".ignore")
+            ) {
+                self.evict_project_search(cx);
+                break;
+            }
+            self.search.pending.push(match event.kind {
+                ChangeKind::Created => FileEvent::Created(event.path.clone()),
+                ChangeKind::Removed => FileEvent::Removed(event.path.clone()),
+                ChangeKind::Modified => continue,
+            });
+            if self.search.pending.len() > MAX_DEFERRED_FILE_EVENTS {
+                self.evict_project_search(cx);
+                break;
+            }
         }
         self.update_project_index(cx);
     }
@@ -264,7 +290,7 @@ impl MainWindow {
         self.search.indexing = None;
         match index {
             Ok(index) if self.search.rebuild => {
-                // Pressure or an event overflow invalidated this job.
+                // A rule change, pressure or an event overflow invalidated this job.
                 cx.background_spawn(async move { drop(index) }).detach();
             }
             Ok(index) => {
@@ -605,14 +631,9 @@ impl MainWindow {
                 .update(cx, |picker, cx| picker.set_items(items, cx));
             return;
         }
-        popup.cancel.cancel();
+        popup.clear_results(cx);
         let cancel = Cancel::new();
         popup.cancel = cancel.clone();
-        popup.query_task = None;
-        popup.targets.clear();
-        popup
-            .picker
-            .update(cx, |picker, cx| picker.set_items(Vec::new(), cx));
         let root = self.search.root.clone();
         let files = self.search.index.snapshot();
         let recent = matches!(mode, Mode::Recent).then(|| self.search.recent.clone());
@@ -963,6 +984,229 @@ mod tests {
         let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
         cx.run_until_parked();
         (root, open.await.unwrap())
+    }
+
+    fn assert_listing(
+        cx: &mut TestAppContext,
+        window: WindowHandle<MainWindow>,
+        root: &Path,
+        present: &[&str],
+        absent: &[&str],
+    ) {
+        cx.run_until_parked();
+        let fresh = storm_search::scan(root, &Cancel::new()).unwrap().snapshot();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.indexing.is_none());
+                assert!(!view.search.rebuild);
+                assert!(view.search.pending.is_empty());
+                let (base, files) = view.project_find_inputs().unwrap();
+                assert_eq!(base, root);
+                assert_eq!(files, fresh);
+                let popup = view.search.popup.as_ref().unwrap();
+                assert!(popup.mode == Mode::Files);
+                let targets: Vec<_> = popup
+                    .targets
+                    .iter()
+                    .map(|target| match target {
+                        Target::File(path) => path.clone(),
+                        _ => panic!("unexpected Go to File result"),
+                    })
+                    .collect();
+                let expected: Vec<_> = storm_search::rank(&fresh, "", MAX_RESULTS)
+                    .iter()
+                    .map(|item| root.join(item.entry.relative_path()))
+                    .collect();
+                assert_eq!(targets, expected);
+                assert_eq!(popup.picker.read(cx).item_count(), targets.len());
+                for path in present {
+                    assert!(targets.contains(&root.join(path)), "missing {path}");
+                }
+                for path in absent {
+                    assert!(!targets.contains(&root.join(path)), "unexpected {path}");
+                }
+            })
+            .unwrap();
+    }
+
+    fn assert_invalidated(view: &MainWindow, cx: &Context<MainWindow>) {
+        assert!(view.project_find_inputs().unwrap().1.is_empty());
+        let popup = view.search.popup.as_ref().unwrap();
+        assert!(popup.targets.is_empty());
+        assert_eq!(popup.picker.read(cx).item_count(), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn search_deferred_ignore(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("search-deferred-ignore");
+        let nested = root.join("src");
+        fs::create_dir_all(nested.join("generated")).unwrap();
+        fs::create_dir_all(nested.join("dist")).unwrap();
+        for path in [
+            "root.ts",
+            "src/λ.ts",
+            "src/keep.ts",
+            "src/.env",
+            "src/generated/keep.ts",
+            "src/dist/output.ts",
+        ] {
+            fs::write(root.join(path), "unchanged").unwrap();
+        }
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        cx.simulate_keystrokes(window.into(), "shift-cmd-o");
+        let all = ["root.ts", "src/λ.ts", "src/keep.ts", "src/.env"];
+        let excluded = ["src/dist/output.ts"];
+        assert_listing(cx, window, &root, &all, &excluded);
+
+        for name in [".gitignore", ".ignore"] {
+            let rule = nested.join(name);
+            let first = "*.ts\n!keep.ts\ngenerated/\n!generated/keep.ts\n";
+            let second = "keep.ts\n.env\n";
+            for (kind, contents, deferred) in [
+                (ChangeKind::Created, first, true),
+                (ChangeKind::Modified, second, true),
+                (ChangeKind::Modified, first, false),
+                (ChangeKind::Removed, "", true),
+            ] {
+                window
+                    .update(cx, |view, _, cx| {
+                        if deferred {
+                            view.project_activation_changed(false, cx);
+                        }
+                        if kind == ChangeKind::Removed {
+                            fs::remove_file(&rule).unwrap();
+                        } else {
+                            fs::write(&rule, contents).unwrap();
+                        }
+                        let change = FileChange {
+                            path: rule.clone(),
+                            kind,
+                        };
+                        view.apply_changes(&[change], cx);
+                        if deferred {
+                            assert!(view.search.indexing.is_none());
+                            assert!(view.search.rebuild);
+                            view.project_activation_changed(true, cx);
+                        }
+                        assert!(view.search.indexing.is_some());
+                        assert_invalidated(view, cx);
+                    })
+                    .unwrap();
+                if contents == first {
+                    assert_listing(
+                        cx,
+                        window,
+                        &root,
+                        &["root.ts", "src/keep.ts", "src/.env"],
+                        &["src/λ.ts", "src/generated/keep.ts", "src/dist/output.ts"],
+                    );
+                } else if contents == second {
+                    assert_listing(
+                        cx,
+                        window,
+                        &root,
+                        &["root.ts", "src/λ.ts"],
+                        &["src/keep.ts", "src/.env", "src/dist/output.ts"],
+                    );
+                } else {
+                    assert_listing(cx, window, &root, &all, &excluded);
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn search_ignore_in_flight(cx: &mut TestAppContext) {
+        let (root, window) = project(cx, "search-ignore-in-flight").await;
+        cx.simulate_keystrokes(window.into(), "shift-cmd-o");
+        assert_listing(cx, window, &root, &["alpha.ts", "beta.ts"], &[]);
+        let rule = root.join(".ignore");
+        let change = |path: PathBuf, kind| FileChange { path, kind };
+        let held = storm_search::scan(&root, &Cancel::new()).unwrap();
+        fs::write(&rule, "alpha.ts\n").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                // A finished worker still owns the slot until its callback runs.
+                view.search.indexing = Some(Task::ready(()));
+                let old = view.search.index_cancel.clone();
+                view.update_index_for_changes(&[change(rule.clone(), ChangeKind::Created)], cx);
+                assert!(old.is_cancelled());
+                assert!(view.search.rebuild);
+                assert_invalidated(view, cx);
+                view.finish_project_index(Ok(held), cx);
+                assert!(view.search.indexing.is_some());
+                assert_invalidated(view, cx);
+            })
+            .unwrap();
+        assert_listing(cx, window, &root, &["beta.ts"], &["alpha.ts"]);
+
+        window
+            .update(cx, |view, _, cx| {
+                let previous = view.search.index.snapshot();
+                let other = root.with_file_name("other").join(".gitignore");
+                view.update_index_for_changes(
+                    &[
+                        change(root.join("beta.ts"), ChangeKind::Modified),
+                        change(other, ChangeKind::Created),
+                    ],
+                    cx,
+                );
+                assert!(view.search.indexing.is_none());
+                assert!(!view.search.rebuild);
+                assert!(Arc::ptr_eq(&previous, &view.search.index.snapshot()));
+
+                fs::write(&rule, "beta.ts\n").unwrap();
+                view.update_index_for_changes(&[change(rule.clone(), ChangeKind::Modified)], cx);
+                let active = view.search.index_cancel.clone();
+                view.project_activation_changed(false, cx);
+                assert!(active.is_cancelled());
+                fs::write(&rule, "*.js\n").unwrap();
+                view.update_index_for_changes(&[change(rule.clone(), ChangeKind::Modified)], cx);
+                view.shed_background_resources(cx);
+                assert_invalidated(view, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.indexing.is_none());
+                assert!(view.search.rebuild);
+                let added = root.join("added.ts");
+                let removed = root.join("beta.ts");
+                fs::write(&added, "added").unwrap();
+                fs::remove_file(&removed).unwrap();
+                fs::write(root.join("ignored.js"), "hidden").unwrap();
+                let mut events = vec![
+                    change(added, ChangeKind::Created),
+                    change(removed, ChangeKind::Removed),
+                ];
+                for i in 2..MAX_DEFERRED_FILE_EVENTS {
+                    events.push(change(root.join(format!("old-{i}")), ChangeKind::Removed));
+                }
+                for batch in events.chunks(512) {
+                    view.update_index_for_changes(batch, cx);
+                }
+                assert_eq!(view.search.pending.len(), MAX_DEFERRED_FILE_EVENTS);
+                let extra = change(root.join("ignored.js"), ChangeKind::Created);
+                view.update_index_for_changes(&[extra], cx);
+                assert!(view.search.pending.is_empty());
+                assert!(view.search.indexing.is_none());
+                assert_invalidated(view, cx);
+                view.project_activation_changed(true, cx);
+            })
+            .unwrap();
+        assert_listing(
+            cx,
+            window,
+            &root,
+            &["alpha.ts", "added.ts"],
+            &["beta.ts", "ignored.js"],
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
