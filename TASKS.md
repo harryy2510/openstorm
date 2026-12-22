@@ -2154,7 +2154,7 @@ In [the paired run](https://github.com/harryy2510/openstorm/pull/292#issuecommen
 Start T248, T249 and T250 independently under `scripts/perf/startup-pairs`. Use separate test registrations. Join by invocation, launch sequence, role, pair, actual position, child PID and unique ticket. For each enabled child use one versioned record carrying its ticket, PID and ordered T248 offsets from registration. The driver owns the launch mapping and T249 offsets from spawn. Use checked integer ns and process-local intervals. Only T251 captures. Rebuild in disposable trees and leave ordinary CI, release builds, D14, D15, all blockers and reference requirements intact. New observations cannot explain old launches by themselves or clear a gate.
 
 ### T248 Observe both startup callbacks in the same window
-- status: todo
+- status: done
 - needs: T99, T110
 - crates: scripts/perf/startup-pairs (app mount, observer and tests), scripts/agent/test.sh
 - scope: Patch only disposable A and B at [the nested callbacks](https://github.com/harryy2510/openstorm/blob/8a7393519348bcb4fd2814f2b811635af15672bc/crates/storm-app/src/perf.rs#L274-L279) and [ordinary announcement](https://github.com/harryy2510/openstorm/blob/8a7393519348bcb4fd2814f2b811635af15672bc/crates/storm-app/src/perf/idle.rs#L157-L162). GPUI 0.3.16 takes the pending batch before invoking it (window.rs:2271-2277), so observe both entries rather than assuming a draw or one refresh.
