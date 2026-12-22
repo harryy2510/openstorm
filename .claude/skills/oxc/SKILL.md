@@ -74,3 +74,7 @@ The default plugins include Unicorn and correctness rules warn by default (pinne
 Build empty edge maps from the shared facts snapshot in path order. Only an incremental replacement needs to remove old reverse edges first (`crates/storm-analysis/src/project.rs:106-111,278-289,332-372`). Preserve each resolved request in source order even when two specifiers have one target.
 
 [Take forwards bounded reads](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/util.rs#L235-L305) and uses the [default read_to_end](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/read.rs#L846-L931), which can start with a 32-byte probe. Reserve the checked metadata length and still read to EOF or one byte past the 2 MiB limit. Count nonempty reads with a reader that fills each request, then test stale lengths separately (`crates/storm-analysis/src/project.rs:427-496`).
+
+## Deferred source writes
+
+A watcher replacement and two deferred batches can both leave just a Modified event for a new path (storm-workspace/src/watch.rs:117-140 and storm-app/src/analysis_index.rs:89-110 under crates/). Oxc's pinned `crates/oxc_span/src/source_type.rs:591-612` checks the extension only. For unknown sources, share the initial membership walk before reading text (crates/storm-analysis/src/project.rs:194-232,375-396). In ignore 0.4.35, `src/walk.rs:615,900,972,1072` builds the configured walk with dotfiles visible, Git rules outside repositories and directory pruning. Keep saves of indexed files on the direct read path.
