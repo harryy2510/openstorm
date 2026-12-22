@@ -113,6 +113,8 @@ pub(super) struct ProjectSearch {
     root: Option<PathBuf>,
     index: FileIndex,
     indexing: Option<Task<()>>,
+    #[cfg(test)]
+    pub(super) hold_index: Option<futures::channel::oneshot::Receiver<()>>,
     index_cancel: Cancel,
     rebuild: bool,
     pending: Vec<FileEvent>,
@@ -252,8 +254,14 @@ impl MainWindow {
             }
             Ok(index)
         });
+        #[cfg(test)]
+        let hold = self.search.hold_index.take();
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.await.unwrap();
+            }
             entity
                 .update(cx, |view, cx| view.finish_project_index(index, cx))
                 .ok();

@@ -1975,7 +1975,7 @@ Start T222 and T223 in parallel. Keep each PR under about 800 changed lines. Use
 Start T224, T225 and T226 independently in separate storm-app modules. Each gets one PR under about 800 changed lines. Use mounted windows, real activation callbacks and deterministic holds in Actions. Link the failing behavior and correction, Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Keep five-project results with T65 for T66. Preserve D14, D15, reference budgets, all blocks and T67.
 
 ### T224 Retire Find in Files hits when the project loses focus
-- status: todo
+- status: done
 - needs: T31, T32, T65, T174, T175
 - crates: storm-app (project_find.rs and its tests)
 - scope: [Pause](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_find.rs#L621-L632) leaves rows and [confirmation targets](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_find.rs#L163-L174) live until [index recovery](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/search_picker.rs#L184-L189). Clear stale hits, count and picker items on blur while preserving the user's search and replacement fields.
