@@ -23,8 +23,11 @@ fn run_discovery_cancel_scripts() {
         (Walked, 1, 0, 0, 0, 0),
         (Ancestor, 2, 2, 7, 0, 0),
         (Probe, 9, 2, 9, 0, 0),
+        (Probe, 16, 3, 16, 0, 0),
         (Script, 5_000, 3, 16, 5_000, 0),
+        (Script, 10_001, 3, 16, 10_001, 0),
         (Candidate, 5_000, 3, 16, 15_000, 5_000),
+        (Candidate, 10_000, 3, 16, 20_000, 10_000),
     ] {
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
@@ -91,4 +94,73 @@ fn run_discovery_cancel_order() {
         }
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
+}
+
+#[test]
+fn run_discovery_cancel_order_project() {
+    use PackageManager::*;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let active = AtomicBool::new(false);
+    fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    for dir in ["a", "b", "c", "ignored", "node_modules"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        let package = root.join(dir).join("package.json");
+        fs::write(package, r#"{"scripts":{"test":"","-invalid":""}}"#).unwrap();
+    }
+    fs::write(root.join("b/bun.lock"), "").unwrap();
+    fs::write(root.join("c/package-lock.json"), "").unwrap();
+    fs::write(root.join("types.d.ts"), "").unwrap();
+    let packages = [("a", Pnpm), ("b", Bun), ("c", Npm)];
+    let expected = packages.map(|(dir, manager)| Configuration {
+        name: format!("{dir} · test"),
+        cwd: dir.into(),
+        target: Target::PackageScript {
+            manager,
+            script: "test".into(),
+        },
+        arguments: Vec::new(),
+    });
+    save(root, &expected).unwrap();
+    let result = discover(root, &active).unwrap();
+    assert_eq!(result.configurations, expected);
+    assert!(!result.truncated);
+    assert_eq!(load(root).unwrap(), expected);
+
+    // Count the root as a visit. Expanding one visited manifest can yield
+    // more scripts than the walk limit.
+    let small = tempfile::tempdir().unwrap();
+    let package = small.path().join("package.json");
+    fs::write(package, r#"{"scripts":{"a":"","b":"","c":""}}"#).unwrap();
+    let exact = scan(small.path(), &active, 2, &mut |_| {}).unwrap();
+    assert!(!exact.truncated);
+    assert_eq!(exact.configurations.len(), 3);
+    let short = scan(small.path(), &active, 1, &mut |_| {}).unwrap();
+    assert!(short.truncated);
+    assert!(short.configurations.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_discovery_cancel_order_raw_paths() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Equal lossy labels still compare by the original cwd bytes.
+    let items = [0xff, 0xfe, 0xff].map(|byte| Configuration {
+        name: "� · test".into(),
+        cwd: OsStr::from_bytes(&[byte]).into(),
+        target: Target::PackageScript {
+            manager: PackageManager::Npm,
+            script: "test".into(),
+        },
+        arguments: Vec::new(),
+    });
+    let active = AtomicBool::new(false);
+    let result = finish(items.to_vec(), true, &active, &mut |_| {}).unwrap();
+    assert!(result.truncated);
+    let mut expected = items;
+    expected.swap(0, 1);
+    assert_eq!(result.configurations, expected);
 }
