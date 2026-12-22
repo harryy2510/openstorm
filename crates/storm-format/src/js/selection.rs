@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Program, Statement};
+use oxc_ast::ast::{Expression, JSXMemberExpression, Program, Statement, TSType, TSTypeName};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{ContentEq, GetSpan, Span};
@@ -61,6 +61,20 @@ impl Selection {
 }
 
 impl<'a> Visit<'a> for Selection {
+    // The parser builds suffixes and dotted names iteratively. Their walkers
+    // recurse without passing through visit_expression or visit_statement.
+    fn visit_ts_type(&mut self, ty: &TSType<'a>) {
+        self.descend(|visitor| walk::walk_ts_type(visitor, ty));
+    }
+
+    fn visit_ts_type_name(&mut self, name: &TSTypeName<'a>) {
+        self.descend(|visitor| walk::walk_ts_type_name(visitor, name));
+    }
+
+    fn visit_jsx_member_expression(&mut self, member: &JSXMemberExpression<'a>) {
+        self.descend(|visitor| walk::walk_jsx_member_expression(visitor, member));
+    }
+
     fn visit_statement(&mut self, statement: &Statement<'a>) {
         if statement.span() == self.target {
             self.role = Some(Role::Statement);

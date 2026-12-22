@@ -127,6 +127,16 @@ impl Editor {
         self.finish_format(cancel, result, cx);
     }
 
+    // Returning to the original endpoints must not revive an obsolete request.
+    pub(super) fn cancel_moved_format(&self) {
+        if let Some(job) = &self.formatting
+            && let Some((anchor, head, _)) = job.selected
+            && (anchor, head) != (self.anchor, self.head)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn cancel_edited_format(&mut self) {
         if let Some(job) = &self.formatting
             && job.version != self.buffer.borrow().version()

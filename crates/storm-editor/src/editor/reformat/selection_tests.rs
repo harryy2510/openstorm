@@ -171,7 +171,15 @@ fn reformat_selected_statement(cx: &mut TestAppContext) {
         });
         if save {
             select(&view, cx, 10, 13);
+            view.update(cx, |editor, _| editor.hold_next_format());
             cx.simulate_keystrokes("cmd-s");
+            view.update(cx, |editor, cx| {
+                editor.select_to(0, false, cx);
+                let job = editor.formatting.as_ref().unwrap();
+                assert!(!job.cancel.load(Ordering::Relaxed));
+                editor.release_format(cx);
+            });
+            cx.run_until_parked();
         } else {
             cx.simulate_keystrokes("alt-cmd-l");
         }
@@ -199,7 +207,7 @@ fn reformat_selection_stale(cx: &mut TestAppContext) {
     let config = dir.join(".prettierrc");
     let source = "send(a+b, c);\nnext();";
     for error in [false, true] {
-        for change in ["selection", "split", "queued"] {
+        for change in ["selection", "round trip", "split", "queued"] {
             fs::write(&config, if error { "{" } else { "{}" }).unwrap();
             let (view, cx) = open(cx, source, Some(dir.join("stale.ts")));
             let split = view.update(cx, Editor::split);
@@ -213,8 +221,19 @@ fn reformat_selection_stale(cx: &mut TestAppContext) {
                     assert_eq!(result.edits.len(), 1);
                 }
             });
-            if change == "selection" {
-                select(&view, cx, 8, 5);
+            let moved = matches!(change, "selection" | "round trip");
+            if moved {
+                view.update(cx, |editor, cx| {
+                    editor.select_to(5, false, cx);
+                    let job = editor.formatting.as_ref().unwrap();
+                    assert!(job.cancel.load(Ordering::Relaxed));
+                });
+                if change == "round trip" {
+                    view.update(cx, |editor, cx| editor.select_to(8, true, cx));
+                    assert_eq!(state(&view, cx).selection, (5, 8));
+                } else {
+                    select(&view, cx, 8, 5);
+                }
             } else {
                 split.update(cx, |editor, cx| {
                     let offset = source.find("next").unwrap();
@@ -238,7 +257,7 @@ fn reformat_selection_stale(cx: &mut TestAppContext) {
             assert_eq!(state(&view, cx), before);
             cx.run_until_parked();
             view.read_with(cx, |editor, _| assert!(editor.format_error.is_none()));
-            let expected = if change == "selection" {
+            let expected = if moved {
                 source
             } else {
                 "send(a+b, c);\nxnext();"
@@ -250,7 +269,7 @@ fn reformat_selection_stale(cx: &mut TestAppContext) {
             assert_eq!(text(&view, cx), expected.replace("a+b", "a + b"));
             cx.simulate_keystrokes("cmd-z");
             assert_eq!(text(&view, cx), expected);
-            if change != "selection" {
+            if !moved {
                 cx.simulate_keystrokes("cmd-z");
             }
             assert_eq!(text(&view, cx), source);

@@ -714,3 +714,26 @@ fn selection_declines_deep_expression_trees() {
     let result = format_selection(&source, 5..8, language, &options, &cancel);
     assert_eq!(result, Ok(None));
 }
+
+#[test]
+fn selection_bounds_type_and_jsx_chains() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    for depth in [3, 100_000] {
+        let dots = ".B".repeat(depth);
+        for neighbor in [
+            format!("type T = number{};", "[]".repeat(depth)),
+            format!("type T = A{dots};"),
+            format!("const el = <A{dots} />;"),
+        ] {
+            let source = format!("send(a+b); {neighbor}");
+            let edit = format_selection(&source, 5..8, Language::Tsx, &options, &cancel).unwrap();
+            if depth == 3 {
+                let actual = apply_edits(&source, &[edit.unwrap()]);
+                assert_eq!(actual, format!("send(a + b); {neighbor}"));
+            } else {
+                assert_eq!(edit, None);
+            }
+        }
+    }
+}

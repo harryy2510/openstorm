@@ -1051,6 +1051,7 @@ impl Editor {
         if !extend {
             self.anchor = self.head;
         }
+        self.cancel_moved_format();
     }
 
     /// Scrolls the least that shows the caret's line.
@@ -1342,6 +1343,7 @@ impl Editor {
         } else {
             return;
         }
+        self.cancel_moved_format();
         self.goal_column = None;
         self.reveal_caret();
         self.sync_horizontal(cx);
@@ -1702,8 +1704,7 @@ impl Editor {
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.secondary.clear();
-        self.head = offset.min(self.buffer.borrow().len_chars());
-        self.anchor = self.head;
+        self.set_head(offset, false);
         self.after_change(cx);
     }
 
