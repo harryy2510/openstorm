@@ -738,3 +738,26 @@ fn selection_bounds_type_and_jsx_chains() {
         }
     }
 }
+
+#[test]
+fn selection_bounds_parser_recursion() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let language = Language::JavaScript;
+    for depth in [3, 256, 1_000_000] {
+        for expression in [
+            format!("{}y", "!".repeat(depth)),
+            format!("{}y{}", "(".repeat(depth), ")".repeat(depth)),
+        ] {
+            let neighbor = format!("const x = {expression};");
+            let source = format!("send(a+b); {neighbor}");
+            let edit = format_selection(&source, 5..8, language, &options, &cancel).unwrap();
+            if depth == 3 {
+                let actual = apply_edits(&source, &[edit.unwrap()]);
+                assert_eq!(actual, format!("send(a + b); {neighbor}"));
+            } else {
+                assert_eq!(edit, None);
+            }
+        }
+    }
+}

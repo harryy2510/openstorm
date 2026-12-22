@@ -8891,6 +8891,9 @@ dependencies = [
  "oxc_formatter_core",
  "oxc_parser",
  "oxc_span",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-typescript",
 ]
 
 [[package]]

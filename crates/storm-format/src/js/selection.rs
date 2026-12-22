@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::AtomicBool;
 
 use oxc_allocator::Allocator;
@@ -8,10 +8,66 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{ContentEq, GetSpan, Span};
+use tree_sitter::{ParseOptions, ParseState};
 
 use super::{format, source_type};
 use crate::edits::{Edit, tighten};
 use crate::{EndOfLine, FormatError, FormatOptions, Language, MAX_FORMAT_BYTES, check_cancel};
+
+// Oxc recurses before it can return a tree to Selection. Check nesting with
+// tree-sitter's heap stack first. Bound parser work independently of literal
+// length, then walk iteratively and discard this tree before calling Oxc.
+fn can_parse(text: &str, language: Language, cancel: &AtomicBool) -> Result<bool, FormatError> {
+    let grammar = match language {
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
+        Language::JavaScript | Language::Jsx => tree_sitter_javascript::LANGUAGE,
+        Language::Json => return Ok(false),
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&grammar.into()).is_err() {
+        return Ok(false);
+    }
+    // The pinned parser polls roughly every 100 operations.
+    let mut polls = 0;
+    let mut progress = |_: &ParseState| {
+        polls += 1;
+        if polls >= 2048 || check_cancel(cancel).is_err() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |byte, _| text.as_bytes().get(byte..).unwrap_or_default(),
+        None,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    );
+    check_cancel(cancel)?;
+    let Some(tree) = tree else {
+        return Ok(false);
+    };
+    // Recovery can hide nesting. Only trust Oxc to diagnose such input when
+    // the byte count alone bounds the number of nested tokens.
+    if tree.root_node().has_error() && text.len() > 64 {
+        return Ok(false);
+    }
+    let mut cursor = tree.walk();
+    loop {
+        check_cancel(cancel)?;
+        if cursor.depth() > 64 {
+            return Ok(false);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(true);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -153,6 +209,9 @@ pub fn format_selection(
         return Ok(None);
     }
     options.validate()?;
+    if !can_parse(document, language, cancel)? {
+        return Ok(None);
+    }
     let arena = Allocator::default();
     let kind = source_type(language);
     let original = Parser::new(&arena, document, kind).parse();
@@ -187,6 +246,9 @@ pub fn format_selection(
     }
     let mut candidate = document.to_owned();
     candidate.replace_range(range.clone(), &text);
+    if !can_parse(&candidate, language, cancel)? {
+        return Ok(None);
+    }
     let parsed = Parser::new(&arena, &candidate, kind).parse();
     check_cancel(cancel)?;
     let updated = Span::new(target.start, target.start + text.len() as u32);
