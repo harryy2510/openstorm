@@ -2121,7 +2121,7 @@ Start T244 independently of T242 and T243. Keep it under about 800 changed lines
 Start T245, T246 and T247 independently. Keep each PR under about 800 changed lines. Link the failing behavior and passing correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require all three sets of checks on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T245 Recover unsent requests when a newly initialized type server exits
-- status: todo
+- status: done
 - needs: T185, T186, T220, T221
 - crates: storm-app (language.rs worker, mounted tests and controlled peer)
 - scope: A [forced sync before enqueue](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L221-L236) can return disconnected and [put the queued hover in the replacement batch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L424-L435), where [only reused sessions get checked before dispatch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L381-L397). Apply the worker's [child and transport check](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-lsp/src/project.rs#L156-L162) before each dispatch on a fresh session too, allowing one further recovery per still-current unsent job after successful initialization.

@@ -97,7 +97,7 @@ while True:
     action = mode.read_text()
     if method == "initialize":
         record("init", pid)
-        if action in ("replace", "twice", "tail"):
+        if action in ("replace", "twice"):
             replacement = socket.socket(socket.AF_UNIX)
             replacement.bind(f"control-{pid}")
             replacement.listen()

@@ -26,6 +26,7 @@ type Dispatch = Box<dyn FnOnce(&mut ProjectSession) -> Result<(), storm_lsp::Err
 struct LanguageJob {
     path: PathBuf,
     source: Rope,
+    retry_after_start: bool,
     dispatch: Dispatch,
 }
 
@@ -33,6 +34,20 @@ enum BatchError {
     // Only jobs that have never been dispatched can cross a restart.
     Disconnected(VecDeque<LanguageJob>),
     Failed(storm_lsp::Error),
+}
+
+impl BatchError {
+    fn disconnected(reused: bool, mut unsent: VecDeque<LanguageJob>) -> Self {
+        if !reused {
+            // A successful start gets one further recovery per unsent job.
+            // New arrivals can have a different allowance from this tail.
+            unsent.retain_mut(|job| std::mem::take(&mut job.retry_after_start));
+            if unsent.is_empty() {
+                return Self::Failed(storm_lsp::Error::Closed);
+            }
+        }
+        Self::Disconnected(unsent)
+    }
 }
 
 impl From<storm_lsp::Error> for BatchError {
@@ -233,6 +248,7 @@ impl MainWindow {
         self.language.requests.push_back(LanguageJob {
             path: path.clone(),
             source,
+            retry_after_start: true,
             dispatch: Box::new(move |session| {
                 if sender.is_canceled() {
                     return Ok(());
@@ -368,8 +384,8 @@ impl MainWindow {
                     Some(snapshot) => session.sync(&path, snapshot.text()),
                     None => session.close(&path),
                 };
-                if reused && matches!(result, Err(storm_lsp::Error::Closed)) {
-                    return Err(BatchError::Disconnected(requests));
+                if matches!(result, Err(storm_lsp::Error::Closed)) {
+                    return Err(BatchError::disconnected(reused, requests));
                 }
                 result?;
                 session.drain_notifications().for_each(drop);
@@ -387,8 +403,8 @@ impl MainWindow {
                 probe.before_dispatch(session.process_id(), requests.len());
                 // A previous dispatch can outlive the child. Carry only the
                 // unsent tail back through the editor snapshot checks.
-                if reused && disconnected(&mut session) {
-                    return Err(BatchError::Disconnected(requests));
+                if disconnected(&mut session) {
+                    return Err(BatchError::disconnected(reused, requests));
                 }
                 let request = requests.pop_front().expect("nonempty request queue");
                 (request.dispatch)(&mut session)?;
