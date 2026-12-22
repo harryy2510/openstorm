@@ -306,11 +306,24 @@ impl MainWindow {
         let invalidated = Arc::clone(&stopped);
         let work = cx.background_spawn(async move {
             let reused = current.is_some();
-            let mut session = match current {
-                Some(session) if session.is_closed() => {
-                    return Err(BatchError::Disconnected(requests));
+            #[cfg(all(test, unix))]
+            let probe = held_pipes::Probe::new(&configuration);
+            let disconnected = ProjectSession::disconnected;
+            #[cfg(all(test, unix))]
+            let disconnected = |session: &mut ProjectSession| {
+                if probe.transport_only {
+                    session.is_closed()
+                } else {
+                    disconnected(session)
                 }
-                Some(session) => session,
+            };
+            let mut session = match current {
+                Some(mut session) => {
+                    if disconnected(&mut session) {
+                        return Err(BatchError::Disconnected(requests));
+                    }
+                    session
+                }
                 None if changes.values().any(Option::is_some)
                     && !stopped.load(Ordering::Acquire) =>
                 {
@@ -348,14 +361,21 @@ impl MainWindow {
                 let _ = session.shutdown(IO_TIMEOUT);
                 return Ok(None);
             }
-            if reused && !requests.is_empty() && session.is_closed() {
-                return Err(BatchError::Disconnected(requests));
-            }
-            for request in requests {
+            while !requests.is_empty() {
                 if stopped.load(Ordering::Acquire) {
                     let _ = session.shutdown(IO_TIMEOUT);
                     return Ok(None);
                 }
+                #[cfg(all(test, unix))]
+                if reused {
+                    probe.before_dispatch(session.process_id(), requests.len());
+                }
+                // A previous dispatch can outlive the child. Carry only the
+                // unsent tail back through the editor snapshot checks.
+                if reused && disconnected(&mut session) {
+                    return Err(BatchError::Disconnected(requests));
+                }
+                let request = requests.pop_front().expect("nonempty request queue");
                 (request.dispatch)(&mut session)?;
             }
             Ok(Some(session))
@@ -597,3 +617,6 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod restart;
+
+#[cfg(all(test, unix))]
+mod held_pipes;
