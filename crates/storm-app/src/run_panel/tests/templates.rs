@@ -2,10 +2,6 @@ use super::*;
 
 #[gpui_kit::test]
 async fn vitest_template_gutter(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let project = crate::tests::temp_project("vitest-template");
-    let root = project.canonicalize().unwrap();
-    let path = root.join("selected.test.ts");
     let source = concat!(
         "test('same', () => {});\r\n",
         "describe(`first\r\n",
@@ -14,6 +10,46 @@ async fn vitest_template_gutter(cx: &mut TestAppContext) {
         "});\r\n",
         "it('quoted', fn); it(`template`, fn);\r\n",
     );
+    check_gutter(
+        cx,
+        "vitest-template",
+        source,
+        [("describe", 1, "first\nsecond"), ("test(`", 3, "same")],
+        &["it('quoted"],
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+async fn vitest_modifier_gutter(cx: &mut TestAppContext) {
+    let source = concat!(
+        "test('same', () => {});\r\n",
+        "test.fails('expected', fn);\r\n",
+        "describe.shuffle(`shuffled`, fn);\r\n",
+        "test('a', fn); test.fails('b', fn);\r\n",
+        "suite.shuffle('c', fn); suite('d', fn);\r\n",
+    );
+    check_gutter(
+        cx,
+        "vitest-modifiers",
+        source,
+        [("test.fails", 1, "expected"), ("describe", 2, "shuffled")],
+        &["test('a'", "suite.shuffle"],
+    )
+    .await;
+}
+
+async fn check_gutter(
+    cx: &mut TestAppContext,
+    project_name: &str,
+    source: &str,
+    runs: [(&str, usize, &str); 2],
+    ambiguous: &[&str],
+) {
+    cx.executor().allow_parking();
+    let project = crate::tests::temp_project(project_name);
+    let root = project.canonicalize().unwrap();
+    let path = root.join("selected.test.ts");
     fs::write(&path, source).unwrap();
     fs::write(root.join("other.test.ts"), "test('same', fn);\r\n").unwrap();
     let runner = root.join("node_modules/vitest");
@@ -63,7 +99,7 @@ async fn vitest_template_gutter(cx: &mut TestAppContext) {
     assert_eq!(marker(&mut cx, "test('same"), Some((0, "same".into())));
     let calls = root.join("calls");
     let mut expected = String::new();
-    for (needle, row, name) in [("describe", 1, "first\nsecond"), ("test(`", 3, "same")] {
+    for (needle, row, name) in runs {
         assert_eq!(marker(&mut cx, needle), Some((row, name.into())));
         cx.dispatch_action(RunCurrentTest);
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -87,14 +123,18 @@ async fn vitest_template_gutter(cx: &mut TestAppContext) {
         });
     }
 
-    assert_eq!(marker(&mut cx, "it('quoted"), None);
-    cx.dispatch_action(RunCurrentTest);
-    assert_eq!(marker(&mut cx, "test(`"), Some((3, "same".into())));
+    for needle in ambiguous {
+        assert_eq!(marker(&mut cx, needle), None);
+        cx.dispatch_action(RunCurrentTest);
+        panel.read_with(&cx, |panel, _| assert_eq!(panel.launches, 2));
+    }
+    let (needle, row, name) = runs[1];
+    assert_eq!(marker(&mut cx, needle), Some((row, name.into())));
     editor.update(&mut cx, |editor, cx| {
         let snapshot = editor.buffer().rope().clone();
         assert!(editor.apply_replacements(&snapshot, vec![(0..0, " ".into())], cx));
     });
-    assert_eq!(marker(&mut cx, "test(`"), None);
+    assert_eq!(marker(&mut cx, needle), None);
     cx.dispatch_action(RunCurrentTest);
     panel.read_with(&cx, |panel, _| assert_eq!(panel.launches, 2));
     assert_eq!(fs::read_to_string(calls).unwrap(), expected);

@@ -145,6 +145,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vitest_modifier_kind() {
+        let path = Path::new("modifiers.test.ts");
+        let mut source = String::from(
+            "import { test as check, suite as group } from 'vitest';\nimport * as vt from 'vitest';\n",
+        );
+        let mut expected = Vec::new();
+        for (callee, name, suite) in [
+            ("check.concurrent.fails", "🧪", false),
+            ("vt.it.fails.only", "失败", false),
+            ("test.fails", "é", false),
+            ("it.only.fails", "it", false),
+            ("vt.describe.shuffle.concurrent", "循環", true),
+            ("group.only.shuffle", "🌐", true),
+            ("suite.shuffle", "suite", true),
+            ("describe.shuffle.only", "describe", true),
+        ] {
+            for quote in ['\'', '`'] {
+                let start = source.len() as u32;
+                source.push_str(callee);
+                expected.push(TestDeclaration {
+                    name: name.into(),
+                    range: start..source.len() as u32,
+                    suite,
+                });
+                source.push_str(&format!("({quote}{name}{quote}, fn);\r\n"));
+            }
+        }
+        source.push_str(
+            r#"check.shuffle.only('wrong', fn);
+vt.it.concurrent.shuffle.fails('wrong', fn);
+group.shuffle.fails('wrong', fn);
+vt.describe.fails.concurrent('wrong', fn);
+suite.only.fails.shuffle('wrong', fn);
+test.fails.unknown('unknown', fn);
+describe.unknown.shuffle('unknown', fn);
+test.fails(`dynamic ${name}`, fn);
+suite.shuffle(variable, fn);
+function nested(check: any, vt: any, describe: any) {
+  check.fails('shadowed', fn);
+  vt.suite.shuffle('shadowed', fn);
+  describe.shuffle('shadowed', fn);
+}"#,
+        );
+        assert_eq!(crate::analyze(path, &source).unwrap().tests, expected);
+
+        let types = r#"import type { test } from 'vitest';
+import { type suite } from 'vitest';
+test.fails('type', fn);
+suite.shuffle('inline', fn);"#;
+        assert!(crate::analyze(path, types).unwrap().tests.is_empty());
+
+        for modified in ["test.fails", "describe.shuffle"] {
+            for (first, second) in [("test", modified), (modified, "test")] {
+                let mut source = "it('first', fn);\r\n".repeat(511);
+                source.push_str(&format!("{first}('a', fn); {second}('b', fn);"));
+                let tests = crate::analyze(path, &source).unwrap().tests;
+                assert_eq!(tests.len(), 511);
+                assert!(tests.iter().all(|test| test.name == "first"));
+            }
+        }
+    }
+
+    #[test]
     fn vitest_static_templates() {
         let path = Path::new("names.test.ts");
         let long = "🧪".repeat(200);
