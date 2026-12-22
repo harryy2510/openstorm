@@ -19,6 +19,7 @@ type BlobRow<'a> = (u64, &'a [u8]);
 type PathKey<'a> = (&'a [u8], u64);
 
 const VERSIONS: TableDefinition<u64, VersionRow<'static>> = TableDefinition::new("versions");
+const INDEXED_ID: TableDefinition<(), u64> = TableDefinition::new("indexed_id");
 const BY_TIME: TableDefinition<(u64, u64), ()> = TableDefinition::new("by_time");
 // A deletion expired after this surviving ID, so it cannot stand for a current file.
 const DELETED_AFTER: TableDefinition<u64, ()> = TableDefinition::new("deleted_after");
@@ -277,6 +278,7 @@ impl History {
             let result = update(&mut store, now)?;
             store.prune(now, self.limits)?;
             store.meta.insert((), (store.next_id, store.bytes))?;
+            store.indexed_id.insert((), store.next_id)?;
             result
         };
         transaction.commit()?;
@@ -288,6 +290,7 @@ impl History {
 
 struct Store<'txn> {
     versions: Table<'txn, u64, VersionRow<'static>>,
+    indexed_id: Table<'txn, (), u64>,
     times: Table<'txn, (u64, u64), ()>,
     deleted_after: Table<'txn, u64, ()>,
     paths: Table<'txn, PathKey<'static>, ()>,
@@ -303,20 +306,37 @@ impl<'txn> Store<'txn> {
         let (next_id, bytes) = meta.get(())?.map(|row| row.value()).unwrap_or_default();
         let versions = transaction.open_table(VERSIONS)?;
         let mut times = transaction.open_table(BY_TIME)?;
-        // Pre-index databases have only the ID and path indexes. Populate
-        // the time index once, in the same transaction as the first prune.
-        if times.is_empty()? {
+        let indexed_id = transaction.open_table(INDEXED_ID)?;
+        let mut deleted_after = transaction.open_table(DELETED_AFTER)?;
+        // Older builds append with increasing IDs but may prune as many
+        // rows as they add. Pruning alone changes only the row count.
+        let indexed = indexed_id.get(())?.map(|row| row.value());
+        if indexed != Some(next_id) || times.len()? != versions.len()? {
+            times.retain(|_, _| false)?;
             for item in versions.iter()? {
                 #[cfg(test)]
                 EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
                 let (key, row) = item?;
                 times.insert((row.value().1, key.value()), ())?;
             }
+            let mut orphans = Vec::new();
+            for item in deleted_after.iter()? {
+                #[cfg(test)]
+                EXPIRY_VISITS.set(EXPIRY_VISITS.get() + 1);
+                let id = item?.0.value();
+                if versions.get(id)?.is_none() {
+                    orphans.push(id);
+                }
+            }
+            for id in orphans {
+                deleted_after.remove(id)?;
+            }
         }
         Ok(Self {
             versions,
+            indexed_id,
             times,
-            deleted_after: transaction.open_table(DELETED_AFTER)?,
+            deleted_after,
             paths: transaction.open_table(BY_PATH)?,
             blobs: transaction.open_table(BLOBS)?,
             meta,

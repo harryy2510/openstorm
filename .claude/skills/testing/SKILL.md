@@ -358,7 +358,9 @@ In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_t
 
 ## Local History expiry (T255)
 
-Seed only the original four tables before testing migration (`crates/storm-history/src/expiry.rs:10-32`). In redb 5.0.1, a fixed-width tuple compares fields in order (`src/tuple_types.rs:363-385,429-436`) and `first` returns the smallest key (`src/table.rs:583-584`). Count visits during backfill, expiry and capacity eviction separately from folder discovery (`crates/storm-history/src/lib.rs:308-314,401-440`). Use a live lowest ID and tie several later timestamps so neither ID order nor a timestamp-only key can pass.
+Seed only the original four tables before testing migration (`crates/storm-history/src/expiry.rs:10-32`). In redb 5.0.1, a fixed-width tuple compares fields in order (`src/tuple_types.rs:363-385,429-436`) and `first` returns the smallest key (`src/table.rs:583-584`). Count visits during backfill, expiry and capacity eviction separately from folder discovery (`crates/storm-history/src/lib.rs:314-332,421-462`). Use a live lowest ID and tie several later timestamps so neither ID order nor a timestamp-only key can pass.
+
+For a downgrade, reopen the file with redb 5.0.1 `Database::open` (`src/db.rs:884-886`) and change only the four original tables. Replace one ID at equal counts and separately prune without advancing the counter (`crates/storm-history/src/expiry.rs:271-373`). Clear stale keys with `retain` (`src/table.rs:195-206`). Drop the repair transaction before commit to check rollback of both keys and markers (`src/transactions.rs:1653-1656,2645-2666`).
 
 ## Run discovery cancellation (T253)
 

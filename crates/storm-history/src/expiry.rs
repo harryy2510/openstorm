@@ -265,3 +265,109 @@ fn history_expiry_order_rollback() -> Result<()> {
     assert_eq!(history.versions(file, 10)?, [saved]);
     Ok(())
 }
+
+// Simulate the old build pruning ID 1, optionally replacing it with ID 2.
+// Both stores start with one-byte files whose names match their contents.
+fn legacy_prune(path: &Path, replace: bool) -> Result<()> {
+    let db = Database::open(path)?;
+    let txn = db.begin_write()?;
+    {
+        let mut versions = txn.open_table(VERSIONS)?;
+        let mut paths = txn.open_table(BY_PATH)?;
+        let mut blobs = txn.open_table(BLOBS)?;
+        let mut meta = txn.open_table(META)?;
+        let (last, bytes) = meta.get(())?.unwrap().value();
+        versions.remove(1)?.unwrap();
+        paths.remove((b"a".as_slice(), 1))?.unwrap();
+        blobs.remove(Sha256::digest(b"a").as_slice())?.unwrap();
+        if replace {
+            assert_eq!(last, 1);
+            let name = b"b".as_slice();
+            let hash = Sha256::digest(name);
+            versions.insert(2, (name, 161, Some(hash.as_slice())))?;
+            paths.insert((name, 2), ())?;
+            blobs.insert(hash.as_slice(), (1, name))?;
+            meta.insert((), (2, bytes))?;
+        } else {
+            meta.insert((), (last, bytes - 1))?;
+        }
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+#[test]
+fn history_expiry_legacy_replace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history");
+    let file = Path::new("b");
+    NOW.set(Some(100));
+    let history = History::open(&path, limits())?;
+    assert_eq!(history.saved(Path::new("a"), b"a")?.unwrap().id, 1);
+    drop(history);
+
+    NOW.set(Some(161));
+    legacy_prune(&path, true)?;
+    let history = History::open(&path, limits())?;
+    let rows = history.versions(file, 10)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id, rows[0].timestamp), (2, 161));
+    assert_eq!(history.content(file, 2)?.unwrap(), b"b");
+    let read = history.db.begin_read()?;
+    let times = read.open_table(BY_TIME)?;
+    assert_eq!(times.len()?, 1);
+    assert!(times.get((161, 2))?.is_some());
+    drop(times);
+    drop(read);
+    drop(history);
+
+    NOW.set(Some(222));
+    let history = History::open(&path, limits())?;
+    assert!(history.versions(file, 10)?.is_empty());
+    assert_eq!(history.content(file, 2)?, None);
+    survivors(&history, &[])?;
+    Ok(())
+}
+
+#[test]
+fn history_expiry_legacy_prune() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history");
+    let a = Path::new("a");
+    let b = Path::new("b");
+    NOW.set(Some(100));
+    let history = History::open(&path, limits())?;
+    history.saved(a, b"a")?.unwrap();
+    NOW.set(Some(101));
+    history.saved(b, b"b")?.unwrap();
+    NOW.set(Some(90));
+    history.deleted(a)?.unwrap();
+    history.deleted(b)?.unwrap();
+    NOW.set(Some(160));
+    history.deleted(a)?;
+    drop(history);
+
+    NOW.set(Some(161));
+    legacy_prune(&path, false)?;
+    // Abort the repair before commit. Both old markers and time keys must remain.
+    {
+        let db = Database::open(&path)?;
+        {
+            let txn = db.begin_write()?;
+            let store = Store::open(&txn)?;
+            assert_eq!(store.times.len()?, 1);
+            assert_eq!(store.deleted_after.len()?, 1);
+        }
+        let read = db.begin_read()?;
+        assert_eq!(read.open_table(BY_TIME)?.len()?, 2);
+        assert_eq!(read.open_table(DELETED_AFTER)?.len()?, 2);
+    }
+    let history = History::open(&path, limits())?;
+    let read = history.db.begin_read()?;
+    let markers = read.open_table(DELETED_AFTER)?;
+    assert_eq!(markers.len()?, 1);
+    assert!(markers.get(2)?.is_some());
+    assert_eq!(read.open_table(BY_TIME)?.len()?, 1);
+    assert_eq!(history.saved(b, b"b")?.unwrap().id, 5);
+    Ok(())
+}
