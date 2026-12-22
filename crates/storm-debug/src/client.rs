@@ -222,6 +222,15 @@ impl DebugSession {
     }
 
     pub fn send(&self, command: DebugCommand) -> Result<(), Error> {
+        self.submit(command, None)
+    }
+
+    /// The panel can still show the previous pause while its refresh is pending.
+    pub fn send_at_pause(&self, command: DebugCommand, revision: u64) -> Result<(), Error> {
+        self.submit(command, Some(revision))
+    }
+
+    fn submit(&self, command: DebugCommand, displayed: Option<u64>) -> Result<(), Error> {
         match command {
             DebugCommand::SetBreakpoints(breakpoints) => {
                 self.settings
@@ -234,7 +243,10 @@ impl DebugSession {
             }
             command => {
                 // A sibling can become visible before the worker drains this command.
-                let revision = self.state.lock().expect("debug state lock").pause_revision;
+                let revision = match displayed {
+                    Some(revision) => revision,
+                    None => self.state.lock().expect("debug state lock").pause_revision,
+                };
                 self.commands
                     .try_send((command, revision))
                     .map_err(|error| match error {

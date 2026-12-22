@@ -165,3 +165,7 @@ For full-content checks in mounted tests, compare the rope directly with the exp
 In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`src/elements/canvas.rs:10-12,54-79`). Capture the accepted job and byte window in that value. Read the host with `Window::bounds` and scale with `scale_factor` (`src/window.rs:3474,3751`). The canvas bounds are local to the window. Vary both host height and scale with `VisualTestContext` (`src/app/test_context.rs:1045-1057`).
 
 The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
+
+## Debug controls during a pending refresh
+
+Bind a button to the launch and pause it rendered. Keyboard actions use the panel snapshot. A worker can already be inspecting a different child. GPUI 0.3.16 listeners retain their closure (src/app/context.rs:241) and debug_bounds reads the rendered frame (src/app/test_context.rs:1063). Draw before taking the click position and delay the panel refresh while the worker advances, as in debug_sibling_panel.
