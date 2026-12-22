@@ -229,7 +229,9 @@ impl DebugPanel {
         {
             self.navigated = state.pause_revision;
             self.set_tab(Tab::Variables, cx);
-            cx.emit(frame.clone());
+            if frame.disk_path().is_some() && frame.line > 0 {
+                cx.emit(frame.clone());
+            }
         }
         if matches!(state.status, DebugStatus::Stopped | DebugStatus::Failed(_)) {
             self.session = None;
@@ -333,7 +335,10 @@ impl DebugPanel {
         let row = match self.tab {
             Tab::Variables => {
                 let value = self.state.variables.get(index)?;
-                row.child(format!("{} = {}", value.name, value.value))
+                let text = format!("{} = {}", value.name, value.value);
+                #[cfg(test)]
+                let text = self.watch_paint.child(index, text);
+                row.child(text)
             }
             Tab::Watches => {
                 let text = self.watch_text(index)?;
@@ -362,14 +367,24 @@ impl DebugPanel {
                     || frame.name.clone(),
                     |path| format!("{} · {}:{}", frame.name, path.display(), frame.line),
                 );
+                let label = if frame.is_adapter_source() {
+                    format!("Adapter source unavailable · {label}")
+                } else {
+                    label
+                };
                 #[cfg(test)]
                 let label = self.watch_paint.child(index, label);
                 #[cfg(test)]
                 let row = row.debug_selector(|| format!("stack-{index}"));
-                row.child(label).cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
-                )
+                let row = row.child(label);
+                if frame.disk_path().is_some() && frame.line > 0 {
+                    row.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
+                    )
+                } else {
+                    row
+                }
             }
             Tab::Console => row.child(self.state.console.get(index)?.to_string()),
         };
@@ -539,7 +554,7 @@ impl MainWindow {
         }
         let panel = cx.new(|_| DebugPanel::new());
         let events = cx.subscribe(&panel, |view, _, frame: &SourceFrame, cx| {
-            if let Some(path) = frame.path().filter(|path| path.is_absolute())
+            if let Some(path) = frame.disk_path()
                 && let Some(line) = frame.line.checked_sub(1)
             {
                 let position = Position::new(line, frame.column.saturating_sub(1));

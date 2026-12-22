@@ -179,3 +179,29 @@ fn debug_scope_retirement() {
         });
     }
 }
+
+#[test]
+fn debug_source_reference() {
+    scenario("sources", |client, _| {
+        for _ in 0..3 {
+            receive(client);
+        }
+        let state = snapshot(client);
+        let frames = &state.frames;
+        let ids: Vec<_> = frames.iter().map(|frame| frame.id).collect();
+        assert_eq!(ids, [2, 8, 7, 5, 1, 4]);
+        let disk = Path::new("/project/display.js");
+        for (frame, reference) in frames.iter().zip([1, 2147483647, 0, 0]) {
+            assert_eq!(frame.path(), Some(disk));
+            assert_eq!(frame.source.source_reference, reference);
+            assert_eq!(frame.is_adapter_source(), reference > 0);
+            assert_eq!(frame.disk_path(), (reference == 0).then_some(disk));
+        }
+        assert_eq!(frames[4].path(), None);
+        assert_eq!(frames[5].path(), Some(Path::new("relative.js")));
+        assert!(frames[4..].iter().all(|frame| frame.disk_path().is_none()));
+        assert_eq!(client.pause.as_ref().unwrap().frame, Some(2));
+        assert_eq!(state.variables[0].value, "Local:0");
+        assert_eq!(state.watches[0].value, "old");
+    });
+}

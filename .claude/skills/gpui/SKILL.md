@@ -159,3 +159,7 @@ For full-content checks in mounted tests, compare the rope directly with the exp
 In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`src/elements/canvas.rs:10-12,54-79`). Capture the accepted job and byte window in that value. Read the host with `Window::bounds` and scale with `scale_factor` (`src/window.rs:3474,3751`). The canvas bounds are local to the window. Vary both host height and scale with `VisualTestContext` (`src/app/test_context.rs:1045-1057`).
 
 The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
+
+## Debug navigation
+
+Count navigation events with a live subscription before delivering the paused snapshot (gpui-pre 0.3.16 `src/app.rs:1660-1683`). Use the painted Stack child for the explanation and selector bounds for the click (`src/app/test_context.rs:1012-1026,1063`, `crates/storm-app/src/debug_panel/selection/sources.rs:24-57`). A final tab count alone misses navigation to an already open file.

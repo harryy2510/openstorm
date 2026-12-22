@@ -90,6 +90,49 @@ async fn debug_adapter_source(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn debug_adapter_source_dirty(cx: &mut TestAppContext) {
+    let mut run = Mounted::open(cx, "keep").await;
+    let keep = run.root.join("debug.cjs");
+    let path = run.root.join("disk.js");
+    fs::write(&path, DISK).unwrap();
+    let (events, _subscription) = run.navigation_events();
+    run.add_x();
+    run.launch_watches();
+    run.marker("reply-0");
+    for dirty in [false, true] {
+        let (active, tabs, caret, text, value) = if dirty {
+            run.window
+                .update(&mut run.cx, |view, _, cx| {
+                    view.open_file_at(path.clone(), None, cx);
+                })
+                .unwrap();
+            run.cx.run_until_parked();
+            run.cx.simulate_keystrokes("x");
+            run.editor_at(&path, 2, 1, "xdisk\n😀target", true);
+            run.release(0);
+            run.marker("complete");
+            (&path, 2, 1, "xdisk\n😀target", "x = edited")
+        } else {
+            (&keep, 1, 0, "keep", "x = live")
+        };
+        assert_eq!(events.get(), 0);
+        run.editor_at(active, tabs, caret, text, dirty);
+        run.rendered("variables", value);
+        let rows = run.stack();
+        assert!(rows[0].1.starts_with("Adapter source unavailable · live"));
+        assert!(rows[0].1.ends_with("disk.js:2"));
+        run.press_row("stack-0");
+        assert_eq!(events.get(), 0);
+        run.editor_at(active, tabs, caret, text, dirty);
+        run.panel.update(&mut run.cx, |panel, cx| {
+            panel.set_tab(Tab::Watches, cx);
+        });
+        run.rendered("watches", value);
+    }
+    run.stop();
+}
+
+#[gpui_kit::test]
 async fn debug_disk_frame(cx: &mut TestAppContext) {
     let mut run = Mounted::open(cx, "keep").await;
     let path = run.root.join("disk.js");

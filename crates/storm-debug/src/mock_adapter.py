@@ -328,7 +328,22 @@ def variable_peer(mode):
                    body={"threadId": 1, "reason": "breakpoint"}))
         stack = request("stackTrace", target)
         assert stack["arguments"]["threadId"] == 1
-        reply(stack, stackFrames=[dict(id=2, name="main", line=1, column=1)])
+        frames = [dict(id=2, name="main", line=1, column=1)]
+        if mode == "sources":
+            disk = "/project/display.js"
+            frames[0]["source"] = dict(path=disk, sourceReference=1)
+            for identity, source in [
+                (8, dict(path=disk, sourceReference=2147483647)),
+                (7, dict(path=disk, sourceReference=0)),
+                (5, dict(path=disk)),
+                (1, None),
+                (4, dict(path="relative.js")),
+            ]:
+                row = dict(id=identity, name="caller", line=1, column=1)
+                if source is not None:
+                    row["source"] = source
+                frames.append(row)
+        reply(stack, stackFrames=frames)
         scopes = request("scopes", target)
         assert scopes["arguments"]["frameId"] == 2
         watch = request("evaluate", target)
@@ -354,6 +369,8 @@ def variable_peer(mode):
         return pending
 
     pending = inspect("worker", "old")
+    if mode == "sources":
+        mode = "012"
     if mode.isdigit():
         for index in map(int, mode):
             name = ["Local", "Closure", "Block"][index]

@@ -1,7 +1,7 @@
 use super::*;
 
 impl Mounted {
-    fn launch_watches(&mut self) {
+    pub(super) fn launch_watches(&mut self) {
         let adapter = self.root.join("adapter.py");
         let peer = include_str!("../../../../storm-debug/src/watch_adapter.py");
         fs::write(&adapter, peer).unwrap();
@@ -12,15 +12,15 @@ impl Mounted {
         self.cx.dispatch_action(DebugCurrentFile);
     }
 
-    fn marker(&mut self, line: &str) {
+    pub(super) fn marker(&mut self, line: &str) {
         self.wait(|s| s.console.back().is_some_and(|last| last.as_ref() == line));
     }
 
-    fn release(&self, index: usize) {
+    pub(super) fn release(&self, index: usize) {
         fs::write(self.root.join(format!("reply-{index}")), "").unwrap();
     }
 
-    fn add_x(&mut self) {
+    pub(super) fn add_x(&mut self) {
         self.cx.dispatch_action(AddDebugWatch);
         self.cx.simulate_input("x");
         self.cx.simulate_keystrokes("enter");
@@ -36,7 +36,7 @@ impl Mounted {
         })
     }
 
-    fn rendered(&mut self, phase: &str, expected: &str) {
+    pub(super) fn rendered(&mut self, phase: &str, expected: &str) {
         let rows = self.frame();
         println!("watch {phase}: {rows:?}");
         assert_eq!(rows, [(0, expected.to_owned())]);
