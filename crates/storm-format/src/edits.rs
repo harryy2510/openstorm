@@ -159,7 +159,12 @@ fn unique_anchors(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
 }
 
 /// Cuts the shared start and end off one replacement, on char boundaries.
-fn tighten(old: &str, new: &str, old_range: Range<usize>, new_range: Range<usize>) -> Option<Edit> {
+pub(crate) fn tighten(
+    old: &str,
+    new: &str,
+    old_range: Range<usize>,
+    new_range: Range<usize>,
+) -> Option<Edit> {
     let a = &old[old_range.clone()];
     let b = &new[new_range];
     let prefix = common_prefix(a, b);

@@ -1638,7 +1638,7 @@ For each fix link the named regression failing on the old behavior and passing t
 Start T241 independently of Debug, Git, search and performance work. Keep one PR under about 800 changed lines. Link the regression and correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain the named checks on the T66 candidate. Preserve all blockers, D14, D15, reference budgets and T67.
 
 ### T241 Keep selected JavaScript and TypeScript in context during Reformat Code
-- status: todo
+- status: done
 - needs: T27, T80, T190
 - crates: storm-format (JS family and tests), storm-editor (editor/reformat.rs and tests), Cargo.lock if needed for existing workspace crates, .claude/skills/oxc
 - scope: [Reformat Code slices out the selection](https://github.com/harryy2510/openstorm/blob/b3bb9c766fef33e8c51b3527cf76550fe072daef/crates/storm-editor/src/editor/reformat.rs#L258-L295) and [prints it as a program](https://github.com/harryy2510/openstorm/blob/b3bb9c766fef33e8c51b3527cf76550fe072daef/crates/storm-format/src/js.rs#L25-L28). Use [pinned Oxc syntax](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_formatter/src/lib.rs#L240-L283) on the worker to identify complete expressions and statements in the document and check that splicing the formatted range preserves its syntactic role, grouping and statement boundaries. Leave uncertain ranges unchanged without widening, handwritten parsing or whole-file fallback.
