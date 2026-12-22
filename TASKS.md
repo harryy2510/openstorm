@@ -2240,7 +2240,7 @@ Start T256, T257 and T258 independently, one PR each under about 800 changed lin
   - `debug_move_adapter` records [DAP replacements](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1310-L1335) for an acknowledged source. [Pinned js-debug keys them by path](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/breakpoints.ts#L601-L614). Require an empty old selection and the exact new lines, then the reverse on Undo. Hold an old reply across a move and separately move during launch. Check convergence after release, fresh launch with only current paths, no traffic on rollback and T215 rejection recovery. Retain Node, Chrome and packaged checks.
 
 ### T257 Distinguish Vitest expected failures and shuffled suites in the gutter
-- status: todo
+- status: done
 - needs: T55, T252
 - crates: storm-analysis (vitest.rs), storm-app (run_panel.rs test registration and run_panel/tests)
 - scope: [Discovery skips](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-analysis/src/vitest.rs#L91-L112) [test.fails](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L794-L797) and [describe.shuffle](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L655-L658). Recognize each on its own declaration kind so [the gutter](https://github.com/harryy2510/openstorm/blob/2e243e44e03f0d82826c541124cef2e8a5a63cc4/crates/storm-app/src/run_panel.rs#L383-L406) suppresses a lone apparent action when [Vitest would run both declarations by line](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/utils/collect.ts#L42-L74).

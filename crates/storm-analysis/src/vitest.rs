@@ -47,11 +47,7 @@ pub(crate) fn declarations(
                 Argument::TemplateLiteral(template) => template.single_quasi()?,
                 _ => return None,
             };
-            let suite = match origin(&call.callee, scoping, &vitest_imports, standard_test_path)? {
-                "describe" | "suite" => true,
-                "test" | "it" => false,
-                _ => return None,
-            };
+            let suite = suite_flag(&call.callee, scoping, &vitest_imports, standard_test_path)?;
             Some(TestDeclaration {
                 name: name
                     .chars()
@@ -80,35 +76,44 @@ pub(crate) fn declarations(
     tests
 }
 
-fn origin<'a>(
-    callee: &'a Expression<'a>,
+fn suite_flag(
+    mut callee: &Expression<'_>,
     scope: &Scoping,
-    imports: &[&'a Import],
+    imports: &[&Import],
     globals: bool,
-) -> Option<&'a str> {
-    match callee.get_inner_expression() {
+) -> Option<bool> {
+    // Each modifier constrains the whole chain, including through aliases.
+    let mut allow_test = true;
+    let mut allow_suite = true;
+    while let Expression::StaticMemberExpression(member) = callee.get_inner_expression() {
+        match member.property.name.as_str() {
+            "fails" => allow_suite = false,
+            "shuffle" => allow_test = false,
+            "only" | "concurrent" | "sequential" | "skip" | "todo" => {}
+            _ => break,
+        }
+        callee = &member.object;
+    }
+    let name = match callee.get_inner_expression() {
         Expression::Identifier(identifier) => match binding(identifier, scope, imports) {
-            Some(Some(ImportedName::Named(name))) => Some(&name.text),
-            Some(None) if globals => Some(identifier.name.as_str()),
-            _ => None,
+            Some(Some(ImportedName::Named(name))) => name.text.as_str(),
+            Some(None) if globals => identifier.name.as_str(),
+            _ => return None,
         },
         Expression::StaticMemberExpression(member) => {
-            let property = member.property.name.as_str();
-            if matches!(
-                property,
-                "only" | "concurrent" | "sequential" | "skip" | "todo"
-            ) {
-                return origin(&member.object, scope, imports, globals);
-            }
             let Expression::Identifier(identifier) = member.object.get_inner_expression() else {
                 return None;
             };
-            matches!(
-                binding(identifier, scope, imports),
-                Some(Some(ImportedName::Namespace))
-            )
-            .then_some(property)
+            let Some(Some(ImportedName::Namespace)) = binding(identifier, scope, imports) else {
+                return None;
+            };
+            member.property.name.as_str()
         }
+        _ => return None,
+    };
+    match name {
+        "describe" | "suite" if allow_suite => Some(true),
+        "test" | "it" if allow_test => Some(false),
         _ => None,
     }
 }
