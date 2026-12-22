@@ -2047,7 +2047,7 @@ Start T235 and T236 independently. A [nested worktree can lose its repository](h
   - `git_read_root` removes the only repository and checks rejection, then restores it and checks fresh reads. Verify full and scoped status still discover from a subdirectory, and reads from their returned root work for ordinary and detached linked worktrees. Keep cancellation, binary and size limits and the 5,000-commit traversal bound.
 
 ### T236 Retire Git history and blame when status changes worktrees
-- status: todo
+- status: done
 - needs: T17, T50, T52
 - crates: storm-app (git_panel.rs status handling, git_panel/history.rs and separate tests)
 - scope: [Status refresh](https://github.com/harryy2510/openstorm/blob/f4975a3bf5cb34960631ea1c3cd27a9766e77f06/crates/storm-app/src/git_panel.rs#L543-L605) clears the return target but [keeps the comparison](https://github.com/harryy2510/openstorm/blob/f4975a3bf5cb34960631ea1c3cd27a9766e77f06/crates/storm-app/src/git_panel.rs#L718-L730), and [blame delivery](https://github.com/harryy2510/openstorm/blob/f4975a3bf5cb34960631ea1c3cd27a9766e77f06/crates/storm-app/src/git_panel/history.rs#L387-L419) checks only the editor, path, source and caret. On an accepted root change or loss, cancel old page, comparison and blame requests and return to current working tree status without stale actions or results.

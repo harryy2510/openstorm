@@ -578,13 +578,22 @@ impl MainWindow {
                     Err(error) => (None, None, Some(format!("Git status unavailable: {error}"))),
                 };
                 // Relative paths can also exist in a newly discovered parent repository.
-                if this.git.root() != status.as_ref().map(|next| next.root.as_path()) {
+                let next_root = status.as_ref().map(|next| next.root.as_path());
+                let root_changed = this.git.root() != next_root;
+                if root_changed {
                     this.git.selected = None;
+                    this.git.history_request = None;
+                    this.git.diff_request = None;
+                    this.git.blame_request = None;
                 }
                 this.git.status = status;
                 this.git.error = error;
                 if let Some((panel, _)) = &this.git.panel {
                     panel.update(cx, |panel, _| {
+                        if root_changed {
+                            panel.history = None;
+                            panel.history_columns = None;
+                        }
                         let changes = changes.unwrap_or_default();
                         panel.branch = changes.branch;
                         panel.changes = changes.rows;
