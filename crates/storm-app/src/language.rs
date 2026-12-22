@@ -85,6 +85,8 @@ pub(super) struct ProjectLanguage {
     requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
     sync_on_focus: bool,
+    #[cfg(all(test, unix))]
+    threaded_batch: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl ProjectLanguage {
@@ -209,7 +211,10 @@ impl MainWindow {
         if !self.runtime.active {
             return None;
         }
-        self.sync_language(&path, true, cx);
+        // An active request can start the first batch. Keep the forced sync
+        // ahead of dispatch so a disconnected session can be replaced first.
+        self.queue_language_document(&path, true, cx);
+        self.flush_language(cx);
         if !self.language.versions.contains_key(&path) {
             return None;
         }
@@ -244,6 +249,11 @@ impl MainWindow {
     }
 
     pub(super) fn sync_language(&mut self, path: &Path, force: bool, cx: &mut Context<Self>) {
+        // Open, edit and reload only maintain an existing session. First
+        // demand collects current owners, so cold tabs need no snapshots.
+        if !self.language.has_work() || self.language.stopped.load(Ordering::Acquire) {
+            return;
+        }
         self.queue_language_document(path, force, cx);
         self.flush_language(cx);
     }
@@ -304,7 +314,7 @@ impl MainWindow {
         let demand = !requests.is_empty() || changes.values().any(Option::is_some);
         let stopped = Arc::clone(&self.language.stopped);
         let invalidated = Arc::clone(&stopped);
-        let work = cx.background_spawn(async move {
+        let work = async move {
             let reused = current.is_some();
             let mut session = match current {
                 Some(session) if session.is_closed() => {
@@ -359,7 +369,10 @@ impl MainWindow {
                 (request.dispatch)(&mut session)?;
             }
             Ok(Some(session))
-        });
+        };
+        #[cfg(all(test, unix))]
+        let work = demand::schedule(work, self.language.threaded_batch.take());
+        let work = cx.background_spawn(work);
         self.language.running = Some(cx.spawn(async move |entity, cx| {
             let result = work.await;
             entity
@@ -404,6 +417,9 @@ impl MainWindow {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod demand;
 
 #[cfg(test)]
 mod tests {

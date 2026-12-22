@@ -318,3 +318,7 @@ For receiver frames, use a literal key for the anonymous class (`crates/storm-ru
 ## Debug console bursts
 
 Build expected rows before adding terminators. Compare the entire suffix after changing only the event boundaries. Rust [str::lines](https://doc.rust-lang.org/std/primitive.str.html#method.lines) supports reverse iteration, preserves a lone CR and omits the extra row after a terminal newline. Count row allocations before collection on the calling thread (`crates/storm-debug/src/client/console.rs:5-23`). Drain the one-slot channel between visible [OutputEvents](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) and check telemetry with the channel empty (async-channel 2.5.0 `src/lib.rs:637,772`).
+
+## First language demand (T220)
+
+For a held initialize, move just the first batch onto a thread and return its result by oneshot (futures-executor 0.3.34 `src/local_pool.rs:313`, futures-channel 0.3.34 `src/oneshot.rs:104,341`). Signal completion after sending the result, then drain the GPUI executor. In `crates/storm-app/src/language/demand.rs:318-389` the peer signals receipt before the edit and waits for release. Keep Unix datagram names short with a private directory under /tmp (tempfile 3.27.0 `src/dir/mod.rs:106`). For a restart, acknowledge didOpen independently so the test cannot start the server by probing it. Activate the other window and drain both callbacks (gpui-pre 0.3.16 `src/window.rs:7600`, `src/platform/test/platform.rs:391-410`) before advancing the grace clock.
