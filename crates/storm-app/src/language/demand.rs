@@ -3,7 +3,9 @@ use std::{fs, os::unix::net::UnixDatagram, sync::mpsc};
 use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle, px, rgb};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
-use storm_lsp::lsp_types::{Hover, HoverContents, HoverParams, MarkedString, request::HoverRequest};
+use storm_lsp::lsp_types::{
+    Hover, HoverContents, HoverParams, MarkedString, request::HoverRequest,
+};
 
 use super::*;
 
@@ -116,7 +118,8 @@ impl Project {
         self.open("b.ts", "");
         self.open("a.ts", "");
         self.edit("a.ts", A);
-        self.cx.dispatch_action(crate::editor_panes::SplitVertically);
+        self.cx
+            .dispatch_action(crate::editor_panes::SplitVertically);
         self.cx.run_until_parked();
         self.update(|view, _| assert_eq!(view.panes.all_tabs().count(), 2));
         // Queue b last so automatic diagnostics first run on the split.
@@ -376,7 +379,10 @@ async fn language_first_demand(cx: &mut TestAppContext) {
     expect(&gate, b"?");
     manual.edit("b.ts", UPDATED);
     manual.update(|view, _| assert!(view.language.running.is_some()));
-    assert!(matches!(finished.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        finished.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
     gate.send_to(b"!", manual.root.join("release")).unwrap();
     finished.recv_timeout(IO_TIMEOUT).unwrap();
     let pid = manual.answer("a.ts", reply);
