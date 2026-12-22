@@ -26,9 +26,36 @@ impl Mounted {
         self.cx.simulate_keystrokes("enter");
     }
 
-    fn rendered(&mut self, selector: &'static str) {
-        self.cx.run_until_parked();
-        assert!(self.cx.debug_bounds(selector).is_some(), "{selector}");
+    fn frame(&mut self) -> Vec<(usize, String)> {
+        let probe = self.panel.read_with(&self.cx, |p, _| p.watch_paint.clone());
+        self.cx.update(|window, cx| {
+            drop(probe.take());
+            window.refresh();
+            window.draw(cx).clear(cx);
+            probe.take()
+        })
+    }
+
+    fn rendered(&mut self, phase: &str, expected: &str) {
+        let rows = self.frame();
+        println!("watch {phase}: {rows:?}");
+        assert_eq!(rows, [(0, expected.to_owned())]);
+    }
+
+    fn ordered_rows(&mut self, expected: &[String]) {
+        let scroll = self.panel.read_with(&self.cx, |p, _| p.scroll.clone());
+        let mut next = 0;
+        while next < expected.len() {
+            scroll.scroll_to_item_strict(next, ScrollStrategy::Top);
+            let rows = self.frame();
+            assert!(rows.iter().any(|(index, _)| *index == next), "{rows:?}");
+            let first = rows[0].0;
+            for (offset, (index, text)) in rows.iter().enumerate() {
+                assert_eq!(*index, first + offset);
+                assert_eq!(text, &expected[*index]);
+            }
+            next = first + rows.len();
+        }
     }
 }
 
@@ -41,11 +68,10 @@ async fn debug_watch_readd(cx: &mut TestAppContext) {
     run.release(0);
     run.wait(|s| s.watches.len() == 1);
     run.add_x(); // reopen Watches after the automatic Stack navigation
-    for (i, old, new) in [
-        (1, "watch-0-x = old", "watch-0-x = rejected"),
-        (2, "watch-0-x = rejected", "watch-0-x = fresh"),
-    ] {
-        run.rendered(old);
+    let value = (1, "x = old", "x = rejected");
+    let rejection = (2, "x = rejected", "x = fresh");
+    for (i, old, new) in [value, rejection] {
+        run.rendered("before removal", old);
         let queued = run.panel.read_with(&run.cx, |panel, _| {
             panel.session.as_ref().unwrap().hold_watch_drain(true);
             assert_eq!(panel.state.pause_revision, 1);
@@ -57,31 +83,25 @@ async fn debug_watch_readd(cx: &mut TestAppContext) {
             assert!(panel.watches.is_empty());
         });
         run.add_x();
-        run.rendered("watch-0-x");
+        let before_drain = "x";
+        run.rendered("re-added", before_drain);
         run.panel.update(&mut run.cx, |panel, cx| {
             assert_eq!(panel.watches, ["x"]);
             assert_eq!(panel.watch_revision, queued.watch_revision + 2);
-            // Main 0a5be55, debug_panel.rs:309-334, against the same snapshot.
-            let expression = &panel.watches[0];
-            let cached = queued.watches.iter().find(|row| &row.name == expression);
-            let stale = cached.map_or_else(
-                || expression.clone(),
-                |row| format!("{expression} = {}", row.value),
-            );
-            assert_eq!(format!("watch-0-{stale}"), old);
             let view = cx.entity();
             cx.defer(move |cx| view.update(cx, |p, cx| p.apply_snapshot(queued, cx)));
         });
-        run.rendered("watch-0-x");
+        run.cx.run_until_parked();
+        run.rendered("queued refresh", before_drain);
         run.panel.read_with(&run.cx, |panel, _| {
             assert_eq!(panel.state.watches.len(), 1);
             panel.session.as_ref().unwrap().hold_watch_drain(false);
         });
         run.marker(&format!("reply-{i}"));
-        run.rendered("watch-0-x");
+        run.rendered("pending", "x");
         run.release(i);
         run.wait(|s| s.watches.len() == 1 && s.watch_revision == 1 + 2 * i as u64);
-        run.rendered(new);
+        run.rendered("reply", new);
     }
     run.marker("complete");
     run.stop();
@@ -111,6 +131,7 @@ async fn debug_watch_progress(cx: &mut TestAppContext) {
         assert_eq!(panel.watches, names);
     });
     let mut expected = names.clone();
+    run.ordered_rows(&expected);
     for i in (0..16).rev() {
         run.release(i);
         if i > 0 {
@@ -124,6 +145,7 @@ async fn debug_watch_progress(cx: &mut TestAppContext) {
             format!("value-{i}")
         };
         expected[i] = format!("{} = {value}", names[i]);
+        run.ordered_rows(&expected);
         run.panel.update(&mut run.cx, |panel, cx| {
             assert_eq!(panel.state.watches.len(), 16 - i);
             let revision = panel.watch_revision;
@@ -134,11 +156,7 @@ async fn debug_watch_progress(cx: &mut TestAppContext) {
                 assert_eq!(panel.watch_text(index).as_ref(), Some(text));
             }
         });
-        if i > 0 {
-            run.rendered("watch-0-w0");
-        }
+        run.ordered_rows(&expected);
     }
-    run.rendered("watch-0-w0 = value-0");
-    run.rendered("watch-1-w1 = value-1");
     run.stop();
 }

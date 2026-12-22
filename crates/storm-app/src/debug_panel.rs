@@ -90,6 +90,8 @@ struct DebugPanel {
     state: DebugState,
     watches: Vec<String>,
     watch_revision: u64,
+    #[cfg(test)]
+    watch_paint: watch_paint::Probe,
     error: Option<String>,
     pending_breakpoints: Option<Breakpoints>,
     task: Option<Task<()>>,
@@ -114,6 +116,8 @@ impl DebugPanel {
             },
             watches: Vec::new(),
             watch_revision: 0,
+            #[cfg(test)]
+            watch_paint: watch_paint::Probe::default(),
             error: None,
             pending_breakpoints: None,
             task: None,
@@ -309,7 +313,11 @@ impl DebugPanel {
     fn watch_text(&self, index: usize) -> Option<String> {
         let expression = self.watches.get(index)?;
         if self.state.watch_revision == self.watch_revision
-            && let Some(row) = self.state.watches.iter().find(|row| &row.name == expression)
+            && let Some(row) = self
+                .state
+                .watches
+                .iter()
+                .find(|row| &row.name == expression)
         {
             return Some(format!("{expression} = {}", row.value));
         }
@@ -344,7 +352,7 @@ impl DebugPanel {
                         }),
                     );
                 #[cfg(test)]
-                let row = row.debug_selector(|| format!("watch-{index}-{text}"));
+                let text = self.watch_paint.child(index, text);
                 let content = row.flex().gap_2().items_center();
                 content.child(remove).child(text)
             }
@@ -855,3 +863,5 @@ mod tests {
 
 #[cfg(test)]
 mod selection;
+#[cfg(test)]
+mod watch_paint;
