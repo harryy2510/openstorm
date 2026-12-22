@@ -152,6 +152,12 @@ In disposable Find builds, count each Git request before replacing the pending t
 
 Check pending file events and rebuilds before both diagnostic Find dispatch and return. Inactive projects can keep the old snapshot while Git delivers a newer scan (`crates/storm-app/src/search_picker.rs:164-169,192-231`). In the mounted test, let the Git timer finish before reactivating the project. Count launches through the shared window update, which fails after window removal (gpui-pre 0.3.16 `src/window.rs:8390-8405`).
 
+## Disposable startup callbacks (T248)
+
+In Actions, run `python3 -IB scripts/perf/startup-pairs/callback.py <disposable checkout>` for each #292 app. Check both mounted tests with `cargo test --locked -p storm-app --lib perf::callback::mounted::` before capture. The mount checks both source blobs before editing (`callback.py:47-62`). GPUI 0.3.16 takes the pending callbacks as a batch in both the platform and simulated paths (`src/window.rs:2271-2277,3337-3344`). A nested registration needs a second delivery.
+
+Only a measured ordinary startup gets `OPENSTORM_STARTUP_RECORD` and `OPENSTORM_STARTUP_TICKET`. Read the version, ticket, PID and eight registration-relative ns values after publication. Each write interval includes the original flush. A second window invalidates a pending observation. After timing, a background task publishes the closed file via a hard link and removes the sibling ending in `.part` (`callback.rs:36-47,98-108`, gpui-pre 0.3.16 `src/app.rs:2644`, `src/executor.rs:120`). Require the final file and no partial file before consuming it.
+
 ## Idle launcher activity
 
 In the paired macOS `perf-report` artifact, match `target/perf/pr/idle.log` to `perf-report.json` and `target/perf/main/idle.log` to `perf-main.json`. Check each report's `idle.role`, full `revision` and `run_id` as in Ordinary editor evidence. Record both focus flags, `process_cpu_seconds`, `sample_seconds`, `elapsed_seconds` and the gated percentage beside that role's counts. Keep self-check logs separate.

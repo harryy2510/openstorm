@@ -24,6 +24,9 @@ check() { # check <name> <expected> <actual>
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+python3 -IB "$here/../perf/startup-pairs/callback_test.py" -v || exit 1
+rustc --edition=2024 --test "$here/../perf/startup-pairs/callback_clock.rs" -o "$tmp/callback-clock" || exit 1
+"$tmp/callback-clock" || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_driver.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/test_round_driver.py" -v || exit 1
 
