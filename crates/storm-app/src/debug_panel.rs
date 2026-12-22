@@ -362,6 +362,10 @@ impl DebugPanel {
                     || frame.name.clone(),
                     |path| format!("{} · {}:{}", frame.name, path.display(), frame.line),
                 );
+                #[cfg(test)]
+                let label = self.watch_paint.child(index, label);
+                #[cfg(test)]
+                let row = row.debug_selector(|| format!("stack-{index}"));
                 row.child(label).cursor_pointer().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),

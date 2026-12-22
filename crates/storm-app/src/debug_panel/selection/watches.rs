@@ -26,7 +26,7 @@ impl Mounted {
         self.cx.simulate_keystrokes("enter");
     }
 
-    fn frame(&mut self) -> Vec<(usize, String)> {
+    pub(super) fn frame(&mut self) -> Vec<(usize, String)> {
         let probe = self.panel.read_with(&self.cx, |p, _| p.watch_paint.clone());
         self.cx.update(|window, cx| {
             drop(probe.take());
