@@ -929,22 +929,122 @@ mod tests {
             .count()
     }
 
+    fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        output.stdout
+    }
+
+    #[gpui_kit::test]
+    async fn git_history_before_refresh(cx: &mut TestAppContext) {
+        use history::Action;
+
+        let parent = crate::tests::temp_project("git-before-refresh");
+        let nested = parent.join("nested");
+        fs::create_dir(&nested).unwrap();
+        for (dir, author) in [(&parent, "Parent"), (&nested, "Nested")] {
+            git(dir, &["init", "-b", "main"]);
+            git(dir, &["config", "user.name", author]);
+            git(dir, &["config", "user.email", "fixture@example.test"]);
+            git(dir, &["config", "commit.gpgsign", "false"]);
+            git(dir, &["config", "core.hooksPath", ".git/test-hooks"]);
+            fs::write(dir.join("notes.txt"), "same line\n").unwrap();
+            git(dir, &["add", "--", "notes.txt"]);
+            git(dir, &["commit", "-m", author]);
+        }
+        let short = |rev: &str| {
+            let hash = git(&nested, &["rev-parse", rev]);
+            String::from_utf8(hash[..8].to_vec()).unwrap()
+        };
+        let file_tip = short("HEAD");
+        git(&nested, &["commit", "--allow-empty", "-m", "nested tip"]);
+        let repo_tip = short("HEAD");
+
+        let executor = cx.executor();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(nested.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.open_file(nested.join("notes.txt"), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(window.into(), ToggleGit);
+        cx.run_until_parked();
+        executor.advance_clock(SCAN_DELAY);
+        cx.run_until_parked();
+
+        let dispatch = |cx: &mut TestAppContext, action: Action| {
+            window
+                .update(cx, |view, _, cx| {
+                    assert_eq!(view.git.root(), Some(nested.as_path()));
+                    assert!(view.git.scan.is_none());
+                    let panel = &view.git.panel.as_ref().unwrap().0;
+                    panel.update(cx, |_, cx| cx.emit(PanelAction::History(action)));
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        for removed in [false, true] {
+            if removed {
+                // Headless windows receive only injected watcher batches. Hold the refresh.
+                fs::rename(nested.join(".git"), parent.join("saved-git")).unwrap();
+            }
+            for (file_only, expected) in [(false, &repo_tip), (true, &file_tip)] {
+                dispatch(cx, Action::Open { file_only });
+                // A leaked commit would make Select populate the comparison columns.
+                dispatch(cx, Action::Select(0));
+                window
+                    .update(cx, |view, _, cx| {
+                        let panel = view.git.panel.as_ref().unwrap().0.read(cx);
+                        assert!(panel.history.is_some());
+                        if removed {
+                            assert_eq!(panel.notice, "No Git repository found");
+                            assert!(panel.column_labels().is_none());
+                            assert!(panel.diff_rows.is_empty());
+                        } else {
+                            assert_eq!(&panel.column_labels().unwrap().1, expected);
+                            if file_only {
+                                let line = panel.diff_rows[0].after.as_ref().unwrap();
+                                assert_eq!(line.text, "same line");
+                            } else {
+                                assert_eq!(panel.notice, "No line changes");
+                            }
+                        }
+                    })
+                    .unwrap();
+                dispatch(cx, Action::Close);
+            }
+            dispatch(cx, Action::Blame);
+            let (title, detail) = cx.pending_prompt().unwrap();
+            assert_eq!(title, "Git Blame");
+            if removed {
+                assert_eq!(detail, "No Git repository found");
+            } else {
+                assert_eq!(
+                    detail,
+                    format!("Nested · {file_tip}\nNested\nOriginal line 1")
+                );
+            }
+            cx.simulate_prompt_answer("OK");
+            assert!(cx.pending_prompt().is_none());
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
     #[gpui_kit::test]
     async fn a_pending_commit_cannot_follow_a_refresh_into_the_parent(cx: &mut TestAppContext) {
         let parent = crate::tests::temp_project("git-prompt-root");
         let nested = parent.join("nested");
         fs::create_dir(&nested).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(dir)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}: {output:?}");
-            output.stdout
-        };
         for dir in [&parent, &nested] {
             git(dir, &["init", "-b", "main"]);
             git(dir, &["config", "user.name", "OpenStorm"]);
