@@ -33,29 +33,46 @@ pub(super) struct Recorder {
     cpu: fn() -> Option<u64>,
 }
 
-impl Recorder {
-    pub(super) fn from_env(session: Session) -> Option<Self> {
-        let enabled = || std::env::var("OPENSTORM_SCROLL_CPU").as_deref() == Ok("1");
-        Self::new(Some(session), enabled)
-    }
+fn resolution_ns() -> Option<u64> {
+    #[cfg(test)]
+    tests::RESOLUTIONS.set(tests::RESOLUTIONS.get() + 1);
+    cpu_ns(clock_getres(ClockId::ThreadCPUTime)).filter(|&n| n != 0)
+}
 
-    fn new(session: Option<Session>, enabled: impl FnOnce() -> bool) -> Option<Self> {
+fn wall_time() -> Instant {
+    #[cfg(test)]
+    tests::WALLS.set(tests::WALLS.get() + 1);
+    Instant::now()
+}
+
+fn thread_ns() -> Option<u64> {
+    #[cfg(test)]
+    tests::READS.set(tests::READS.get() + 1);
+    cpu_ns(clock_gettime(ClockId::ThreadCPUTime))
+}
+
+fn buffer() -> Vec<Option<Paint>> {
+    #[cfg(test)]
+    tests::BUFFERS.set(tests::BUFFERS.get() + 1);
+    Vec::with_capacity(LIMIT)
+}
+
+impl Recorder {
+    pub(super) fn new(session: Option<Session>, enabled: impl FnOnce() -> bool) -> Option<Self> {
         if session != Some(Session::Scroll) || CONTROL || !enabled() {
             return None;
         }
-        let tick = clock_getres(ClockId::ThreadCPUTime);
-        let resolution = cpu_ns(tick).filter(|&n| n != 0);
-        Some(Self::with_resolution(resolution))
+        Some(Self::with_resolution(resolution_ns()))
     }
 
     fn with_resolution(resolution: Option<u64>) -> Self {
         Self {
-            rows: Vec::with_capacity(LIMIT),
+            rows: buffer(),
             overflow: false,
             resolution,
             opening: None,
-            wall: Instant::now,
-            cpu: || cpu_ns(clock_gettime(ClockId::ThreadCPUTime)),
+            wall: wall_time,
+            cpu: thread_ns,
         }
     }
 
@@ -117,6 +134,8 @@ impl Recorder {
         cx.background_executor()
             .spawn(async move {
                 // A failed or partial write leaves unknown evidence. Keep D14 stdout intact.
+                #[cfg(test)]
+                tests::OUTPUTS.set(tests::OUTPUTS.get() + 1);
                 let _ = std::io::stderr().lock().write_all(self.line().as_bytes());
                 emit(&report);
                 emit(r#"{"event":"end"}"#);
@@ -194,8 +213,28 @@ mod tests {
         assert_eq!(cpu.line(), line);
     }
 
-    #[test]
-    fn scroll_cpu_isolation() {
+    thread_local! {
+        pub(super) static RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static WALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static READS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static BUFFERS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static OUTPUTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn activity() -> [usize; 5] {
+        [
+            RESOLUTIONS.replace(0),
+            WALLS.replace(0),
+            READS.replace(0),
+            BUFFERS.replace(0),
+            OUTPUTS.replace(0),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn scroll_cpu_isolation(cx: &mut TestAppContext) {
+        activity();
+        cx.update(storm_editor::init);
         for session in [
             None,
             Some(Session::ToolScroll),
@@ -210,11 +249,45 @@ mod tests {
         ] {
             assert!(Recorder::new(session, || panic!("read opt-in")).is_none());
         }
-        assert!(Recorder::new(Some(Session::Scroll), || false).is_none());
-        let enabled = Recorder::new(Some(Session::Scroll), || true);
-        let ordinary = !cfg!(feature = "scroll-work") && !cfg!(feature = "type-trace");
-        let expected = ordinary && !cfg!(feature = "idle-journal");
-        assert_eq!(enabled.is_some(), expected);
+        assert_eq!(activity(), [0; 5]);
+        for (session, flag) in [
+            (Session::Scroll, false),
+            (Session::ToolScroll, true),
+            (Session::Scroll, true),
+        ] {
+            let buffer = Buffer::new(&"row\n".repeat(40));
+            let (editor, window) = cx.add_window_view(|_, cx| Editor::new(buffer, None, cx));
+            let mut driver = Driver::with_cpu_flag(session, || flag);
+            #[cfg(feature = "scroll-work")]
+            assert!(driver.trace.is_none());
+            #[cfg(feature = "type-trace")]
+            assert!(driver.typing.is_none());
+            let ordinary = !cfg!(feature = "scroll-work") && !cfg!(feature = "type-trace");
+            let allowed = ordinary && !cfg!(feature = "idle-journal");
+            let enabled = flag && session == Session::Scroll && allowed;
+            assert_eq!(driver.cpu.is_some(), enabled);
+            driver.highlighted = true;
+            let driver = Rc::new(RefCell::new(driver));
+            editor.update(window, |e, _| attach(e, &driver));
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(driver.borrow_mut().next(), Step::Scroll);
+                scroll(&driver, &editor, cx, || {});
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(driver.borrow().samples_us.len(), 1);
+                let mut driver = driver.borrow_mut();
+                driver.scrolled_to_end = true;
+                assert_eq!(driver.next(), Step::Done);
+                assert_eq!(driver.write_cpu(cx), enabled);
+            });
+            window.run_until_parked();
+            if enabled {
+                assert_eq!(activity(), [1, 4, 2, 1, 1]);
+            } else {
+                assert_eq!(activity(), [0; 5]);
+            }
+        }
     }
 
     #[test]

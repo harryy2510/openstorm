@@ -368,8 +368,13 @@ struct Driver {
 
 impl Driver {
     fn new(session: Session) -> Self {
+        let enabled = || std::env::var("OPENSTORM_SCROLL_CPU").as_deref() == Ok("1");
+        Self::with_cpu_flag(session, enabled)
+    }
+
+    fn with_cpu_flag(session: Session, enabled: impl FnOnce() -> bool) -> Self {
         Self {
-            cpu: scroll_cpu::Recorder::from_env(session),
+            cpu: scroll_cpu::Recorder::new(Some(session), enabled),
             #[cfg(feature = "scroll-work")]
             trace: scroll_work::Trace::from_env(session),
             #[cfg(feature = "type-trace")]
@@ -447,6 +452,14 @@ impl Driver {
         }
     }
 
+    fn write_cpu(&mut self, cx: &App) -> bool {
+        let Some(cpu) = self.cpu.take() else {
+            return false;
+        };
+        cpu.write(cx, self.report());
+        true
+    }
+
     fn report(&self) -> String {
         let event = match self.session {
             Session::Large | Session::PackagedDebug => "done",
@@ -499,7 +512,12 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
     match next {
         Step::Wait => {}
         Step::Type(c) => typing::dispatch(&driver, &editor, c, window, cx),
-        Step::Scroll => scroll(&driver, &editor, cx, || std::thread::sleep(injected_delay())),
+        Step::Scroll => scroll(
+            &driver,
+            &editor,
+            cx,
+            || std::thread::sleep(injected_delay()),
+        ),
         Step::Done => {
             #[cfg(feature = "type-trace")]
             if type_trace::write(&mut driver.borrow_mut(), cx) {
@@ -514,9 +532,7 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
                 // The writer sends the terminal events after persisting the evidence.
                 return;
             }
-            let cpu = driver.borrow_mut().cpu.take();
-            if let Some(cpu) = cpu {
-                cpu.write(cx, driver.borrow().report());
+            if driver.borrow_mut().write_cpu(cx) {
                 return;
             }
             let driver = driver.borrow();

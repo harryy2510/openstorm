@@ -62,6 +62,7 @@ jobs:
       - run: cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
       - run: cargo test --locked -p storm-app --features scroll-work --lib scroll_cpu_isolation
       - run: cargo test --locked -p storm-app --features type-trace --lib scroll_cpu_isolation
+      - run: cargo test --locked -p storm-app --features idle-journal --lib scroll_cpu_isolation
       - name: Capture the native workspace in both themes
         if: github.event_name == 'pull_request'
         id: workspace

@@ -95,6 +95,16 @@ fn reconcile(log: &str, ms: &[f64], drops: f64) -> Option<Value> {
     }))
 }
 
+// Individual ties and failed readings are valid. A whole enabled launch must
+// show that the thread clock advanced, even when its accuracy is unknown.
+fn observed_cpu(evidence: &Value) -> bool {
+    let Some(rows) = evidence["rows"].as_array() else {
+        return false;
+    };
+    rows.iter()
+        .any(|row| row["cpu_delta_ns"].as_u64().is_some_and(|n| n > 0))
+}
+
 fn matched(sessions: &[Value]) -> Vec<Value> {
     let mut comparisons = Vec::new();
     for i in 0..1000 {
@@ -131,6 +141,18 @@ fn scroll_cpu_log() {
     }
     log.push_str(" end\n");
     let good = reconcile(&log, &ms, 3.).unwrap();
+    assert!(observed_cpu(&good));
+    assert!(good["accuracy_ns"].is_null());
+    let unknown = log.replace(":2:1", ":?:?");
+    let joined = reconcile(&unknown, &ms, 3.).unwrap();
+    assert_eq!(joined["rows"].as_array().unwrap().len(), 1000);
+    assert!(!observed_cpu(&joined));
+    assert!(!observed_cpu(&Value::Null));
+    let partial = unknown.replacen(":?:?", ":2:1", 1);
+    let joined = reconcile(&partial, &ms, 3.).unwrap();
+    assert!(observed_cpu(&joined));
+    assert!(joined["rows"][0]["cpu_range_ns"].is_null());
+    assert!(joined["rows"][2]["cpu_delta_ns"].is_null());
     assert_eq!(good["resolution_ns"], 1000);
     assert_eq!(good["late"], 1);
     assert_eq!(good["missed"], 2);
@@ -294,7 +316,8 @@ fn scroll_cpu_observer() {
         let bytes = fs::read(path).unwrap();
         let log = String::from_utf8_lossy(&bytes);
         if mode == "on" {
-            assert!(reconcile(&log, &ms, drops).is_some());
+            let evidence = reconcile(&log, &ms, drops).expect("invalid observer log");
+            assert!(observed_cpu(&evidence), "no CPU advance in slot {i}");
         } else {
             assert!(!log.contains("scroll-cpu-"));
         }
@@ -306,7 +329,8 @@ fn scroll_cpu_observer() {
     for session in sessions {
         if session["source"]["role"] == "candidate" {
             let evidence = &session["evidence"];
-            assert!(evidence.is_object(), "unknown candidate evidence");
+            let round = &session["source"]["round"];
+            assert!(observed_cpu(evidence), "no CPU advance in round {round}");
         }
     }
 }
