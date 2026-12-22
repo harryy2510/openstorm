@@ -43,6 +43,7 @@ python3 -IB "$here/../perf/find-isolation/test_visit_binding.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_visits.py" -v || exit 1
 python3 -IB "$here/../perf/find-editor/test_binding.py" -v || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_typing_binding.py" -v || exit 1
+python3 -IB "$here/../perf/startup-pairs/reader_test.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_capture.py" -v || exit 1
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
