@@ -1963,7 +1963,7 @@ Start T222 and T223 in parallel. Keep each PR under about 800 changed lines. Use
   - `search_ignore_in_flight` holds an earlier result through a rule change and verifies it cannot replace the new list. Exercise repeated changes across blur, pressure before focus and an event overflow past 8,192 in bounded batches. Require the final scan's paths, no lost additions or removals and no rebuild for an ordinary content edit or unrelated root. Retain interrupted directory recovery and completed-index pressure checks.
 
 ### T223 Keep ignored sources out of Oxc after deferred writes
-- status: todo
+- status: done
 - needs: T17, T35, T45, T65
 - crates: storm-analysis (project.rs and project index tests), storm-app (analysis_index.rs and its tests)
 - scope: [Later batches replace a queued create](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-app/src/analysis_index.rs#L89-L110). For an unknown modified source, [check membership before loading](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-analysis/src/project.rs#L190-L232) against the [same rules as initial indexing](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-analysis/src/project.rs#L372-L392), keeping known-file saves incremental.
