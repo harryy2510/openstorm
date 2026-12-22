@@ -9,12 +9,17 @@ fn state(client: &Client<'_>) -> DebugState {
     client.publish.state.lock().unwrap().clone()
 }
 
-fn scenario(children: &str, live: &str, script: &str, run: impl FnOnce(&mut Client<'_>)) {
+fn scenario(
+    children: &str,
+    live: &str,
+    script: &str,
+    run: impl FnOnce(&mut Client<'_>, &async_channel::Receiver<()>),
+) {
     let mut command = Command::new("python3");
     let peer = include_str!("../../mock_adapter.py");
     command.args(["-u", "-c", peer, "siblings", children, live, script]);
     let mut adapter = Session::spawn(command).unwrap();
-    let (changed, _notifications) = async_channel::bounded(1);
+    let (changed, notifications) = async_channel::bounded(1);
     let publish = Publish {
         state: Arc::default(),
         changed,
@@ -28,7 +33,7 @@ fn scenario(children: &str, live: &str, script: &str, run: impl FnOnce(&mut Clie
     assert!(client.targets.values().all(|target| target.ready));
     let watch = DebugCommand::Watch(vec!["x".into()]);
     client.command(watch).unwrap();
-    run(&mut client);
+    run(&mut client, &notifications);
     assert!(client.replies.is_empty());
     assert!(client.adapter.pending.is_empty());
     client.disconnect().unwrap();
@@ -86,12 +91,14 @@ fn finish(client: &mut Client<'_>) {
     assert_eq!(state(client).status, DebugStatus::Running);
 }
 
-fn silent(client: &mut Client<'_>) {
+fn silent(client: &mut Client<'_>, notifications: &async_channel::Receiver<()>) {
+    let _ = notifications.try_recv();
     let before = state(client);
     let next = client.adapter.next_seq;
     receive(client);
     assert_eq!(state(client).revision, before.revision);
     assert_eq!(client.adapter.next_seq, next);
+    assert!(notifications.is_empty());
 }
 
 #[test]
@@ -106,7 +113,7 @@ fn debug_sibling_continue() {
         let live = if mode == "terminated" { "A" } else { "AB" };
         let late = if mode == "continued" { "ok" } else { "" };
         let script = format!("A1 B1 B= {action} A2 {late} A+");
-        scenario("AB", live, &script, |client| {
+        scenario("AB", live, &script, |client, notifications| {
             stop(client, "A1");
             stop(client, "B1");
             let watch = DebugCommand::Watch(vec!["y".into()]);
@@ -128,7 +135,7 @@ fn debug_sibling_continue() {
             }
             inspect(client, previous, "A2", "y");
             if mode == "continued" {
-                silent(client);
+                silent(client, notifications);
             }
             assert!(client.replies.is_empty());
             finish(client);
@@ -144,7 +151,7 @@ fn held_resume(order: &str, result: &str) {
     let after = if hidden && !retire { "A2" } else { "" };
     let last = if retire { "" } else { "A+" };
     let script = format!("A1 A? B1 {before} {result} {after} {last}");
-    scenario("AB", "AB", &script, |client| {
+    scenario("AB", "AB", &script, |client, notifications| {
         stop(client, "A1");
         client.command(DebugCommand::Resume).unwrap();
         stop(client, "B1");
@@ -159,7 +166,7 @@ fn held_resume(order: &str, result: &str) {
         assert_eq!(client.replies.len(), 1);
         assert_eq!(client.adapter.pending.len(), 1);
         if replaced {
-            silent(client);
+            silent(client, notifications);
         } else {
             receive(client);
         }
@@ -181,7 +188,7 @@ fn held_resume(order: &str, result: &str) {
 
 #[test]
 fn debug_sibling_retirement() {
-    scenario("ABC", "ABC", "A1 B1 B2 C1 C+ B3 B+ A2 A+", |client| {
+    scenario("ABC", "ABC", "A1 B1 B2 C1 C+ B3 B+ A2 A+", |client, _| {
         for token in ["A1", "B1", "B2", "C1"] {
             stop(client, token);
         }
@@ -195,7 +202,7 @@ fn debug_sibling_retirement() {
 
     for name in ["continued", "thread", "terminated"] {
         let live = if name == "terminated" { "AC" } else { "ABC" };
-        scenario("ABC", live, "A1 B1 C1 C+ A2 A+", |client| {
+        scenario("ABC", live, "A1 B1 C1 C+ A2 A+", |client, _| {
             for token in ["A1", "B1", "C1"] {
                 stop(client, token);
             }
@@ -213,7 +220,7 @@ fn debug_sibling_retirement() {
             held_resume(order, result);
         }
         let script = format!("A* B1 B+ A2 {result} A+");
-        scenario("AB", "AB", &script, |client| {
+        scenario("AB", "AB", &script, |client, notifications| {
             event(client, "A", "stopped");
             receive(client);
             receive(client);
@@ -223,13 +230,13 @@ fn debug_sibling_retirement() {
             inspect(client, previous, "A2", "x");
             assert_eq!(client.replies.len(), 2);
             assert_eq!(client.adapter.pending.len(), 2);
-            silent(client);
-            silent(client);
+            silent(client, notifications);
+            silent(client, notifications);
             finish(client);
         });
     }
 
-    scenario("ABC", "ABC", "A1 C+ B1 B+ A2 A+", |client| {
+    scenario("ABC", "ABC", "A1 C+ B1 B+ A2 A+", |client, _| {
         stop(client, "A1");
         let before = state(client);
         event(client, "C", "entry");

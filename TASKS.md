@@ -2260,7 +2260,7 @@ Start T256, T257 and T258 independently, one PR each under about 800 changed lin
 Start T259, T260 and T261 independently after this plan lands. Each fits one PR under about 800 changed lines. Use controlled ordering in existing Actions jobs. Link each failing regression and passing correction, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain the three results on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T259 Return to a still-paused Debug target after continuing another
-- status: todo
+- status: done
 - needs: T59, T195, T206, T219, T243
 - crates: storm-debug (client.rs pause handling, client/tests and controlled adapter)
 - scope: [js-debug attaches separate children](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/flatSessionLauncher.ts#L74-L90) and [resumes one target](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/threads.ts#L293-L303). When A and then B stop, [B replaces A](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-debug/src/client.rs#L715-L736) and continuing B [reports Running](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-debug/src/client.rs#L886-L894), [disabling Continue](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/debug_panel.rs#L259-L263) for A. Keep the latest user stop per live target within MAX_TARGETS and return to the newest remaining stop with fresh inspection when the visible one ends.
