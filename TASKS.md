@@ -2199,7 +2199,7 @@ Start T252 and T253 independently alongside T248 through T250. Keep each of T248
   - Mounted `vitest_template_gutter` opens a CRLF test file with a static template suite and nested test. Assert exact labels and launch each via RunCurrentTest with a recording child, checking the canonical file and one-based declaration line despite a multiline name and same-name decoy. Put one quoted and one template call on a single row. Require [no ambiguous action](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/crates/storm-app/src/run_panel.rs#L383-L406) or child. Preserve edit invalidation and reload ordering.
 
 ### T253 Stop Run discovery after the picker closes during script expansion
-- status: todo
+- status: done
 - needs: T53, T54
 - crates: storm-run (lib.rs discovery and focused tests)
 - scope: [Closing the picker](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/crates/storm-app/src/search_picker.rs#L102-L108) signals [the discovery worker](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/crates/storm-app/src/search_picker.rs#L701-L723), but [the final walk check precedes all manager lookups, script expansion and sorting](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/crates/storm-run/src/lib.rs#L210-L276). Carry cancellation through those stages and return Interrupted without partial results.

@@ -355,3 +355,7 @@ Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.
 Keep an unrelated tab open before closing the saved files. Closing the last tab removes the window (`crates/storm-app/src/lib.rs:1358-1364`). Drop the store handle before delivering just the parent change and again before inspecting rows (`crates/storm-app/src/local_history.rs:290-366`). Reopen fresh input and edit it before each identical save. A clean Save returns early (`crates/storm-editor/src/editor.rs:1788`).
 
 In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_types.rs:333-360,429-436`). Reverse iteration puts the latest version first (`src/table.rs:630,973`). Count visits inside that loop, probes in the missing-file callback and successful commits around the batch alone (`crates/storm-history/src/lib.rs:138-163,272-274,427-466`).
+
+## Run discovery cancellation (T253)
+
+Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
