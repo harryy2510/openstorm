@@ -39,6 +39,7 @@ mod typing;
 pub use crate::problems::packaged::run_packaged_lint;
 pub(crate) use idle::Startup;
 pub use projects::run_projects;
+pub(crate) use search::watch;
 pub(crate) use search::worker::{Observer, Scan};
 
 /// A separate process measures both index operations without opening a window.

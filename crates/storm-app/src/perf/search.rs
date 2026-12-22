@@ -12,6 +12,7 @@ use super::{Session, emit};
 use crate::MainWindow;
 use crate::search_picker::perf_first_file;
 
+pub(crate) mod watch;
 pub(crate) mod worker;
 
 const EXPECTED_FILES: usize = 50_000;
@@ -82,14 +83,19 @@ async fn measure(
     delay: Duration,
     mut log: impl FnMut(String) + Send + 'static,
 ) -> io::Result<Vec<u64>> {
+    let observation = watch::observe(Some(session));
+    let trace = observation.as_ref().map(|o| o.trace.clone());
     executor
         .spawn(async move {
             if session == Session::FindInFiles {
                 let (result, record) = worker::measure(|| first_text_hit(&root, &files, delay));
+                let (record, bounds) = record;
                 log(record);
                 let sample = result?;
                 let time = sample.first_hit_us;
+                let evidence = trace.unwrap().line(bounds, sample.query, time);
                 sample.log(&mut log);
+                log(evidence);
                 Ok(vec![time])
             } else {
                 file_queries(&root, &files, delay)
@@ -117,6 +123,7 @@ fn file_queries(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<Ve
 }
 
 struct FindSample {
+    query: [Instant; 2],
     first_hit_us: u64,
     summary: FindSummary,
     stages: FindStages,
@@ -126,6 +133,14 @@ fn first_text_hit(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<
     let start = Instant::now();
     let cancel = Cancel::new();
     let mut first = None;
+    // Keep the callback reading itself alongside the original whole-us sample.
+    let micros = |start: Instant| {
+        let hit = Instant::now();
+        // Preserve the gated sample's elapsed() semantics. The observer
+        // checks the raw pair separately and rejects reversed evidence.
+        let elapsed = hit.duration_since(start).as_micros();
+        (elapsed.try_into().unwrap_or(u64::MAX), hit)
+    };
     let (summary, stages) = storm_search::find_in_files_with_stages(
         root,
         files,
@@ -142,7 +157,8 @@ fn first_text_hit(root: &Path, files: &Snapshot, delay: Duration) -> io::Result<
     .map_err(io::Error::other)?;
     let sample = first.ok_or_else(|| io::Error::other("no matching text found in the fixture"))?;
     Ok(FindSample {
-        first_hit_us: sample,
+        query: [start, sample.1],
+        first_hit_us: sample.0,
         summary,
         stages,
     })
@@ -156,6 +172,7 @@ impl FindSample {
     // Consume the sample once, after the worker clocks stop and before the result.
     fn log(self, mut log: impl FnMut(String)) {
         let Self {
+            query: _,
             first_hit_us,
             summary,
             stages,
@@ -260,7 +277,8 @@ mod tests {
         let samples = find().await.unwrap();
         {
             let records = lines.lock().unwrap();
-            assert_eq!(records.len(), 3);
+            assert_eq!(records.len(), 4);
+            assert!(records[3].starts_with("find_watch "));
             assert!(records[0].starts_with("find_worker "));
             let sample = samples[0];
             assert!(records[1].starts_with(&format!("find_stages first_hit_us={sample} ")));
