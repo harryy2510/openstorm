@@ -89,6 +89,7 @@ struct DebugPanel {
     session: Option<DebugSession>,
     state: DebugState,
     watches: Vec<String>,
+    watch_revision: u64,
     error: Option<String>,
     pending_breakpoints: Option<Breakpoints>,
     task: Option<Task<()>>,
@@ -112,6 +113,7 @@ impl DebugPanel {
                 ..DebugState::default()
             },
             watches: Vec::new(),
+            watch_revision: 0,
             error: None,
             pending_breakpoints: None,
             task: None,
@@ -193,13 +195,17 @@ impl DebugPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(mut state) = self
+        let Some(state) = self
             .session
             .as_ref()
             .and_then(|session| session.changes_since(Some(self.state.revision)))
         else {
             return;
         };
+        self.apply_snapshot(state, cx);
+    }
+
+    fn apply_snapshot(&mut self, mut state: DebugState, cx: &mut Context<Self>) {
         if self.state.status == DebugStatus::Starting
             && let DebugStatus::Failed(message) = &mut state.status
         {
@@ -232,7 +238,12 @@ impl DebugPanel {
 
     fn send(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            self.error = session.send(command).err().map(|error| error.to_string());
+            self.error = if let DebugCommand::Watch(watches) = command {
+                self.watch_revision = session.select_watches(watches);
+                None
+            } else {
+                session.send(command).err().map(|error| error.to_string())
+            };
             cx.notify();
         } else if self.task.is_some()
             && let DebugCommand::SetBreakpoints(breakpoints) = command
@@ -295,6 +306,16 @@ impl DebugPanel {
         }
     }
 
+    fn watch_text(&self, index: usize) -> Option<String> {
+        let expression = self.watches.get(index)?;
+        if self.state.watch_revision == self.watch_revision
+            && let Some(row) = self.state.watches.iter().find(|row| &row.name == expression)
+        {
+            return Some(format!("{expression} = {}", row.value));
+        }
+        Some(expression.clone())
+    }
+
     fn row(&self, index: usize, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         let row = div()
             .h(px(20.))
@@ -307,16 +328,12 @@ impl DebugPanel {
                 row.child(format!("{} = {}", value.name, value.value))
             }
             Tab::Watches => {
-                let expression = self.watches.get(index)?.clone();
-                let value = self
-                    .state
-                    .watches
-                    .iter()
-                    .find(|value| value.name == expression);
-                row.flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().cursor_pointer().child("×").on_mouse_down(
+                let text = self.watch_text(index)?;
+                let remove = div()
+                    .debug_selector(|| format!("remove-watch-{index}"))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |panel, _, _, cx| {
                             if index < panel.watches.len() {
@@ -325,11 +342,11 @@ impl DebugPanel {
                                 cx.notify();
                             }
                         }),
-                    ))
-                    .child(value.map_or_else(
-                        || expression.clone(),
-                        |value| format!("{} = {}", expression, value.value),
-                    ))
+                    );
+                #[cfg(test)]
+                let row = row.debug_selector(|| format!("watch-{index}-{text}"));
+                let content = row.flex().gap_2().items_center();
+                content.child(remove).child(text)
             }
             Tab::Stack => {
                 let frame = self.state.frames.get(index)?.clone();

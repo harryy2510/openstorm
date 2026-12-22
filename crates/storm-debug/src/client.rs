@@ -129,6 +129,7 @@ pub struct ValueRow {
 pub struct DebugState {
     pub revision: u64,
     pub pause_revision: u64,
+    pub watch_revision: u64,
     pub status: DebugStatus,
     pub frames: Vec<SourceFrame>,
     pub variables: Vec<ValueRow>,
@@ -148,7 +149,9 @@ pub struct DebugSession {
 #[derive(Default)]
 struct Settings {
     breakpoints: Option<Breakpoints>,
-    watches: Option<Vec<String>>,
+    watches: Option<(u64, Vec<String>)>,
+    #[cfg(feature = "test-support")]
+    hold_watches: bool,
 }
 
 impl DebugSession {
@@ -224,7 +227,7 @@ impl DebugSession {
                     .breakpoints = Some(breakpoints);
             }
             DebugCommand::Watch(watches) => {
-                self.settings.lock().expect("debug settings lock").watches = Some(watches);
+                self.select_watches(watches);
             }
             command => self
                 .commands
@@ -235,6 +238,19 @@ impl DebugSession {
                 })?,
         }
         Ok(())
+    }
+
+    /// Invalidate old results before a remove and re-add can coalesce.
+    pub fn select_watches(&self, watches: Vec<String>) -> u64 {
+        let mut settings = self.settings.lock().expect("debug settings lock");
+        let revision = accept_watches(&self.state);
+        settings.watches = Some((revision, watches));
+        revision
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_watch_drain(&self, hold: bool) {
+        self.settings.lock().unwrap().hold_watches = hold;
     }
 
     pub fn stop(&self) {
@@ -249,6 +265,14 @@ impl DebugSession {
         let state = self.state.lock().expect("debug state lock");
         (revision != Some(state.revision)).then(|| state.clone())
     }
+}
+
+fn accept_watches(state: &Mutex<DebugState>) -> u64 {
+    let mut state = state.lock().expect("debug state lock");
+    state.watch_revision += 1;
+    state.watches.clear();
+    state.revision += 1;
+    state.watch_revision
 }
 
 impl Drop for DebugSession {
@@ -268,6 +292,19 @@ impl Publish {
         update(&mut state);
         state.revision += 1;
         let _ = self.changed.try_send(());
+    }
+
+    fn watch(&self, revision: u64, expression: String, result: &str) {
+        let mut state = self.state.lock().expect("debug state lock");
+        // A submission can race the worker even after is_current.
+        if state.watch_revision == revision {
+            state.watches.push(ValueRow {
+                name: expression,
+                value: shorten(result).into(),
+            });
+            state.revision += 1;
+            let _ = self.changed.try_send(());
+        }
     }
 
     fn console(&self, output: &str) {
@@ -432,19 +469,7 @@ impl<'a> Client<'a> {
             {
                 return Err(Error::Timeout);
             }
-            let Settings {
-                breakpoints,
-                watches,
-            } = std::mem::take(&mut *settings.lock().expect("debug settings lock"));
-            for command in breakpoints
-                .map(DebugCommand::SetBreakpoints)
-                .into_iter()
-                .chain(watches.map(DebugCommand::Watch))
-            {
-                if let Err(error) = self.command(command) {
-                    self.publish.console(&error.to_string());
-                }
-            }
+            self.drain_settings(&settings);
             if step.is_none() {
                 step = commands
                     .try_recv()
@@ -459,6 +484,27 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    fn drain_settings(&mut self, settings: &Mutex<Settings>) {
+        let (breakpoints, watches) = {
+            let mut pending = settings.lock().expect("debug settings lock");
+            #[cfg(feature = "test-support")]
+            if pending.hold_watches {
+                return;
+            }
+            (pending.breakpoints.take(), pending.watches.take())
+        };
+        if let Some(breakpoints) = breakpoints
+            && let Err(error) = self.command(DebugCommand::SetBreakpoints(breakpoints))
+        {
+            self.publish.console(&error.to_string());
+        }
+        if let Some((revision, watches)) = watches
+            && let Err(error) = self.select_watches(revision, watches)
+        {
+            self.publish.console(&error.to_string());
+        }
     }
 
     fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
@@ -622,12 +668,7 @@ impl<'a> Client<'a> {
                         let line = error.lines().find(|line| !line.is_empty());
                         self.publish.console(line.unwrap_or("Resume rejected"));
                     } else if let Some(Reply::Watch { expression, .. }) = reply {
-                        self.publish.update(|state| {
-                            state.watches.push(ValueRow {
-                                name: expression,
-                                value: shorten(&error).into(),
-                            })
-                        });
+                        self.publish.watch(self.watch_revision, expression, &error);
                     } else {
                         self.publish.console(&error);
                     }
@@ -792,14 +833,11 @@ impl<'a> Client<'a> {
                         }),
                 );
             }),
-            Some(Reply::Watch { expression, .. }) => self.publish.update(|state| {
+            Some(Reply::Watch { expression, .. }) => {
                 if let Some(result) = body["result"].as_str() {
-                    state.watches.push(ValueRow {
-                        name: expression,
-                        value: shorten(result).into(),
-                    });
+                    self.publish.watch(self.watch_revision, expression, result);
                 }
-            }),
+            }
             _ => (),
         }
         Ok(())
@@ -842,6 +880,17 @@ impl<'a> Client<'a> {
         });
     }
 
+    fn select_watches(&mut self, revision: u64, watches: Vec<String>) -> Result<(), Error> {
+        self.watch_revision = revision;
+        self.watches = watches
+            .into_iter()
+            .filter(|expression| !expression.trim().is_empty() && expression.len() <= MAX_TEXT)
+            .take(MAX_WATCHES)
+            .collect();
+        let _ = self.publish.changed.try_send(());
+        self.evaluate_watches()
+    }
+
     fn evaluate_watches(&mut self) -> Result<(), Error> {
         let Some(pause) = &self.pause else {
             return Ok(());
@@ -851,10 +900,14 @@ impl<'a> Client<'a> {
         };
         let target = pause.target.clone();
         let revision = pause.revision;
-        self.watch_revision += 1;
         let watch = self.watch_revision;
-        self.publish.update(|state| state.watches.clear());
         for expression in self.watches.clone() {
+            // A stack reply can arrive before the next settings drain.
+            let state = self.publish.state.lock().expect("debug state lock");
+            if state.watch_revision != watch {
+                break;
+            }
+            drop(state);
             self.request(
                 target.as_deref(),
                 "evaluate",
@@ -883,14 +936,8 @@ impl<'a> Client<'a> {
                 return Ok(());
             }
             DebugCommand::Watch(watches) => {
-                self.watches = watches
-                    .into_iter()
-                    .filter(|expression| {
-                        !expression.trim().is_empty() && expression.len() <= MAX_TEXT
-                    })
-                    .take(MAX_WATCHES)
-                    .collect();
-                return self.evaluate_watches();
+                let revision = accept_watches(&self.publish.state);
+                return self.select_watches(revision, watches);
             }
             DebugCommand::Resume => "continue",
             DebugCommand::StepOver => "next",
@@ -1032,6 +1079,7 @@ mod tests {
     mod path;
     mod resume;
     mod stale;
+    mod watches;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
