@@ -337,3 +337,7 @@ Keep Unix datagram names short with a private directory under /tmp (tempfile 3.2
 ## Deferred analysis across windows (T223)
 
 Activate two distinct indexed windows and drain the executor after each switch. Activating the same window skips both callbacks (gpui-pre 0.3.16 `src/platform/test/platform.rs:391-410`). Check both projects immediately after each `crate::apply_changes` and again after draining. Keep the focused project's snapshot and compare its Arc identity to catch a rebuild even if the revision and facts match (`crates/storm-analysis/src/project.rs:115-116,133-135`).
+
+## Mounted terminal paste (T242)
+
+Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). In the test, capture bytes at `Session::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:249-257`).
