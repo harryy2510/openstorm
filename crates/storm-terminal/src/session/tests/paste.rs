@@ -263,3 +263,5 @@ async fn terminal_paste_sessions(cx: &mut TestAppContext) {
     a.sent("z");
     a.close(&host, cx);
 }
+
+mod cursor;
