@@ -193,6 +193,8 @@ impl MainWindow {
         self.pause_project_search();
         self.search.rebuild = true;
         self.search.pending.clear();
+        #[cfg(all(test, unix))]
+        self.observe_pressure_eviction(cx);
         let index = std::mem::take(&mut self.search.index);
         cx.background_spawn(async move { drop(index) }).detach();
     }
@@ -1013,7 +1015,7 @@ mod tests {
                 assert!(view.search.index.contains(Path::new("finished.ts")));
                 assert!(!view.search.rebuild);
 
-                view.shed_background_resources(cx);
+                view.evict_background_indexes(cx);
                 view.finish_project_index(Ok(completed), cx);
                 assert!(view.search.index.is_empty());
                 assert!(view.search.rebuild);

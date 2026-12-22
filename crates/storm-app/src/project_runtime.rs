@@ -44,8 +44,19 @@ impl PressureMonitor {
 }
 
 pub(super) fn on_memory_pressure(cx: &mut App) {
-    for window in crate::open_windows(cx) {
-        let _ = window.update(cx, |view, _, cx| view.shed_background_resources(cx));
+    // Signal every server before dropping either index in any window.
+    // Shutdown and reaping continue on the background executor.
+    let windows = crate::open_windows(cx);
+    for window in &windows {
+        let _ = window.update(cx, |view, _, cx| {
+            if view.runtime.can_evict() {
+                view.runtime.idle_language = None;
+                view.suspend_project_language(cx);
+            }
+        });
+    }
+    for window in windows {
+        let _ = window.update(cx, |view, _, cx| view.evict_background_indexes(cx));
     }
 }
 
@@ -125,6 +136,20 @@ impl ProjectRuntime {
         }
     }
 
+    fn can_evict(&self) -> bool {
+        !self.active && self.pressure.is_some()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn has_grace_timer(&self) -> bool {
+        self.idle_language.is_some()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn monitors_pressure(&self) -> bool {
+        self.pressure.is_some()
+    }
+
     pub(super) fn monitor_pressure(&mut self, cx: &mut App) {
         if self.pressure.is_none() {
             self.pressure = Some(PressureMonitor::acquire(cx));
@@ -163,10 +188,8 @@ impl MainWindow {
         }
     }
 
-    pub(super) fn shed_background_resources(&mut self, cx: &mut Context<Self>) {
-        if !self.runtime.active && self.runtime.pressure.is_some() {
-            self.runtime.idle_language = None;
-            self.suspend_project_language(cx);
+    pub(super) fn evict_background_indexes(&mut self, cx: &mut Context<Self>) {
+        if self.runtime.can_evict() {
             self.evict_project_analysis(cx);
             self.evict_project_search(cx);
         }

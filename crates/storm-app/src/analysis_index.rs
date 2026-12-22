@@ -80,6 +80,8 @@ impl MainWindow {
 
     pub(super) fn evict_project_analysis(&mut self, cx: &mut Context<Self>) {
         self.pause_project_analysis();
+        #[cfg(all(test, unix))]
+        self.observe_pressure_eviction(cx);
         if let Some(index) = self.analysis.index.take() {
             cx.background_spawn(async move { drop(index) }).detach();
         }

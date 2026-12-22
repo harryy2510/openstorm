@@ -174,6 +174,10 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
 
+## Shared memory warnings (T226)
+
+Check the original stop tokens and grace timers immediately before each index is taken (`crates/storm-app/src/language/demand/pressure.rs:15-30`). Use the borrowed view for the entity being updated and read the other entities by handle. GPUI 0.3.16 takes the current entity out during an update (`src/app/entity_map.rs:287-306`). For a held shutdown, use the T220 completion handoff and release the peer before delivering the result. Check the old PID is gone before allowing the foreground continuation to restart it.
+
 ## Run interpreter discovery
 
 When replacing a wrapper, unlink only the temporary name before linking the next checked-in script. Writing or changing permissions through the link would modify the shared fixture. Check both the outer npm link and the resolved script after each replacement (`crates/storm-run/tests/configuration.rs:243-272`, `run_tools_use_checked_in_executables`).
