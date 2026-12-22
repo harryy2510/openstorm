@@ -293,6 +293,10 @@ Read `original/counts.json` and `1` through `8/counts.json` beside each raw repo
 
 Use the pinned first parent harness order (2a0ae4b, `crates/storm-perf/src/main.rs:603-622` and `editor_logs.rs:56-76`). Number scroll launches from 1 through 54. Keep the two same-build controls in actual launch order even in round two. Intersect both orders and those controls separately for each contrast (`scripts/perf/scroll-partial/partial_report.py:49-98`). Fingerprint the delivery decision, preparation source and ordered palette without timings or launch-specific IDs. Preserve the selected movements even when excluded.
 
+## Disposable paired driver (T166)
+
+Use `scripts/perf/find-editor/driver.py:1-31` only on a private copy of A. Run the named `editor_driver_preflight` test before any T169 capture. Give Find six positive decimal tickets in launch order. Keep the work directory private. Retain the bounded journal even on errors. The driver records the PID after each measured wait, including failed waits (`driver_mount.rs:10-22`). An interrupted wait can leave only the preceding events. A missing completion or report makes the invocation inconclusive. The S report takes the probe-only return at A's `crates/storm-perf/src/main.rs:354-356`. Use the observed picker and Find order for both paths.
+
 ## Archived Find launch paths (T146)
 
 Before opening, get independent review of the exact source and A to B archived diff. Include both attestation lines from `scripts/perf/find-paths/archives.py:29-43`. Use the [attempt jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) and the whole supplying job window. B's successful upload step 29 ended at 08:37:47 UTC and the [artifact](https://github.com/harryy2510/openstorm/actions/runs/50600457526/artifacts/17356208853) was created at 08:37:48. Use T135's immediate [one-minute redirect](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact) handling.

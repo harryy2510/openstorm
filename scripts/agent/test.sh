@@ -31,6 +31,7 @@ python3 -IB "$here/../perf/typing-pairs/test_driver.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/test_round_driver.py" -v || exit 1
 
 # Find visit controls use the disposable observer without launching apps.
+python3 -IB "$here/../perf/find-editor/test_driver.py" -v || exit 1
 rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
 "$tmp/read-visits" || exit 1
 rustc --edition=2024 --test "$here/../perf/scroll-partial/delivery.rs" -o "$tmp/delivery" || exit 1
