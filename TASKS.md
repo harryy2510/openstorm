@@ -1930,7 +1930,7 @@ Start T220 and T221 independently. T220 owns demand and focus handling before th
   - `language_focus_demand` exercises real activation callbacks with a controlled server. Refocus at 299 seconds and keep the PID. After a fresh 300 seconds inactive, require shutdown, exit and reaping, then one restart on focus with current documents and no new edit. Repeat with memory pressure before expiry, preserving the focused project. Retain T186 restart, failure and queue controls.
 
 ### T221 Recover a type server that exits while both pipes stay open
-- status: todo
+- status: done
 - needs: T65, T185, T186
 - crates: storm-lsp (project.rs and tests), storm-app (language.rs worker reuse checks, mounted tests and controlled peer)
 - scope: [is_closed](https://github.com/harryy2510/openstorm/blob/0a5be550db2d3a8e490009fa9955dc93dbd950d1/crates/storm-lsp/src/project.rs#L146-L155) only sees transport failure. Check the [direct child's exit](https://doc.rust-lang.org/std/process/struct.Child.html#method.try_wait) on the [project worker](https://github.com/harryy2510/openstorm/blob/0a5be550db2d3a8e490009fa9955dc93dbd950d1/crates/storm-app/src/language.rs#L307-L359) before reuse and dispatch so an inherited stdin reader and stdout writer cannot keep routing fresh requests to a dead server.

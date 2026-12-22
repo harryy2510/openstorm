@@ -1,0 +1,363 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    time::Instant,
+};
+
+use futures::channel::oneshot::Receiver;
+use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
+use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+use serde_json::{Value, json};
+use storm_lsp::{
+    Error,
+    lsp_types::{Hover, HoverContents, HoverParams, MarkedString, request::HoverRequest},
+};
+
+use super::*;
+
+const PREFIX: &str = "// dirty\r\n/*🚀λ*/ ";
+const SOURCE: &str = "// dirty\r\n/*🚀λ*/ value";
+type Reply = Receiver<Started<Option<Hover>>>;
+
+fn command(root: &Path, send: u8, expect: u8) {
+    let mut socket = UnixStream::connect(root.join("control")).unwrap();
+    socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    socket.write_all(&[send]).unwrap();
+    let mut reply = [0];
+    socket.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, [expect]);
+}
+
+fn exit(root: &Path, pid: u32, pending: bool) {
+    command(root, if pending { b'p' } else { b'x' }, b'h');
+    // Wait for this exact child without consuming its status. The holder's
+    // acknowledgement by itself says nothing about whether exit completed.
+    let id = WaitId::Pid(Pid::from_raw(pid as i32).unwrap());
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = waitid(id.clone(), options).unwrap() {
+            assert!(status.exited());
+            break;
+        }
+        assert!(start.elapsed() < IO_TIMEOUT);
+        std::thread::yield_now();
+    }
+}
+
+pub(super) struct Probe {
+    pub(super) transport_only: bool,
+    root: Option<PathBuf>,
+}
+
+impl Probe {
+    pub(super) fn new(config: &Configuration) -> Self {
+        let root = config
+            .executable
+            .ends_with("held_peer.py")
+            .then(|| config.root.clone());
+        Self {
+            transport_only: root.as_ref().is_some_and(|p| p.join("legacy").exists()),
+            root,
+        }
+    }
+
+    pub(super) fn before_dispatch(&self, pid: u32, remaining: usize) {
+        let Some(root) = &self.root else { return };
+        let trigger = root.join("dispatch");
+        if remaining == 1 && trigger.exists() {
+            let action = fs::read_to_string(&trigger).unwrap();
+            fs::remove_file(trigger).unwrap();
+            exit(root, pid, action == "pending");
+        }
+    }
+}
+
+struct Mounted {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    window: WindowHandle<MainWindow>,
+    cx: VisualTestContext,
+    old: u32,
+}
+
+impl Mounted {
+    async fn park(cx: &mut TestAppContext, legacy: bool) -> Self {
+        // Keep the control socket within macOS's address length.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("mode"), "park").unwrap();
+        if legacy {
+            fs::write(root.join("legacy"), []).unwrap();
+        }
+        let task = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = task.await.unwrap();
+        let mut app = Self {
+            _dir: dir,
+            root: root.clone(),
+            window,
+            cx: VisualTestContext::from_window(window.into(), cx),
+            old: 0,
+        };
+        app.update(|view, _| {
+            let peer = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/language/held_peer.py");
+            view.language.set_test_server(root, peer);
+        });
+        for (name, text) in [("b.ts", "unsaved second"), ("a.ts", SOURCE)] {
+            let path = app.root.join(name);
+            fs::write(&path, "").unwrap();
+            app.update(|view, cx| view.open_file(path.clone(), cx));
+            app.cx.run_until_parked();
+            app.edit(name, text);
+            app.cx.run_until_parked();
+        }
+        app.cx.dispatch_action(crate::editor_panes::SplitVertically);
+        app.cx.run_until_parked();
+        app.update(|view, _| assert_eq!(view.panes.all_tabs().count(), 2));
+        let reply = app.queue("a.ts");
+        app.drain();
+        app.old = app.answer(reply);
+        assert_eq!(app.events().len(), 2);
+        app
+    }
+
+    fn update<T>(&mut self, f: impl FnOnce(&mut MainWindow, &mut Context<MainWindow>) -> T) -> T {
+        self.window
+            .update(&mut self.cx, |view, _, cx| f(view, cx))
+            .unwrap()
+    }
+
+    fn edit(&mut self, name: &str, text: &str) {
+        let path = self.root.join(name);
+        self.update(|view, cx| {
+            view.editors[&path].update(cx, |editor, cx| {
+                let rope = editor.buffer().rope().clone();
+                let edits = vec![(0..rope.len_chars(), text.to_owned())];
+                assert!(editor.apply_replacements(&rope, edits, cx));
+            });
+        });
+    }
+
+    fn events(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("events"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn queue(&mut self, name: &str) -> Reply {
+        let path = self.root.join(name);
+        self.update(|view, cx| {
+            view.request_language::<HoverRequest>(
+                path,
+                if name == "a.ts" { PREFIX.len() } else { 0 },
+                |position| HoverParams {
+                    text_document_position_params: position,
+                    work_done_progress_params: Default::default(),
+                },
+                cx,
+            )
+            .unwrap()
+        })
+    }
+
+    fn hold(&mut self) {
+        self.update(|view, _| {
+            assert!(view.language.running.is_none());
+            view.language.running = Some(Task::ready(()));
+        });
+    }
+
+    fn start(&mut self) {
+        self.update(|view, cx| {
+            view.language.running = None;
+            view.flush_language(cx);
+        });
+    }
+
+    fn drain(&mut self) {
+        let start = Instant::now();
+        self.cx.run_until_parked();
+        assert!(start.elapsed() < IO_TIMEOUT);
+        self.update(|view, _| assert!(view.language.running.is_none()));
+    }
+
+    fn answer(&mut self, reply: Reply) -> u32 {
+        let hover = dispatched(reply).wait(IO_TIMEOUT).unwrap().unwrap();
+        let pid = self.update(|view, _| view.language.server_pid().unwrap());
+        let expected = MarkedString::String(format!("answer from {pid}"));
+        assert_eq!(hover.contents, HoverContents::Scalar(expected));
+        pid
+    }
+
+    fn replacement(&mut self, reply: Reply, second: &str, pending: bool) {
+        let pid = self.answer(reply);
+        assert_ne!(pid, self.old);
+        let events = self.events();
+        let position = json!({"line": 1, "character": 8});
+        assert_eq!(events[0], json!(["init", self.old]));
+        assert_eq!(events[1][3], position);
+        let offset = if pending { 3 } else { 2 };
+        assert_eq!(events.len(), offset + 2);
+        if pending {
+            let start = json!({"line": 0, "character": 0});
+            assert_eq!(events[2], json!(["pending", self.old, start]));
+        }
+        assert_eq!(events[offset], json!(["init", pid]));
+        let opens = json!([["a.ts", SOURCE], ["b.ts", second]]);
+        let expected = json!(["hover", pid, "a.ts", position, opens]);
+        assert_eq!(events[offset + 1], expected);
+        command(&self.root, b'r', b'd');
+    }
+
+    fn finish(mut self) {
+        self.update(|view, cx| view.suspend_project_language(cx));
+        self.drain();
+        self.window
+            .update(&mut self.cx, |_, window, _| window.remove_window())
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+}
+
+fn dispatched(mut reply: Reply) -> DocumentRequest<Option<Hover>> {
+    let result = reply.try_recv().unwrap().expect("worker returned");
+    let (request, encoding) = result.unwrap();
+    assert_eq!(encoding, PositionEncodingKind::UTF16);
+    request
+}
+
+#[gpui_kit::test]
+async fn language_exit_held_pipes(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    exit(&app.root, app.old, false);
+    let reply = app.queue("a.ts");
+    app.drain();
+    app.replacement(reply, "unsaved second", false);
+    app.finish();
+}
+
+#[gpui_kit::test]
+async fn language_exit_before_dispatch(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for pending in [false, true] {
+        let mut app = Mounted::park(cx, false).await;
+        app.hold();
+        let first = pending.then(|| app.queue("b.ts"));
+        let reply = app.queue("a.ts");
+        let action = if pending { "pending" } else { "exit" };
+        fs::write(app.root.join("dispatch"), action).unwrap();
+        app.start();
+        app.drain();
+        if let Some(first) = first {
+            let result = dispatched(first).wait(Duration::ZERO);
+            assert!(matches!(result, Err(Error::Closed)));
+        }
+        app.replacement(reply, "unsaved second", pending);
+        app.finish();
+    }
+}
+
+#[gpui_kit::test]
+async fn language_exit_transport_only_control(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for late in [false, true] {
+        let mut app = Mounted::park(cx, true).await;
+        if late {
+            fs::write(app.root.join("dispatch"), "exit").unwrap();
+        } else {
+            exit(&app.root, app.old, false);
+        }
+        let reply = app.queue("a.ts");
+        app.drain();
+        let result = dispatched(reply).wait(Duration::ZERO);
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert_eq!(app.events().len(), 2);
+        command(&app.root, b'l', b'd');
+        app.finish();
+    }
+}
+
+#[gpui_kit::test]
+async fn language_exit_obsolete(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    app.hold();
+    let mut obsolete = app.queue("b.ts");
+    fs::write(app.root.join("dispatch"), "exit").unwrap();
+    app.start();
+    // The first worker already owns the old b.ts request. Change its source
+    // and queue another document before the recovery continuation can run.
+    app.edit("b.ts", "new second");
+    let current = app.queue("a.ts");
+    app.drain();
+    assert!(obsolete.try_recv().is_err());
+    app.replacement(current, "new second", false);
+    app.finish();
+}
+
+#[gpui_kit::test]
+async fn language_exit_suspended(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    exit(&app.root, app.old, false);
+    let mut reply = app.queue("a.ts");
+    app.update(|view, cx| {
+        assert!(view.language.running.is_some());
+        view.project_activation_changed(false, cx);
+        view.suspend_project_language(cx);
+    });
+    app.drain();
+    cx.background_executor
+        .advance_clock(Duration::from_secs(300));
+    app.drain();
+    assert!(reply.try_recv().is_err());
+    assert_eq!(app.events().len(), 2);
+    command(&app.root, b'r', b'd');
+    app.finish();
+}
+
+#[gpui_kit::test]
+async fn language_exit_failed_start(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::park(cx, false).await;
+    exit(&app.root, app.old, false);
+    let mode = app.root.join("mode");
+    fs::write(&mode, "fail").unwrap();
+    app.hold();
+    let mut failed = app.queue("a.ts");
+    app.start();
+    app.drain();
+    assert!(failed.try_recv().is_err());
+    app.update(|view, _| assert!(!view.language.live()));
+    let events = app.events();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2][0], "init");
+    command(&app.root, b'r', b'd');
+
+    let fresh = app.queue("a.ts");
+    app.drain();
+    let pid = app.answer(fresh);
+    fs::write(&mode, "error").unwrap();
+    let error = app.queue("a.ts");
+    app.drain();
+    assert!(matches!(
+        dispatched(error).wait(IO_TIMEOUT),
+        Err(Error::Remote { code: -32602, .. })
+    ));
+    fs::write(&mode, "answer").unwrap();
+    let next = app.queue("a.ts");
+    app.drain();
+    assert_eq!(app.answer(next), pid);
+    app.update(|view, cx| view.suspend_project_language(cx));
+    app.drain();
+    let events = app.events();
+    assert_eq!(events.len(), 9);
+    assert_eq!(events[7], json!(["shutdown", pid]));
+    assert_eq!(events[8], json!(["exit", pid]));
+    app.finish();
+}
