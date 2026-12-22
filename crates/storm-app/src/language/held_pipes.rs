@@ -647,3 +647,63 @@ async fn language_replacement_queue(cx: &mut TestAppContext) {
         app.finish();
     }
 }
+
+#[gpui_kit::test]
+async fn language_replacement_cancelled(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    for cold in [false, true] {
+        for sibling in [false, true] {
+            let (release, hold) = futures::channel::oneshot::channel();
+            let (mut app, mut abandoned) = if cold {
+                let mut app = Mounted::cold(cx, false).await;
+                fs::write(app.root.join("mode"), "first-open").unwrap();
+                fs::write(app.root.join("between-opens"), []).unwrap();
+                app.update(|view, _| view.language.hold_sync = Some(hold));
+                let reply = app.queue("a.ts");
+                (app, reply)
+            } else {
+                let mut app = Mounted::park(cx, false).await;
+                app.replace("replace");
+                let reply = app.queue("a.ts");
+                // A owns the forced sync. Hold B after both opens.
+                app.update(|view, _| view.language.hold_sync = Some(hold));
+                (app, reply)
+            };
+            let live = sibling.then(|| app.queue("a.ts"));
+            app.cx.run_until_parked();
+            let index = if cold { 2 } else { 4 };
+            let events = app.events();
+            assert_eq!(events.len(), index);
+            let held = if cold {
+                assert!(!app.root.join("between-opens").exists());
+                let first = &events[0][1];
+                assert_eq!(events[1], json!(["opens", first, [["a.ts", SOURCE]]]));
+                None
+            } else {
+                Some(app.replacement_pid(2))
+            };
+            assert!(abandoned.try_recv().unwrap().is_none());
+            drop(abandoned);
+            release.send(()).unwrap();
+            app.drain();
+            if let Some(reply) = live {
+                app.recovered(reply, index);
+            } else {
+                assert_eq!(app.events(), events);
+                app.update(|view, _| {
+                    assert!(!view.language.has_work());
+                    assert!(view.language.requests.is_empty());
+                    assert!(view.language.pending.is_empty());
+                });
+                let fresh = app.queue("a.ts");
+                app.drain();
+                app.recovered(fresh, index);
+            }
+            if let Some(pid) = held {
+                app.release(pid);
+                command(&app.root, b'r', b'd');
+            }
+            app.finish();
+        }
+    }
+}

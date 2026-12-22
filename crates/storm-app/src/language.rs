@@ -27,6 +27,7 @@ struct LanguageJob {
     path: PathBuf,
     source: Rope,
     retry_after_start: bool,
+    cancelled: Box<dyn Fn() -> bool + Send>,
     dispatch: Dispatch,
 }
 
@@ -244,17 +245,19 @@ impl MainWindow {
             self.language.requests.pop_front();
         }
         let source = self.editors.get(&path)?.read(cx).buffer().rope().clone();
+        let sender = Arc::new(sender);
+        let owner = Arc::downgrade(&sender);
+        let cancelled = move || owner.upgrade().is_none_or(|tx| tx.is_canceled());
         self.language.requests.push_back(LanguageJob {
             path: path.clone(),
             source,
             retry_after_start: true,
+            cancelled: Box::new(cancelled.clone()),
             dispatch: Box::new(move |session| {
                 if sender.is_canceled() {
                     return Ok(());
                 }
-                let sender = Arc::new(sender);
-                let owner = Arc::downgrade(&sender);
-                session.cancel_wait_if(move || owner.upgrade().is_none_or(|tx| tx.is_canceled()));
+                session.cancel_wait_if(cancelled);
                 let encoding = session.position_encoding().clone();
                 let reply = request(session, &path).map(|request| (request, encoding));
                 let expired = matches!(reply, Err(storm_lsp::Error::Timeout));
@@ -313,6 +316,9 @@ impl MainWindow {
     }
 
     fn language_job_current(&self, job: &LanguageJob, cx: &App) -> bool {
+        if (job.cancelled)() {
+            return false;
+        }
         self.editors
             .get(&job.path)
             .is_some_and(|editor| editor.read(cx).buffer().rope().is_instance(&job.source))
