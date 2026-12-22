@@ -1,0 +1,63 @@
+name: Startup pairs for PR 292
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['scripts/perf/startup-pairs/**']
+permissions:
+  contents: read
+
+jobs:
+  startup-pairs:
+    if: >-
+      github.repository == 'harryy2510/openstorm' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER' &&
+      github.event.pull_request.draft == false &&
+      github.head_ref == 'agent/T251-startup-pairs' &&
+      github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 300
+    env:
+      DIAG: scripts/perf/startup-pairs
+      REVIEWED: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Require independent review of the opening head
+        run: |
+          umask 077
+          mkdir evidence
+          python3 -IB "$DIAG/setup_capture.py" guard
+          echo "PRIVATE=$(mktemp -d "$RUNNER_TEMP/startup.XXXXXXXX")" >> "$GITHUB_ENV"
+      - name: Preflight the mounted driver and build both startup binaries
+        run: |
+          umask 077
+          rustup update stable --no-self-update
+          export CARGO_HOME="$PRIVATE/cargo"
+          python3 -IB "$DIAG/setup_capture.py" build
+      - name: Collect once in schedule order
+        run: |
+          umask 077
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$(command -v python3)" -IB "$DIAG/capture.py" "$PRIVATE" "$MANIFEST"
+      - name: Record runner and input identities even on incomplete provisioning
+        if: always()
+        run: |
+          umask 077
+          mkdir -p evidence
+          printf '%s\n' "$ImageOS" "$ImageVersion" "$RUNNER_ARCH" "$REVIEWED" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SCHEDULE" "$MANIFEST" > evidence/runner.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        id: evidence
+        with:
+          name: startup-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        env:
+          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "[#292](https://github.com/$GITHUB_REPOSITORY/pull/292) [Reviewed head](https://github.com/$GITHUB_REPOSITORY/commit/$REVIEWED) [Run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT) [Evidence]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
