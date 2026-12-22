@@ -2178,7 +2178,7 @@ Start T248, T249 and T250 independently under `scripts/perf/startup-pairs`. Use 
   - `startup_pair_binding` checks every observed launch against the schedule, report samples, phase arrays and executable identity. Reject missing, duplicated, reordered or substituted evidence even for identical binaries. Show all 15 signed B minus A differences per cross invocation, both medians and their difference, paired threshold counts and same-position comparisons across orders. Test changed median rank, equality at 5% or 15 ms, five versus twelve crossings, reversed order, same-build drift and absent off-mode probe data. Keep the independent finding separate from D15's sign test.
 
 ### T251 Capture the two startup revisions in both orders
-- status: todo
+- status: done
 - needs: T248, T249, T250, T173
 - crates: scripts/perf/startup-pairs (integration, provisioning and tests), .github/workflows/startup-pairs.yml, scripts/agent/test.sh
 - scope: Reuse the [T173 opening guard](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/.github/workflows/typing-pairs.yml#L1-L41) on one fresh hosted arm64 Mac with one locked A driver and one locked executable per revision for both modes. Run BA, AA, BB, AB off and AB, BB, AA, BA on, candidate slot first in each label.

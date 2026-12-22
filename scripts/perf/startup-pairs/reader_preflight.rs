@@ -28,7 +28,7 @@ session=$OPENSTORM_PERF
 if [ "${OPENSTORM_PERF_IDLE_FOCUS-unset}" = 1 ]; then session=idle; fi
 path=${OPENSTORM_STARTUP_RECORD--}
 ticket=${OPENSTORM_STARTUP_TICKET--}
-printf '%s\t%s\t%s\t%s\n' "$session" "$$" "$path" "$ticket" >> "$root/actual"
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$session" "$$" "$path" "$ticket" "$0" "${1--}" >> "$root/actual"
 event() { echo "openstorm-perf $1"; }
 case "$session" in
     startup)
@@ -89,12 +89,17 @@ esac
     }
 
     fn exercise(case: &str) {
+        exercise_pair(case, if case == "off" { 4 } else { 5 }, ["a", "b"], false);
+    }
+
+    fn exercise_pair(case: &str, invocation: usize, pair: [&str; 2], capture: bool) {
         let out = std::env::var_os("STARTUP_PREFLIGHT_OUT").map(PathBuf::from);
+        let out = out.filter(|_| !capture);
         let valid = matches!(case, "on" | "off");
         let dir = match &out {
             Some(root) if valid => root.join(case),
             _ => std::env::temp_dir().canonicalize().unwrap()
-                .join(format!("startup-pair-{}-{case}", std::process::id())),
+                .join(format!("startup-pair-{}-{case}-{invocation}-{capture}", std::process::id())),
         };
         fs::create_dir(&dir).unwrap();
         let work = dir.join("work");
@@ -104,16 +109,16 @@ esac
         fs::write(last, "").unwrap();
         fs::write(dir.join("search-fixture-v1.ready"), "50000").unwrap();
         fs::write(dir.join(case), "").unwrap();
-        let apps = [dir.join("child-a"), dir.join("child-b")];
+        let apps = pair.map(|letter| dir.join(format!("child-{letter}")));
         for app in &apps {
             fs::write(app, CHILD.replace("QUERIES", &["800"; 100].join(","))).unwrap();
             fs::set_permissions(app, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let on = case != "off";
         let mut args = ["--mode", if on { "on" } else { "off" },
-            "--invocation", if on { "5" } else { "4" },
+            "--invocation", &invocation.to_string(),
             "--launches", "5", "--runs", "3", "--idle-secs", "30",
-            "--revision", &"a".repeat(40), "--base-revision", &"b".repeat(40),
+            "--revision", &pair[0].repeat(40), "--base-revision", &pair[1].repeat(40),
             "--run-id", "123", "--base-run-id", "123"].map(String::from).to_vec();
         let reports = [work.join("pr.json"), work.join("main.json")];
         for (flag, path) in [("--app", &apps[0]), ("--base", &apps[1]), ("--work", &work),
@@ -144,6 +149,23 @@ esac
         assert_eq!(clock.0, [2,30,2,30]);
         let actual = fs::read_to_string(dir.join("actual")).unwrap();
         assert_eq!(actual.lines().count(), 94);
+        let mut expected = vec![("startup", 0), ("startup", 1)];
+        for r in 0..3 {
+            for kind in ["startup", "open"] {
+                for j in 0..5 {
+                    let first = (r+j+usize::from(kind == "open")) % 2;
+                    expected.extend([(kind, first), (kind, 1-first)]);
+                }
+            }
+            for side in [r%2, 1-r%2] {
+                expected.extend([("type", side), ("scroll", side)]);
+            }
+        }
+        for side in [0, 1, 1, 0, 0, 1] {
+            expected.extend([("search", side), ("find_in_files", side)]);
+        }
+        expected.extend([0, 1, 1, 0, 0, 1].map(|side| ("analysis", side)));
+        expected.extend([("idle", 0), ("idle", 1)]);
         let events = lines(work.join("events.jsonl"));
         let records = lines(work.join("startup.jsonl"));
         assert_eq!(events.len(), 150);
@@ -153,8 +175,24 @@ esac
         for (i, line) in actual.lines().enumerate() {
             let launch = events.get(2*i+1);
             let fields: Vec<_> = line.split('\t').collect();
+            let (kind, side) = expected[i];
+            assert_eq!(fields[0], kind);
+            assert_eq!(Path::new(fields[4]), apps[side]);
+            let input = match kind {
+                "open" | "type" => work.join("5000.ts"),
+                "scroll" => work.join("10000.ts"),
+                "search" | "find_in_files" => fixture.clone(),
+                "analysis" => work.join("analysis-fixture-v1"),
+                _ => PathBuf::from("-"),
+            };
+            assert_eq!(Path::new(fields[5]), input);
+            if let Some(event) = launch {
+                assert_eq!(event["role"], ["candidate", "baseline"][side]);
+                assert_eq!(event["pid"], fields[1].parse::<u32>().unwrap());
+                assert_eq!(event["executable"], fields[4]);
+            }
             if !on || !launch.is_some_and(|e| e["session"] == "startup") {
-                assert_eq!(&fields[2..], ["-", "-"]);
+                assert_eq!(&fields[2..4], ["-", "-"]);
                 continue;
             }
             let launch = launch.unwrap();
@@ -163,9 +201,9 @@ esac
             let path = work.join(format!("traces/{seq}.json"));
             assert_eq!(fields[0], "startup");
             assert_eq!(Path::new(fields[2]), path);
-            assert_eq!(fields[3], (500+seq).to_string());
+            assert_eq!(fields[3], (invocation*100+seq).to_string());
             assert_eq!(row["pair"], index/2+1);
-            assert_eq!(row["ticket"], 500+seq);
+            assert_eq!(row["ticket"], invocation*100+seq);
             assert_eq!(row["app"], lines(path)[0]);
             assert_eq!(row["app"][2], fields[1].parse::<u32>().unwrap());
             for key in ["invocation", "sequence", "role", "executable", "pid", "round", "position"] {
@@ -202,6 +240,17 @@ esac
             }
         }
         if out.is_none() { fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn startup_reader_capture() {
+        let plan = [["b", "a"], ["a", "a"], ["b", "b"], ["a", "b"],
+                    ["a", "b"], ["b", "b"], ["a", "a"], ["b", "a"]];
+        for (i, pair) in plan.into_iter().enumerate() {
+            thread::spawn(move || {
+                exercise_pair(if i < 4 { "off" } else { "on" }, i + 1, pair, true);
+            }).join().unwrap();
+        }
     }
 
     #[test]

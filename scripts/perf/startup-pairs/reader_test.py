@@ -43,6 +43,7 @@ class Mounted(unittest.TestCase):
             print(result.stdout)
             self.assertEqual(result.returncode, 0)
             for test in ("session::reader_tests::startup_reader_queue",
+                         "startup_reader_preflight::startup_reader_capture",
                          "startup_reader_preflight::startup_reader_lifetime"):
                 self.assertEqual(result.stdout.splitlines().count(f"test {test} ... ok"), 1)
             for mode, invocation in (("off", 4), ("on", 5)):
