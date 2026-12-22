@@ -97,26 +97,32 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
                 paint::Text::<false>(number.into()),
                 paint::Text::<false>(source.into()),
             );
-            div()
+            let number = div()
+                .w(px(52.))
+                .text_right()
+                .flex_none()
+                .opacity(0.65)
+                .child(number);
+            let line = div().flex().items_center().gap_2().child(number);
+            let Some(ending) = side.ending else {
+                return line.child(source);
+            };
+            let label = gpui_kit::SharedString::from(ending.label());
+            #[cfg(test)]
+            let label = paint::Text::<true>(label);
+            let tag = div().flex_none().text_xs().whitespace_nowrap();
+            // Give the excerpt only the space left after the fixed number and label.
+            let excerpt = div()
                 .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(52.))
-                        .text_right()
-                        .flex_none()
-                        .opacity(0.65)
-                        .child(number),
-                )
-                .children(side.ending.map(|ending| {
-                    let label = gpui_kit::SharedString::from(ending.label());
-                    #[cfg(test)]
-                    let label = paint::Text::<true>(label);
-                    let tag = div().flex_none().text_xs().whitespace_nowrap();
-                    tag.child(label)
-                }))
-                .child(source)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(source);
+            line.flex_1()
+                .min_w_0()
+                .child(tag.child(label))
+                .child(excerpt)
         }))
 }
 

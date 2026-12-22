@@ -11,6 +11,8 @@ GPUI changes fast upstream, so blog posts, Zed's own code and older examples are
 
 Use a non-shrinking, single-line text child before the excerpt (gpui-pre 0.3.16 `src/styled.rs:82,208,546`). For a mounted test, compare the label's whole size with the intersection against the content mask and check that wrapped and original text agree (`src/geometry.rs:1144`, `src/window.rs:5049`, `src/elements/text.rs:1046-1077`). A nonempty intersection can still hide most of the label. See `crates/storm-app/src/git_panel/diff_rows/paint.rs`.
 
+GPUI 0.3.16 gives each uniform list item a definite available width and lays it out as a root (`src/elements/uniform_list.rs:503-513`). Set the Local History row width to the list width before resolving its two half-width columns. Use `flex_1().min_w_0()` for the excerpt so the text does not set the column width (`src/styled.rs:181-186,208-213`).
+
 ## Navigation after reload
 
 Capture the active editor ID and a clone of its buffer rope before analysis. Recheck both before fallback and publication. GPUI 0.3.16 returns the entity ID without retaining the editor (`src/app/entity_map.rs:544`). Ropey 1.6.1 checks root identity in constant time with `Arc::ptr_eq` (`src/rope.rs:1195-1196`). A split shares the rope and a reload can reuse a version (`crates/storm-editor/src/editor.rs:545,972`).
