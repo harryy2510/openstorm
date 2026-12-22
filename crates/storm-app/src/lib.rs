@@ -480,7 +480,9 @@ fn apply_changes(batch: &[FileChange], cx: &mut App) {
     for handle in open_windows(cx) {
         handle
             .update(cx, |view, _, cx| {
-                let entry = arrival.as_ref().map(|a| a.enter(handle.window_id().as_u64()));
+                let entry = arrival
+                    .as_ref()
+                    .map(|a| a.enter(handle.window_id().as_u64()));
                 view.apply_changes(batch, cx);
                 if let Some(entry) = entry {
                     entry.returned();
