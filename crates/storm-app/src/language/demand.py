@@ -26,6 +26,7 @@ while line := stream.readline():
     message = json.loads(stream.read(length))
     method = message["method"].split("/")[-1]
     result = None
+    error = None
     if method == "initialize":
         record(method)
         if Path("ready").exists():
@@ -60,14 +61,23 @@ while line := stream.readline():
             result = {"contents": f"{name} from {pid}"}
         elif method == "diagnostic":
             record(method, name)
-            result = {"kind": "full", "items": [{
-                "message": "controlled type error", "severity": 1, "code": 2322,
-                "range": {"start": {"line": 1, "character": 0},
-                          "end": {"line": 1, "character": 6}},
-            }]}
+            if Path("hold-diagnostic").exists():
+                Path("hold-diagnostic").unlink()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as held:
+                    held.sendto(b"?", "diagnostic-ready")
+                continue
+            if Path("fail-diagnostic").exists():
+                error = {"code": -32603, "message": "controlled failure"}
+            else:
+                result = {"kind": "full", "items": [{
+                    "message": "controlled type error", "severity": 1, "code": 2322,
+                    "range": {"start": {"line": 1, "character": 0},
+                              "end": {"line": 1, "character": 6}},
+                }]}
         else:
             record(method, name)
     if "id" in message:
-        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        payload = {"error": error} if error else {"result": result}
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], **payload}).encode()
         sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
         sys.stdout.buffer.flush()
