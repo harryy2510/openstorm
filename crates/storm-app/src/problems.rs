@@ -102,6 +102,8 @@ pub(super) struct ProjectProblems {
     threaded: bool,
     #[cfg(test)]
     before_reply: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    queued_waker: Option<std::task::Waker>,
     files: BTreeMap<PathBuf, FileProblems>,
     panel: Option<(Entity<ProblemsPanel>, Subscription)>,
 }
@@ -351,7 +353,17 @@ impl MainWindow {
             cx,
         );
         // Keep the original token. Focus can replace it before delivery.
-        let session = pending.as_ref().map(|_| self.language.problems_stop_token());
+        let session = pending
+            .as_ref()
+            .map(|_| self.language.problems_stop_token());
+        #[cfg(test)]
+        let mut pending = pending;
+        #[cfg(test)]
+        if let Some(waker) = self.problems.queued_waker.take() {
+            let mut context = std::task::Context::from_waker(&waker);
+            let receiver = std::pin::Pin::new(pending.as_mut().unwrap());
+            assert!(receiver.poll(&mut context).is_pending());
+        }
         #[cfg(test)]
         let before_reply = self.problems.before_reply.take();
         let work_source = source.clone();

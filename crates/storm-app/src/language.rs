@@ -85,6 +85,8 @@ pub(super) struct ProjectLanguage {
     requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
     sync_on_focus: bool,
+    #[cfg(test)]
+    pub(super) hold_sync: Option<futures::channel::oneshot::Receiver<()>>,
     #[cfg(all(test, unix))]
     threaded_batch: Option<std::sync::mpsc::Sender<demand::Completion>>,
 }
@@ -158,8 +160,9 @@ impl MainWindow {
         self.language.sync_on_focus |= self.language.has_work();
         self.language.versions.clear();
         self.language.pending.clear();
-        self.language.requests.clear();
+        // Dropping a queued sender can wake the Problems worker immediately.
         self.language.stopped.store(true, Ordering::Release);
+        self.language.requests.clear();
         if let Some(server) = self.language.server.take() {
             self.retire_language(server, cx);
         }
@@ -397,8 +400,14 @@ impl MainWindow {
         #[cfg(all(test, unix))]
         let work = demand::schedule(work, self.language.threaded_batch.take());
         let work = cx.background_spawn(work);
+        #[cfg(test)]
+        let hold_sync = self.language.hold_sync.take();
         self.language.running = Some(cx.spawn(async move |entity, cx| {
             let result = work.await;
+            #[cfg(test)]
+            if let Some(release) = hold_sync {
+                release.await.unwrap();
+            }
             entity
                 .update(cx, |view, cx| {
                     view.language.running = None;

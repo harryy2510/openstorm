@@ -143,7 +143,7 @@ fn stable(app: &mut Mounted, away: &mut VisualTestContext) {
     app.cx.run_until_parked();
 }
 
-fn recovered(app: &mut Mounted, text: &str) {
+fn recovered(app: &mut Mounted, text: &str, previous: usize) {
     let path = app.path.clone();
     let pid = app.update(|view, cx| {
         let file = &view.problems.files[&path];
@@ -162,7 +162,7 @@ fn recovered(app: &mut Mounted, text: &str) {
         view.language.server_pid().unwrap()
     });
     assert_eq!(
-        &events(app)[6..],
+        &events(app)[previous..],
         &[
             json!([pid, "launch"]),
             json!([pid, "initialize"]),
@@ -172,10 +172,67 @@ fn recovered(app: &mut Mounted, text: &str) {
     );
 }
 
+// Observe the sender drop synchronously. A scheduled task would only see
+// the token after suspend_project_language had returned.
+struct Cancellation {
+    stopped: Arc<AtomicBool>,
+    observed: AtomicBool,
+}
+
+impl std::task::Wake for Cancellation {
+    fn wake(self: Arc<Self>) {
+        let stopped = self.stopped.load(Ordering::Acquire);
+        self.observed.store(stopped, Ordering::Release);
+    }
+}
+
+async fn queued_recovery(cx: &mut TestAppContext, away: &mut VisualTestContext) {
+    let (_dir, mut app) = project(cx, true, true).await;
+    let (sync, hold_sync) = oneshot::channel();
+    let (read, before_reply) = oneshot::channel();
+    let probe = app.update(|view, _| {
+        let probe = Arc::new(Cancellation {
+            stopped: view.language.problems_stop_token(),
+            observed: AtomicBool::new(false),
+        });
+        view.language.hold_sync = Some(hold_sync);
+        view.problems.queued_waker = Some(probe.clone().into());
+        view.problems.before_reply = Some(before_reply);
+        probe
+    });
+    app.advance();
+    activate(away);
+    assert!(!probe.stopped.load(Ordering::Acquire));
+    assert!(!probe.observed.load(Ordering::Acquire));
+    cx.update(crate::project_runtime::on_memory_pressure);
+    assert!(probe.observed.load(Ordering::Acquire));
+    read.send(()).unwrap();
+    sync.send(()).unwrap();
+    app.advance();
+    let log = events(&app);
+    let pid = &log[0][0];
+    assert_eq!(
+        log,
+        [
+            json!([pid, "launch"]),
+            json!([pid, "initialize"]),
+            json!([pid, "didOpen", "source.ts", DIRTY]),
+            json!([pid, "shutdown"]),
+            json!([pid, "exit"]),
+        ]
+    );
+    activate(&mut app.cx);
+    app.advance();
+    app.markers(4);
+    recovered(&mut app, DIRTY, log.len());
+    stable(&mut app, away);
+}
+
 #[gpui_kit::test]
 async fn problems_focus_recovery(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let mut away = launcher(cx).await;
+    queued_recovery(cx, &mut away).await;
     for early in [false, true] {
         let (_dir, mut app) = project(cx, true, true).await;
         let release = interrupt(&mut app, &mut away, cx);
@@ -198,15 +255,48 @@ async fn problems_focus_recovery(cx: &mut TestAppContext) {
         }
         app.advance();
         app.markers(4);
-        recovered(&mut app, DIRTY);
+        recovered(&mut app, DIRTY, 6);
         stable(&mut app, &mut away);
     }
+}
+
+async fn full_queue(cx: &mut TestAppContext, away: &mut VisualTestContext) {
+    let (_dir, mut app) = project(cx, true, false).await;
+    let release = interrupt(&mut app, away, cx);
+    let path = app.path.clone();
+    let mut expected: VecDeque<_> = (0..48)
+        .map(|i| app.root.join(format!("pending-{i}.ts")))
+        .collect();
+    app.update(|view, _| {
+        assert_eq!(view.problems.running.as_ref().unwrap().path, path);
+        assert!(view.problems.pending.is_empty());
+        view.problems.pending.clone_from(&expected);
+    });
+    app.advance();
+    app.update(|view, _| {
+        assert_eq!(view.problems.running.as_ref().unwrap().path, path);
+        assert_eq!(view.problems.pending, expected);
+    });
+    release.send(()).unwrap();
+    app.advance();
+    expected.pop_front();
+    expected.push_back(path);
+    app.update(|view, _| {
+        assert_eq!(view.problems.pending.len(), 48);
+        assert_eq!(view.problems.pending, expected);
+        assert!(view.problems.running.is_none());
+        assert!(view.problems.delay.is_none());
+    });
+    assert_eq!(events(&app).len(), 6);
+    app.cx.update(|window, _| window.remove_window());
+    app.cx.run_until_parked();
 }
 
 #[gpui_kit::test]
 async fn problems_focus_guards(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let mut away = launcher(cx).await;
+    full_queue(cx, &mut away).await;
     for change in ["edit", "close", "reopen"] {
         let (_dir, mut app) = project(cx, true, false).await;
         let release = interrupt(&mut app, &mut away, cx);
@@ -242,7 +332,7 @@ async fn problems_focus_guards(cx: &mut TestAppContext) {
             app.clear("closed owner");
             assert_eq!(events(&app).len(), 6);
         } else {
-            recovered(&mut app, EDITED);
+            recovered(&mut app, EDITED, 6);
         }
         stable(&mut app, &mut away);
     }
