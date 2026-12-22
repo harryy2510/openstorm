@@ -428,10 +428,11 @@ impl Focusable for Terminal {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::effective(window.appearance(), cx).colors();
-        let retry = if self.key_busy {
-            Some("Terminal busy. Key not sent.")
-        } else {
-            self.paste_busy.then_some("Terminal busy. Paste again.")
+        let retry = match (self.key_busy, self.paste_busy) {
+            (true, true) => Some("Terminal busy. Key not sent. Paste again."),
+            (true, false) => Some("Terminal busy. Key not sent."),
+            (false, true) => Some("Terminal busy. Paste again."),
+            (false, false) => None,
         };
         let status = self.status.clone().or_else(|| retry.map(Into::into));
         let prepare = cx.entity();

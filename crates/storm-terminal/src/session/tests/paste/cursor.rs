@@ -58,9 +58,9 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
     let tab = Tab::open(cx);
     let next = Tab::open(cx);
     tab.show(&host, cx);
-    let pending = tab.view.read_with(cx, |view, _| {
-        view.session.as_ref().unwrap().pending.clone()
-    });
+    let pending = tab
+        .view
+        .read_with(cx, |view, _| view.session.as_ref().unwrap().pending.clone());
     for (old, change, prefix) in [(false, APPLICATION, "\x1bO"), (true, NORMAL, "\x1b[")] {
         tab.output(change);
         assert_eq!(tab.cursor_mode(cx), Some(old));
@@ -80,6 +80,10 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
         assert_eq!(tab.frame(cx), None);
     }
 
+    assert_eq!(KEY_LIMIT, 64);
+    cx.write_to_clipboard(ClipboardItem::new_string(CLIP.into()));
+    tab.output(ON);
+    let both = Some("Terminal busy. Key not sent. Paste again.");
     tab.locked(|| {
         for _ in 0..KEY_LIMIT {
             shortcut(cx, "home", "home");
@@ -88,6 +92,9 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
         assert_eq!(pending.load(Ordering::Acquire), KEY_LIMIT);
         let notice = tab.frame(cx);
         assert_eq!(notice.as_deref(), Some("Terminal busy. Key not sent."));
+        paste(cx);
+        assert_eq!(tab.frame(cx).as_deref(), both);
+        assert!(tab.writes.is_empty());
     });
     await_condition("bounded input drain", || {
         pending.load(Ordering::Acquire) == 0
@@ -96,6 +103,11 @@ async fn terminal_cursor_busy(cx: &mut TestAppContext) {
         assert_eq!(tab.writes.try_recv().unwrap(), b"\x1b[H");
     }
     assert!(tab.writes.is_empty());
+    assert_eq!(tab.frame(cx).as_deref(), both);
+    paste(cx);
+    tab.sent(WRAPPED);
+    let notice = tab.frame(cx);
+    assert_eq!(notice.as_deref(), Some("Terminal busy. Key not sent."));
     shortcut(cx, "x", "x");
     tab.sent("x");
     assert_eq!(tab.frame(cx), None);
