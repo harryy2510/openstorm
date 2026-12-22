@@ -990,7 +990,7 @@ T42's Linux smoke sets `OXLINT_TSGOLINT_PATH`. Without it, `storm-analysis/src/l
 - done when: In Actions, `editor_round_logs` drives three paired rounds with distinct stderr markers and unequal painted counts. Independently assert all 12 logs, candidate first then baseline first then candidate first, exact source identities and matching report slices, percentiles and miss or drop counts. Cover a single target and identical binaries in both roles. `failed_editor_round` forces a later malformed session with oversized stderr, checks a documented byte cap and truncation marker, and retains earlier logs and the failed attempt with its identity and no fabricated samples even without a final report. The run must still fail. `editor_evidence_upload` checks the existing unconditional macOS artifact paths include the index, logs and all prior evidence on session or comparison failure. Preserve workloads, timers, sample order, report values, self-checks, D15 comparisons and SPEC budgets.
 
 ### T239 Record foreground CPU around each ordinary Scroll sample
-- status: todo
+- status: done
 - needs: T95, T108, T121
 - crates: storm-app (perf.rs, perf/scroll_cpu.rs and tests), storm-perf (integration tests), .github/workflows/ci.yml, .claude/skills/perf
 - scope: [#279](https://github.com/harryy2510/openstorm/pull/279#issuecomment-7943171062) lacks CPU for the original 102.730 and 54.314 ms paints at movements 929 and 930. Opt both roles into bounded T95 stderr evidence only in the hosted ordinary Perf run, using the existing release executable, full pane and [Scroll driver](https://github.com/harryy2510/openstorm/blob/90cfd02fba84bfc4ade3eef074d4ea168ed9f01a/crates/storm-app/src/perf.rs#L390-L490).

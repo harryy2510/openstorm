@@ -28,6 +28,7 @@ mod idle;
 pub(crate) mod isolation;
 mod large;
 mod projects;
+mod scroll_cpu;
 #[cfg(feature = "scroll-work")]
 mod scroll_work;
 mod search;
@@ -343,6 +344,7 @@ enum Step {
 
 /// The state of a session between frames.
 struct Driver {
+    cpu: Option<scroll_cpu::Recorder>,
     #[cfg(feature = "type-trace")]
     typing: Option<type_trace::Trace>,
     #[cfg(feature = "scroll-work")]
@@ -367,6 +369,7 @@ struct Driver {
 impl Driver {
     fn new(session: Session) -> Self {
         Self {
+            cpu: scroll_cpu::Recorder::from_env(session),
             #[cfg(feature = "scroll-work")]
             trace: scroll_work::Trace::from_env(session),
             #[cfg(feature = "type-trace")]
@@ -398,10 +401,13 @@ impl Driver {
             return;
         }
         if let Some(start) = self.pending.take() {
-            #[cfg(all(feature = "scroll-work", test))]
-            let elapsed = self.paint_time.unwrap_or_else(Instant::now) - start;
-            #[cfg(not(all(feature = "scroll-work", test)))]
-            let elapsed = start.elapsed();
+            let elapsed = match &mut self.cpu {
+                Some(cpu) => cpu.paint(start),
+                #[cfg(all(feature = "scroll-work", test))]
+                None => self.paint_time.unwrap_or_else(Instant::now) - start,
+                #[cfg(not(all(feature = "scroll-work", test)))]
+                None => start.elapsed(),
+            };
             #[cfg(feature = "scroll-work")]
             if let Some(trace) = &mut self.trace {
                 trace.finish(Some(elapsed));
@@ -417,6 +423,9 @@ impl Driver {
         }
         self.key = None;
         if self.pending.take().is_some() {
+            if let Some(cpu) = &mut self.cpu {
+                cpu.miss();
+            }
             #[cfg(feature = "scroll-work")]
             if let Some(trace) = &mut self.trace {
                 trace.finish(None);
@@ -454,6 +463,35 @@ impl Driver {
     }
 }
 
+fn scroll(driver: &RefCell<Driver>, editor: &Entity<Editor>, cx: &mut App, delay: impl FnOnce()) {
+    let start = match &mut driver.borrow_mut().cpu {
+        Some(cpu) => cpu.begin(),
+        None => Instant::now(),
+    };
+    delay();
+    let moved = editor.update(cx, |editor, cx| {
+        let before = editor.scroll_top();
+        #[cfg(feature = "scroll-work")]
+        if let Some(trace) = &mut driver.borrow_mut().trace {
+            trace.begin(editor.layout().visible_lines());
+        }
+        let delta = f64::from(editor.layout().metrics.line_height) * SCROLL_LINES;
+        editor.scroll_by(delta, cx);
+        #[cfg(feature = "scroll-work")]
+        if let Some(trace) = &mut driver.borrow_mut().trace {
+            let after = editor.layout().visible_lines();
+            trace.moved(after, editor.scroll_top() != before);
+        }
+        editor.scroll_top() != before
+    });
+    let mut driver = driver.borrow_mut();
+    if moved {
+        driver.pending = Some(start);
+    } else {
+        driver.scrolled_to_end = true;
+    }
+}
+
 /// Runs at the start of a frame: dispatches the next change, which the same frame then paints,
 /// and asks for the next frame.
 fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window, cx: &mut App) {
@@ -461,33 +499,7 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
     match next {
         Step::Wait => {}
         Step::Type(c) => typing::dispatch(&driver, &editor, c, window, cx),
-        Step::Scroll => {
-            let start = Instant::now();
-            std::thread::sleep(injected_delay());
-            let moved = editor.update(cx, |editor, cx| {
-                let before = editor.scroll_top();
-                #[cfg(feature = "scroll-work")]
-                if let Some(trace) = &mut driver.borrow_mut().trace {
-                    trace.begin(editor.layout().visible_lines());
-                }
-                let delta = f64::from(editor.layout().metrics.line_height) * SCROLL_LINES;
-                editor.scroll_by(delta, cx);
-                #[cfg(feature = "scroll-work")]
-                if let Some(trace) = &mut driver.borrow_mut().trace {
-                    trace.moved(
-                        editor.layout().visible_lines(),
-                        editor.scroll_top() != before,
-                    );
-                }
-                editor.scroll_top() != before
-            });
-            let mut driver = driver.borrow_mut();
-            if moved {
-                driver.pending = Some(start);
-            } else {
-                driver.scrolled_to_end = true;
-            }
-        }
+        Step::Scroll => scroll(&driver, &editor, cx, || std::thread::sleep(injected_delay())),
         Step::Done => {
             #[cfg(feature = "type-trace")]
             if type_trace::write(&mut driver.borrow_mut(), cx) {
@@ -500,6 +512,11 @@ fn step(driver: Rc<RefCell<Driver>>, editor: Entity<Editor>, window: &mut Window
                 let report = driver.borrow().report();
                 trace.write(cx, report);
                 // The writer sends the terminal events after persisting the evidence.
+                return;
+            }
+            let cpu = driver.borrow_mut().cpu.take();
+            if let Some(cpu) = cpu {
+                cpu.write(cx, driver.borrow().report());
                 return;
             }
             let driver = driver.borrow();

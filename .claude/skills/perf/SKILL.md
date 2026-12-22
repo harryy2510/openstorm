@@ -352,3 +352,11 @@ After T184 preflight, call `playback.preflight(root, side)` once per disposable 
 ## Scroll transitions for #234 (T210)
 
 Pass 24 T143 records in BA, AA, BB, AB launch order to `scripts/perf/scroll-history/history.py:78-103`. The round uses the same eight-session work intersection for all four pairs. Read signed B minus A and actual second minus first separately. Add unmatched late and miss differences to newly late minus recovered to recover the full drop difference (lines 23-36). Null unmatched positions mean the stream has no ordinal evidence. Worker overlap is separate from exclusive phase wall time. The archived counts have no phase data.
+
+## Ordinary Scroll CPU (T239)
+
+Only the hosted Perf run exports `OPENSTORM_SCROLL_CPU=1` to both targets. The ordinary Scroll driver reads rustix 1.1.6 `ThreadCPUTime` on the GPUI thread (`src/clockid.rs:57-63,164-174`, `src/time/clock.rs:30-62`). Validate nanoseconds before converting (`src/timespec.rs:19-30,243-249`). Use [checked wall intervals](https://doc.rust-lang.org/std/time/struct.Instant.html#method.checked_duration_since) at each boundary (`crates/storm-app/src/perf/scroll_cpu.rs:62-84`). To control paints in a mounted test, draw inside one visual update (gpui-pre 0.3.16 `src/app/test_context.rs:366,897`, `src/window.rs:491,2964,4119`).
+
+Read one `scroll-cpu-v1` line in each T95 Scroll log. Resolution and error come first. A decimal move alone is a miss. Painted moves append colon-separated wall, thread delta and excess in hexadecimal ns. A question mark means unknown. Require the final `end`, no truncation and 1,000 moves. Match only painted samples to the report slice after truncating to whole microseconds (`crates/storm-perf/tests/scroll_cpu.rs:44-96`). D32 leaves hosted CPU ranges unknown.
+
+On PRs, use `scroll-cpu/ordinary.json` for six indexed sessions and common painted moves with both late and on-time observations. Missing and legacy evidence stays null. Check `inputs.sha256`, the eight fresh launches, raw D14 and stderr against `contrasts.json` (`scroll_cpu.rs:222-310`). Treat reversals or effects within either same-mode drift as inconclusive. Keep controls separate from D15. Never subtract an estimated cost or infer scheduler, GPU or editor cause.
