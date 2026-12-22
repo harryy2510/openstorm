@@ -32,6 +32,9 @@ fn run_output_endings() {
     }
     check_lines(&[b"a\r", b"b\r\r\n"], &["a\rb\r"]);
     let prefix = "x".repeat(4095);
+    check_lines(&[b"tail\r"], &["tail\r"]);
+    let retained = format!("{prefix}\r");
+    check_lines(&[retained.as_bytes(), b"\r", b"\n"], &[&retained]);
     let line = format!("{prefix}\r…");
     check_lines(&[prefix.as_bytes(), b"\r", b"y\n"], &[&line]);
 }
@@ -56,6 +59,10 @@ fn run_output_unicode() {
     check_lines(&[prefix.as_bytes(), b"\xffx"], &[&format!("{prefix}�…")]);
     check_lines(&[prefix.as_bytes(), b"\xc2x"], &[&format!("{prefix}�…")]);
     check_lines(&[prefix.as_bytes(), b"\xc2"], &[&format!("{prefix}�")]);
+    let mixed = "a".repeat(4094);
+    let expected = format!("{mixed}�…");
+    check_lines(&[mixed.as_bytes(), b"\xff\xc2\xa2x"], &[&expected]);
+    check_lines(&[mixed.as_bytes(), b"\xf0\x9f\xa6"], &[&expected]);
 }
 
 #[test]

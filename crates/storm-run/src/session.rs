@@ -160,7 +160,9 @@ fn run(
 struct OutputReader<R> {
     reader: R,
     pending: Vec<u8>,
-    clipped: bool,
+    // A CRLF delimiter or the rest of a UTF-8 scalar may follow a full prefix.
+    overflow: [u8; 3],
+    overflow_len: usize,
 }
 
 impl<R: Read> OutputReader<R> {
@@ -168,7 +170,8 @@ impl<R: Read> OutputReader<R> {
         Self {
             reader,
             pending: Vec::new(),
-            clipped: false,
+            overflow: [0; 3],
+            overflow_len: 0,
         }
     }
 
@@ -186,11 +189,12 @@ impl<R: Read> OutputReader<R> {
                     Ok(count) => {
                         for &byte in &bytes[..count] {
                             if byte == b'\n' {
-                                keep_line(&mut lines, self.take_line());
+                                keep_line(&mut lines, self.take_line(true));
                             } else if self.pending.len() < MAX_LINE_BYTES {
                                 self.pending.push(byte);
-                            } else {
-                                self.clipped = true;
+                            } else if self.overflow_len < self.overflow.len() {
+                                self.overflow[self.overflow_len] = byte;
+                                self.overflow_len += 1;
                             }
                         }
                     }
@@ -212,10 +216,18 @@ impl<R: Read> OutputReader<R> {
         result
     }
 
-    fn take_line(&mut self) -> Arc<str> {
-        let bytes = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
+    fn take_line(&mut self, newline: bool) -> Arc<str> {
+        let overflow = &self.overflow[..std::mem::take(&mut self.overflow_len)];
+        let clipped = !(overflow.is_empty() || newline && overflow == b"\r");
+        let bytes = if clipped {
+            clipped_prefix(&self.pending, overflow)
+        } else if newline && overflow.is_empty() {
+            self.pending.strip_suffix(b"\r").unwrap_or(&self.pending)
+        } else {
+            &self.pending
+        };
         let mut text = String::from_utf8_lossy(bytes).into_owned();
-        if std::mem::take(&mut self.clipped) {
+        if clipped {
             text.push('…');
         }
         self.pending.clear();
@@ -225,10 +237,35 @@ impl<R: Read> OutputReader<R> {
     fn finish(&mut self, state: &Mutex<RunOutput>) {
         if !self.pending.is_empty() {
             let mut state = state.lock().expect("run output lock");
-            keep_line(&mut state.lines, self.take_line());
+            keep_line(&mut state.lines, self.take_line(false));
             state.revision += 1;
         }
     }
+}
+
+// Trim only a scalar that really crosses the cut. A malformed sequence, even
+// one discovered just beyond the cut, still belongs to the lossy decoder.
+fn clipped_prefix<'a>(bytes: &'a [u8], overflow: &[u8]) -> &'a [u8] {
+    for kept in 1..=3 {
+        let (prefix, tail) = bytes.split_at(bytes.len() - kept);
+        let Err(error) = str::from_utf8(tail) else {
+            return bytes;
+        };
+        if error.valid_up_to() == 0 && error.error_len().is_none() {
+            let mut scalar = [0; 4];
+            scalar[..kept].copy_from_slice(tail);
+            for (index, &byte) in (kept..4).zip(overflow) {
+                scalar[index] = byte;
+                match str::from_utf8(&scalar[..=index]) {
+                    Ok(_) => return prefix,
+                    Err(error) if error.error_len().is_some() => return bytes,
+                    Err(_) => {}
+                }
+            }
+            break;
+        }
+    }
+    bytes
 }
 
 fn keep_line(lines: &mut VecDeque<Arc<str>>, line: Arc<str>) {

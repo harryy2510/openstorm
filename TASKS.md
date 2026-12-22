@@ -2139,7 +2139,7 @@ Start T245, T246 and T247 independently. Keep each PR under about 800 changed li
   - `terminal_cursor_sessions` alternates sessions with opposite modes and repeated toggles. Check per-session bytes, Shift+Up as CSI 1 ; 2 A in both modes, ordinary UTF-8 input, IDE shortcut propagation, scroll to bottom, T242 paste and T197 exit handling.
 
 ### T247 Clip Run output at complete UTF-8 characters and exclude CRLF from the limit
-- status: todo
+- status: done
 - needs: T54, T56
 - crates: storm-run (session.rs OutputReader and tests)
 - scope: [Run counts CR before stripping it](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-run/src/session.rs#L183-L222), so 4,096 payload bytes plus CRLF gain an ellipsis, and [lossy decoding](https://doc.rust-lang.org/std/string/struct.String.html#method.from_utf8_lossy) can invent a replacement character for a valid scalar crossing the cut. Keep the longest complete valid prefix within the existing byte limit for UTF-8 lines and mark only actual payload clipping, independent of read boundaries.
