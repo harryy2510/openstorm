@@ -160,11 +160,14 @@ impl Render for HistoryPanel {
             self.rows.len(),
             cx.processor(|view, range: Range<usize>, _, _| {
                 range
-                    .filter_map(|index| view.rows.get(index).map(diff_rows::render))
+                    .filter_map(|index| view.rows.get(index))
+                    .map(|row| diff_rows::render(row).w_full().min_w_0())
                     .collect()
             }),
         )
         .track_scroll(&self.scroll)
+        .w_full()
+        .min_w_0()
         .flex_1()
         .min_h_0();
         div()
