@@ -827,8 +827,11 @@ mod tools {
         let [sibling, marked]: [Configuration; 2] = rows().try_into().unwrap();
         assert_eq!(sibling.name, "ok · dev");
         assert_eq!(marked.name, "web · a\u{feff}b");
-        let (run, _) = marked.resolve(root, &tools).unwrap();
+        let (run, path) = marked.resolve(root, &tools).unwrap();
         assert_eq!(run.arguments, ["run", "a\u{feff}b"].map(OsString::from));
+        let marker = root.join("web/competing-node");
+        launch_resolved(&run, &path);
+        fs::remove_file(&marker).unwrap();
 
         bytes.push(b' ');
         for invalid in [
@@ -840,8 +843,18 @@ mod tools {
         ] {
             fs::write(&manifest, invalid).unwrap();
             assert_eq!(rows(), std::slice::from_ref(&sibling));
-            assert!(marked.resolve(root, &tools).is_err());
-            assert!(!root.join("web/competing-node").exists());
+            let result = marked
+                .resolve(root, &tools)
+                .map(|(run, path)| launch_resolved(&run, &path));
+            assert!(!marker.exists());
+            assert!(result.is_err());
         }
+
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "package.json", json);
+        fs::remove_file(&manifest).unwrap();
+        symlink(outside.path().join("package.json"), &manifest).unwrap();
+        let error = marked.resolve(root, &tools).unwrap_err();
+        assert_eq!(error.to_string(), "Run path is outside the project");
     }
 }
