@@ -118,6 +118,10 @@ impl ProjectLanguage {
         }
     }
 
+    pub(super) fn problems_stop_token(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
+    }
+
     pub(super) fn has_work(&self) -> bool {
         self.server.is_some() || self.running.is_some() || !self.versions.is_empty()
     }

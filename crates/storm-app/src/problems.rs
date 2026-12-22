@@ -100,6 +100,8 @@ pub(super) struct ProjectProblems {
     hold: Option<tests::Hold>,
     #[cfg(test)]
     threaded: bool,
+    #[cfg(test)]
+    before_reply: Option<futures::channel::oneshot::Receiver<()>>,
     files: BTreeMap<PathBuf, FileProblems>,
     panel: Option<(Entity<ProblemsPanel>, Subscription)>,
 }
@@ -272,15 +274,19 @@ impl MainWindow {
         let removed = self.problems.files.remove(path).is_some();
         self.problems.pending.retain(|pending| pending != path);
         if supported_size {
-            if self.problems.pending.len() == MAX_PENDING {
-                self.problems.pending.pop_front();
-            }
-            self.problems.pending.push_back(path.to_path_buf());
+            self.enqueue_problems(path);
             self.delay_problems(cx);
         }
         if removed {
             self.refresh_problems(cx);
         }
+    }
+
+    fn enqueue_problems(&mut self, path: &Path) {
+        if self.problems.pending.len() == MAX_PENDING {
+            self.problems.pending.pop_front();
+        }
+        self.problems.pending.push_back(path.to_path_buf());
     }
 
     pub(super) fn close_problems(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -344,6 +350,10 @@ impl MainWindow {
             |session, path| session.diagnostics(path, None),
             cx,
         );
+        // Keep the original token. Focus can replace it before delivery.
+        let session = pending.as_ref().map(|_| self.language.problems_stop_token());
+        #[cfg(test)]
+        let before_reply = self.problems.before_reply.take();
         let work_source = source.clone();
         let work_path = path.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -381,7 +391,11 @@ impl MainWindow {
                 let reason: String = visible.take(160).collect();
                 format!("Oxlint: {reason}. Check .oxlintrc.json and the tsgolint installation.")
             });
-            if let Some(pending) = pending
+            #[cfg(test)]
+            if let Some(release) = before_reply {
+                release.await.unwrap();
+            }
+            let interrupted = if let Some(pending) = pending
                 && let Ok(Ok((request, encoding))) = pending.await
                 && let Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(
                     report,
@@ -392,14 +406,18 @@ impl MainWindow {
                     report.full_document_diagnostic_report.items,
                     &encoding,
                 ));
-            }
+                false
+            } else {
+                session.is_some_and(|token| token.load(Ordering::Acquire))
+            };
             problems.sort_by_key(|problem| (problem.range.start, !problem.error));
-            Some(FileProblems {
+            let file = FileProblems {
                 source: work_source,
                 version,
                 problems,
                 lint_error,
-            })
+            };
+            Some((file, interrupted))
         };
         #[cfg(test)]
         let work = tests::schedule(work, self.problems.threaded);
@@ -412,18 +430,23 @@ impl MainWindow {
             let file = work.await;
             #[cfg(test)]
             if let Some(hold) = hold {
-                hold.wait(file.as_ref().unwrap()).await;
+                hold.wait(&file.as_ref().unwrap().0).await;
             }
             let _ = entity.update(cx, |view, cx| {
                 let active = !token.load(Ordering::Acquire);
                 view.problems.running = None;
                 if active
-                    && let Some(file) = file
+                    && let Some((file, interrupted)) = file
                     && view.editors.get(&key).is_some_and(|editor| {
                         let buffer = editor.read(cx).buffer();
                         file.version == buffer.version() && buffer.rope().is_instance(&file.source)
                     })
                 {
+                    // Publish lint immediately. Only suspension can schedule
+                    // another check, never an ordinary error or a missing peer.
+                    if interrupted {
+                        view.enqueue_problems(&key);
+                    }
                     view.problems.files.insert(key.clone(), file);
                     view.update_problem_markers(&key, cx);
                     view.refresh_problems(cx);

@@ -1983,7 +1983,7 @@ Start T224, T225 and T226 independently in separate storm-app modules. Each gets
   - `replace_focus_rebuild` blurs with a preview ready and separately with work outstanding. Hold the new inputs and deliver old work. Require no stale rows, plan or edits on Apply. Retain query, mask, options and replacement text. Check a fresh preview and one undo per changed file. Include a normal switch without pressure and keep disk bytes unchanged.
 
 ### T225 Recover interrupted Problems diagnostics on focus
-- status: todo
+- status: done
 - needs: T42, T65, T93, T220, T221
 - crates: storm-app (problems.rs, its tests and controlled peer)
 - scope: A [failed diagnostic request](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/problems.rs#L384-L402) can leave a lint-only result [cached as current](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/problems.rs#L245-L260) while [resume](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/problems.rs#L315-L325) only drains pending paths. Recover an interrupted automatic check on return without requiring another edit.
