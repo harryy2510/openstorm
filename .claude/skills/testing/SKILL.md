@@ -318,3 +318,9 @@ For receiver frames, use a literal key for the anonymous class (`crates/storm-ru
 ## Debug console bursts
 
 Build expected rows before adding terminators. Compare the entire suffix after changing only the event boundaries. Rust [str::lines](https://doc.rust-lang.org/std/primitive.str.html#method.lines) supports reverse iteration, preserves a lone CR and omits the extra row after a terminal newline. Count row allocations before collection on the calling thread (`crates/storm-debug/src/client/console.rs:5-23`). Drain the one-slot channel between visible [OutputEvents](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) and check telemetry with the channel empty (async-channel 2.5.0 `src/lib.rs:637,772`).
+
+## Debug watch selection
+
+For a watch removal and re-add, hold the settings drain through both edits. Capture the old snapshot before the click and defer its application after the picker confirms. Use selector bounds only to click Remove. GPUI registers them before the visibility check (gpui-pre 0.3.16 `src/elements/div.rs:2640-2648`). Clear the probe before each forced draw and read the painted child's `TextLayout::text` only inside the content mask (`src/elements/text.rs:310-358,1046`, `src/window.rs:2964,4119,5049`). Page through virtual rows in order with `scroll_to_item_strict` (`src/elements/uniform_list.rs:163,430-486`). The PR control in `crates/storm-app/src/debug_panel/selection/watch_control.py` runs the same mounted scenario with the watch arm from the pinned main source.
+
+For worker coverage, answer a reverse request after submitting the replacement and before draining it. Check each obsolete reply separately. A mismatched sequence, command or session must leave the valid request pending (`crates/storm-debug/src/lib.rs:303-321`, `crates/storm-debug/src/client/tests/watches.rs:51-60,82-93`).

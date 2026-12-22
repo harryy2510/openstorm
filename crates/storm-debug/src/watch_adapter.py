@@ -1,0 +1,136 @@
+"""Controlled DAP watch replies for mounted and worker tests."""
+
+import json
+from pathlib import Path
+import sys
+import time
+
+
+seq = 0
+
+
+def send(kind, **fields):
+    global seq
+    seq += 1
+    body = json.dumps(dict(type=kind, seq=seq, **fields)).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+
+def frame():
+    length = int(sys.stdin.buffer.readline().split(b":", 1)[1])
+    assert sys.stdin.buffer.readline() == b"\r\n"
+    return json.loads(sys.stdin.buffer.read(length))
+
+
+def read(command, session="worker"):
+    request = frame()
+    assert request["type"] == "request" and request["command"] == command
+    assert request.get("sessionId") == session
+    return request
+
+
+def respond(request, success=True, **body):
+    send("response", request_seq=request["seq"], command=request["command"],
+         sessionId=request.get("sessionId"), success=success, body=body)
+
+
+def result(request, text, success):
+    if success:
+        respond(request, result=text)
+    else:
+        respond(request, False, error={"format": text})
+
+
+def output(line):
+    send("event", event="output", body={"output": line})
+
+
+def pause():
+    send("event", event="stopped", sessionId="worker", body={"threadId": 1})
+    stack = read("stackTrace")
+    assert stack["arguments"]["threadId"] == 1
+    respond(stack, stackFrames=[{"id": 2, "name": "main", "line": 1, "column": 1}])
+    scopes = read("scopes")
+    assert scopes["arguments"]["frameId"] == 2
+    respond(scopes, scopes=[])
+
+
+def batch(names):
+    requests = []
+    for name in names:
+        request = read("evaluate")
+        assert request["arguments"] == {"expression": name, "frameId": 2, "context": "watch"}
+        requests.append(request)
+    assert len({r["seq"] for r in requests}) == len(names)
+    return requests
+
+
+def gate(name):
+    output(name)
+    while not Path(name).exists():
+        time.sleep(0.005)
+
+
+def mounted():
+    for session, launch in [(None, "launch"), ("worker", "attach")]:
+        respond(read("initialize", session))
+        send("event", event="initialized", sessionId=session)
+        respond(read(launch, session))
+        respond(read("configurationDone", session))
+        if session is None:
+            send("request", command="attachedChildSession",
+                 arguments={"config": {"sessionId": "worker"}})
+    pause()
+    if Path("progress").exists():
+        names = ["w" + str(i) for i in range(15)] + ["é" * 512]
+        requests = batch(names)
+        for i in reversed(range(16)):
+            gate(f"reply-{i}")
+            value = str(i) * 511 + "a😀" if i >= 14 else f"value-{i}"
+            result(requests[i], value, i % 2 == 0)
+    else:
+        for i, value in enumerate(["old", "rejected", "fresh"]):
+            request, = batch(["x"])
+            gate(f"reply-{i}")
+            result(request, value, i != 1)
+    output("complete")
+    for session in ["worker", None]:
+        respond(read("disconnect", session))
+    sys.stdin.buffer.read()
+
+
+def coalescing():
+    pause()
+    old = batch("abcd")
+    output("held")
+    send("request", sessionId="worker", command="runInTerminal")
+    barrier = frame()
+    assert barrier["type"] == "response" and barrier["request_seq"] == seq
+    assert barrier["sessionId"] == "worker" and not barrier["success"]
+    for i, request in enumerate(old[:2]):
+        result(request, "obsolete", i == 0)
+    current = batch("abcd")
+    for i, request in enumerate(old[2:]):
+        result(request, "obsolete", i == 0)
+    pause()
+    next_pause = batch("abcd")
+    for i, request in enumerate(current):
+        result(request, "obsolete", i % 2 == 0)
+    for request in next_pause:
+        result(request, "live", True)
+    pause()
+    final, = batch(["final"])
+    for field in [dict(sessionId="other"), dict(command="scopes"), dict(request_seq=0)]:
+        fields = dict(sessionId="worker", command="evaluate", request_seq=final["seq"])
+        fields.update(field)
+        send("response", success=True, body={"result": "wrong"}, **fields)
+    result(final, "last", True)
+    output("done")
+    sys.stdin.buffer.read()
+
+
+if len(sys.argv) > 1:
+    coalescing()
+else:
+    mounted()

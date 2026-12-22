@@ -1942,7 +1942,7 @@ Start T220 and T221 independently. T220 owns demand and focus handling before th
 Start T219 independently of T217 and T218. Keep T218's console code and tests separate. Use one ready PR under about 800 changed lines. Link named Linux and macOS Actions results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Retain the watch checks alongside T59 on the T66 candidate. Preserve all blockers, D14, D15, reference budgets and T67's two weeks of owner use.
 
 ### T219 Keep old results off a re-added Debug watch
-- status: todo
+- status: done
 - needs: T59, T176, T195, T206
 - crates: storm-app (debug_panel.rs and mounted tests), storm-debug (client.rs watch settings, state, controlled adapter and tests)
 - scope: [The panel matches cached results by expression](https://github.com/harryy2510/openstorm/blob/4287d542b2eb823bdcbfd6799e6655dc3137d708/crates/storm-app/src/debug_panel.rs#L309-L334), so removing and re-adding x can show its old value or error before the worker [drains the latest selection](https://github.com/harryy2510/openstorm/blob/4287d542b2eb823bdcbfd6799e6655dc3137d708/crates/storm-debug/src/client.rs#L435-L460). Identify the accepted watch selection before [settings coalesce](https://github.com/harryy2510/openstorm/blob/4287d542b2eb823bdcbfd6799e6655dc3137d708/crates/storm-debug/src/client.rs#L224-L226) and carry that identity through evaluation and panel refresh alongside the session and pause.

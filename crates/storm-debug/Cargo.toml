@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 async-channel = "2.5.0"
 serde = { version = "1.0", features = ["derive"] }
