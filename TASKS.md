@@ -1921,7 +1921,7 @@ Start T217 and T218 independently. Each gets one ready PR under about 800 change
 Start T220 and T221 independently. T220 owns demand and focus handling before the worker starts. T221 owns the two reuse checks inside the worker. Use separate mounted test modules and peers. Coordinate their declarations in language.rs. Keep each PR under about 800 changed lines. Link each regression on the old behavior and its passing correction in Linux and macOS Actions, exact head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Use controlled barriers, the test clock and bounded helper cleanup. Keep T65's five-project checks and retain both results with T185 and T186 on the T66 candidate. Preserve all blockers, D14, D15, workloads, reference budgets and T67.
 
 ### T220 Start TypeScript on the first type request
-- status: todo
+- status: done
 - needs: T36, T42, T65, T186
 - crates: storm-app (language.rs demand and focus paths, mounted tests and controlled peer)
 - scope: [Tab activation and text changes](https://github.com/harryy2510/openstorm/blob/0a5be550db2d3a8e490009fa9955dc93dbd950d1/crates/storm-app/src/lib.rs#L937-L970) can [start a server from a snapshot alone](https://github.com/harryy2510/openstorm/blob/0a5be550db2d3a8e490009fa9955dc93dbd950d1/crates/storm-app/src/language.rs#L283-L324), even if the tab closes before [Problems requests diagnostics](https://github.com/harryy2510/openstorm/blob/0a5be550db2d3a8e490009fa9955dc93dbd950d1/crates/storm-app/src/problems.rs#L298-L346). Defer first launch until an eligible active type request, including automatic diagnostics, while preserving live sync and restart on focus for previously started projects.

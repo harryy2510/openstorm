@@ -949,6 +949,10 @@ impl Editor {
             self.publish_document(DocumentChange::Edit(edit), cx);
         }
         if let Some(range) = changed {
+            // Shared views already publish each edit through publish_document.
+            if !shared && self.emit_text_changes {
+                cx.emit(TextChanged::Edit);
+            }
             self.record_edit();
             self.horizontal.finish_edit(self.buffer.borrow().rope());
             self.set_caret(range.end, cx);
@@ -5984,6 +5988,36 @@ mod tests {
         assert!(!running, "the follow-up reparse for the latest text ended");
         assert_eq!(state(&editor, cx).0, "let a = 't';\n");
         assert_eq!(kind_in(&editor, cx, 0, "'t'"), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn unsplit_history_emits_once_per_successful_group(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = open(cx, "ab", None);
+        view.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = vec![(0..1, "x".into()), (1..2, "y".into())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+            editor.enable_text_changes();
+        });
+        let count = Rc::new(Cell::new(0));
+        let seen = count.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TextChanged, _| {
+                assert!(matches!(event, TextChanged::Edit));
+                seen.set(seen.get() + 1);
+            })
+        });
+        for (key, text, expected) in [
+            ("cmd-z", "ab", 1),
+            ("cmd-z", "ab", 1),
+            ("shift-cmd-z", "xy", 2),
+            ("shift-cmd-z", "xy", 2),
+        ] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(state(&view, cx).0, text);
+            assert_eq!(count.get(), expected);
+        }
     }
 
     #[gpui_kit::test]
