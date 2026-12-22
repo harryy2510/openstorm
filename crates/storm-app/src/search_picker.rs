@@ -123,6 +123,8 @@ pub(super) struct ProjectSearch {
     root: Option<PathBuf>,
     index: FileIndex,
     indexing: Option<Task<()>>,
+    #[cfg(test)]
+    hold_index: Option<futures::channel::oneshot::Receiver<()>>,
     index_cancel: Cancel,
     rebuild: bool,
     pending: Vec<FileEvent>,
@@ -210,7 +212,7 @@ impl MainWindow {
         self.search.pending.clear();
         let index = std::mem::take(&mut self.search.index);
         cx.background_spawn(async move { drop(index) }).detach();
-        self.refresh_project_find(cx);
+        self.invalidate_project_find(cx);
     }
 
     pub(super) fn update_index_for_changes(
@@ -278,8 +280,14 @@ impl MainWindow {
             }
             Ok(index)
         });
+        #[cfg(test)]
+        let hold = self.search.hold_index.take();
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.await.unwrap();
+            }
             entity
                 .update(cx, |view, cx| view.finish_project_index(index, cx))
                 .ok();
@@ -1192,6 +1200,86 @@ mod tests {
                 other.assert_unchanged(cx, false);
             }
         }
+        fs::remove_dir_all(other.root).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn search_ignore_mounted_find(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("search-ignore-find");
+        let rule = root.join(".ignore");
+        fs::write(&rule, "beta.ts\n").unwrap();
+        for name in ["alpha.ts", "beta.ts", "other.js"] {
+            fs::write(root.join(name), "need").unwrap();
+        }
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        let other = OtherProject::open(cx, "search-ignore-find-peer").await;
+        activate(cx, window);
+        cx.simulate_keystrokes(window.into(), "shift-cmd-f n e e d");
+        cx.simulate_keystrokes(window.into(), "tab * . t s tab");
+        cx.run_until_parked();
+        let panel = window
+            .update(cx, |view, _, cx| {
+                let panel = &view.project_find.as_ref().unwrap().0;
+                let expected = Some(root.join("alpha.ts"));
+                panel.read(cx).assert_ignore_results(expected, cx);
+                panel.clone()
+            })
+            .unwrap();
+
+        activate(cx, other.handle);
+        fs::write(&rule, "alpha.ts\n").unwrap();
+        let change = FileChange {
+            path: rule,
+            kind: ChangeKind::Modified,
+        };
+        cx.update(|cx| crate::apply_changes(&[change], cx));
+        cx.run_until_parked();
+        let (release, hold) = futures::channel::oneshot::channel();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(!view.runtime.active);
+                assert!(view.search.rebuild);
+                assert!(view.search.indexing.is_none());
+                panel.read(cx).assert_ignore_results(None, cx);
+                view.search.hold_index = Some(hold);
+            })
+            .unwrap();
+        activate(cx, window);
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.indexing.is_some());
+                assert_eq!(view.project_find.as_ref().unwrap().0, panel);
+                assert!(view.tabs().active_path().is_none());
+                panel.read(cx).assert_ignore_results(None, cx);
+            })
+            .unwrap();
+
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.search.indexing.is_none());
+                assert_eq!(view.project_find.as_ref().unwrap().0, panel);
+                let expected = Some(root.join("beta.ts"));
+                panel.read(cx).assert_ignore_results(expected, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.project_find.is_none());
+                let target = root.join("beta.ts");
+                assert_eq!(view.tabs().active_path(), Some(target.as_path()));
+            })
+            .unwrap();
+        other.assert_unchanged(cx, false);
         fs::remove_dir_all(other.root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
