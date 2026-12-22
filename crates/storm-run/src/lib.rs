@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 mod discovery;
 #[cfg(test)]
+mod discovery_cancel;
+#[cfg(test)]
 mod frame_fields;
 mod session;
 #[cfg(test)]
@@ -145,7 +147,19 @@ fn within(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn lockfile_manager(directory: &Path) -> Option<PackageManager> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Walked,
+    Ancestor,
+    Probe,
+    Script,
+    Candidate,
+    Sort,
+    Comparison,
+    Publish,
+}
+
+fn lockfile_manager(directory: &Path, observe: &mut impl FnMut(Step)) -> Option<PackageManager> {
     [
         ("pnpm-workspace.yaml", PackageManager::Pnpm),
         ("pnpm-lock.yaml", PackageManager::Pnpm),
@@ -156,23 +170,29 @@ fn lockfile_manager(directory: &Path) -> Option<PackageManager> {
         ("yarn.lock", PackageManager::Yarn),
     ]
     .into_iter()
-    .find_map(|(name, manager)| directory.join(name).is_file().then_some(manager))
+    .find_map(|(name, manager)| {
+        let found = directory.join(name).is_file();
+        observe(Step::Probe);
+        found.then_some(manager)
+    })
 }
 
 fn manager_for(
     root: &Path,
     directory: &Path,
     manifests: &BTreeMap<PathBuf, Manifest>,
+    observe: &mut impl FnMut(Step),
 ) -> PackageManager {
     directory
         .ancestors()
         .take_while(|path| path.starts_with(root))
         .find_map(|path| {
+            observe(Step::Ancestor);
             manifests
                 .get(path)
                 .and_then(|manifest| manifest.manager.as_deref())
                 .and_then(|value| PackageManager::named(value.split('@').next().unwrap_or(value)))
-                .or_else(|| lockfile_manager(path))
+                .or_else(|| lockfile_manager(path, observe))
         })
         .unwrap_or_default()
 }
@@ -192,6 +212,15 @@ fn is_node_file(path: &Path) -> bool {
 }
 
 pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
+    scan(root, cancel, MAX_CANDIDATES, &mut |_| {})
+}
+
+fn scan(
+    root: &Path,
+    cancel: &AtomicBool,
+    limit: usize,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<Discovery> {
     let root = root.canonicalize()?;
     if !root.is_dir() {
         return Err(invalid("The run project must be a directory"));
@@ -214,7 +243,7 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
                 "Run discovery cancelled",
             ));
         }
-        if visited == MAX_CANDIDATES {
+        if visited == limit {
             truncated = true;
             break;
         }
@@ -239,16 +268,18 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
             });
         }
     }
+    observe(Step::Walked);
     for (directory, manifest) in &manifests {
-        let manager = manager_for(&root, directory, &manifests);
+        let manager = manager_for(&root, directory, &manifests, observe);
         let cwd = directory
             .strip_prefix(&root)
             .expect("walked project descendant");
-        for script in manifest
-            .scripts
-            .keys()
-            .filter(|script| valid_script(script))
-        {
+        for script in manifest.scripts.keys() {
+            let valid = valid_script(script);
+            observe(Step::Script);
+            if !valid {
+                continue;
+            }
             let name = if cwd.as_os_str().is_empty() {
                 script.clone()
             } else {
@@ -263,13 +294,26 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
                 },
                 arguments: Vec::new(),
             });
+            observe(Step::Candidate);
         }
     }
+    finish(configurations, truncated, cancel, observe)
+}
+
+fn finish(
+    mut configurations: Vec<Configuration>,
+    truncated: bool,
+    _cancel: &AtomicBool,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<Discovery> {
+    observe(Step::Sort);
     configurations.sort_by(|left, right| {
+        observe(Step::Comparison);
         left.name
             .cmp(&right.name)
             .then_with(|| left.cwd.cmp(&right.cwd))
     });
+    observe(Step::Publish);
     Ok(Discovery {
         configurations,
         truncated,
