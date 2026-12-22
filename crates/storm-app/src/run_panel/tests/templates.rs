@@ -1,0 +1,91 @@
+use super::*;
+
+#[gpui_kit::test]
+async fn vitest_template_gutter(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let project = crate::tests::temp_project("vitest-template");
+    let root = project.canonicalize().unwrap();
+    let path = root.join("selected.test.ts");
+    let source = concat!(
+        "test('same', () => {});\r\n",
+        "describe(`first\r\n",
+        "second`, () => {\r\n",
+        "  test(`s\\u0061me`, () => {});\r\n",
+        "});\r\n",
+        "it('quoted', fn); it(`template`, fn);\r\n",
+    );
+    fs::write(&path, source).unwrap();
+    fs::write(root.join("other.test.ts"), "test('same', fn);\r\n").unwrap();
+    let runner = root.join("node_modules/vitest");
+    fs::create_dir_all(&runner).unwrap();
+    fs::write(runner.join("package.json"), r#"{"version":"4.2.0"}"#).unwrap();
+    fs::write(runner.join("vitest.mjs"), "").unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let node = tools.join("node");
+    fs::write(&node, "#!/bin/sh\nprintf '%s\\n' \"$2\" \"$3\" >> calls\n").unwrap();
+    fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
+
+    cx.update(crate::init);
+    let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+    cx.run_until_parked();
+    let window = open.await.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(&mut cx, |view, _, cx| view.open_file(path.clone(), cx))
+        .unwrap();
+    cx.run_until_parked();
+    let (editor, panel) = window
+        .update(&mut cx, |view, window, cx| {
+            let panel = view.run_panel(window, cx).unwrap();
+            panel.update(cx, |panel, _| panel.tools = isolated(&tools));
+            (view.editor().unwrap().clone(), panel)
+        })
+        .unwrap();
+    let marker = |cx: &mut VisualTestContext, needle: &str| {
+        editor.update(cx, |editor, cx| {
+            editor.select_to(source.find(needle).unwrap(), false, cx);
+            editor.test_at_caret()
+        })
+    };
+    // The quoted decoy proves indexing completed even on the original extractor.
+    assert_eq!(marker(&mut cx, "test('same"), Some((0, "same".into())));
+    let calls = root.join("calls");
+    let mut expected = String::new();
+    for (needle, row, name) in [("describe", 1, "first\nsecond"), ("test(`", 3, "same")] {
+        assert_eq!(marker(&mut cx, needle), Some((row, name.into())));
+        cx.dispatch_action(RunCurrentTest);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            if panel.read_with(&cx, |panel, _| {
+                panel
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| matches!(output.status, RunStatus::Exited(Some(0))))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Vitest did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        expected.push_str(&format!("run\n{}:{}\n", path.display(), row + 1));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), expected);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.configuration.as_ref().unwrap().name, name);
+        });
+    }
+
+    assert_eq!(marker(&mut cx, "it('quoted"), None);
+    cx.dispatch_action(RunCurrentTest);
+    assert_eq!(marker(&mut cx, "test(`"), Some((3, "same".into())));
+    editor.update(&mut cx, |editor, cx| {
+        let snapshot = editor.buffer().rope().clone();
+        assert!(editor.apply_replacements(&snapshot, vec![(0..0, " ".into())], cx));
+    });
+    assert_eq!(marker(&mut cx, "test(`"), None);
+    cx.dispatch_action(RunCurrentTest);
+    panel.read_with(&cx, |panel, _| assert_eq!(panel.launches, 2));
+    assert_eq!(fs::read_to_string(calls).unwrap(), expected);
+    fs::remove_dir_all(root).unwrap();
+}

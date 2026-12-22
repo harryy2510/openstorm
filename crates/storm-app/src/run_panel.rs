@@ -559,6 +559,7 @@ mod tests {
 
     pub(super) mod click;
     mod discovery;
+    mod templates;
 
     fn isolated(directory: &Path) -> RunTools {
         RunTools {
