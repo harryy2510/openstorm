@@ -121,6 +121,16 @@ fn debug_sibling_continue() {
             receive(client);
             assert_eq!(state(client).watches[0].value, "changed");
             let previous = state(client).pause_revision;
+            let (commands, inbox) = mpsc::sync_channel(2);
+            let session = DebugSession {
+                commands,
+                settings: Arc::default(),
+                stop: mpsc::sync_channel(1).0,
+                changed: notifications.clone(),
+                state: client.publish.state.clone(),
+            };
+            session.send(DebugCommand::Resume).unwrap();
+            session.send(DebugCommand::StepOver).unwrap();
             match mode {
                 "reply" => resume(client),
                 "step" => {
@@ -133,12 +143,24 @@ fn debug_sibling_continue() {
                 }
                 _ => event(client, "B", mode),
             }
+            let next = client.adapter.next_seq;
+            let mut step = None;
+            for _ in 0..2 {
+                client.drain_step(&inbox, &mut step);
+                assert!(step.is_none());
+                assert_eq!(client.adapter.next_seq, next);
+            }
             inspect(client, previous, "A2", "y");
             if mode == "continued" {
                 silent(client, notifications);
             }
             assert!(client.replies.is_empty());
-            finish(client);
+            session.send(DebugCommand::Resume).unwrap();
+            client.drain_step(&inbox, &mut step);
+            assert_eq!(client.replies.len(), 1);
+            assert_eq!(state(client).status, DebugStatus::Paused);
+            receive(client);
+            assert_eq!(state(client).status, DebugStatus::Running);
         });
     }
 }

@@ -138,9 +138,11 @@ pub struct DebugState {
     pub console: VecDeque<Arc<str>>,
 }
 
+type QueuedStep = (DebugCommand, u64);
+
 /// A debug launch owns its debuggee until Stop or the project closes.
 pub struct DebugSession {
-    commands: mpsc::SyncSender<DebugCommand>,
+    commands: mpsc::SyncSender<QueuedStep>,
     settings: Arc<Mutex<Settings>>,
     stop: mpsc::SyncSender<()>,
     changed: async_channel::Receiver<()>,
@@ -230,13 +232,16 @@ impl DebugSession {
             DebugCommand::Watch(watches) => {
                 self.select_watches(watches);
             }
-            command => self
-                .commands
-                .try_send(command)
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(_) => Error::Busy,
-                    mpsc::TrySendError::Disconnected(_) => Error::Closed,
-                })?,
+            command => {
+                // A sibling can become visible before the worker drains this command.
+                let revision = self.state.lock().expect("debug state lock").pause_revision;
+                self.commands
+                    .try_send((command, revision))
+                    .map_err(|error| match error {
+                        mpsc::TrySendError::Full(_) => Error::Busy,
+                        mpsc::TrySendError::Disconnected(_) => Error::Closed,
+                    })?;
+            }
         }
         Ok(())
     }
@@ -466,7 +471,7 @@ impl<'a> Client<'a> {
 
     fn run(
         &mut self,
-        commands: mpsc::Receiver<DebugCommand>,
+        commands: mpsc::Receiver<QueuedStep>,
         settings: Arc<Mutex<Settings>>,
         stop: mpsc::Receiver<()>,
     ) -> Result<(), Error> {
@@ -480,13 +485,7 @@ impl<'a> Client<'a> {
                 return Err(Error::Timeout);
             }
             self.drain_settings(&settings);
-            if step.is_none() {
-                step = commands
-                    .try_recv()
-                    .ok()
-                    .zip(self.pause.as_ref().map(|pause| pause.revision));
-            }
-            self.dispatch_step(&mut step);
+            self.drain_step(&commands, &mut step);
             match self.adapter.receive(POLL) {
                 Ok(message) => self.message(message)?,
                 Err(Error::Timeout) => continue,
@@ -517,7 +516,14 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
+    fn drain_step(&mut self, inbox: &mpsc::Receiver<QueuedStep>, step: &mut Option<QueuedStep>) {
+        if step.is_none() {
+            *step = inbox.try_recv().ok();
+        }
+        self.dispatch_step(step);
+    }
+
+    fn dispatch_step(&mut self, step: &mut Option<QueuedStep>) {
         if step
             .as_ref()
             .is_some_and(|(_, revision)| !self.is_paused(*revision))

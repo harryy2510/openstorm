@@ -9,7 +9,7 @@ A test exists to fail when the behavior breaks. Reviewers check this by asking w
 
 ## Debug sibling pauses
 
-Give attached children the same thread, frame and variable IDs. The controlled adapter checks the session on every request and returns distinct local and watch values for each inspection (`crates/storm-debug/src/mock_adapter.py:404-475`). Hold a Continue across another stop and release it while the original is hidden, reselected or replaced (`crates/storm-debug/src/client/tests/siblings.rs:146-187`). Drain the one-slot notification channel before delivering an obsolete reply so a spurious wake cannot hide behind an earlier publication.
+Give attached children the same thread, frame and variable IDs. The controlled adapter checks the session on every request and returns distinct local and watch values for each inspection (`crates/storm-debug/src/mock_adapter.py:404-475`). Hold a Continue across another stop and release it while the original is hidden, reselected or replaced (`crates/storm-debug/src/client/tests/siblings.rs:166-207`). Drain the one-slot notification channel before delivering an obsolete reply so a spurious wake cannot hide behind an earlier publication. For commands still in the queue, submit through DebugSession::send, retire the visible target before drain_step and check that the adapter sequence stays unchanged until a fresh Continue (siblings.rs:124-160).
 
 ## Layers
 
