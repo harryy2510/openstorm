@@ -34,14 +34,25 @@ async fn vitest_template_gutter(cx: &mut TestAppContext) {
     window
         .update(&mut cx, |view, _, cx| view.open_file(path.clone(), cx))
         .unwrap();
-    cx.run_until_parked();
-    let (editor, panel) = window
-        .update(&mut cx, |view, window, cx| {
-            let panel = view.run_panel(window, cx).unwrap();
-            panel.update(cx, |panel, _| panel.tools = isolated(&tools));
-            (view.editor().unwrap().clone(), panel)
-        })
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (editor, panel) = loop {
+        cx.run_until_parked();
+        if let Some(ready) = window
+            .update(&mut cx, |view, window, cx| {
+                let editor = view.editor()?.clone();
+                editor.update(cx, |editor, cx| editor.select_to(0, false, cx));
+                editor.read(cx).test_at_caret()?;
+                let panel = view.run_panel(window, cx)?;
+                panel.update(cx, |panel, _| panel.tools = isolated(&tools));
+                Some((editor, panel))
+            })
+            .unwrap()
+        {
+            break ready;
+        }
+        assert!(Instant::now() < deadline, "Quoted marker did not load");
+        thread::sleep(Duration::from_millis(10));
+    };
     let marker = |cx: &mut VisualTestContext, needle: &str| {
         editor.update(cx, |editor, cx| {
             editor.select_to(source.find(needle).unwrap(), false, cx);

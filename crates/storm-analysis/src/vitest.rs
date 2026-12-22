@@ -42,8 +42,10 @@ pub(crate) fn declarations(
             let AstKind::CallExpression(call) = node.kind() else {
                 return None;
             };
-            let Argument::StringLiteral(name) = call.arguments.first()? else {
-                return None;
+            let name = match call.arguments.first()? {
+                Argument::StringLiteral(literal) => literal.value,
+                Argument::TemplateLiteral(template) => template.single_quasi()?,
+                _ => return None,
             };
             let suite = match origin(&call.callee, scoping, &vitest_imports, standard_test_path)? {
                 "describe" | "suite" => true,
@@ -52,7 +54,6 @@ pub(crate) fn declarations(
             };
             Some(TestDeclaration {
                 name: name
-                    .value
                     .chars()
                     .take(200)
                     .map(|character| character.to_char().unwrap_or('\u{fffd}'))
@@ -122,6 +123,14 @@ fn binding<'a>(
         .get_reference(identifier.reference_id.get()?)
         .symbol_id()
     else {
+        // Oxc leaves value references to type-only imports unresolved.
+        // Such an import must not turn into a Vitest global in a test file.
+        if scope
+            .get_root_binding(identifier.name)
+            .is_some_and(|id| scope.symbol_flags(id).is_type_import())
+        {
+            return None;
+        }
         return Some(None);
     };
     let span = byte_range(scope.symbol_span(symbol));

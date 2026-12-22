@@ -2191,7 +2191,7 @@ Start T248, T249 and T250 independently under `scripts/perf/startup-pairs`. Use 
 Start T252 and T253 independently alongside T248 through T250. Keep each of T248 through T253 under about 800 changed lines. Link failing behavior and passing correction in Actions, Linux and macOS results and ordinary paired reports by head, tested merge, supplying main, run and attempt. Require both product checks on the T66 candidate. Preserve all earlier prerequisites, blockers, reference budgets and T67.
 
 ### T252 Show Vitest gutter actions for static template names
-- status: todo
+- status: done
 - needs: T35, T55, T98
 - crates: storm-analysis (vitest.rs), storm-app (run_panel.rs test registration and run_panel/tests/templates.rs)
 - scope: [Discovery accepts only quoted strings](https://github.com/harryy2510/openstorm/blob/6f7fa9c4413fb30bb2dae127ad8010c560c523f1/crates/storm-analysis/src/vitest.rs#L38-L54). Accept [Oxc's cooked single quasi](https://github.com/oxc-project/oxc/blob/f6bebcc93578755daa0e9701e19090cefb0fd284/crates/oxc_ast/src/ast_impl/js.rs#L675-L689) for a template without substitutions wherever a [Vitest string name](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L821-L827) works today.

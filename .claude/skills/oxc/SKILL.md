@@ -78,3 +78,9 @@ Build empty edge maps from the shared facts snapshot in path order. Only an incr
 ## Deferred source writes
 
 A watcher replacement and two deferred batches can both leave just a Modified event for a new path (storm-workspace/src/watch.rs:117-140 and storm-app/src/analysis_index.rs:89-110 under crates/). Oxc's pinned `crates/oxc_span/src/source_type.rs:591-612` checks the extension only. For unknown sources, share the initial membership walk before reading text (crates/storm-analysis/src/project.rs:194-232,375-396). In ignore 0.4.35, `src/walk.rs:615,900,972,1072` builds the configured walk with dotfiles visible, Git rules outside repositories and directory pruning. Keep saves of indexed files on the direct read path.
+
+## Static Vitest names
+
+At the pinned revision, `TemplateLiteral::single_quasi` returns the cooked JSStr only for a single quasi (`crates/oxc_ast/src/ast_impl/js.rs:675-689`). Use the same character limit as for quoted names. Vitest passes string names through unchanged ([v3.2.4](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L821-L827)).
+
+Oxc can leave a value reference to a type import unresolved (`crates/oxc_semantic/src/builder.rs:831-853`, `crates/oxc_syntax/src/symbol.rs:141-143,237-239`). Before treating it as a global, check `get_root_binding` and `symbol_flags` (`crates/oxc_semantic/src/scoping.rs:1010,454`) for `is_type_import` (`crates/oxc_syntax/src/symbol.rs:210`).
