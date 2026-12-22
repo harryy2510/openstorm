@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 import measure
 import probe
 import selection
+import transport
 from test_wake import ANCHORS, TARGET, TRACE, WRITER, event
 from wake import BLOCK, EXIT, HANDOFF, LOSS, NEW, READY, RETRO, SWITCH, TIMER, WRITE, Unsupported
 
@@ -283,7 +284,7 @@ class Export(unittest.TestCase):
         self.assertIn("  pull_request:\n    types: [opened]\n    branches: [main]", workflow)
         self.assertIn("if: github.repository == 'harryy2510/openstorm' && "
                       "github.event.pull_request.head.repo.full_name == github.repository && "
-                      "github.head_ref == 'agent/T129-wake-export' && github.run_attempt == 1\n", workflow)
+                      "github.head_ref == 'agent/T138-wake-transport' && github.run_attempt == 1\n", workflow)
         self.assertEqual(workflow.count("idle-source/probe.py"), 1)
         self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
         self.assertIn("path: ${{ runner.temp }}/wake-report/report.json\n", workflow)
@@ -303,11 +304,16 @@ class Export(unittest.TestCase):
                 logs = io.StringIO()
                 report = Path(temp) / "report.json"
                 supply = writer([("1", "main", data)])
+                def transfer(mode, trace, path, limit, *args):
+                    supply(trace, path, limit, *args)
+                    return "ok"
                 with patch.dict(os.environ, env), patch.object(measure, "REPORT", report), \
                         patch.object(os, "uname") as uname, \
                         patch.object(measure, "record", side_effect=lambda f, *_: (f/"trace", *OBS)) as record, \
                         patch.object(measure, "builds") as builds, patch.object(measure, "sample") as sample, \
-                        patch.object(probe, "select", side_effect=lambda t, r: selection.select(t, r, supply)), \
+                        patch.object(transport, "transfer", side_effect=transfer), \
+                        patch.object(probe.opening, "start", return_value=dict(head="a"*40, run="12345",
+                                     attempt=1, scheduled=list(transport.ORDER))), \
                         patch.object(os, "getpid", return_value=WRITER[0]), \
                         patch.object(probe.threading, "get_native_id", return_value=WRITER[1]), \
                         patch.object(probe.signal, "alarm") as alarm, \

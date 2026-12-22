@@ -1,15 +1,15 @@
 """One private control only. Never invoke the historical app experiment."""
-import json
 import os
 from pathlib import Path
-import re
 import signal
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
 
 import measure
-from selection import decode, select
+import opening
+from selection import decode
+from transport import REASONS, handoff, select_stream as select
 from wake import (BLOCK, EXIT, HANDOFF, NEW, READY, SWITCH, TIMER, WRITE,
                   Unsupported, join, need, prove)
 
@@ -86,7 +86,8 @@ def run(folder, report, observer):
         selected = select(trace, report)
         phase = "source failure"
         test_stream(selected, observation, observer, report)
-        report.update(status="control proven")
+        report.update(status="control proven", handoff=handoff(report))
+        report.pop("reason", None)
         return
     except Unsupported as exc:
         reason = str(exc)
@@ -94,7 +95,7 @@ def run(folder, report, observer):
             phase = "clock failure"
         elif reason in LIFETIME:
             phase = "lifetime failure"
-        elif reason in DISCOVERY | {"time limit", "missing event classes", "lost or reordered events"}:
+        elif reason in DISCOVERY | REASONS | {"time limit", "missing event classes", "lost or reordered events"}:
             phase = reason
     except (ET.ParseError, LookupError, UnicodeError):
         phase = "malformed XML"
@@ -102,14 +103,12 @@ def run(folder, report, observer):
         # Never let platform, subprocess or decoder exception text cross
         # the private trace boundary. Only the fixed phase may escape.
         pass
+    report.pop("handoff", None)
     report.update(status="unsupported", reason=phase)
 
 
 def main():
-    head, run_id = os.environ["REVIEWED_SOURCE"], os.environ["GITHUB_RUN_ID"]
-    need(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9]{1,20}", run_id)
-         and os.environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid provenance")
-    report = dict(head=head, run=run_id, attempt=1, attribution="open")
+    report = opening.start()
     with tempfile.TemporaryDirectory(dir=measure.ROOT) as temp:
         signal.signal(signal.SIGALRM, expire)
         signal.alarm(SECONDS)
@@ -117,9 +116,7 @@ def main():
             run(Path(temp), report, (os.getpid(), threading.get_native_id()))
         finally:
             signal.alarm(0)
-    content = json.dumps(report, indent=2)
-    need(len(content) <= 4096, "report limit")
-    measure.REPORT.write_text(content)
+    opening.save(report)
     print(report["status"], report.get("reason", ""))
 
 

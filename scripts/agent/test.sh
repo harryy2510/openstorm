@@ -76,6 +76,12 @@ python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
   REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
 ) || exit 1
 
+# T138 synthetic exports only, including after the one-shot capture.
+(
+  cd "$here/../.." || exit 1
+  REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_transport.py -v
+) || exit 1
+
 # Run the viewport reuse controls without launching a capture.
 (
   cd "$here/../.." || exit 1
