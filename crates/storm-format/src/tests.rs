@@ -761,3 +761,29 @@ fn selection_bounds_parser_recursion() {
         }
     }
 }
+
+#[test]
+fn selection_declines_hidden_hashbang_code() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let select = |source: &str| {
+        let start = source.find("a+b").unwrap();
+        let range = start..start + 3;
+        format_selection(source, range, Language::JavaScript, &options, &cancel).unwrap()
+    };
+    let unary = "!".repeat(1_000_000);
+    for separator in ['\r', '\u{2028}', '\u{2029}'] {
+        let source = format!("#!/usr/bin/env node{separator}const x = {unary}y;\nsend(a+b);");
+        assert_eq!(select(&source), None);
+        assert_eq!(select(&format!("\u{feff}{source}")), None);
+    }
+    let html = format!("<!-- comment\rconst x = {unary}y;\nsend(a+b);");
+    assert_eq!(select(&html), None);
+    for eol in ["\n", "\r\n"] {
+        let source = format!("#!/usr/bin/env node{eol}const x = !!!y;{eol}send(a+b);");
+        let plus = source.find('+').unwrap();
+        let edit = select(&source).unwrap();
+        let actual = (edit.start, edit.end, edit.text.as_str());
+        assert_eq!(actual, (plus, plus + 1, " + "));
+    }
+}

@@ -58,6 +58,23 @@ fn can_parse(text: &str, language: Language, cancel: &AtomicBool) -> Result<bool
         if cursor.depth() > 64 {
             return Ok(false);
         }
+        // A shallow token can hide executable code from the depth walk.
+        // HTML comments depend on source mode. Hashbangs must start at byte
+        // zero and tree-sitter includes the CR of CRLF in the token.
+        let node = cursor.node();
+        match node.kind() {
+            "html_comment" => return Ok(false),
+            "hash_bang_line" => {
+                let Some(line) = text.get(node.byte_range()) else {
+                    return Ok(false);
+                };
+                let body = line.strip_suffix('\r').unwrap_or(line);
+                if node.start_byte() != 0 || body.contains(['\r', '\u{2028}', '\u{2029}']) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
         if cursor.goto_first_child() {
             continue;
         }
