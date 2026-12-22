@@ -963,7 +963,9 @@ mod tests {
         cx.run_until_parked();
         let window = open.await.unwrap();
         window
-            .update(cx, |view, _, cx| view.open_file(nested.join("notes.txt"), cx))
+            .update(cx, |view, _, cx| {
+                view.open_file(nested.join("notes.txt"), cx)
+            })
             .unwrap();
         cx.run_until_parked();
         cx.dispatch_action(window.into(), ToggleGit);
@@ -1018,7 +1020,10 @@ mod tests {
             if removed {
                 assert_eq!(detail, "No Git repository found");
             } else {
-                assert_eq!(detail, format!("Nested · {file_tip}\nNested\nOriginal line 1"));
+                assert_eq!(
+                    detail,
+                    format!("Nested · {file_tip}\nNested\nOriginal line 1")
+                );
             }
             cx.simulate_prompt_answer("OK");
             assert!(cx.pending_prompt().is_none());
