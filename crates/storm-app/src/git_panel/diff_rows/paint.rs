@@ -20,9 +20,9 @@ pub(crate) fn frame(cx: &mut VisualTestContext) -> Vec<String> {
     })
 }
 
-pub(crate) struct Text(pub(crate) SharedString);
+pub(crate) struct Text<const LABEL: bool>(pub(crate) SharedString);
 
-impl Element for Text {
+impl<const LABEL: bool> Element for Text<LABEL> {
     type RequestLayoutState = TextLayout;
     type PrepaintState = ();
 
@@ -70,6 +70,10 @@ impl Element for Text {
         FRAME.with_borrow_mut(|frame| {
             if let Some(frame) = frame {
                 let visible = bounds.intersect(&window.content_mask().bounds).size;
+                if LABEL {
+                    assert_eq!(visible, bounds.size, "clipped label {}", layout.text());
+                    assert_eq!(layout.wrapped_text(), layout.text());
+                }
                 if visible.width > px(0.) && visible.height > px(0.) {
                     frame.push(layout.text());
                 }

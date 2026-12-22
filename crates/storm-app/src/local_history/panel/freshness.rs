@@ -38,6 +38,11 @@ impl Mounted {
     }
 
     async fn with_text(fixture: &Path, disk: &str, saved: &str, cx: &mut TestAppContext) -> Self {
+        cx.update(crate::init);
+        Self::mount(fixture, disk, saved, cx).await
+    }
+
+    async fn mount(fixture: &Path, disk: &str, saved: &str, cx: &mut TestAppContext) -> Self {
         let root = fixture.join("project");
         fs::create_dir(&root).unwrap();
         let path = root.join("notes.txt");
@@ -52,7 +57,6 @@ impl Mounted {
                 Ok((older.id, newer.id))
             })
             .unwrap();
-        cx.update(crate::init);
         let task = cx.update(|cx| crate::open(Some(root), cx));
         cx.run_until_parked();
         let window = task.await.unwrap();
@@ -306,30 +310,78 @@ async fn history_cr_hunks(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn history_ending_labels(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let cr = ("kept\rline\r", "CR");
+    for other in [
+        ("kept\rline\n", "LF"),
+        ("kept\rline\r\n", "CRLF"),
+        ("kept\rline", "no final newline"),
+    ] {
+        for ((current, left), (saved, right)) in [(cr, other), (other, cr)] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let disk = root.join("project/notes.txt");
+            let mut run = Mounted::mount(&root, current, saved, cx).await;
+            run.act(HistoryAction::Compare(run.older));
+            run.panel.read_with(&run.cx, |panel, _| {
+                let changed = |row: &diff_rows::Row| row.kind == diff_rows::Kind::Changed;
+                assert_eq!(panel.rows.len(), 2);
+                assert_eq!(panel.rows.iter().position(changed), Some(1));
+                assert_eq!(panel.restore.as_ref().unwrap().text, saved);
+                let row = &panel.rows[1];
+                assert_eq!(row.before.as_ref().unwrap().text, "line");
+                assert_eq!(row.after.as_ref().unwrap().text, "line");
+            });
+            let mut expected = vec!["1", "kept", "1", "kept"];
+            expected.extend(["2", left, "line", "2", right, "line"]);
+            assert_eq!(diff_rows::paint::frame(&mut run.cx), expected);
+            run.act(HistoryAction::Restore);
+            assert_eq!(run.text(), saved);
+            assert_eq!(fs::read(&disk).unwrap(), current.as_bytes());
+            run.cx.simulate_keystrokes("cmd-z");
+            assert_eq!(run.text(), current);
+            assert_eq!(fs::read(&disk).unwrap(), current.as_bytes());
+
+            run.act(HistoryAction::Compare(run.older));
+            run.cx.dispatch_action(crate::SplitVertically);
+            run.cx.run_until_parked();
+            run.window
+                .read_with(&run.cx, |view, _| {
+                    assert_ne!(view.editor(), Some(&run.editor));
+                })
+                .unwrap();
+            assert_eq!(diff_rows::paint::frame(&mut run.cx), expected);
+            run.cx.simulate_keystrokes("x");
+            let edited = run.text();
+            assert_ne!(edited, current);
+            run.invalidated();
+            assert!(diff_rows::paint::frame(&mut run.cx).is_empty());
+            run.act(HistoryAction::Restore);
+            assert_eq!(run.text(), edited);
+            run.cx.update(|window, _| window.remove_window());
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn history_ending_alignment_long_row(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let current = "kept\rline\r";
-    let saved = "kept\rline\n";
-    let mut run = Mounted::with_text(&root, current, saved, cx).await;
+    let text = "🦀".repeat(200_000);
+    let current = format!("\n{text}\r\n");
+    let saved = format!("\r{text}");
+    let mut run = Mounted::with_text(&root, &current, &saved, cx).await;
     run.act(HistoryAction::Compare(run.older));
+    let excerpt = format!("{}…", "🦀".repeat(512));
     run.panel.read_with(&run.cx, |panel, _| {
-        let changed = |row: &diff_rows::Row| row.kind == diff_rows::Kind::Changed;
         assert_eq!(panel.rows.len(), 2);
-        assert_eq!(panel.rows.iter().position(changed), Some(1));
-        assert_eq!(panel.restore.as_ref().unwrap().text, saved);
         let row = &panel.rows[1];
-        assert_eq!(row.before.as_ref().unwrap().text, "line");
-        assert_eq!(row.after.as_ref().unwrap().text, "line");
+        assert_eq!(row.before.as_ref().unwrap().text, excerpt);
+        assert_eq!(row.after.as_ref().unwrap().text, excerpt);
     });
     let painted = diff_rows::paint::frame(&mut run.cx);
-    assert_eq!(
-        painted,
-        ["1", "kept", "1", "kept", "2", "CR", "line", "2", "LF", "line"]
-    );
-    run.act(HistoryAction::Restore);
-    assert_eq!(run.text(), saved);
-    run.cx.simulate_keystrokes("cmd-z");
-    assert_eq!(run.text(), current);
-    let disk = fs::read(root.join("project/notes.txt")).unwrap();
-    assert_eq!(disk, current.as_bytes());
+    let mut expected = vec!["1", "LF", "1", "CR"];
+    expected.extend(["2", "CRLF", excerpt.as_str()]);
+    expected.extend(["2", "no final newline", excerpt.as_str()]);
+    assert_eq!(painted, expected);
 }

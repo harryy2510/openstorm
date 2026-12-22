@@ -16,9 +16,41 @@ pub(crate) enum Kind {
     Changed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Cr,
+    Lf,
+    CrLf,
+    Unterminated,
+}
+
+impl Ending {
+    fn split(line: &str) -> (&str, Self) {
+        if let Some(text) = line.strip_suffix("\r\n") {
+            (text, Self::CrLf)
+        } else if let Some(text) = line.strip_suffix('\r') {
+            (text, Self::Cr)
+        } else if let Some(text) = line.strip_suffix('\n') {
+            (text, Self::Lf)
+        } else {
+            (line, Self::Unterminated)
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cr => "CR",
+            Self::Lf => "LF",
+            Self::CrLf => "CRLF",
+            Self::Unterminated => "no final newline",
+        }
+    }
+}
+
 pub(crate) struct Side {
     pub number: usize,
     pub text: String,
+    ending: Option<Ending>,
 }
 
 pub(crate) struct Row {
@@ -61,7 +93,10 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
             let number = side.number.to_string();
             let source = side.text.clone();
             #[cfg(test)]
-            let (number, source) = (paint::Text(number.into()), paint::Text(source.into()));
+            let (number, source) = (
+                paint::Text::<false>(number.into()),
+                paint::Text::<false>(source.into()),
+            );
             div()
                 .flex()
                 .items_center()
@@ -74,6 +109,13 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
                         .opacity(0.65)
                         .child(number),
                 )
+                .children(side.ending.map(|ending| {
+                    let label = gpui_kit::SharedString::from(ending.label());
+                    #[cfg(test)]
+                    let label = paint::Text::<true>(label);
+                    let tag = div().flex_none().text_xs().whitespace_nowrap();
+                    tag.child(label)
+                }))
                 .child(source)
         }))
 }
@@ -83,29 +125,37 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
 pub(crate) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     let before: Vec<_> = diff.before.as_deref().unwrap_or("").lines().collect();
     let after: Vec<_> = diff.after.as_deref().unwrap_or("").lines().collect();
-    align_lines(&before, &after, diff.hunks)
+    align_lines(&before, &after, diff.hunks, false)
 }
 
 pub(crate) fn align_history(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
-    fn lines(text: &str) -> Vec<&str> {
-        TextDiff::snapshot_lines(text)
-            .map(|line| line.trim_end_matches(['\r', '\n']))
-            .collect()
-    }
-    let before = lines(diff.before.as_deref().unwrap_or(""));
-    let after = lines(diff.after.as_deref().unwrap_or(""));
-    align_lines(&before, &after, diff.hunks)
+    let before: Vec<_> = TextDiff::snapshot_lines(diff.before.as_deref().unwrap_or("")).collect();
+    let after: Vec<_> = TextDiff::snapshot_lines(diff.after.as_deref().unwrap_or("")).collect();
+    align_lines(&before, &after, diff.hunks, true)
 }
 
-fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, Option<usize>) {
+fn align_lines(
+    before: &[&str],
+    after: &[&str],
+    hunks: Vec<Hunk>,
+    history: bool,
+) -> (Vec<Row>, Option<usize>) {
     let mut rows = Vec::with_capacity(before.len().max(after.len()));
     let mut first_change = None;
     let mut before_end = 0;
     let mut after_end = 0;
     let side = |source: &[&str], number: usize| {
-        source.get(number).map(|line| Side {
+        let line = *source.get(number)?;
+        let (text, ending) = if history {
+            let (text, ending) = Ending::split(line);
+            (text, Some(ending))
+        } else {
+            (line, None)
+        };
+        Some(Side {
             number: number + 1,
-            text: preview(line),
+            text: preview(text),
+            ending,
         })
     };
     let mut push = |before_range: Range<usize>, after_range: Range<usize>, kind| {
@@ -115,15 +165,26 @@ fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, 
         for offset in 0..before_range.len().max(after_range.len()) {
             let left = before_range.start + offset;
             let right = after_range.start + offset;
+            let mut before = before_range
+                .contains(&left)
+                .then(|| side(before, left))
+                .flatten();
+            let mut after = after_range
+                .contains(&right)
+                .then(|| side(after, right))
+                .flatten();
+            let differing = matches!(
+                (&before, &after),
+                (Some(a), Some(b)) if kind == Kind::Changed && a.ending != b.ending
+            );
+            if !differing {
+                for side in before.iter_mut().chain(&mut after) {
+                    side.ending = None;
+                }
+            }
             rows.push(Row {
-                before: before_range
-                    .contains(&left)
-                    .then(|| side(before, left))
-                    .flatten(),
-                after: after_range
-                    .contains(&right)
-                    .then(|| side(after, right))
-                    .flatten(),
+                before,
+                after,
                 kind,
             });
         }
@@ -181,6 +242,43 @@ mod tests {
     }
 
     #[test]
+    fn history_ending_alignment() {
+        use storm_git::compare_text_versions;
+
+        let current = "a\rold\r\rkept\r\nanchor\nbreak\rend\rchange\n";
+        let saved = "a\r\rkept\r\nnew\rmore\ranchor\nother\nend\r\nchanged\n";
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let diff = compare_text_versions(current.into(), saved.into(), &cancel).unwrap();
+        let storm_git::ContentDiff::Text(diff) = diff else {
+            panic!("expected text");
+        };
+        let (rows, first) = align_history(diff);
+        assert_eq!(first, Some(1));
+        fn info(side: &Side) -> (usize, &str, Option<&'static str>) {
+            (side.number, &side.text, side.ending.map(Ending::label))
+        }
+        let sides: Vec<_> = rows
+            .iter()
+            .map(|row| (row.before.as_ref().map(info), row.after.as_ref().map(info)))
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                (Some((1, "a", None)), Some((1, "a", None))),
+                (Some((2, "old", None)), None),
+                (Some((3, "", None)), Some((2, "", None))),
+                (Some((4, "kept", None)), Some((3, "kept", None))),
+                (None, Some((4, "new", None))),
+                (None, Some((5, "more", None))),
+                (Some((5, "anchor", None)), Some((6, "anchor", None))),
+                (Some((6, "break", Some("CR"))), Some((7, "other", Some("LF")))),
+                (Some((7, "end", Some("CR"))), Some((8, "end", Some("CRLF")))),
+                (Some((8, "change", None)), Some((9, "changed", None))),
+            ]
+        );
+    }
+
+    #[test]
     fn minified_unicode_diff_rows_have_bounded_paint_text() {
         let before = format!("{}before", "🦀".repeat(200_000));
         let after = format!("{}after", "🦀".repeat(200_000));
@@ -193,6 +291,8 @@ mod tests {
             }],
         });
         assert_eq!(first, Some(0));
+        assert!(rows[0].before.as_ref().unwrap().ending.is_none());
+        assert!(rows[0].after.as_ref().unwrap().ending.is_none());
         let text = &rows[0].after.as_ref().unwrap().text;
         assert_eq!(text.chars().count(), MAX_PREVIEW_CHARS + 1);
         assert!(text.ends_with('…'));
