@@ -115,6 +115,8 @@ pub(super) struct ProjectSearch {
     indexing: Option<Task<()>>,
     #[cfg(test)]
     pub(super) hold_index: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pub(super) refactor_rows: Vec<PickerItem>,
     index_cancel: Cancel,
     rebuild: bool,
     pending: Vec<FileEvent>,
@@ -437,9 +439,15 @@ impl MainWindow {
         else {
             return false;
         };
+        #[cfg(test)]
+        let delivered = rows.clone();
         popup
             .picker
             .update(cx, |picker, cx| picker.set_items(rows, cx));
+        #[cfg(test)]
+        {
+            self.search.refactor_rows = delivered;
+        }
         true
     }
 

@@ -1443,7 +1443,14 @@ impl MainWindow {
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
         self.git_files_changed(changes, cx);
-        if !changes.is_empty() {
+        // The watcher broadcasts every root. A new importer anywhere below
+        // this project matters, even inside another open project.
+        if changes.iter().any(|change| {
+            self.tree
+                .as_ref()
+                .is_none_or(|tree| change.path.starts_with(tree.root()))
+                || self.editors.contains_key(&change.path)
+        }) {
             self.refactor_files_changed();
         }
         if let Some((find, _)) = &self.project_find {
