@@ -271,7 +271,10 @@ mod tests {
                 (None, Some((4, "new", None))),
                 (None, Some((5, "more", None))),
                 (Some((5, "anchor", None)), Some((6, "anchor", None))),
-                (Some((6, "break", Some("CR"))), Some((7, "other", Some("LF")))),
+                (
+                    Some((6, "break", Some("CR"))),
+                    Some((7, "other", Some("LF")))
+                ),
                 (Some((7, "end", Some("CR"))), Some((8, "end", Some("CRLF")))),
                 (Some((8, "change", None)), Some((9, "changed", None))),
             ]
