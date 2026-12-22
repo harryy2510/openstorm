@@ -3,6 +3,9 @@ use std::ops::Range;
 use storm_editor::FONT_FAMILY;
 use storm_git::{Hunk, TextDiff};
 
+#[cfg(test)]
+pub(crate) mod paint;
+
 // Diff rows have no horizontal scrolling. Bound the text sent to GPUI even for a
 // minified line near the Git diff byte limit. Keep the untruncated source for diffing.
 const MAX_PREVIEW_CHARS: usize = 512;
@@ -55,6 +58,10 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
         .border_color(rgb(color))
         .border_l(px(3.))
         .children(side.map(|side| {
+            let number = side.number.to_string();
+            let source = side.text.clone();
+            #[cfg(test)]
+            let (number, source) = (paint::Text(number.into()), paint::Text(source.into()));
             div()
                 .flex()
                 .items_center()
@@ -65,9 +72,9 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
                         .text_right()
                         .flex_none()
                         .opacity(0.65)
-                        .child(side.number.to_string()),
+                        .child(number),
                 )
-                .child(side.text.clone())
+                .child(source)
         }))
 }
 

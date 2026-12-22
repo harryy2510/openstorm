@@ -303,3 +303,33 @@ async fn history_cr_hunks(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+async fn history_ending_labels(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let current = "kept\rline\r";
+    let saved = "kept\rline\n";
+    let mut run = Mounted::with_text(&root, current, saved, cx).await;
+    run.act(HistoryAction::Compare(run.older));
+    run.panel.read_with(&run.cx, |panel, _| {
+        let changed = |row: &diff_rows::Row| row.kind == diff_rows::Kind::Changed;
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.rows.iter().position(changed), Some(1));
+        assert_eq!(panel.restore.as_ref().unwrap().text, saved);
+        let row = &panel.rows[1];
+        assert_eq!(row.before.as_ref().unwrap().text, "line");
+        assert_eq!(row.after.as_ref().unwrap().text, "line");
+    });
+    let painted = diff_rows::paint::frame(&mut run.cx);
+    assert_eq!(
+        painted,
+        ["1", "kept", "1", "kept", "2", "CR", "line", "2", "LF", "line"]
+    );
+    run.act(HistoryAction::Restore);
+    assert_eq!(run.text(), saved);
+    run.cx.simulate_keystrokes("cmd-z");
+    assert_eq!(run.text(), current);
+    let disk = fs::read(root.join("project/notes.txt")).unwrap();
+    assert_eq!(disk, current.as_bytes());
+}
