@@ -52,7 +52,8 @@ impl Project {
         let path = self.root.join(name);
         self.update(|view, _, cx| view.open_file(path.clone(), cx));
         self.cx.run_until_parked();
-        self.update(|view, _, _| assert_eq!(view.tabs().active_path(), Some(path.as_path())));
+        let active = self.update(|view, _, _| view.tabs().active_path().unwrap().to_owned());
+        assert_eq!(active, path);
     }
 
     fn toggle(&mut self, line: u32) {
@@ -97,11 +98,12 @@ impl Project {
                 assert_eq!(editor.path(), Some(path.as_path()));
             }
             let height = view.editor().unwrap().read(cx).layout().metrics.line_height;
+            let scale = window.scale_factor();
             let mut dots = Vec::new();
             for quad in window.painted_quads() {
-                let bounds = quad.bounds.to_pixels(window.scale_factor());
+                let bounds = quad.bounds;
                 if quad.background == solid_background(rgb(0xe14f55))
-                    && bounds.size.width == px(7.)
+                    && bounds.size.width == px(7.).scale(scale)
                     && !dots.contains(&bounds)
                 {
                     dots.push(bounds);
@@ -109,11 +111,11 @@ impl Project {
             }
             assert_eq!(dots.len(), expected.len() * 2, "{dots:?}");
             for &line in expected {
-                let center = top + px((line as f32 - 0.5) * height);
-                let mut row = dots.iter().filter(|dot| {
-                    let delta = dot.center().y - center;
-                    delta >= px(-1.) && delta <= px(1.)
-                });
+                let y = top + px((line as f32 - 0.5) * height - 3.5);
+                let expected_y = y.scale(scale).as_f32();
+                let mut row = dots
+                    .iter()
+                    .filter(|dot| (dot.origin.y.as_f32() - expected_y).abs() <= 1.);
                 let left = row.next().unwrap();
                 let right = row.next().unwrap();
                 assert_ne!(left.origin.x, right.origin.x);
@@ -144,7 +146,8 @@ async fn debug_move_gutters(cx: &mut TestAppContext) {
     let mut expected = Breakpoints::new();
     for i in 0..31 {
         let lines = if i == 0 { 14 } else { 8 };
-        expected.insert(app.root.join(format!("extra{i}.ts")), (1..=lines).collect());
+        let path = app.root.join(format!("extra{i}.ts"));
+        expected.insert(path, (1..=lines).collect());
     }
     app.update(|view, _, _| view.debug.breakpoints.extend(expected.clone()));
     assert_eq!(app.selection().len(), MAX_SOURCES);
@@ -290,12 +293,21 @@ async fn debug_move_adapter(cx: &mut TestAppContext) {
     app.marker("configured");
     app.records(&["a.ts [2, 4]"]);
     app.rollback();
+    // Observe the next acknowledged edit before any real move. A rollback
+    // must not have added a clear or a destination request to this trace.
+    app.toggle(3);
+    app.marker("set a.ts [2, 3, 4]");
+    app.records(&["a.ts [2, 4]", "a.ts [2, 3, 4]"]);
+    app.toggle(3);
+    app.records(&["a.ts [2, 4]", "a.ts [2, 3, 4]", "a.ts [2, 4]"]);
     app.apply();
-    app.records(&["a.ts [2, 4]", "a.ts []", "移動.ts [2, 4]"]);
+    app.marker("set 移動.ts [2, 4]");
     app.toggle(2);
     app.marker("set 移動.ts [4]");
     app.undo();
     app.records(&[
+        "a.ts [2, 4]",
+        "a.ts [2, 3, 4]",
         "a.ts [2, 4]",
         "a.ts []",
         "移動.ts [2, 4]",
