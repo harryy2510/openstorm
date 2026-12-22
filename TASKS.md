@@ -2107,7 +2107,7 @@ Start T242 and T243 independently. Keep each PR under about 800 changed lines. C
 Start T244 independently of T242 and T243. Keep it under about 800 changed lines. Link the failing regression and passing correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require the named checks on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T244 Record missing files in Local History when only their folder reports removal
-- status: todo
+- status: done
 - needs: T60, T157, T189, T196
 - crates: storm-history (lib.rs and tests), storm-app (local_history.rs and its tests)
 - scope: A [folder removal or rename away](https://github.com/harryy2510/openstorm/blob/9f53779a9e80aabbbb623a00e7a30d1faa7ee280/crates/storm-workspace/src/watch.rs#L77-L104) can reach the [history worker](https://github.com/harryy2510/openstorm/blob/9f53779a9e80aabbbb623a00e7a30d1faa7ee280/crates/storm-app/src/local_history.rs#L180-L207) without child events, so the [exact path lookup](https://github.com/harryy2510/openstorm/blob/9f53779a9e80aabbbb623a00e7a30d1faa7ee280/crates/storm-history/src/lib.rs#L243-L272) misses child deletions and can discard an identical later save. On the serialized worker, reconcile removed paths and their tracked descendants against disk and pending moves without walking the project or inferring destination versions.

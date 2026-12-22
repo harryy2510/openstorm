@@ -697,3 +697,60 @@ fn history_move_observes_missing_destination_without_watcher() {
     versions(&history, "to.ts", &[None, Some(DISK.as_bytes())]);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn history_folder_move_order() {
+    for existing in [false, true] {
+        let root = crate::tests::temp_project("history-folder-move");
+        let history = LocalHistory::new(&root, &root.join("history"));
+        let source = root.join(FROM);
+        let lib = root.join("lib");
+        let deep = root.join("deep");
+        fs::create_dir(&lib).unwrap();
+        fs::create_dir(&deep).unwrap();
+        fs::write(&source, DISK).unwrap();
+        let movement = FileMove::new(&root, source.clone(), TO).unwrap();
+        let disk = Buffer::load(&source).unwrap().text_snapshot();
+        if existing {
+            history
+                .with_history(|stored| stored.saved(Path::new(FROM), EARLIER))
+                .unwrap();
+        }
+
+        let identity = rename(&history, &movement, disk.clone());
+        fs::remove_dir(&lib).unwrap();
+        history.removed(&[lib.clone(), lib.clone()]).unwrap();
+        fs::create_dir(&lib).unwrap();
+        movement.reversed().rename(Some(identity)).unwrap();
+        history.removed(std::slice::from_ref(&deep)).unwrap();
+        history.cancel_move();
+        assert_eq!(history.database.is_file(), existing);
+        if existing {
+            versions(&history, FROM, &[Some(EARLIER)]);
+            versions(&history, TO, &[]);
+        }
+
+        rename(&history, &movement, disk);
+        fs::remove_dir_all(&deep).unwrap();
+        for _ in 0..2 {
+            history.removed(std::slice::from_ref(&deep)).unwrap();
+        }
+        assert_eq!(history.database.is_file(), existing);
+        history.committed.store(true, Ordering::Release);
+        fs::create_dir(&deep).unwrap();
+        let later = b"export const value = 2;\n";
+        let save = Buffer::from_bytes(later).unwrap().text_snapshot();
+        save.save(&movement.to).unwrap();
+        history.saved(&save, &movement.to).unwrap();
+        let expected = [Some(later.as_slice()), None, Some(DISK.as_bytes())];
+        versions(&history, TO, &expected);
+        history.removed(&[lib, deep]).unwrap();
+        versions(&history, TO, &expected);
+        if existing {
+            versions(&history, FROM, &[None, Some(EARLIER)]);
+        } else {
+            versions(&history, FROM, &[]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

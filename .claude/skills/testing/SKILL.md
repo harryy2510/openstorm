@@ -345,3 +345,9 @@ The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/250922393
 ## Mounted terminal paste (T242)
 
 Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). In the test, capture bytes at `Session::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:249-257`).
+
+## Folder removals in Local History
+
+Keep an unrelated tab open before closing the saved files. Closing the last tab removes the window (`crates/storm-app/src/lib.rs:1358-1364`). Drop the store handle before delivering just the parent change and again before inspecting rows (`crates/storm-app/src/local_history.rs:290-366`). Reopen fresh input and edit it before each identical save. A clean Save returns early (`crates/storm-editor/src/editor.rs:1788`).
+
+In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_types.rs:333-360,429-436`). Reverse iteration puts the latest version first (`src/table.rs:630,973`). Count visits inside that loop, probes in the missing-file callback and successful commits around the batch alone (`crates/storm-history/src/lib.rs:138-163,272-274,427-466`).
