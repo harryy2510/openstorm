@@ -315,6 +315,40 @@ fn request_quit(cx: &mut App) {
     cx.quit();
 }
 
+// Inspect every owner before starting even an unrelated write. Splits share
+// one entry in editors, but two windows can own the same absolute path.
+fn preflight_quit(windows: &[WindowHandle<MainWindow>], cx: &mut App) -> bool {
+    let mut owners = HashMap::new();
+    for handle in windows {
+        let Ok(view) = handle.read(cx) else {
+            return false;
+        };
+        for (path, owner) in &view.editors {
+            if owner.read(cx).has_unsaved_changes(cx)
+                && let Some(previous) = owners.insert(path, owner.entity_id())
+                && previous != owner.entity_id()
+            {
+                let detail = format!(
+                    "{} has unsaved changes in multiple windows. Resolve the copies and quit again.",
+                    path.display()
+                );
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _prompt = window.prompt(
+                        PromptLevel::Warning,
+                        "Could not save before quitting.",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                });
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn quit(cx: &mut App) {
     if cx.try_global::<QuitState>() == Some(&QuitState::Prompt) {
         return;
@@ -359,8 +393,13 @@ fn quit(cx: &mut App) {
         };
         cx.update(|cx| match answer {
             Some(0) => {
+                let windows = open_windows(cx);
+                if !preflight_quit(&windows, cx) {
+                    cx.set_global(QuitState::Idle);
+                    return;
+                }
                 let mut writes = CloseWrites::default();
-                for handle in open_windows(cx) {
+                for handle in windows {
                     handle
                         .update(cx, |view, _, cx| view.save_for_close(&mut writes, cx))
                         .ok();
