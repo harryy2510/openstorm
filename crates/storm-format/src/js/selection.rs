@@ -2,7 +2,9 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, JSXMemberExpression, Program, Statement, TSType, TSTypeName};
+use oxc_ast::ast::{
+    Expression, JSXMemberExpression, Program, Statement, TSImportTypeQualifier, TSType, TSTypeName,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{ContentEq, GetSpan, Span};
@@ -69,6 +71,10 @@ impl<'a> Visit<'a> for Selection {
 
     fn visit_ts_type_name(&mut self, name: &TSTypeName<'a>) {
         self.descend(|visitor| walk::walk_ts_type_name(visitor, name));
+    }
+
+    fn visit_ts_import_type_qualifier(&mut self, qualifier: &TSImportTypeQualifier<'a>) {
+        self.descend(|visitor| walk::walk_ts_import_type_qualifier(visitor, qualifier));
     }
 
     fn visit_jsx_member_expression(&mut self, member: &JSXMemberExpression<'a>) {

@@ -724,6 +724,7 @@ fn selection_bounds_type_and_jsx_chains() {
         for neighbor in [
             format!("type T = number{};", "[]".repeat(depth)),
             format!("type T = A{dots};"),
+            format!(r#"type T = import("m").A{dots};"#),
             format!("const el = <A{dots} />;"),
         ] {
             let source = format!("send(a+b); {neighbor}");
