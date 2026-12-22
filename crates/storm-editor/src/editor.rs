@@ -380,7 +380,7 @@ pub struct Editor {
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
@@ -510,7 +510,7 @@ impl Editor {
             save_error: None,
             format_on_save: false,
             formatting: None,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             held_format: None,
             format_error: None,
             highlighter,

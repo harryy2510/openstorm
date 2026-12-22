@@ -8885,8 +8885,12 @@ name = "storm-format"
 version = "0.0.1"
 dependencies = [
  "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_formatter",
  "oxc_formatter_core",
+ "oxc_parser",
+ "oxc_span",
 ]
 
 [[package]]

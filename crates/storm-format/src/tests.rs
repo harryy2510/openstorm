@@ -689,3 +689,28 @@ fn a_changed_line_between_unique_lines_is_found_as_one_edit() {
     assert!(list[0].start >= "one\ntwo\n".len());
     assert!(list[0].end <= "one\ntwo\nthree\n".len());
 }
+
+#[test]
+fn selection_uses_document_bytes_and_rejects_uncertain_ranges() {
+    let source = "π({a:1});";
+    let language = Language::TypeScript;
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let select = |range| format_selection(source, range, language, &options, &cancel);
+    let edit = select(3..8).unwrap().unwrap();
+    assert_eq!(apply_edits(source, &[edit]), "π({ a: 1 });");
+    assert_eq!(select(1..8), Ok(None));
+    assert_eq!(select(3..9), Ok(None));
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(select(3..8), Err(FormatError::Cancelled));
+}
+
+#[test]
+fn selection_declines_deep_expression_trees() {
+    let source = format!("send(a+b);{}x;", "x+".repeat(10_000));
+    let language = Language::JavaScript;
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let result = format_selection(&source, 5..8, language, &options, &cancel);
+    assert_eq!(result, Ok(None));
+}

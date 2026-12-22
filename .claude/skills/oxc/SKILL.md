@@ -78,3 +78,9 @@ Build empty edge maps from the shared facts snapshot in path order. Only an incr
 ## Deferred source writes
 
 A watcher replacement and two deferred batches can both leave just a Modified event for a new path (storm-workspace/src/watch.rs:117-140 and storm-app/src/analysis_index.rs:89-110 under crates/). Oxc's pinned `crates/oxc_span/src/source_type.rs:591-612` checks the extension only. For unknown sources, share the initial membership walk before reading text (crates/storm-analysis/src/project.rs:194-232,375-396). In ignore 0.4.35, `src/walk.rs:615,900,972,1072` builds the configured walk with dotfiles visible, Git rules outside repositories and directory pruning. Keep saves of indexed files on the direct read path.
+
+## Selection formatting
+
+At the D16 pin, the parser preserves parentheses by default (`crates/oxc_parser/src/lib.rs:302-309`). The printer requires them disabled (`crates/oxc_formatter/src/lib.rs:246-263`). Use fresh parser trees for the original and the proposed splice. Check every diagnostic. Never hand a tree with preserved parentheses to the printer.
+
+Match the exact byte span in `Visit::visit_expression` or `visit_statement`. Call arguments reach the expression visitor (`crates/oxc_ast_visit/src/generated/visit.rs:44-52,315-318,1762-1768`). For an initializer, extract the printed expression with `Span::source_text` (`crates/oxc_span/src/span.rs:481`). Compare the complete trees with `Program::content_eq`. It includes directives, statement structure and grouping but skips comments (`crates/oxc_ast/src/generated/derive_content_eq.rs:14-23,49,700-713`). Decline overlapping comments separately. Bound expression traversal before comparison because the binary walker recursively visits both sides (`crates/oxc_ast_visit/src/generated/visit.rs:1789-1796`).

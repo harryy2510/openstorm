@@ -1,0 +1,183 @@
+use std::ops::Range;
+use std::sync::atomic::AtomicBool;
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, Program, Statement};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::{ContentEq, GetSpan, Span};
+
+use super::{format, source_type};
+use crate::edits::{Edit, tighten};
+use crate::{EndOfLine, FormatError, FormatOptions, Language, MAX_FORMAT_BYTES, check_cancel};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Statement,
+    Expression,
+    Group,
+}
+
+struct Selection {
+    target: Span,
+    role: Option<Role>,
+    depth: usize,
+    too_deep: bool,
+}
+
+impl Selection {
+    // A long left-associated expression can have a shallow parse stack but a
+    // very deep visitor and ContentEq stack. Stop before either grows unbounded.
+    fn descend(&mut self, walk: impl FnOnce(&mut Self)) {
+        if self.depth >= 64 {
+            self.too_deep = true;
+        } else if !self.too_deep {
+            self.depth += 1;
+            walk(self);
+            self.depth -= 1;
+        }
+    }
+
+    fn find(program: &Program<'_>, target: Span) -> Option<Role> {
+        // Program::content_eq omits comments. Never extract a range that could
+        // discard one, including a comment inside a parenthesized expression.
+        for comment in &program.comments {
+            if comment.span.start < target.end && comment.span.end > target.start {
+                return None;
+            }
+        }
+        let mut selection = Self {
+            target,
+            role: None,
+            depth: 0,
+            too_deep: false,
+        };
+        selection.visit_program(program);
+        if selection.too_deep {
+            return None;
+        }
+        selection.role
+    }
+}
+
+impl<'a> Visit<'a> for Selection {
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if statement.span() == self.target {
+            self.role = Some(Role::Statement);
+        }
+        self.descend(|visitor| walk::walk_statement(visitor, statement));
+    }
+
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.role.is_none() && expression.span() == self.target {
+            self.role = match expression {
+                Expression::ParenthesizedExpression(_) => Some(Role::Group),
+                _ => Some(Role::Expression),
+            };
+        }
+        self.descend(|visitor| walk::walk_expression(visitor, expression));
+    }
+}
+
+// Print an initializer so an object cannot become a block. Extract only its
+// parsed span: neither a document terminator nor a wrapper belongs in the edit.
+fn expression_text(
+    source: &str,
+    language: Language,
+    options: &FormatOptions,
+    eol: EndOfLine,
+    grouped: bool,
+) -> Option<String> {
+    let wrapper = format!("const x = {source};");
+    let printed = format(&wrapper, language, options, eol).ok()?;
+    let arena = Allocator::default();
+    let parsed = Parser::new(&arena, &printed, source_type(language)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let [Statement::VariableDeclaration(declaration)] = parsed.program.body.as_slice() else {
+        return None;
+    };
+    let [declarator] = declaration.declarations.as_slice() else {
+        return None;
+    };
+    let value = declarator.init.as_ref()?;
+    let text = value.span().source_text(&printed);
+    if grouped && !matches!(value, Expression::ParenthesizedExpression(_)) {
+        Some(format!("({text})"))
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+/// Return a replacement for an exact JS-family syntax node, or no edit if its
+/// role or grouping is uncertain. Input and output offsets are document bytes.
+pub fn format_selection(
+    document: &str,
+    range: Range<usize>,
+    language: Language,
+    options: &FormatOptions,
+    cancel: &AtomicBool,
+) -> Result<Option<Edit>, FormatError> {
+    check_cancel(cancel)?;
+    if document.len() > MAX_FORMAT_BYTES {
+        return Err(FormatError::TooLarge {
+            len: document.len(),
+            max: MAX_FORMAT_BYTES,
+        });
+    }
+    let Some(source) = document.get(range.clone()) else {
+        return Ok(None);
+    };
+    if language == Language::Json || source.is_empty() {
+        return Ok(None);
+    }
+    options.validate()?;
+    let arena = Allocator::default();
+    let kind = source_type(language);
+    let original = Parser::new(&arena, document, kind).parse();
+    check_cancel(cancel)?;
+    if let Some(error) = original.diagnostics.first() {
+        let label = error.labels.first();
+        let start = label.map_or(0, |label| label.offset() as usize);
+        return Err(FormatError::Syntax {
+            message: error.message.to_string(),
+            start,
+            end: start + label.map_or(0, |label| label.len() as usize),
+        });
+    }
+    let target = Span::new(range.start as u32, range.end as u32);
+    let Some(role) = Selection::find(&original.program, target) else {
+        return Ok(None);
+    };
+    check_cancel(cancel)?;
+    let eol = options.end_of_line.resolve(document);
+    let replacement = match role {
+        Role::Statement => format(source, language, options, eol)
+            .ok()
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned()),
+        _ => expression_text(source, language, options, eol, role == Role::Group),
+    };
+    check_cancel(cancel)?;
+    let Some(text) = replacement.filter(|text| text != source) else {
+        return Ok(None);
+    };
+    if document.len() - source.len() + text.len() > MAX_FORMAT_BYTES {
+        return Ok(None);
+    }
+    let mut candidate = document.to_owned();
+    candidate.replace_range(range.clone(), &text);
+    let parsed = Parser::new(&arena, &candidate, kind).parse();
+    check_cancel(cancel)?;
+    let updated = Span::new(target.start, target.start + text.len() as u32);
+    // Even a clean parse can have absorbed the next statement through ASI.
+    let safe = parsed.diagnostics.is_empty()
+        && Selection::find(&parsed.program, updated) == Some(role)
+        && original.program.comments.len() == parsed.program.comments.len()
+        && original.program.content_eq(&parsed.program);
+    check_cancel(cancel)?;
+    if !safe {
+        return Ok(None);
+    }
+    Ok(tighten(document, &text, range, 0..text.len()))
+}
