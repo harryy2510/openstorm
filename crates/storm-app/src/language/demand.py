@@ -52,6 +52,9 @@ while line := stream.readline():
         elif method == "didChange":
             change, = params["contentChanges"]
             record(method, name, change["text"])
+            if Path("changed").exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as changed:
+                    changed.sendto(change["text"].encode(), "changed")
         elif method == "hover":
             record(method, name)
             result = {"contents": f"{name} from {pid}"}

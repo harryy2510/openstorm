@@ -86,7 +86,7 @@ pub(super) struct ProjectLanguage {
     stopped: Arc<AtomicBool>,
     sync_on_focus: bool,
     #[cfg(all(test, unix))]
-    threaded_batch: Option<std::sync::mpsc::Sender<()>>,
+    threaded_batch: Option<std::sync::mpsc::Sender<demand::Completion>>,
 }
 
 impl ProjectLanguage {

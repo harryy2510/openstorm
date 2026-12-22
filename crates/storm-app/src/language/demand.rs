@@ -14,19 +14,24 @@ const B: &str = "export const second = 'λ';\n";
 const UPDATED: &str = "export const second = 'λ🚀';\n";
 type Reply = futures::channel::oneshot::Receiver<Started<Option<Hover>>>;
 
+pub(super) type Completion = Box<dyn FnOnce() + Send>;
+
 // The test executor normally polls background work on the test thread. Move
 // only the held batch to a real thread so input can run during initialize.
 pub(super) async fn schedule<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
-    done: Option<mpsc::Sender<()>>,
+    done: Option<mpsc::Sender<Completion>>,
 ) -> T {
     let Some(done) = done else {
         return work.await;
     };
     let (send, receive) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = send.send(futures::executor::block_on(work));
-        let _ = done.send(());
+        let result = futures::executor::block_on(work);
+        // Sending wakes the GPUI task, so hand that step back to the test.
+        let _ = done.send(Box::new(move || {
+            let _ = send.send(result);
+        }));
     });
     receive.await.unwrap()
 }
@@ -225,9 +230,17 @@ async fn language_lazy_open_control(cx: &mut TestAppContext) {
     });
     app.cx.run_until_parked();
     let pid = app.pid();
+    let changed = listener(&app.root, "changed");
     app.edit("a.ts", B);
+    expect(&changed, B.as_bytes());
     app.cx.simulate_keystrokes("cmd-z");
     app.cx.run_until_parked();
+    app.update(|view, cx| {
+        let buffer = view.editors[&path].read(cx).buffer();
+        assert_eq!(buffer.rope().to_string(), A);
+        assert_eq!(view.language.versions[&path], buffer.version());
+    });
+    expect(&changed, A.as_bytes());
     app.cx.simulate_keystrokes("cmd-w");
     app.advance(Duration::from_millis(301));
     assert_eq!(app.pid(), pid);
@@ -325,7 +338,7 @@ fn listener(root: &Path, name: &str) -> UnixDatagram {
 }
 
 fn expect(socket: &UnixDatagram, message: &[u8]) {
-    let mut buffer = [0; 32];
+    let mut buffer = [0; 128];
     let len = socket.recv(&mut buffer).unwrap();
     assert_eq!(&buffer[..len], message);
 }
@@ -384,7 +397,8 @@ async fn language_first_demand(cx: &mut TestAppContext) {
         Err(mpsc::TryRecvError::Empty)
     ));
     gate.send_to(b"!", manual.root.join("release")).unwrap();
-    finished.recv_timeout(IO_TIMEOUT).unwrap();
+    let complete = finished.recv_timeout(IO_TIMEOUT).unwrap();
+    complete();
     let pid = manual.answer("a.ts", reply);
     let mut events = startup(pid, B);
     events.push(json!([pid, "didChange", "b.ts", UPDATED]));
