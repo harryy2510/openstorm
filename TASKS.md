@@ -2268,7 +2268,7 @@ Start T259, T260 and T261 independently after this plan lands. Each fits one PR 
   - `debug_sibling_retirement` stops A, B and C, then checks reverse order and skips hidden stops retired by continued, thread exit or termination. Hold A's sent Continue reply across B's stop and separately across B's retirement. Success retires only that original A stop, rejection leaves it resumable and neither can retire a newer A stop. Release stale inspection successes and errors across reselection without publishing them. Check repeated stops replace one target's slot, internal entry stops stay hidden, both request maps drain and Stop disconnects all live targets. Preserve T195 ordering, D18 and real Node, Chrome and packaged launches.
 
 ### T260 Keep type requests alive through server log bursts
-- status: todo
+- status: done
 - needs: T34, T36, T185
 - crates: storm-lsp (lib.rs, tests.rs, project.rs tests and mock_server.py)
 - scope: The app [discards notifications after sync](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/language.rs#L362-L397). With a hover pending, the 33rd unread [window/logMessage](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_includes/messages/3.17/logMessage.md#L1-L22) [returns Busy from the reader](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-lsp/src/lib.rs#L433-L443) and [disconnects the session](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-lsp/src/lib.rs#L169-L174). On a full notification queue discard excess incoming log messages without blocking, increasing capacity or suppressing other transport errors.
