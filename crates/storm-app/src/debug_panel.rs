@@ -717,7 +717,25 @@ impl MainWindow {
         } else {
             return;
         }
-        self.debug_gutter(&path, cx);
+        self.publish_breakpoints(&path, cx);
+    }
+
+    pub(super) fn move_breakpoints(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        // Both Move File and Undo commit here. A closed destination can still
+        // have markers. Removing first keeps the union within both limits.
+        let selected = &mut self.debug.breakpoints;
+        if let Some(lines) = selected.remove(from) {
+            selected.entry(to.to_owned()).or_default().extend(lines);
+        } else if !selected.contains_key(to) {
+            return;
+        }
+        // A missing destination was filtered out at launch. Submit it now
+        // even if all the selected lines came from that closed document.
+        self.publish_breakpoints(to, cx);
+    }
+
+    fn publish_breakpoints(&self, path: &Path, cx: &mut Context<Self>) {
+        self.debug_gutter(path, cx);
         if let Some((panel, _)) = &self.debug.panel {
             let breakpoints = self.debug.breakpoints.clone();
             panel.update(cx, |panel, cx| {
@@ -861,6 +879,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod moves;
 #[cfg(test)]
 mod selection;
 #[cfg(test)]
