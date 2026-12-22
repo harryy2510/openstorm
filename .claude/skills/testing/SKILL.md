@@ -341,3 +341,9 @@ Activate two distinct indexed windows and drain the executor after each switch. 
 ## Debug variable order
 
 The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/stackTrace.ts#L471-L547) supplies scope order. Use nonmonotonic references and a reverse request after reading every expected Variables request, before sending any result (`crates/storm-debug/src/mock_adapter.py:312-351`). Compare the full visible prefix after each reply in all six orders (`crates/storm-debug/src/client/tests/variables.rs:60-96`). A full last scope exposes a client that appends until the limit.
+
+## Folder removals in Local History
+
+Keep an unrelated tab open before closing the saved files. Closing the last tab removes the window (`crates/storm-app/src/lib.rs:1358-1364`). Drop the store handle before delivering just the parent change and again before inspecting rows (`crates/storm-app/src/local_history.rs:290-366`). Reopen fresh input and edit it before each identical save. A clean Save returns early (`crates/storm-editor/src/editor.rs:1788`).
+
+In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_types.rs:333-360,429-436`). Reverse iteration puts the latest version first (`src/table.rs:630,973`). Count visits inside that loop, probes in the missing-file callback and successful commits around the batch alone (`crates/storm-history/src/lib.rs:138-163,272-274,427-466`).

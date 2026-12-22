@@ -56,6 +56,12 @@ pub struct History {
     limits: Limits,
 }
 
+#[cfg(test)]
+thread_local! {
+    static INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl History {
     /// Path for a project whose root has already been canonicalized.
     pub fn database_path(directory: &Path, root: &Path) -> PathBuf {
@@ -110,6 +116,57 @@ impl History {
     pub fn deleted(&self, path: &Path) -> Result<Option<Version>> {
         let path = path_key(path)?;
         self.write(|store, now| store.delete(path, now))
+    }
+
+    /// Reconcile one watcher batch in a single transaction. The caller checks
+    /// disk and pending moves only for live, tracked paths under these roots.
+    pub fn deleted_under(
+        &self,
+        mut roots: Vec<&Path>,
+        mut missing_on_disk: impl FnMut(&Path) -> bool,
+    ) -> Result<()> {
+        for root in &roots {
+            path_key(root)?;
+        }
+        // Path orders by components. After dropping nested roots, only the
+        // nearest preceding root can contain a given path.
+        roots.sort_unstable();
+        roots.dedup_by(|next, previous| next.starts_with(*previous));
+        self.write(|store, now| {
+            let mut deleted = Vec::new();
+            let mut previous = Vec::new();
+            // The reverse path index puts each path's newest revision first.
+            for item in store.paths.iter()?.rev() {
+                #[cfg(test)]
+                INDEX_VISITS.set(INDEX_VISITS.get() + 1);
+                let (key, _) = item?;
+                let (bytes, id) = key.value();
+                if previous == bytes {
+                    continue;
+                }
+                bytes.clone_into(&mut previous);
+                #[cfg(unix)]
+                let path = {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    Path::new(std::ffi::OsStr::from_bytes(bytes))
+                };
+                #[cfg(not(unix))]
+                let path = Path::new(std::str::from_utf8(bytes)?);
+                let end = roots.partition_point(|root| *root <= path);
+                if end == 0 || !path.starts_with(roots[end - 1]) {
+                    continue;
+                }
+                path_key(path)?;
+                let row = store.versions.get(id)?.ok_or_else(missing)?;
+                if row.value().2.is_some() && missing_on_disk(path) {
+                    deleted.push(bytes.to_vec());
+                }
+            }
+            for path in deleted {
+                store.append(&path, None, now)?;
+            }
+            Ok(())
+        })
     }
 
     /// Commit the eligible ends of a move using the verified disk snapshot.
@@ -213,6 +270,8 @@ impl History {
             result
         };
         transaction.commit()?;
+        #[cfg(test)]
+        COMMITS.set(COMMITS.get() + 1);
         Ok(result)
     }
 }
@@ -363,6 +422,101 @@ fn missing() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_folder_bounds() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("history.redb");
+        let history = History::open(&path, Limits::default())?;
+        history.write(|store, now| {
+            for i in 0..5_000 {
+                let folder = if i % 2 == 0 { "src" } else { "src-old" };
+                let name = format!("{folder}/{i}/file");
+                for bytes in [b"one", b"two"] {
+                    store.save(name.as_bytes(), &Sha256::digest(bytes), bytes, now)?;
+                }
+            }
+            Ok(())
+        })?;
+        let read = history.db.begin_read()?;
+        assert_eq!(read.open_table(BY_PATH)?.len()?, 10_000);
+        drop(read);
+        let mut roots: Vec<_> = (0..4095)
+            .map(|i| PathBuf::from(format!("src/{i}")))
+            .collect();
+        roots.push(PathBuf::from("src"));
+        let mut probes = std::collections::HashSet::new();
+        INDEX_VISITS.set(0);
+        COMMITS.set(0);
+        let removed = roots.iter().map(PathBuf::as_path).collect();
+        history.deleted_under(removed, |file| {
+            assert!(file.starts_with("src"));
+            assert!(probes.insert(file.to_owned()));
+            let error = fs::symlink_metadata(directory.path().join(file)).unwrap_err();
+            error.kind() == io::ErrorKind::NotFound
+        })?;
+        assert_eq!(probes.len(), 2_500);
+        assert!((2_500..=10_000).contains(&INDEX_VISITS.get()));
+        assert_eq!(COMMITS.get(), 1);
+        let removed = Path::new("src/4998/file");
+        let kept = Path::new("src-old/4999/file");
+        assert!(history.versions(removed, 1)?[0].deleted);
+        assert!(!history.versions(kept, 1)?[0].deleted);
+        drop(history);
+
+        for limit in ["age", "bytes", "entries"] {
+            let path = directory.path().join(limit);
+            let mut history = History::open(&path, Limits::default())?;
+            let a = Path::new("src/a");
+            let b = Path::new("src/b");
+            let shared = b"same".as_slice();
+            let digest = Sha256::digest(shared);
+            history.write(|store, now| {
+                let time = if limit == "age" { now - 3600 } else { now };
+                store.save(b"src/old", &Sha256::digest(b"old"), b"old", time)?;
+                Ok(())
+            })?;
+            let first = history.saved(a, shared)?.unwrap();
+            let second = history.saved(b, shared)?.unwrap();
+            match limit {
+                "age" => history.limits.age = Duration::from_secs(60),
+                "bytes" => history.limits.bytes = 4,
+                _ => history.limits.entries = 5,
+            }
+            let limits = history.limits;
+            history.deleted_under(vec![Path::new("src")], |_| true)?;
+            drop(history);
+
+            let history = History::open(&path, limits)?;
+            let read = history.db.begin_read()?;
+            let paths = read.open_table(BY_PATH)?;
+            let versions = read.open_table(VERSIONS)?;
+            let blobs = read.open_table(BLOBS)?;
+            let count = if limit == "entries" { 5 } else { 4 };
+            assert_eq!(paths.len()?, count);
+            assert_eq!(versions.len()?, count);
+            assert_eq!(blobs.len()?, 1);
+            assert_eq!(blobs.get(digest.as_slice())?.unwrap().value(), (2, shared));
+            let meta = read.open_table(META)?;
+            assert_eq!(meta.get(())?.unwrap().value(), (count + 1, 4));
+            for (file, original) in [(a, first), (b, second)] {
+                let rows = history.versions(file, 10)?;
+                assert_eq!(rows.len(), 2);
+                assert!(rows[0].deleted);
+                assert_eq!(rows[1], original);
+                let bytes = history.content(file, original.id)?;
+                assert_eq!(bytes.as_deref(), Some(shared));
+            }
+            let old = history.versions(Path::new("src/old"), 10)?;
+            if limit == "entries" {
+                assert_eq!(old.len(), 1);
+                assert!(old[0].deleted);
+            } else {
+                assert!(old.is_empty());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn history_move_atomic() -> Result<()> {
