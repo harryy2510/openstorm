@@ -1091,6 +1091,7 @@ mod tests {
     #[cfg(unix)]
     mod path;
     mod resume;
+    mod siblings;
     mod stale;
     mod variables;
     mod watches;
