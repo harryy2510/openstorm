@@ -2211,7 +2211,7 @@ Start T252 and T253 independently alongside T248 through T250. Keep each of T248
 Start T254 and T255 independently, one PR each under about 800 changed lines. Use existing Actions jobs. Link each regression and correction, Linux and macOS results and the ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require both results on the T66 candidate alongside T59 and T60. Keep all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T254 Prevent Debug from opening a disk copy for an adapter source
-- status: todo
+- status: done
 - needs: T59, T109, T243
 - crates: storm-debug (client.rs frame decoding and tests), storm-app (debug_panel.rs and mounted tests)
 - scope: [Frame decoding](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-debug/src/client.rs#L102-L121) drops sourceReference, so [navigation](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-app/src/debug_panel.rs#L537-L550) opens an absolute display path even when [js-debug](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/source.ts#L269-L282) cannot verify the [local file](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/source.ts#L318-L346). Honor [DAP Source](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L3691-L3700) on automatic and Stack navigation, identifying adapter-only frames without a clickable disk target or adding a virtual editor.
