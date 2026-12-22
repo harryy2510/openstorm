@@ -342,6 +342,23 @@ impl ProjectFind {
         }));
     }
 
+    #[cfg(test)]
+    pub(super) fn assert_ignore_results(&self, expected: Option<PathBuf>, cx: &gpui_kit::App) {
+        assert_eq!(self.query.read(cx).query(), "need");
+        assert_eq!(self.mask.read(cx).query(), "*.ts");
+        let rows = self.query.read(cx).item_count();
+        assert_eq!(rows, usize::from(expected.is_some()));
+        if let Some(path) = expected {
+            assert_eq!(self.hits, [(path, Point::new(0, 0))]);
+            assert_eq!(&*self.status, "1 matches");
+        } else {
+            assert!(self.hits.is_empty());
+            assert!(self.status.is_empty());
+            assert!(self.inputs.is_none());
+            assert!(self.task.is_none());
+        }
+    }
+
     fn preview_replacements(&mut self, cx: &mut Context<Self>) {
         let (Some((root, files)), Some(replace)) = (self.inputs.clone(), &mut self.replace) else {
             return;
@@ -603,6 +620,17 @@ impl MainWindow {
         window.focus(&query, cx);
         self.project_find = Some((find, events));
         cx.notify();
+    }
+
+    pub(super) fn invalidate_project_find(&mut self, cx: &mut Context<Self>) {
+        if let Some((find, _)) = &self.project_find {
+            find.update(cx, |find, cx| {
+                // With no snapshot, search clears the picker without starting a worker.
+                find.inputs = None;
+                find.status = "".into();
+                find.search(cx);
+            });
+        }
     }
 
     pub(super) fn refresh_project_find(&mut self, cx: &mut Context<Self>) {

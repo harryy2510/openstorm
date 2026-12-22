@@ -1955,7 +1955,7 @@ Start T219 independently of T217 and T218. Keep T218's console code and tests se
 Start T222 and T223 in parallel. Keep each PR under about 800 changed lines. Use mounted windows, controlled watcher batches and real activation changes. Check the inactive project starts no indexing work until focus and the other project stays unchanged. Link the regression and correction in Actions, Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Include the five-project report where triggered. Retain both checks on the T66 candidate alongside T45 and T65. Preserve all blockers, D14, D15, reference budgets and T67.
 
 ### T222 Refresh project search when ignore rules change
-- status: todo
+- status: done
 - needs: T17, T20, T22, T45, T65
 - crates: storm-app (search_picker.rs and its tests)
 - scope: [Search drops modifications](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-app/src/search_picker.rs#L200-L222) and [ordinary file insertion or removal](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-search/src/index.rs#L133-L171) misses unchanged descendants affected by a rule. Invalidate the affected project's file list on in-root .gitignore and .ignore changes and use the existing cancellable worker to restore [scan semantics](https://docs.rs/ignore/latest/ignore/struct.WalkBuilder.html#ignore-rules) when active.
