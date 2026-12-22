@@ -42,10 +42,9 @@ impl BatchError {
             // A successful start gets one further recovery per unsent job.
             // New arrivals can have a different allowance from this tail.
             unsent.retain_mut(|job| std::mem::take(&mut job.retry_after_start));
-            if unsent.is_empty() {
-                return Self::Failed(storm_lsp::Error::Closed);
-            }
         }
+        // Forced sync can own no jobs while its caller queues a hover.
+        // Decide whether to reopen only after merging that queue.
         Self::Disconnected(unsent)
     }
 }
@@ -313,6 +312,12 @@ impl MainWindow {
         self.flush_language(cx);
     }
 
+    fn language_job_current(&self, job: &LanguageJob, cx: &App) -> bool {
+        self.editors
+            .get(&job.path)
+            .is_some_and(|editor| editor.read(cx).buffer().rope().is_instance(&job.source))
+    }
+
     fn run_language(&mut self, cx: &mut Context<Self>) {
         if !self.runtime.active || self.language.running.is_some() {
             return;
@@ -328,17 +333,12 @@ impl MainWindow {
         }
         let changes = std::mem::take(&mut self.language.pending);
         let mut requests = std::mem::take(&mut self.language.requests);
-        requests.retain(|job| {
-            let Some(editor) = self.editors.get(&job.path) else {
-                return false;
-            };
-            editor.read(cx).buffer().rope().is_instance(&job.source)
-        });
-        let demand = !requests.is_empty() || changes.values().any(Option::is_some);
+        requests.retain(|job| self.language_job_current(job, cx));
+        let reused = current.is_some();
+        let resume_sync = reused && changes.values().any(Option::is_some);
         let stopped = Arc::clone(&self.language.stopped);
         let invalidated = Arc::clone(&stopped);
         let work = async move {
-            let reused = current.is_some();
             #[cfg(all(test, unix))]
             let probe = held_pipes::Probe::new(&configuration);
             let disconnected = ProjectSession::disconnected;
@@ -380,6 +380,8 @@ impl MainWindow {
                     let _ = session.shutdown(IO_TIMEOUT);
                     return Ok(None);
                 }
+                #[cfg(all(test, unix))]
+                probe.before_sync(&session, &path);
                 let result = match snapshot {
                     Some(snapshot) => session.sync(&path, snapshot.text()),
                     None => session.close(&path),
@@ -441,9 +443,11 @@ impl MainWindow {
                             unsent.append(&mut view.language.requests);
                             let excess = unsent.len().saturating_sub(MAX_QUEUED_REQUESTS);
                             unsent.drain(..excess);
+                            unsent.retain(|job| view.language_job_current(job, cx));
                             view.language.requests = unsent;
                             view.language.versions.clear();
-                            if demand {
+                            view.language.pending.clear();
+                            if resume_sync || !view.language.requests.is_empty() {
                                 view.collect_language_documents(cx);
                             }
                         }

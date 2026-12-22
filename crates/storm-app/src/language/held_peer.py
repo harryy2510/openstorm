@@ -88,6 +88,10 @@ while True:
     if method == "textDocument/didOpen":
         doc = message["params"]["textDocument"]
         opens.append([doc["uri"].rsplit("/", 1)[1], doc["text"]])
+        if mode.read_text() == "first-open":
+            record("opens", pid, opens)
+            mode.write_text("answer")
+            break
         if replacement and len(opens) == 2:
             record("opens", pid, sorted(opens))
             park(replacement)

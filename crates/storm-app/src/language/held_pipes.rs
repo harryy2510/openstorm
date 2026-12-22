@@ -71,6 +71,19 @@ impl Probe {
         }
     }
 
+    pub(super) fn before_sync(&self, session: &ProjectSession, path: &Path) {
+        let Some(root) = &self.root else { return };
+        let barrier = root.join("between-opens");
+        if path.ends_with("b.ts") && barrier.exists() {
+            fs::remove_file(barrier).unwrap();
+            let start = Instant::now();
+            while !session.is_closed() {
+                assert!(start.elapsed() < IO_TIMEOUT);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     pub(super) fn before_dispatch(&self, pid: u32, remaining: usize) {
         let Some(root) = &self.root else { return };
         let socket = root.join(format!("control-{pid}"));
@@ -97,7 +110,7 @@ struct Mounted {
 }
 
 impl Mounted {
-    async fn park(cx: &mut TestAppContext, legacy: bool) -> Self {
+    async fn cold(cx: &mut TestAppContext, legacy: bool) -> Self {
         // Keep the control socket within macOS's address length.
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -130,6 +143,11 @@ impl Mounted {
         app.cx.dispatch_action(crate::editor_panes::SplitVertically);
         app.cx.run_until_parked();
         app.update(|view, _| assert_eq!(view.panes.all_tabs().count(), 2));
+        app
+    }
+
+    async fn park(cx: &mut TestAppContext, legacy: bool) -> Self {
+        let mut app = Self::cold(cx, legacy).await;
         let reply = app.queue("a.ts");
         app.drain();
         app.old = app.answer(reply);
@@ -413,6 +431,49 @@ impl Mounted {
         let expected = json!(["hover", pid, "a.ts", position, opens]);
         assert_eq!(events[index + 1], expected);
     }
+}
+
+#[gpui_kit::test]
+async fn language_first_sync_disconnect(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "first-open").unwrap();
+    let barrier = app.root.join("between-opens");
+    fs::write(&barrier, []).unwrap();
+    let reply = app.queue("a.ts");
+    app.drain();
+    assert!(!barrier.exists());
+    let events = app.events();
+    let first = &events[0][1];
+    assert_eq!(events[0], json!(["init", first]));
+    assert_eq!(events[1], json!(["opens", first, [["a.ts", SOURCE]]]));
+    app.recovered(reply, 2);
+    assert_ne!(events[2][1], *first);
+    app.finish();
+
+    // A focus sync with no waiting caller must retire without a replacement.
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "first-open").unwrap();
+    fs::write(app.root.join("between-opens"), []).unwrap();
+    app.update(|view, cx| {
+        view.language.sync_on_focus = true;
+        view.resume_project_language(cx);
+    });
+    app.drain();
+    app.update(|view, _| assert!(!view.language.has_work()));
+    assert_eq!(app.events().len(), 2);
+    app.finish();
+
+    let mut app = Mounted::cold(cx, false).await;
+    fs::write(app.root.join("mode"), "fail").unwrap();
+    let mut failed = app.queue("a.ts");
+    app.drain();
+    assert!(failed.try_recv().is_err());
+    app.update(|view, _| assert!(!view.language.has_work()));
+    let events = app.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0][0], "init");
+    app.finish();
 }
 
 #[gpui_kit::test]
