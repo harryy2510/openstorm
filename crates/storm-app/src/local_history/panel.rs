@@ -298,6 +298,8 @@ impl MainWindow {
                 this.focus_active(win, cx);
             }
         });
+        #[cfg(test)]
+        let list_hold = live_saves::start_read();
         let read_path = relative.clone();
         let read = cx.background_executor().spawn(async move {
             let limit = Limits::default().entries as usize;
@@ -306,6 +308,11 @@ impl MainWindow {
         let view = panel.clone();
         let request = cx.spawn(async move |_, cx| {
             let result = read.await;
+            #[cfg(test)]
+            if let Some(hold) = list_hold {
+                hold.ready.send(result.is_ok()).unwrap();
+                hold.release.await.unwrap();
+            }
             view.update(cx, |view, cx| {
                 view.status = match result {
                     Ok(versions) if versions.is_empty() => "No saved versions for this file".into(),
@@ -690,5 +697,7 @@ mod tests {
 
 #[cfg(test)]
 mod freshness;
+#[cfg(test)]
+mod live_saves;
 #[cfg(test)]
 mod moves;
