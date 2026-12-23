@@ -393,6 +393,8 @@ fn enqueue_with(
     message: Value,
     mut wait: impl FnMut() -> Result<(), Error>,
 ) -> Result<(), Error> {
+    #[cfg(all(test, unix))]
+    shutdown::observe(&message);
     let mut message = serde_json::to_string(&message)?;
     if message.len() > frame::MAX_BODY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "LSP message too large").into());

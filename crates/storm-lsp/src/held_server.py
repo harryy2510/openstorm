@@ -26,6 +26,17 @@ def respond(request_id, result):
 signal.alarm(30)
 assert os.get_blocking(0) and os.get_blocking(1)
 mode = Path("mode").read_text()
+if mode in ("silent", "init-error"):
+    request = receive("initialize")
+    Path("received").write_text(str(os.getpid()))
+    if mode == "init-error":
+        body = json.dumps({"jsonrpc": "2.0", "id": request,
+                           "error": {"code": -32603, "message": "failed"}}).encode()
+        sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        sys.stdout.buffer.flush()
+    signal.pause()
+    sys.exit(1)
+
 if not os.fork():
     signal.alarm(30)
     if mode != "full":

@@ -17,6 +17,7 @@ use super::tests::{Defer, LIMIT, check_replies, mock};
 use super::*;
 
 thread_local! {
+    static FRAMES: Cell<Option<Sender<String>>> = const { Cell::new(None) };
     static FULL: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     static JOINED: Cell<usize> = const { Cell::new(0) };
 }
@@ -155,4 +156,45 @@ fn lsp_shutdown_held_stdout() {
 fn lsp_shutdown_full_stdin() {
     exercise("full", false);
     exercise("full", true);
+}
+
+// Observe before enqueue, including Pending::drop. Killing the direct peer
+// can otherwise hide a queued cancellation that lost the race with teardown.
+pub(super) fn observe(message: &Value) {
+    if let Some(frames) = FRAMES.take() {
+        let method = message["method"].as_str().unwrap_or("<response>");
+        frames.send(method.to_owned()).unwrap();
+        FRAMES.set(Some(frames));
+    }
+}
+
+fn failed_start(mode: &str, timeout: Duration) -> Error {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("mode"), mode).unwrap();
+    let (send, frames) = channel();
+    FRAMES.set(Some(send));
+    let result = ProjectSession::start(&executable(), root, timeout);
+    drop(FRAMES.take());
+    let pid = fs::read_to_string(root.join("received")).unwrap();
+    let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
+    assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+    assert_eq!(JOINED.get(), 2);
+    assert_eq!(frames.into_iter().collect::<Vec<_>>(), ["initialize"]);
+    match result {
+        Ok(_) => panic!("initialization must fail"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn lsp_stop_initializing_timeout() {
+    let error = failed_start("silent", Duration::from_secs(2));
+    assert!(matches!(error, Error::Timeout));
+}
+
+#[test]
+fn lsp_stop_initializing_error() {
+    let error = failed_start("init-error", LIMIT);
+    assert!(matches!(error, Error::Remote { code: -32603, .. }));
 }
