@@ -167,6 +167,7 @@ async fn history_live_saves(cx: &mut TestAppContext) {
     assert_eq!(text(&run), "abtext\r\n");
     assert_eq!(fs::read(&path).unwrap(), B);
 
+    let reads = READS.get();
     run.keys("x backspace cmd-s");
     assert_eq!(run.stored(&[B, A]), both);
     assert_eq!(run.rows(), both);
@@ -182,6 +183,7 @@ async fn history_live_saves(cx: &mut TestAppContext) {
     run.other();
     assert_eq!(run.stored(&[B, A]), both);
     assert_eq!(run.rows(), both);
+    assert_eq!(READS.get(), reads);
     fs::remove_dir_all(fixture).unwrap();
 }
 
@@ -246,6 +248,14 @@ async fn history_list_order(cx: &mut TestAppContext) {
     let (mut closing, release) = hold();
     run.keys("f cmd-s");
     assert_eq!(closing.try_recv().unwrap(), Some(true));
+    // Keep the old publisher alive so cancellation cannot hide a stale delivery.
+    let old = run
+        .window
+        .update(&mut run.cx, |view, _, _| {
+            let session = view.local_history_panel.as_mut().unwrap();
+            std::mem::replace(&mut session._list, Task::ready(()))
+        })
+        .unwrap();
     run.act(HistoryAction::Close);
     run.other();
     run.cx.dispatch_action(ShowLocalHistory);
@@ -267,10 +277,10 @@ async fn history_list_order(cx: &mut TestAppContext) {
             .unwrap();
     };
     reopened();
-    // Closing may also cancel the publisher before it can receive the signal.
-    let _ = release.send(());
+    release.send(()).unwrap();
     run.cx.run_until_parked();
     reopened();
+    assert!(old.is_ready());
     assert!(run.rows().is_empty());
     fs::remove_dir_all(fixture).unwrap();
 }

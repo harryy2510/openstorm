@@ -2268,7 +2268,7 @@ Start T265, T266 and T267 independently after this plan lands. Each fits one PR 
   - `debug_breakpoint_identity` reuses an ID in two children. Change only one, reject a replacement and still resolve its previous binding. After successful removal or target termination ignore late changes for retired IDs. Exercise repeated replacements at capacity and a long multiline Unicode reason. Bound retained metadata by T215 limits and output by T218, keeping user selections and real Node and Chrome launches intact.
 
 ### T266 Refresh an open Local History list after saving
-- status: todo
+- status: done
 - needs: T60, T61, T163
 - crates: storm-app (local_history.rs, local_history/panel.rs and mounted tests)
 - scope: [Saving records the snapshot](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-app/src/local_history.rs#L162-L178), but [the panel reads versions once and observes only comparison freshness](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-app/src/local_history/panel.rs#L301-L328). Refresh the displayed file's persisted versions after its save commits, coalescing worker reads separately from comparisons and discarding obsolete deliveries without polling.

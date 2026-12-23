@@ -3,6 +3,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use futures::StreamExt as _;
 use gpui_kit::{
     Div, EventEmitter, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Render, ScrollStrategy, Styled as _, Subscription, Task, UniformListScrollHandle, Window,
@@ -25,6 +26,7 @@ pub(crate) struct Session {
     editor: Entity<Editor>,
     path: PathBuf,
     relative: PathBuf,
+    _list: Task<()>,
     _request: Task<()>,
     source: Option<(Rope, u64)>,
     _observer: Subscription,
@@ -35,6 +37,41 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    fn publish_versions(
+        &mut self,
+        result: storm_history::Result<Vec<Version>>,
+        cx: &mut Context<MainWindow>,
+    ) {
+        self.view.update(cx, |panel, cx| {
+            let versions = match result {
+                Ok(versions) => versions,
+                Err(error) => {
+                    if panel.selected.is_none() {
+                        panel.status = error.to_string();
+                        cx.notify();
+                    }
+                    return;
+                }
+            };
+            panel.versions = versions;
+            if let Some(id) = panel.selected {
+                if panel.versions.iter().any(|version| version.id == id) {
+                    cx.notify();
+                    return;
+                }
+                self.cancel.store(true, Ordering::Release);
+                self.source = None;
+                panel.clear_comparison(cx);
+            }
+            panel.status = if panel.versions.is_empty() {
+                "No saved versions for this file".into()
+            } else {
+                "Select a saved version".into()
+            };
+            cx.notify();
+        });
+    }
+
     fn comparison_current(&mut self, cx: &mut Context<MainWindow>) -> bool {
         let Some((original, version)) = &self.source else {
             return false;
@@ -298,33 +335,7 @@ impl MainWindow {
                 this.focus_active(win, cx);
             }
         });
-        #[cfg(test)]
-        let list_hold = live_saves::start_read();
-        let read_path = relative.clone();
-        let read = cx.background_executor().spawn(async move {
-            let limit = Limits::default().entries as usize;
-            history.with_history(|stored| stored.versions(&read_path, limit))
-        });
-        let view = panel.clone();
-        let request = cx.spawn(async move |_, cx| {
-            let result = read.await;
-            #[cfg(test)]
-            if let Some(hold) = list_hold {
-                hold.ready.send(result.is_ok()).unwrap();
-                hold.release.await.unwrap();
-            }
-            view.update(cx, |view, cx| {
-                view.status = match result {
-                    Ok(versions) if versions.is_empty() => "No saved versions for this file".into(),
-                    Ok(versions) => {
-                        view.versions = versions;
-                        "Select a saved version".into()
-                    }
-                    Err(error) => error.to_string(),
-                };
-                cx.notify();
-            });
-        });
+        let list = Self::watch_history_list(history, relative.clone(), panel.clone(), cx);
         // Plain text editors and their splits notify even without language services.
         let observer = cx.observe(&editor, |this, editor, cx| {
             if let Some(session) = &mut this.local_history_panel
@@ -338,7 +349,8 @@ impl MainWindow {
             editor,
             path,
             relative,
-            _request: request,
+            _list: list,
+            _request: Task::ready(()),
             source: None,
             _observer: observer,
             #[cfg(test)]
@@ -352,6 +364,49 @@ impl MainWindow {
             dock.open(Slot::Bottom, PANEL, cx);
         });
         cx.notify();
+    }
+
+    fn watch_history_list(
+        history: Arc<LocalHistory>,
+        relative: PathBuf,
+        view: Entity<HistoryPanel>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut updates = history.watch_versions(relative.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                #[cfg(test)]
+                let list_hold = live_saves::start_read();
+                let store = history.clone();
+                let path = relative.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let limit = Limits::default().entries as usize;
+                        store.with_history(|stored| stored.versions(&path, limit))
+                    })
+                    .await;
+                #[cfg(test)]
+                if let Some(hold) = list_hold {
+                    hold.ready.send(result.is_ok()).unwrap();
+                    hold.release.await.unwrap();
+                }
+                // A commit during the read supersedes even a successful result.
+                if updates.try_recv().is_ok() {
+                    continue;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    let Some(session) = &mut this.local_history_panel else {
+                        return;
+                    };
+                    if session.view == view {
+                        session.publish_versions(result, cx);
+                    }
+                });
+                if updates.next().await.is_none() {
+                    break;
+                }
+            }
+        })
     }
 
     fn compare_local_history(&mut self, id: u64, cx: &mut Context<Self>) {
