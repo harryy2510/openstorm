@@ -2276,7 +2276,8 @@ Start T259, T260 and T261 independently after this plan lands. Each fits one PR 
   - `project_hover_after_logs` opens unsaved Unicode text through ProjectSession, receives the original hover after a burst without draining or retrying, changes the text and checks a distinct answer at the new UTF-16 position on the same live PID. Check one initialize, one open, the exact incremental change and clean shutdown. Retain T185 and pinned TypeScript checks.
 
 ### T261 Identify line-ending changes before restoring Local History
-- status: todo
+- status: blocked
+- reason: [#312](https://github.com/harryy2510/openstorm/pull/312#issuecomment-7973440266) reached four fix rounds. [Perf guard](https://github.com/harryy2510/openstorm/pull/312#issuecomment-7973252467) flagged cold start and scroll p50 and p99. The [fourth investigation](https://github.com/harryy2510/openstorm/pull/312#issuecomment-7973406079) could not establish the cause.
 - needs: T61, T163, T187
 - crates: storm-app (local_history/panel.rs and mounted tests, git_panel/diff_rows.rs rendering)
 - scope: [T187 detects ending-only changes](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-git/src/diff.rs#L391-L407), but [alignment strips the endings](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/git_panel/diff_rows.rs#L82-L91) before [Restore becomes available](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/local_history/panel.rs#L389-L411). Use the [original tokens](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-git/src/diff.rs#L251-L267) on the comparison worker to label both sides of paired changed rows with differing endings as LF, CRLF, CR or no final newline, visible before clipped text.
