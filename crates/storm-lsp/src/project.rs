@@ -204,7 +204,9 @@ impl ProjectSession {
                 }
             }
         }))?;
-        let capabilities = session.initialize_until(params, timeout, stop)?.capabilities;
+        let capabilities = session
+            .initialize_until(params, timeout, stop)?
+            .capabilities;
         let encoding = capabilities
             .position_encoding
             .clone()
