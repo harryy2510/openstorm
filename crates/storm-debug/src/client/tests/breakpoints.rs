@@ -289,3 +289,135 @@ fn churn(width: u32) {
     assert_eq!(target.acknowledged, desired);
     assert!(target.dirty.is_empty());
 }
+
+fn console_rows(client: &Client<'_>) -> Vec<String> {
+    let state = client.publish.state.lock().unwrap();
+    state.console.iter().map(ToString::to_string).collect()
+}
+
+fn diagnostic(row: &str, target: &str, location: &str, status: &str) {
+    assert!(row.contains(target), "{row}");
+    assert!(row.contains(location), "{row}");
+    assert!(row.split_whitespace().any(|word| word == status), "{row}");
+}
+
+#[test]
+fn debug_breakpoint_verification() {
+    scenario("verification", |client, project| {
+        client.targets.get_mut(&None).unwrap().configuration_sent = false;
+        select(client, project, &[12, 37], &[]);
+        receive(client);
+        let rows = console_rows(client);
+        assert_eq!(rows.len(), 1, "expected the unverified second line");
+        diagnostic(&rows[0], "root", "a.js:37", "unverified");
+        assert!(rows[0].contains("waiting for source map"));
+        receive(client);
+        assert!(client.targets[&None].ready);
+        for _ in 0..3 {
+            receive(client); // Missing status, missing ID, unknown ID.
+            assert_eq!(console_rows(client), rows);
+        }
+
+        select(client, project, &[12, 37], &[7]);
+        let selection = client.breakpoints.clone();
+        receive(client); // Only b.js on the wire.
+        drained(client);
+        assert_eq!(console_rows(client), rows);
+        receive(client);
+        let resolved = console_rows(client);
+        assert_eq!(resolved.len(), 2);
+        diagnostic(&resolved[1], "root", "a.js:83", "verified");
+        receive(client);
+        assert_eq!(console_rows(client), resolved);
+        assert_eq!(client.breakpoints, selection);
+        assert_eq!(client.targets[&None].acknowledged, selection);
+
+        client.pause = Some(Pause {
+            target: None,
+            thread: 1,
+            frame: None,
+            revision: 1,
+            scope_lengths: [0; MAX_SCOPES],
+        });
+        client.command(DebugCommand::StepOver).unwrap();
+        receive(client);
+        assert!(client.pause.is_none());
+    });
+}
+
+#[test]
+fn debug_breakpoint_identity() {
+    scenario("identity", |client, project| {
+        let worker = Some("worker".to_owned());
+        let other = Some("other".to_owned());
+        let root = client.targets.remove(&None).unwrap();
+        client.targets.insert(worker.clone(), root);
+        client.targets.insert(
+            other.clone(),
+            Target {
+                configured: true,
+                configuration_sent: true,
+                ..Target::default()
+            },
+        );
+        select(client, project, &[37], &[]);
+        let initial = client.breakpoints.clone();
+        receive(client);
+        receive(client);
+        let rows = console_rows(client);
+        assert_eq!(rows.len(), 2, "each child must report its own pending ID");
+        diagnostic(&rows[0], "worker", "a.js:37", "unverified");
+        diagnostic(&rows[1], "other", "a.js:37", "unverified");
+        receive(client);
+        let rows = console_rows(client);
+        assert_eq!(rows.len(), 3);
+        diagnostic(&rows[2], "worker", "a.js:83", "verified");
+
+        select(client, project, &[48], &[]);
+        receive(client);
+        receive(client);
+        assert_eq!(client.targets[&other].acknowledged, initial);
+        assert_eq!(client.targets[&worker].acknowledged, client.breakpoints);
+        receive(client);
+        let rows = console_rows(client);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[3], "A rejected");
+        diagnostic(&rows[4], "worker", "a.js:48", "unverified");
+        diagnostic(&rows[5], "other", "a.js:84", "verified");
+        receive(client); // Superseded worker ID.
+        assert_eq!(console_rows(client), rows);
+        receive(client); // Other terminates.
+        assert!(!client.targets.contains_key(&other));
+        receive(client);
+        assert_eq!(console_rows(client), rows);
+        select(client, project, &[], &[]);
+        receive(client);
+        assert!(client.targets[&worker].acknowledged.is_empty());
+        receive(client); // Removed worker ID.
+        assert_eq!(console_rows(client), rows);
+    });
+}
+
+#[test]
+fn debug_breakpoint_identity_capacity() {
+    scenario("capacity", |client, project| {
+        for start in (1..=1025).step_by(256) {
+            let lines: Vec<u32> = (start..start + 256).collect();
+            select(client, project, &lines, &[]);
+            receive(client);
+            drained(client);
+            assert_eq!(client.targets[&None].acknowledged, client.breakpoints);
+            let rows = console_rows(client);
+            let last = start + 255;
+            assert_eq!(rows.len(), (last as usize).min(MAX_CONSOLE_LINES));
+            assert!(rows.iter().all(|row| row.len() <= MAX_TEXT));
+            let tail = rows.last().unwrap();
+            diagnostic(tail, "root", &format!("a.js:{last}"), "unverified");
+            assert!(tail.contains("遅延🦀"));
+            if start > 1 {
+                receive(client);
+                assert_eq!(console_rows(client), rows);
+            }
+        }
+    });
+}
