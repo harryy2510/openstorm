@@ -260,6 +260,7 @@ def breakpoint_peer(mode, project):
         root(b, [7])
         for _ in range(2):
             change(None, id=41, verified=True, line=83)
+        change(None, id=99, verified=False, reason="pending")
         step = request("next")
         assert step["arguments"] == {"threadId": 1}
         respond(step)

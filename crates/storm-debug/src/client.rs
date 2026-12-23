@@ -332,7 +332,39 @@ struct Target {
     ready: bool,
     replacement: Option<Replacement>,
     acknowledged: Breakpoints,
+    bindings: BTreeMap<PathBuf, HashMap<i64, Binding>>,
     dirty: VecDeque<PathBuf>,
+}
+
+struct Binding {
+    line: u32,
+    verified: bool,
+}
+
+fn report_breakpoint(
+    publish: &Publish,
+    session: Option<&str>,
+    path: &Path,
+    line: u32,
+    verified: bool,
+    point: &Value,
+) {
+    let target = session.unwrap_or("root");
+    let target = &target[..target.floor_char_boundary(128)];
+    let file = path.to_string_lossy();
+    let file = &file[file.ceil_char_boundary(file.len().saturating_sub(512))..];
+    let status = if verified { "verified" } else { "unverified" };
+    let reason = point["message"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| point["reason"].as_str())
+        .unwrap_or_default();
+    let mut row = format!("[{target}] {file}:{line} {status}");
+    if !reason.is_empty() {
+        row.push_str(" - ");
+        row.push_str(shorten(reason));
+    }
+    publish.console(&row.replace(['\r', '\n'], " "));
 }
 
 struct Replacement {
@@ -362,16 +394,58 @@ impl Target {
         }
     }
 
-    fn settle(&mut self, success: bool) {
+    fn settle(&mut self, success: bool, body: &Value, session: Option<&str>, publish: &Publish) {
         let sent = self.replacement.take().expect("matched replacement");
-        // A successful response may describe unverified breakpoints. The
-        // adapter still accepted the source replacement in that case.
-        if success {
-            if sent.lines.is_empty() {
-                self.acknowledged.remove(&sent.path);
-            } else {
-                self.acknowledged.insert(sent.path, sent.lines);
+        if !success {
+            return;
+        }
+        self.bindings.remove(&sent.path);
+        if sent.lines.is_empty() {
+            self.acknowledged.remove(&sent.path);
+            return;
+        }
+
+        // DAP returns one result per submitted line, in request order.
+        // An unverified line is still part of the accepted replacement.
+        let mut bindings = HashMap::new();
+        for (&line, point) in sent.lines.iter().zip(array(body, "breakpoints")) {
+            let Some(verified) = point["verified"].as_bool() else {
+                continue;
+            };
+            if !verified {
+                report_breakpoint(publish, session, &sent.path, line, false, point);
             }
+            if let Some(id) = point["id"].as_i64() {
+                bindings.insert(id, Binding { line, verified });
+            }
+        }
+        if !bindings.is_empty() {
+            self.bindings.insert(sent.path.clone(), bindings);
+        }
+        self.acknowledged.insert(sent.path, sent.lines);
+    }
+
+    fn changed(&mut self, point: &Value, session: Option<&str>, publish: &Publish) {
+        let Some(id) = point["id"].as_i64() else {
+            return;
+        };
+        let Some(verified) = point["verified"].as_bool() else {
+            return;
+        };
+        for (path, bindings) in &mut self.bindings {
+            let Some(binding) = bindings.get_mut(&id) else {
+                continue;
+            };
+            if binding.verified != verified {
+                binding.verified = verified;
+                let line = point["line"]
+                    .as_u64()
+                    .and_then(|line| u32::try_from(line).ok())
+                    .filter(|&line| line > 0)
+                    .unwrap_or(binding.line);
+                report_breakpoint(publish, session, path, line, verified, point);
+            }
+            break;
         }
     }
 
@@ -647,7 +721,7 @@ impl<'a> Client<'a> {
                     if target.replacement.as_ref().map(|sent| sent.seq) != Some(request_seq) {
                         return Ok(());
                     }
-                    target.settle(success);
+                    target.settle(success, &body, session.as_deref(), self.publish);
                     self.update_breakpoints(&session)?;
                 }
                 if success {
@@ -682,6 +756,11 @@ impl<'a> Client<'a> {
 
     fn event(&mut self, session: Option<String>, event: &str, body: Value) -> Result<(), Error> {
         match event {
+            "breakpoint" if body["reason"] == "changed" => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.changed(&body["breakpoint"], session.as_deref(), self.publish);
+                }
+            }
             "initialized" => {
                 if let Some(target) = self.targets.get_mut(&session) {
                     target.initialized = true;

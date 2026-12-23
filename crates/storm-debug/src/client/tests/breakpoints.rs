@@ -84,7 +84,18 @@ fn debug_breakpoint_recovery() {
                 assert_eq!(known, &accepted);
             }
             let failures = usize::from(mode != "unverified");
-            errors(client, failures);
+            let check = |client: &Client<'_>| {
+                if mode == "unverified" {
+                    let rows = console_rows(client);
+                    assert_eq!(rows.len(), 2);
+                    diagnostic(&rows[0], "root", "a.js:1", "unverified");
+                    diagnostic(&rows[1], "root", "a.js:3", "unverified");
+                    assert!(client.targets[&None].bindings.is_empty());
+                } else {
+                    errors(client, failures);
+                }
+            };
+            check(client);
             receive(client); // Reverse request excludes an unsolicited retry.
             let latest: &[u32] = if mode == "clear" { &[] } else { a };
             select(client, project, latest, &[7]);
@@ -92,7 +103,7 @@ fn debug_breakpoint_recovery() {
                 receive(client);
             }
             assert_eq!(client.targets[&None].acknowledged, client.breakpoints);
-            errors(client, failures);
+            check(client);
         });
     }
 
@@ -233,7 +244,32 @@ fn debug_breakpoint_progress() {
     churn(100);
 }
 
+fn binding_counts(target: &Target, sources: usize, lines: usize) {
+    assert_eq!(target.bindings.len(), sources);
+    let count: usize = target.bindings.values().map(HashMap::len).sum();
+    assert_eq!(count, lines);
+    assert!(sources <= 2 * MAX_SOURCES);
+    assert!(lines <= 2 * MAX_BREAKPOINTS);
+}
+
 fn churn(width: u32) {
+    let publish = Publish {
+        state: Arc::default(),
+        changed: async_channel::bounded(1).0,
+    };
+    let mut ids = 0..;
+    let mut settle = |target: &mut Target, success| {
+        let sent = target.replacement.as_ref().unwrap();
+        let points: Vec<_> = sent
+            .lines
+            .iter()
+            .map(|_| json!({"id": ids.next().unwrap(), "verified": true}))
+            .collect();
+        let body = json!({"breakpoints": points});
+        target.settle(success, &body, None, &publish);
+        let known = &target.acknowledged;
+        binding_counts(target, known.len(), known.values().map(BTreeSet::len).sum());
+    };
     let mut target = Target::default();
     let mut saturated = false;
     for index in 0..3 * MAX_SOURCES {
@@ -258,7 +294,7 @@ fn churn(width: u32) {
                 path: source,
                 lines,
             });
-            target.settle(adding);
+            settle(&mut target, adding);
         }
         let known = &target.acknowledged;
         assert!(known.len() <= 2 * MAX_SOURCES);
@@ -284,7 +320,7 @@ fn churn(width: u32) {
             path,
             lines,
         });
-        target.settle(true);
+        settle(&mut target, true);
     }
     assert_eq!(target.acknowledged, desired);
     assert!(target.dirty.is_empty());
@@ -329,6 +365,11 @@ fn debug_breakpoint_verification() {
         diagnostic(&resolved[1], "root", "a.js:83", "verified");
         receive(client);
         assert_eq!(console_rows(client), resolved);
+        receive(client); // Previously verified, now pending without a line.
+        let changed = console_rows(client);
+        assert_eq!(changed.len(), 3);
+        diagnostic(&changed[2], "root", "a.js:12", "unverified");
+        assert!(changed[2].contains("pending"));
         assert_eq!(client.breakpoints, selection);
         assert_eq!(client.targets[&None].acknowledged, selection);
 
@@ -379,6 +420,8 @@ fn debug_breakpoint_identity() {
         assert_eq!(client.targets[&other].acknowledged, initial);
         assert_eq!(client.targets[&worker].acknowledged, client.breakpoints);
         receive(client);
+        binding_counts(&client.targets[&worker], 1, 1);
+        binding_counts(&client.targets[&other], 1, 1);
         let rows = console_rows(client);
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[3], "A rejected");
@@ -388,11 +431,14 @@ fn debug_breakpoint_identity() {
         assert_eq!(console_rows(client), rows);
         receive(client); // Other terminates.
         assert!(!client.targets.contains_key(&other));
+        assert_eq!(client.targets.len(), 1);
+        binding_counts(&client.targets[&worker], 1, 1);
         receive(client);
         assert_eq!(console_rows(client), rows);
         select(client, project, &[], &[]);
         receive(client);
         assert!(client.targets[&worker].acknowledged.is_empty());
+        binding_counts(&client.targets[&worker], 0, 0);
         receive(client); // Removed worker ID.
         assert_eq!(console_rows(client), rows);
     });
@@ -408,6 +454,7 @@ fn debug_breakpoint_identity_capacity() {
             drained(client);
             assert_eq!(client.targets[&None].acknowledged, client.breakpoints);
             let rows = console_rows(client);
+            binding_counts(&client.targets[&None], 1, MAX_BREAKPOINTS);
             let last = start + 255;
             assert_eq!(rows.len(), (last as usize).min(MAX_CONSOLE_LINES));
             assert!(rows.iter().all(|row| row.len() <= MAX_TEXT));
