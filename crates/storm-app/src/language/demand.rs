@@ -462,3 +462,92 @@ async fn language_focus_demand(cx: &mut TestAppContext) {
     app.finish();
     other.finish();
 }
+
+async fn retire_startup(cx: &mut TestAppContext, close: bool, refocus: bool) {
+    cx.update(crate::init);
+    let mut other = Project::new(cx).await;
+    other.open("notes.txt", "");
+    let mut app = Project::new(cx).await;
+    app.owners();
+    let gate = listener(&app.root, "ready");
+    let (done, finished) = mpsc::channel();
+    app.update(|view, _| view.language.threaded_batch = Some(done));
+    let mut obsolete = app.request("a.ts").unwrap();
+    app.cx.run_until_parked();
+    expect(&gate, b"?");
+    let old = u32::try_from(app.events()[0][0].as_u64().unwrap()).unwrap();
+    let mut expected = vec![json!([old, "launch"]), json!([old, "initialize"])];
+    assert_eq!(app.events(), expected);
+    // Only the first peer sees the gate. It cannot receive a release from
+    // the replacement, even if the replacement launches too early.
+    fs::remove_file(app.root.join("ready")).unwrap();
+    app.edit("b.ts", UPDATED);
+    other.activate();
+    let started = std::time::Instant::now();
+    if close {
+        app.cx.update(|window, _| window.remove_window());
+    } else {
+        cx.update(crate::project_runtime::on_memory_pressure);
+        assert!(app.request("a.ts").is_none());
+    }
+    cx.run_until_parked();
+    other.cx.simulate_keystrokes("x");
+    other.cx.run_until_parked();
+    let path = other.root.join("notes.txt");
+    other.update(|view, cx| {
+        let buffer = view.editors[&path].read(cx).buffer();
+        assert_eq!(buffer.rope().to_string(), "x");
+    });
+    let fresh = refocus.then(|| {
+        app.activate();
+        app.request("a.ts").unwrap()
+    });
+    let budget = Duration::from_secs(2);
+    let result = finished.recv_timeout(budget.saturating_sub(started.elapsed()));
+    let Ok(complete) = result else {
+        // Clean up the old implementation only after recording the miss.
+        let _ = gate.send_to(b"!", app.root.join("release"));
+        if let Ok(complete) = finished.recv_timeout(IO_TIMEOUT) {
+            complete();
+            cx.run_until_parked();
+        }
+        panic!("initialize still blocked two seconds after retirement");
+    };
+    assert!(started.elapsed() < budget);
+    reaped(old);
+    assert_eq!(app.events(), expected);
+    assert!(obsolete.try_recv().is_err());
+    complete();
+    cx.run_until_parked();
+    if let Some(reply) = fresh {
+        let new = app.answer("a.ts", reply);
+        assert_ne!(new, old);
+        expected.extend(startup(new, UPDATED));
+        expected.push(json!([new, "hover", "a.ts"]));
+    } else if !close {
+        app.update(|view, _| {
+            assert!(!view.runtime.active);
+            assert!(!view.language.has_work());
+        });
+    }
+    assert_eq!(app.events(), expected);
+    if !close {
+        app.finish();
+    }
+    other.finish();
+}
+
+#[gpui_kit::test]
+async fn language_suspend_startup(cx: &mut TestAppContext) {
+    retire_startup(cx, false, true).await;
+}
+
+#[gpui_kit::test]
+async fn language_suspend_startup_inactive(cx: &mut TestAppContext) {
+    retire_startup(cx, false, false).await;
+}
+
+#[gpui_kit::test]
+async fn language_suspend_startup_close(cx: &mut TestAppContext) {
+    retire_startup(cx, true, false).await;
+}

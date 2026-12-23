@@ -11,7 +11,7 @@ use std::{
 use gpui_kit::{App, AppContext as _, Context, Task};
 use storm_buffer::{Rope, Snapshot};
 use storm_lsp::{
-    DocumentRequest, ProjectSession,
+    DocumentRequest, ProjectSession, StartupStop,
     lsp_types::{PositionEncodingKind, TextDocumentPositionParams, request::Request},
 };
 
@@ -84,6 +84,7 @@ pub(super) struct ProjectLanguage {
     pending: BTreeMap<PathBuf, Option<Snapshot>>,
     requests: VecDeque<LanguageJob>,
     stopped: Arc<AtomicBool>,
+    startup: Arc<StartupStop>,
     sync_on_focus: bool,
     #[cfg(test)]
     pub(super) hold_sync: Option<futures::channel::oneshot::Receiver<()>>,
@@ -112,6 +113,7 @@ impl ProjectLanguage {
 
     pub(super) fn stop(&mut self, cx: &mut App) {
         self.stopped.store(true, Ordering::Release);
+        self.startup.stop();
         if let Some(server) = self.server.take() {
             cx.background_spawn(async move {
                 let _ = server.shutdown(IO_TIMEOUT);
@@ -162,6 +164,7 @@ impl MainWindow {
         self.language.pending.clear();
         // Dropping a queued sender can wake the Problems worker immediately.
         self.language.stopped.store(true, Ordering::Release);
+        self.language.startup.stop();
         self.language.requests.clear();
         if let Some(server) = self.language.server.take() {
             self.retire_language(server, cx);
@@ -182,6 +185,7 @@ impl MainWindow {
     pub(super) fn resume_project_language(&mut self, cx: &mut Context<Self>) {
         if self.language.stopped.load(Ordering::Acquire) {
             self.language.stopped = Arc::default();
+            self.language.startup = Arc::default();
         }
         let resume = std::mem::take(&mut self.language.sync_on_focus);
         if resume || self.language.has_work() {
@@ -321,6 +325,7 @@ impl MainWindow {
         let demand = !requests.is_empty() || changes.values().any(Option::is_some);
         let stopped = Arc::clone(&self.language.stopped);
         let invalidated = Arc::clone(&stopped);
+        let startup = Arc::clone(&self.language.startup);
         let work = async move {
             let reused = current.is_some();
             #[cfg(all(test, unix))]
@@ -344,10 +349,11 @@ impl MainWindow {
                 None if changes.values().any(Option::is_some)
                     && !stopped.load(Ordering::Acquire) =>
                 {
-                    ProjectSession::start(
+                    ProjectSession::start_until(
                         &configuration.executable,
                         &configuration.root,
                         IO_TIMEOUT,
+                        &startup,
                     )?
                 }
                 None => return Ok(None),
