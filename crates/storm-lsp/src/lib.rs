@@ -91,6 +91,60 @@ impl ServerNotification {
 
 type Reply = Result<Value, Error>;
 
+/// One generation of project startup. Stop only wakes the worker. The worker
+/// owns the session and remains responsible for reaping and joining.
+#[derive(Default)]
+pub struct StartupStop(Mutex<StartupState>);
+
+#[derive(Default)]
+struct StartupState {
+    stopped: bool,
+    wake: Option<SyncSender<Reply>>,
+}
+
+impl StartupStop {
+    pub fn stop(&self) {
+        let mut state = self.0.lock().expect("startup lock");
+        state.stopped = true;
+        if let Some(wake) = state.wake.take() {
+            let _ = wake.try_send(Err(Error::Closed));
+        }
+    }
+
+    fn wait(
+        &self,
+        pending: Pending<lsp_types::InitializeResult>,
+        timeout: Duration,
+    ) -> Result<lsp_types::InitializeResult, Error> {
+        // A missing sender means the reader has already taken the reply.
+        let wake = pending
+            .state
+            .lock()
+            .expect("LSP state lock")
+            .pending
+            .get(&pending.id)
+            .cloned();
+        #[cfg(all(test, unix))]
+        shutdown::registration(false);
+        {
+            let mut state = self.0.lock().expect("startup lock");
+            if state.stopped {
+                return Err(Error::Closed);
+            }
+            state.wake = wake;
+        }
+        #[cfg(all(test, unix))]
+        shutdown::registration(true);
+        let result = pending.wait(timeout);
+        let mut state = self.0.lock().expect("startup lock");
+        state.wake = None;
+        if state.stopped {
+            return Err(Error::Closed);
+        }
+        result
+    }
+}
+
 #[derive(Default)]
 struct State {
     closed: bool,
@@ -200,9 +254,17 @@ impl Session {
         params: lsp_types::InitializeParams,
         timeout: Duration,
     ) -> Result<lsp_types::InitializeResult, Error> {
-        let result = self
-            .request::<lsp_types::request::Initialize>(params)?
-            .wait(timeout)?;
+        self.initialize_until(params, timeout, &StartupStop::default())
+    }
+
+    fn initialize_until(
+        &self,
+        params: lsp_types::InitializeParams,
+        timeout: Duration,
+        stop: &StartupStop,
+    ) -> Result<lsp_types::InitializeResult, Error> {
+        let pending = self.request::<lsp_types::request::Initialize>(params)?;
+        let result = stop.wait(pending, timeout)?;
         self.notify::<lsp_types::notification::Initialized>(lsp_types::InitializedParams {})?;
         Ok(result)
     }
@@ -244,7 +306,13 @@ impl Session {
             id,
             receiver,
             state: Arc::clone(&self.state),
-            out: Arc::downgrade(&self.out),
+            // Drop must still remove the ID, but initialize cannot be cancelled
+            // on the wire before the server replies.
+            out: if method == lsp_types::request::Initialize::METHOD {
+                std::sync::Weak::new()
+            } else {
+                Arc::downgrade(&self.out)
+            },
             result: PhantomData,
         })
     }

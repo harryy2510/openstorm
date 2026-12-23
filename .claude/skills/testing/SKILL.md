@@ -363,3 +363,7 @@ In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_t
 ## Run discovery cancellation (T253)
 
 Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
+
+## Interrupting language startup (T267)
+
+Observe requests before enqueue to catch cancellation even if teardown wins the race with the writer. Gate each side of wait registration separately and publish the PID by rename after the peer reads initialize. Keep a descendant holding both pipes until the worker has checked the PID and both joins (`crates/storm-lsp/src/shutdown.rs:162-251`, `held_server.py:42-76`). Match the initialize method via lsp-types 0.97.0 `src/request.rs:218-224`.

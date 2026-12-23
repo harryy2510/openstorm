@@ -28,7 +28,8 @@ assert os.get_blocking(0) and os.get_blocking(1)
 mode = Path("mode").read_text()
 if mode in ("silent", "init-error"):
     request = receive("initialize")
-    Path("received").write_text(str(os.getpid()))
+    Path("pid").write_text(str(os.getpid()))
+    Path("pid").rename("received")
     if mode == "init-error":
         body = json.dumps({"jsonrpc": "2.0", "id": request,
                            "error": {"code": -32603, "message": "failed"}}).encode()
@@ -37,20 +38,21 @@ if mode in ("silent", "init-error"):
     signal.pause()
     sys.exit(1)
 
+hold_both = mode in ("full", "held-init")
 if not os.fork():
     signal.alarm(30)
-    if mode != "full":
+    if not hold_both:
         os.close(0)
     Path("held").touch()
     while Path("mode").exists() and not Path("release").exists():
         if Path("probe").exists():
             os.fstat(1)
-            if mode == "full":
+            if hold_both:
                 os.fstat(0)
             Path("alive").touch()
         time.sleep(0.01)
     os.close(1)
-    if mode == "full":
+    if hold_both:
         os.close(0)
     Path("released").touch()
     os._exit(0)
@@ -62,6 +64,10 @@ if mode == "graceful":
     receive("exit")
     Path("exit").touch()
 else:
+    if mode == "held-init":
+        receive("initialize")
+        Path("pid").write_text(str(os.getpid()))
+        Path("pid").rename("received")
     if mode == "partial":
         receive("test/defer")
         os.write(1, b"Content-Length: 100\r\n\r\n{")

@@ -20,7 +20,7 @@ use lsp_types::{
 };
 use serde_json::json;
 
-use crate::{Cancellation, Error, Pending, Session};
+use crate::{Cancellation, Error, Pending, Session, StartupStop};
 
 /// One type server and the documents it knows about, owned by a project worker.
 pub struct ProjectSession {
@@ -166,6 +166,24 @@ impl ProjectSession {
     }
 
     fn initialize(session: Session, root: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::initialize_until(session, root, timeout, &StartupStop::default())
+    }
+
+    pub fn start_until(
+        executable: &Path,
+        root: &Path,
+        timeout: Duration,
+        stop: &StartupStop,
+    ) -> Result<Self, Error> {
+        Self::initialize_until(Session::start(executable, root)?, root, timeout, stop)
+    }
+
+    fn initialize_until(
+        session: Session,
+        root: &Path,
+        timeout: Duration,
+        stop: &StartupStop,
+    ) -> Result<Self, Error> {
         let root = url::Url::from_directory_path(root).map_err(|()| invalid_path())?;
         let params: InitializeParams = serde_json::from_value(json!({
             "rootUri": root.as_str(),
@@ -186,7 +204,7 @@ impl ProjectSession {
                 }
             }
         }))?;
-        let capabilities = session.initialize(params, timeout)?.capabilities;
+        let capabilities = session.initialize_until(params, timeout, stop)?.capabilities;
         let encoding = capabilities
             .position_encoding
             .clone()
