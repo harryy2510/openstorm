@@ -106,16 +106,16 @@ impl Prepared {
         }
     }
 
-    pub fn row(&mut self, display: usize, line: ColoredLine, gutter: Option<usize>) {
-        let trace = line.trace.unwrap();
-        let (glyphs, ink) = trace.ink.into_inner();
+    pub fn row(&mut self, display: usize, line: &ColoredLine, gutter: Option<usize>) {
+        let trace = line.trace.as_ref().unwrap();
+        let (glyphs, ink) = trace.ink.take();
         self.sample.rows.push(PaintedRow {
             display,
             source: trace.source,
             bytes: trace.bytes,
             text: trace.text,
             gutter,
-            colors: line.colors,
+            colors: line.colors.clone(),
             glyphs,
             output: ink.finish(),
         });

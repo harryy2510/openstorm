@@ -11,8 +11,25 @@ struct Step {
     clock_reads: u64,
     text: [u64; 2],
     gutter: [u64; 2],
+    reused: u64,
     jobs: [u64; 2],
     gap_jobs: [u64; 2],
+}
+
+impl Step {
+    fn rows_accounted_for(&self) -> bool {
+        let [start, end] = self.after;
+        if end <= start || end > 10001 {
+            return false;
+        }
+        // Every newly exposed row needs both calls. An overlapping row
+        // either needs both again or supplied both objects from the cache.
+        let overlap = end.min(self.before[1]).saturating_sub(start) as u64;
+        let exposed = (end - start) as u64 - overlap;
+        self.text == self.gutter
+            && self.text[0] == exposed
+            && self.text[1].checked_add(self.reused) == Some(overlap)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -47,6 +64,7 @@ impl Trace {
                     || step.phases_ns != [0; 3]
                     || step.text != [0; 2]
                     || step.gutter != [0; 2]
+                    || step.reused != 0
                     || step.jobs != [0; 2]
                     || step.gap_jobs != [0; 2])
             {
@@ -67,7 +85,7 @@ impl Trace {
             if step.residual_ns.is_none()
                 || total != Some(ns)
                 || frames.next().copied() != Some((ns / 1000) as f64 / 1000.)
-                || (self.enabled && (step.clock_reads < 6 || step.text == [0; 2]))
+                || (self.enabled && (step.clock_reads < 6 || !step.rows_accounted_for()))
             {
                 return false;
             }
@@ -103,6 +121,9 @@ fn scroll_work_steps() {
     trace.steps[1].clock_reads = 1;
     assert!(!valid(&trace));
     trace.steps[1].clock_reads = 0;
+    trace.steps[1].reused = 1;
+    assert!(!valid(&trace));
+    trace.steps[1].reused = 0;
     trace.steps[1].phases_ns = [u64::MAX, 1, 0];
     assert!(!valid(&trace));
     trace.steps[1].phases_ns = [0; 3];
@@ -110,6 +131,63 @@ fn scroll_work_steps() {
     assert!(!valid(&trace));
     trace.overflow = false;
     trace.steps.pop();
+    assert!(!valid(&trace));
+}
+
+#[test]
+fn scroll_work_reuse_through_eof() {
+    let range = |i: usize| [i * 10, (i * 10 + 36).min(10001)];
+    let mut trace = Trace {
+        enabled: true,
+        clamp: range(1000),
+        steps: (0..1000)
+            .map(|index| {
+                let (calls, reused) = match index {
+                    0 => ([10, 26], 0),
+                    1 => ([10, 4], 22),
+                    996 => ([5, 0], 26),
+                    997 => ([0, 0], 21),
+                    998 => ([0, 0], 11),
+                    999 => ([0, 0], 1),
+                    _ => ([10, 0], 26),
+                };
+                Step {
+                    index,
+                    before: range(index),
+                    after: range(index + 1),
+                    elapsed_ns: Some(1999),
+                    phases_ns: [100, 200, 300],
+                    residual_ns: Some(1399),
+                    clock_reads: 6,
+                    text: calls,
+                    gutter: calls,
+                    reused,
+                    ..Step::default()
+                }
+            })
+            .collect(),
+        ..Trace::default()
+    };
+    let valid = |t: &Trace| t.valid(&[0.001; 1000], 0.);
+    assert!(valid(&trace));
+    for (index, text, gutter, reused) in [
+        (999, [0, 0], [0, 0], 0),
+        (998, [0, 0], [0, 0], 10),
+        (997, [0, 1], [0, 1], 21),
+        (996, [0, 0], [0, 0], 31),
+        (996, [5, 0], [4, 0], 26),
+        (1, [10, 3], [10, 4], 22),
+        (1, [10, 4], [10, 3], 22),
+        (1, [10, 4], [10, 4], u64::MAX),
+    ] {
+        let original = trace.steps[index].clone();
+        trace.steps[index].text = text;
+        trace.steps[index].gutter = gutter;
+        trace.steps[index].reused = reused;
+        assert!(!valid(&trace), "step {index}");
+        trace.steps[index] = original;
+    }
+    trace.steps[999].clock_reads = 5;
     assert!(!valid(&trace));
 }
 
@@ -159,19 +237,24 @@ mod comparison {
         }
         let totals = groups.map(|group| {
             let mut phases = [0_u128; 4];
+            let mut reused = 0_u128;
             let mut counts = [[0_u128; 2]; 4];
             for s in &group {
                 for (sum, ns) in phases.iter_mut().zip(s.phases_ns) {
                     *sum += u128::from(ns);
                 }
                 phases[3] += u128::from(s.residual_ns.unwrap());
+                reused += u128::from(s.reused);
                 let pairs = [s.text, s.gutter, s.jobs, s.gap_jobs];
                 for (sum, pair) in counts.iter_mut().zip(pairs) {
                     sum[0] += u128::from(pair[0]);
                     sum[1] += u128::from(pair[1]);
                 }
             }
-            json!({"frames": group.len(), "phase_totals_ns": phases, "counts": counts})
+            json!({
+                "frames": group.len(), "phase_totals_ns": phases,
+                "counts": counts, "reused": reused,
+            })
         });
         Value::from(totals)
     }
@@ -292,6 +375,7 @@ mod comparison {
                 residual_ns: Some(ms * 1_000_000 - 6 * n),
                 text: [n, 2 * n],
                 gutter: [3 * n, 4 * n],
+                reused: 9 * n,
                 jobs: [5 * n, 6 * n],
                 gap_jobs: [7 * n, 8 * n],
                 ..Step::default()
@@ -313,10 +397,12 @@ mod comparison {
                 "on_time_and_late": [
                     {
                         "frames": 2, "phase_totals_ns": [3*k, 6*k, 9*k, residual],
+                        "reused": 27*k,
                         "counts": [[3*k, 6*k], [9*k, 12*k], [15*k, 18*k], [21*k, 24*k]],
                     },
                     {
                         "frames": 1, "phase_totals_ns": [5*k, 10*k, 15*k, 9_000_000 - 30*k],
+                        "reused": 45*k,
                         "counts": [[5*k, 10*k], [15*k, 20*k], [25*k, 30*k], [35*k, 40*k]],
                     },
                 ],
