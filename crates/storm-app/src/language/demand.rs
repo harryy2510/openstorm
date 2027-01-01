@@ -210,6 +210,8 @@ impl Project {
     }
 }
 
+mod pressure;
+
 fn reaped(pid: u32) {
     let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
     assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));

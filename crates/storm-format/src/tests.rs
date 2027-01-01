@@ -689,3 +689,101 @@ fn a_changed_line_between_unique_lines_is_found_as_one_edit() {
     assert!(list[0].start >= "one\ntwo\n".len());
     assert!(list[0].end <= "one\ntwo\nthree\n".len());
 }
+
+#[test]
+fn selection_uses_document_bytes_and_rejects_uncertain_ranges() {
+    let source = "π({a:1});";
+    let language = Language::TypeScript;
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let select = |range| format_selection(source, range, language, &options, &cancel);
+    let edit = select(3..8).unwrap().unwrap();
+    assert_eq!(apply_edits(source, &[edit]), "π({ a: 1 });");
+    assert_eq!(select(1..8), Ok(None));
+    assert_eq!(select(3..9), Ok(None));
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(select(3..8), Err(FormatError::Cancelled));
+}
+
+#[test]
+fn selection_declines_deep_expression_trees() {
+    let source = format!("send(a+b);{}x;", "x+".repeat(10_000));
+    let language = Language::JavaScript;
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let result = format_selection(&source, 5..8, language, &options, &cancel);
+    assert_eq!(result, Ok(None));
+}
+
+#[test]
+fn selection_bounds_type_and_jsx_chains() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    for depth in [3, 100_000] {
+        let dots = ".B".repeat(depth);
+        for neighbor in [
+            format!("type T = number{};", "[]".repeat(depth)),
+            format!("type T = A{dots};"),
+            format!(r#"type T = import("m").A{dots};"#),
+            format!("const el = <A{dots} />;"),
+        ] {
+            let source = format!("send(a+b); {neighbor}");
+            let edit = format_selection(&source, 5..8, Language::Tsx, &options, &cancel).unwrap();
+            if depth == 3 {
+                let actual = apply_edits(&source, &[edit.unwrap()]);
+                assert_eq!(actual, format!("send(a + b); {neighbor}"));
+            } else {
+                assert_eq!(edit, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_bounds_parser_recursion() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let language = Language::JavaScript;
+    for depth in [3, 256, 1_000_000] {
+        for expression in [
+            format!("{}y", "!".repeat(depth)),
+            format!("{}y{}", "(".repeat(depth), ")".repeat(depth)),
+        ] {
+            let neighbor = format!("const x = {expression};");
+            let source = format!("send(a+b); {neighbor}");
+            let edit = format_selection(&source, 5..8, language, &options, &cancel).unwrap();
+            if depth == 3 {
+                let actual = apply_edits(&source, &[edit.unwrap()]);
+                assert_eq!(actual, format!("send(a + b); {neighbor}"));
+            } else {
+                assert_eq!(edit, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_declines_hidden_hashbang_code() {
+    let options = FormatOptions::default();
+    let cancel = AtomicBool::new(false);
+    let select = |source: &str| {
+        let start = source.find("a+b").unwrap();
+        let range = start..start + 3;
+        format_selection(source, range, Language::JavaScript, &options, &cancel).unwrap()
+    };
+    let unary = "!".repeat(1_000_000);
+    for separator in ['\r', '\u{2028}', '\u{2029}'] {
+        let source = format!("#!/usr/bin/env node{separator}const x = {unary}y;\nsend(a+b);");
+        assert_eq!(select(&source), None);
+        assert_eq!(select(&format!("\u{feff}{source}")), None);
+    }
+    let html = format!("<!-- comment\rconst x = {unary}y;\nsend(a+b);");
+    assert_eq!(select(&html), None);
+    for eol in ["\n", "\r\n"] {
+        let source = format!("#!/usr/bin/env node{eol}const x = !!!y;{eol}send(a+b);");
+        let plus = source.find('+').unwrap();
+        let edit = select(&source).unwrap();
+        let actual = (edit.start, edit.end, edit.text.as_str());
+        assert_eq!(actual, (plus, plus + 1, " + "));
+    }
+}

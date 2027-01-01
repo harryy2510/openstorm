@@ -460,4 +460,5 @@ async fn smoke(cx: &mut TestAppContext, source: Option<Source>) {
     }
 }
 
+mod sources;
 mod watches;

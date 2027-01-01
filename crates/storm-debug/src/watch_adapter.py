@@ -72,6 +72,35 @@ def gate(name):
         time.sleep(0.005)
 
 
+def adapter_source():
+    for reference, value in [(1, "live"), (2147483647, "edited")]:
+        send("event", event="stopped", sessionId="worker", body={"threadId": 1})
+        stack = read("stackTrace")
+        respond(stack, stackFrames=[
+            dict(id=9, name="live", line=2, column=3,
+                 source=dict(path=str(Path("disk.js").resolve()), sourceReference=reference)),
+            dict(id=4, name="caller", line=1, column=3,
+                 source=dict(path=str(Path("debug.cjs").resolve()))),
+        ])
+        scopes = read("scopes")
+        assert scopes["arguments"]["frameId"] == 9
+        respond(scopes, scopes=[dict(name="Local", variablesReference=3)])
+        # The panel may submit its watch after the scopes reply.
+        requests = {}
+        for _ in range(2):
+            request = frame()
+            assert request["type"] == "request" and request["sessionId"] == "worker"
+            requests[request["command"]] = request
+        watch = requests["evaluate"]
+        assert watch["arguments"] == {"expression": "x", "frameId": 9, "context": "watch"}
+        respond(watch, result=value)
+        variables = requests["variables"]
+        assert variables["arguments"]["variablesReference"] == 3
+        respond(variables, variables=[dict(name="x", value=value)])
+        if reference == 1:
+            gate("reply-0")
+
+
 def mounted():
     for session, launch in [(None, "launch"), ("worker", "attach")]:
         respond(read("initialize", session))
@@ -81,7 +110,18 @@ def mounted():
         if session is None:
             send("request", command="attachedChildSession",
                  arguments={"config": {"sessionId": "worker"}})
-    pause()
+    if Path("disk.js").exists():
+        adapter_source()
+    else:
+        pause()
+        watch_replies()
+    output("complete")
+    for session in ["worker", None]:
+        respond(read("disconnect", session))
+    sys.stdin.buffer.read()
+
+
+def watch_replies():
     if Path("progress").exists():
         names = ["w" + str(i) for i in range(15)] + ["é" * 512]
         requests = batch(names)
@@ -94,10 +134,6 @@ def mounted():
             request, = batch(["x"])
             gate(f"reply-{i}")
             result(request, value, i != 1)
-    output("complete")
-    for session in ["worker", None]:
-        respond(read("disconnect", session))
-    sys.stdin.buffer.read()
 
 
 def coalescing():
