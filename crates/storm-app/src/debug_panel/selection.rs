@@ -459,3 +459,5 @@ async fn smoke(cx: &mut TestAppContext, source: Option<Source>) {
         selection.assert_calls(&run.root);
     }
 }
+
+mod watches;

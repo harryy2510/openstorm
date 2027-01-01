@@ -315,6 +315,40 @@ fn request_quit(cx: &mut App) {
     cx.quit();
 }
 
+// Inspect every owner before starting even an unrelated write. Splits share
+// one entry in editors, but two windows can own the same absolute path.
+fn preflight_quit(windows: &[WindowHandle<MainWindow>], cx: &mut App) -> bool {
+    let mut owners = HashMap::new();
+    for handle in windows {
+        let Ok(view) = handle.read(cx) else {
+            return false;
+        };
+        for (path, owner) in &view.editors {
+            if owner.read(cx).has_unsaved_changes(cx)
+                && let Some(previous) = owners.insert(path, owner.entity_id())
+                && previous != owner.entity_id()
+            {
+                let detail = format!(
+                    "{} has unsaved changes in multiple windows. Resolve the copies and quit again.",
+                    path.display()
+                );
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _prompt = window.prompt(
+                        PromptLevel::Warning,
+                        "Could not save before quitting.",
+                        Some(&detail),
+                        &["OK"],
+                        cx,
+                    );
+                });
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn quit(cx: &mut App) {
     if cx.try_global::<QuitState>() == Some(&QuitState::Prompt) {
         return;
@@ -359,8 +393,13 @@ fn quit(cx: &mut App) {
         };
         cx.update(|cx| match answer {
             Some(0) => {
+                let windows = open_windows(cx);
+                if !preflight_quit(&windows, cx) {
+                    cx.set_global(QuitState::Idle);
+                    return;
+                }
                 let mut writes = CloseWrites::default();
-                for handle in open_windows(cx) {
+                for handle in windows {
                     handle
                         .update(cx, |view, _, cx| view.save_for_close(&mut writes, cx))
                         .ok();
@@ -451,7 +490,7 @@ fn ensure_watcher(cx: &mut App) -> bool {
     if cx.is_test() {
         return false;
     }
-    let (events, mut receiver) = mpsc::unbounded::<Vec<FileChange>>();
+    let (events, receiver) = mpsc::unbounded::<Vec<FileChange>>();
     let (sender, requests) = std::sync::mpsc::channel();
     if let Err(error) = std::thread::Builder::new()
         .name("storm-watch-registration".into())
@@ -461,20 +500,33 @@ fn ensure_watcher(cx: &mut App) -> bool {
         return false;
     }
     cx.set_global(AppWatcher(sender));
+    dispatch_changes(receiver, cx);
+    true
+}
+
+fn dispatch_changes(mut receiver: mpsc::UnboundedReceiver<Vec<FileChange>>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(batch) = receiver.next().await {
             cx.update(|cx| apply_changes(&batch, cx));
         }
     })
     .detach();
-    true
 }
 
 /// Hands one batch of file changes to every open window.
 fn apply_changes(batch: &[FileChange], cx: &mut App) {
+    let arrival = perf::watch::arrival(batch.len());
     for handle in open_windows(cx) {
         handle
-            .update(cx, |view, _, cx| view.apply_changes(batch, cx))
+            .update(cx, |view, _, cx| {
+                let entry = arrival
+                    .as_ref()
+                    .map(|a| a.enter(handle.window_id().as_u64()));
+                view.apply_changes(batch, cx);
+                if let Some(entry) = entry {
+                    entry.returned();
+                }
+            })
             .ok();
     }
 }
@@ -1430,7 +1482,14 @@ impl MainWindow {
 
     fn apply_changes(&mut self, changes: &[FileChange], cx: &mut Context<Self>) {
         self.git_files_changed(changes, cx);
-        if !changes.is_empty() {
+        // The watcher broadcasts every root. A new importer anywhere below
+        // this project matters, even inside another open project.
+        if changes.iter().any(|change| {
+            self.tree
+                .as_ref()
+                .is_none_or(|tree| change.path.starts_with(tree.root()))
+                || self.editors.contains_key(&change.path)
+        }) {
             self.refactor_files_changed();
         }
         if let Some((find, _)) = &self.project_find {

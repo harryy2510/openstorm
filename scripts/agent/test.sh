@@ -24,10 +24,14 @@ check() { # check <name> <expected> <actual>
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+python3 -IB "$here/../perf/startup-pairs/callback_test.py" -v || exit 1
+rustc --edition=2024 --test "$here/../perf/startup-pairs/callback_clock.rs" -o "$tmp/callback-clock" || exit 1
+"$tmp/callback-clock" || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_driver.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/test_round_driver.py" -v || exit 1
 
 # Find visit controls use the disposable observer without launching apps.
+python3 -IB "$here/../perf/find-editor/test_driver.py" -v || exit 1
 rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
 "$tmp/read-visits" || exit 1
 rustc --edition=2024 --test "$here/../perf/scroll-partial/delivery.rs" -o "$tmp/delivery" || exit 1
@@ -43,15 +47,19 @@ python3 -IB "$here/../perf/find-isolation/test_visit_binding.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_visits.py" -v || exit 1
 python3 -IB "$here/../perf/find-editor/test_binding.py" -v || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_typing_binding.py" -v || exit 1
+python3 -IB "$here/../perf/startup-pairs/reader_test.py" -v || exit 1
 python3 -IB "$here/../perf/find-isolation/test_capture.py" -v || exit 1
 
 python3 -B "$here/../reference/inputs/test_inputs.py" || exit 1
 python3 -IB "$here/../perf/editor-order/test_prefix.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-archive/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/tests.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-history/tests.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-partial/test_report.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-syntax/report.py" -v -k scroll_isolation_pairs || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_tail.py" -v || exit 1
+python3 -IB "$here/../perf/startup-pairs/balance_test.py" -v || exit 1
+python3 -IB "$here/../perf/startup-pairs/capture_test.py" -v || exit 1
 python3 -IB "$here/../perf/typing-pairs/test_collect.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-live/test_timeline.py" -v || exit 1
 rustc --edition=2024 "$here/../perf/scroll-live/record_controls.rs" -o "$tmp/live-record" || exit 1
@@ -67,6 +75,12 @@ python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
 (
   cd "$here/../.." || exit 1
   REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
+) || exit 1
+
+# T138 synthetic exports only, including after the one-shot capture.
+(
+  cd "$here/../.." || exit 1
+  REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_transport.py -v
 ) || exit 1
 
 # Run the viewport reuse controls without launching a capture.

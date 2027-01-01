@@ -139,6 +139,7 @@ fn reading(at: Instant, cpu: impl Fn(ClockId) -> Duration) -> Reading {
 }
 
 struct Record {
+    bounds: [Instant; 2],
     elapsed: Duration,
     thread: Duration,
     process: Duration,
@@ -179,6 +180,7 @@ fn bracket<T>(
     let mut state = jobs.lock().unwrap();
     let end = clock();
     let record = Record {
+        bounds: [start.at, end.at],
         elapsed: end.at - start.at,
         thread: end.thread.saturating_sub(start.thread),
         process: end.process.saturating_sub(start.process),
@@ -187,9 +189,9 @@ fn bracket<T>(
     (result, record)
 }
 
-pub(super) fn measure<T>(search: impl FnOnce() -> T) -> (T, String) {
+pub(super) fn measure<T>(search: impl FnOnce() -> T) -> (T, (String, [Instant; 2])) {
     let (result, record) = bracket(&JOBS, read, search);
-    (result, record.line())
+    (result, (record.line(), record.bounds))
 }
 
 #[cfg(test)]
