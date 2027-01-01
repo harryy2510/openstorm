@@ -17,6 +17,8 @@ mod discovery;
 mod discovery_cancel;
 #[cfg(test)]
 mod frame_fields;
+#[cfg(test)]
+mod name_groups;
 mod session;
 #[cfg(test)]
 mod source_path;

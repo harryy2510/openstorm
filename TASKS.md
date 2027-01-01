@@ -1926,6 +1926,7 @@ Start both independently on main. One PR each under about 800 changed lines. Lin
 Start T217 and T218 independently. Each gets one ready PR under about 800 changed lines. Link named Linux and macOS Actions results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve all review, D14, D15, workload and reference gates. Retain T218 results alongside T59's launches on the T66 candidate. T67 still requires T66 and two weeks of owner use.
 
 ### T217 Recognize balanced groups in a proposed Run receiver name
+- status: done
 - status: blocked
 - needs: T209, T213
 - crates: storm-run (lib.rs test declaration and name_groups.rs only)
