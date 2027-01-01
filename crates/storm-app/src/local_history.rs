@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use futures::channel::mpsc;
 use gpui_kit::{AppContext as _, Context, Entity};
 use storm_buffer::Snapshot;
 use storm_editor::Editor;
@@ -27,8 +28,14 @@ pub(super) struct LocalHistory {
     database: PathBuf,
     state: Mutex<State>,
     committed: AtomicBool,
+    list: Mutex<Option<ListUpdates>>,
     #[cfg(test)]
     move_waiting: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
+}
+
+struct ListUpdates {
+    path: PathBuf,
+    sender: mpsc::Sender<()>,
 }
 
 #[derive(Default)]
@@ -67,6 +74,7 @@ impl LocalHistory {
             database: History::database_path(directory, root),
             state: Mutex::default(),
             committed: AtomicBool::new(false),
+            list: Mutex::default(),
             #[cfg(test)]
             move_waiting: Default::default(),
         }
@@ -159,6 +167,14 @@ impl LocalHistory {
         self.store(state)?.moved(source, destination, removed)
     }
 
+    fn watch_versions(&self, path: PathBuf) -> mpsc::Receiver<()> {
+        // One sender reserves one slot. Never take the store lock on GPUI.
+        let (sender, receiver) = mpsc::channel(0);
+        let mut list = self.list.lock().unwrap_or_else(|error| error.into_inner());
+        *list = Some(ListUpdates { path, sender });
+        receiver
+    }
+
     fn saved(&self, snapshot: &Snapshot, path: &Path) -> storm_history::Result<()> {
         let Some(relative) = self.relative(path) else {
             return Ok(());
@@ -169,7 +185,16 @@ impl LocalHistory {
         let mut bytes = Vec::with_capacity(snapshot.len_bytes());
         snapshot.write_to(&mut bytes)?;
         self.with_history(|history| {
-            history.saved(relative, &bytes)?;
+            let saved = history.saved(relative, &bytes)?.is_some();
+            if saved {
+                let mut list = self.list.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(updates) = list.as_mut()
+                    && updates.path == relative
+                {
+                    // A full channel already has a refresh pending. A closed panel needs none.
+                    let _ = updates.sender.try_send(());
+                }
+            }
             if missing(path) {
                 history.deleted(relative)?;
             }
