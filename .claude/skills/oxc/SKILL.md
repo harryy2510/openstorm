@@ -84,3 +84,7 @@ A watcher replacement and two deferred batches can both leave just a Modified ev
 At the pinned revision, `TemplateLiteral::single_quasi` returns the cooked JSStr only for a single quasi (`crates/oxc_ast/src/ast_impl/js.rs:675-689`). Use the same character limit as for quoted names. Vitest passes string names through unchanged ([v3.2.4](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L821-L827)).
 
 Oxc can leave a value reference to a type import unresolved (`crates/oxc_semantic/src/builder.rs:831-853`, `crates/oxc_syntax/src/symbol.rs:141-143,237-239`). Before treating it as a global, check `get_root_binding` and `symbol_flags` (`crates/oxc_semantic/src/scoping.rs:1010,454`) for `is_type_import` (`crates/oxc_syntax/src/symbol.rs:210`).
+
+## Vitest modifier chains
+
+Walk static members through `get_inner_expression` (pinned `crates/oxc_ast/src/ast_impl/js.rs:239-249`) before resolving the binding. Keep every restriction until the imported or global name is known. Vitest v3.2.4 exposes [shuffle on suites](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L655-L658) and [fails on tests](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L794-L797). Count both before the marker cutoff because [line selection can match multiple declarations](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/utils/collect.ts#L42-L74).

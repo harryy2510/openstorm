@@ -303,3 +303,33 @@ async fn history_cr_hunks(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+async fn history_long_change(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let prefix = "🦀".repeat(200_000);
+    let current = format!("header\n{prefix}current\nend");
+    let saved = format!("header\n{prefix}saved\nend");
+    let mut run = Mounted::with_text(&root, &current, &saved, cx).await;
+    run.act(HistoryAction::Compare(run.older));
+    run.panel.read_with(&run.cx, |panel, _| {
+        let changed = |row: &diff_rows::Row| row.kind == diff_rows::Kind::Changed;
+        assert_eq!(panel.rows.iter().position(changed), Some(1));
+        assert_eq!(panel.rows.len(), 3);
+        let row = &panel.rows[1];
+        for (side, word) in [(&row.before, "current"), (&row.after, "saved")] {
+            let side = side.as_ref().unwrap();
+            assert_eq!(side.number, 2);
+            assert!(side.text.starts_with('…'));
+            let start: String = side.text.chars().take(16).collect();
+            assert!(start.contains(word));
+            assert!(side.text.chars().count() <= 513);
+        }
+    });
+    assert_eq!(run.text(), current);
+    run.act(HistoryAction::Restore);
+    assert_eq!(run.text(), saved);
+    run.cx.simulate_keystrokes("cmd-z");
+    assert_eq!(run.text(), current);
+}
