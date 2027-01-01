@@ -191,6 +191,7 @@ Test both sides of watch ownership. Inject `AppWatcher` to count one add and rem
 ## Shared memory warnings (T226)
 
 Check the original stop tokens and grace timers immediately before each index is taken (`crates/storm-app/src/language/demand/pressure.rs:15-30`). Use the borrowed view for the entity being updated and read the other entities by handle. GPUI 0.3.16 takes the current entity out during an update (`src/app/entity_map.rs:287-306`). For a held shutdown, use the T220 completion handoff and release the peer before delivering the result. Check the old PID is gone before allowing the foreground continuation to restart it.
+
 ## Node ES module frames
 
 Select the actual `at start (file://...)` line from Run output and send it through `RunPanel::open_location` (`crates/storm-app/src/run_panel.rs:197-208`). In url 2.5.9, check `Url::scheme` after parsing (`src/lib.rs:340,902`). On Unix `to_file_path` checks the host and decodes each segment once (`src/lib.rs:2725-2733,3087-3089`). Put local decoys under cwd for rejected URLs so a fallback cannot silently open the wrong file.
@@ -200,6 +201,7 @@ Pair a nested literal like `2026:/start.mjs` with a decoy for `HtTpS:example.org
 Keep the [Node frame](https://nodejs.org/api/errors.html#errorstack) prefix until classifying the location (`crates/storm-run/src/session.rs:252-272`). An opaque URL can look like a literal Unix name. In `run_esm_location`, use the same local file for plain output, a bare frame and a named frame. Only plain output should open `part:one%20.mjs`.
 
 Check the normalized `blob` scheme before accepting literal colon paths. Both [Node object URLs](https://nodejs.org/api/url.html#urlcreateobjecturlblob) and `blob:https://example.org/<uuid>` have opaque paths even when the latter carries an HTTPS origin (url 2.5.9 `src/parser.rs:398-408`, `src/lib.rs:1027-1029`, `src/origin.rs:20-26`). Test both with matching local files.
+
 ## Run output boundaries
 
 For deterministic drains, give the Run reader a byte slice per drain and call finish only after the last slice (`crates/storm-run/src/session/output_tests.rs:5-16`). Test a complete scalar crossing the cut beside an invalid continuation beyond it. Rust [Utf8Error::error_len](https://doc.rust-lang.org/std/str/struct.Utf8Error.html#method.error_len) returns None for a potentially incomplete sequence. Check the omitted bytes before dropping the partial character (`crates/storm-run/src/session.rs:246-269`). For a real child, consume any coalesced notification before releasing its final unterminated line (async-channel 2.5.0 `src/lib.rs:637-648`).
@@ -378,6 +380,12 @@ For a held initialize, run only the first batch on a real thread (futures-execut
 
 Keep Unix datagram names short with a private directory under /tmp (tempfile 3.27.0 `src/dir/mod.rs:106`). For a restart, acknowledge didOpen independently so the test cannot start the server by probing it. Activate the other window and drain both callbacks (gpui-pre 0.3.16 `src/window.rs:7600`, `src/platform/test/platform.rs:391-410`) before advancing the grace clock.
 
+## Project search after ignore changes
+
+Hold a successful scan with the job slot occupied by `Task::ready(())` (gpui-pre-scheduler 0.3.16, `src/executor.rs:577-579`). Deliver the rule change through `crate::apply_changes` and return the old completion before draining the executor. Check Find inputs, Go to File targets and visible row count before draining the replacement worker (`crates/storm-app/src/search_picker.rs:1032-1037,1199-1228`). Then compare every path and ranked target with a fresh scan. Use the same walker as production (`crates/storm-search/src/index.rs:216-250`). The pinned ignore 0.4.35 walker gives .ignore priority over .gitignore and prefers deeper rules within a type (`src/walk.rs:486-495`).
+
+Mount both projects with Go to File open. Activate the other window and drain both callbacks before delivering watcher batches to all windows (`crates/storm-app/src/lib.rs:474-480`). The test platform ignores activation of the same window (gpui-pre 0.3.16 `src/platform/test/platform.rs:391-410`). Check the focused snapshot by pointer and its exact picker target while the inactive project has a pending rebuild and no job (`crates/storm-app/src/search_picker.rs:1075-1106`).
+
 ## Deferred analysis across windows (T223)
 
 Activate two distinct indexed windows and drain the executor after each switch. Activating the same window skips both callbacks (gpui-pre 0.3.16 `src/platform/test/platform.rs:391-410`). Check both projects immediately after each `crate::apply_changes` and again after draining. Keep the focused project's snapshot and compare its Arc identity to catch a rebuild even if the revision and facts match (`crates/storm-analysis/src/project.rs:115-116,133-135`).
@@ -411,9 +419,11 @@ Set the worker's atomic flag from a synchronous observer. Count completed lockfi
 ## Interrupting language startup (T267)
 
 Observe requests before enqueue to catch cancellation even if teardown wins the race with the writer. Gate each side of wait registration separately and publish the PID by rename after the peer reads initialize. Keep a descendant holding both pipes until the worker has checked the PID and both joins (`crates/storm-lsp/src/shutdown.rs:162-251`, `held_server.py:42-76`). Match the initialize method via lsp-types 0.97.0 `src/request.rs:218-224`.
+
 ## Debug adapter sources
 
 A positive [DAP sourceReference](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L3691-L3700) takes precedence over an absolute path. Gate the second stop until the editor is dirty. Check both scopes and watch frame IDs on the wire and accept either order for the watch and variables requests (`crates/storm-debug/src/watch_adapter.py:75-101`).
+
 ## Local History list delivery
 
 Count list dispatches before spawning the worker. Hold its completed result after releasing the store and before updating the panel. Install the next hold before releasing the first to inspect the visible versions between deliveries (`crates/storm-app/src/local_history/panel/live_saves.rs:8-29,184-225`). Use a small real retention limit to exercise eviction through ordinary saves. GPUI 0.3.16 drains simulated keystrokes in `src/app/test_context.rs:651-662`.
