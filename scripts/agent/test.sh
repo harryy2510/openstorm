@@ -89,6 +89,9 @@ python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
   python3 -I -B scripts/perf/scroll-reuse/isolate.py -v
 ) || exit 1
 
+# T136 exercises only the offline journal and comparison.
+python3 -IB "$here/../perf/scroll-live/tests.py" -v || exit 1
+
 # ---------------------------------------------------------------- gate.jq
 
 base="$here/testdata/pr4.json"
