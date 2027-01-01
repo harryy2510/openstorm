@@ -379,3 +379,40 @@ async fn run_pending(cx: &mut TestAppContext) {
     assert!(!run.root.join("decoy-ran").exists());
     fs::remove_dir_all(run.root).unwrap();
 }
+
+#[gpui_kit::test]
+async fn run_esm_frame(cx: &mut TestAppContext) {
+    let mut run = Mounted::open("run esm", cx).await;
+    let path = run.root.join("throw here.mjs");
+    let source = "function start() {\n  throw new Error('test');\n}\nstart();\n";
+    fs::write(&path, source).unwrap();
+    run.launch(Configuration {
+        name: "ES module".into(),
+        cwd: PathBuf::new(),
+        target: Target::Node {
+            file: "throw here.mjs".into(),
+        },
+        arguments: Vec::new(),
+    });
+    assert_eq!(run.wait(), "Exit code 1");
+    let frame = run.panel.read_with(&run.cx, |panel, _| {
+        let lines = &panel.output.as_ref().unwrap().lines;
+        lines
+            .iter()
+            .find(|line| line.trim_start().starts_with("at start (file://"))
+            .unwrap_or_else(|| panic!("missing Node frame in {lines:?}"))
+            .clone()
+    });
+    assert!(frame.ends_with("throw%20here.mjs:2:9)"), "{frame}");
+    run.panel
+        .update(&mut run.cx, |panel, cx| panel.open_location(frame, cx));
+    run.cx.run_until_parked();
+    run.window
+        .update(&mut run.cx, |view, _, cx| {
+            assert_eq!(view.tabs().active_path(), Some(path.as_path()));
+            let caret = view.editor().unwrap().read(cx).caret();
+            assert_eq!(caret, source.find("new Error").unwrap());
+        })
+        .unwrap();
+    fs::remove_dir_all(run.root).unwrap();
+}
