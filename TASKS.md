@@ -1783,7 +1783,7 @@ Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named 
   - `run_click_generation` holds delivery through a rerun with identical cwd and text, then through panel disposal separately. Require no late jump. Fresh clicks still work after normal exit and during output updates. Keep independent panels isolated, lookup state bounded and all filesystem probes off the foreground thread.
 
 ### T205 Show the first differing text in long Local History rows
-- status: todo
+- status: done
 - needs: T61, T163, T187
 - crates: storm-app (git_panel/diff_rows.rs, local_history/panel tests)
 - scope: [Local History clips both sides to their first 512 characters](https://github.com/harryy2510/openstorm/blob/a971a9da56ef9350a79af5cc81df8ce48b5ae073/crates/storm-app/src/git_panel/diff_rows.rs#L81-L151), hiding a later change on a single row. Prepare bounded excerpts starting near the first differing character on the comparison worker, marking omitted text and leaving ordinary Git previews unchanged.
