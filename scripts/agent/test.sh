@@ -323,6 +323,7 @@ check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@githu
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-live/test_join.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-live/test_launch.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/test_gap.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/gap.py" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
