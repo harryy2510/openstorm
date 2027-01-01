@@ -172,13 +172,13 @@ def frames(text, b):
 def observer():
     path = HERE.parents[2] / "crates/storm-editor/src/editor/scroll_frame.rs"
     text = path.read_text()
-    for old, new in [
-        ("line: ColoredLine", "line: &ColoredLine"),
-        ("line.trace.unwrap()", "line.trace.as_ref().unwrap()"),
-        ("trace.ink.into_inner()", "trace.ink.take()"),
-        ("colors: line.colors,", "colors: line.colors.clone(),"),
+    for site in [
+        "line: &ColoredLine",
+        "line.trace.as_ref().unwrap()",
+        "trace.ink.take()",
+        "colors: line.colors.clone(),",
     ]:
-        text = once(text, old, new)
+        once(text, site, site)
     return text + """
 pub(super) fn publish(sample: Sample) {
     if let Some(source) = sample.source {
