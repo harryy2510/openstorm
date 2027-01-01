@@ -1,11 +1,13 @@
 """Drive the release app, keeping it alive until Stop has proved teardown."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -104,12 +106,45 @@ def packaged_debug(proc, root, contents, source, deadline):
     adapter, = [record for record in records if record["parent"] == proc.pid]
     print("adapter launch", adapter, flush=True)
     entry = contents / "Resources/js-debug/src/flatSessionLauncher.js"
+    check_adapter(adapter, entry)
+    return adapter["pid"], int((root / "target.pid").read_text())
+
+
+def check_adapter(adapter, entry):
     node = Path(shutil.which("node")).resolve(strict=True)
     if (adapter["argv"] != [str(node), str(entry)] or adapter["flags"]
-            or not adapter["stdin"] or not adapter["stdout"]
+            or adapter["stdin"] is not True or adapter["stdout"] is not True
             or entry.resolve(strict=True) != entry):
         raise RuntimeError("expected the extracted flatSessionLauncher.js on stdio")
-    return adapter["pid"], int((root / "target.pid").read_text())
+
+
+def transport_controls(root):
+    # Exercise the same preload and check with one descriptor changed at a time.
+    entry = root / "flatSessionLauncher.js"
+    entry.write_text("")
+    env = environment(root)
+    launches = root / "launches"
+    for pipes in [(True, True), (False, True), (True, False), (False, False)]:
+        launches.write_text("")
+        peer, child = socket.socketpair()
+        with peer, child:
+            subprocess.run(
+                ["node", entry], env=env, check=True, timeout=10,
+                stdin=subprocess.PIPE if pipes[0] else child,
+                stdout=subprocess.PIPE if pipes[1] else child,
+            )
+        record = json.loads(launches.read_text())
+        if (record["stdin"], record["stdout"]) != pipes:
+            raise RuntimeError(f"incorrect descriptor evidence for {pipes}: {record}")
+        if all(pipes):
+            check_adapter(record, entry)
+        else:
+            check_adapter(dict(record, stdin=True, stdout=True), entry)
+            try:
+                check_adapter(record, entry)
+            except RuntimeError:
+                continue
+            raise RuntimeError(f"accepted socket transport: {record}")
 
 
 def packaged_debug_stop(proc, pids, deadline):
@@ -132,6 +167,47 @@ def packaged_debug_stop(proc, pids, deadline):
         raise RuntimeError(f"incomplete session: {proc.returncode}, {tail!r}")
 
 
+@contextmanager
+def cleanup_on_failure(proc):
+    try:
+        yield
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            print(f"packaged_debug: group cleanup failed: {error}", file=sys.stderr)
+            try:
+                proc.kill()
+            except OSError as error:
+                print(f"packaged_debug: app cleanup failed: {error}", file=sys.stderr)
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"packaged_debug: app wait failed: {error}", file=sys.stderr)
+        raise
+
+
+def cleanup_control():
+    from unittest.mock import Mock, patch
+
+    proc = Mock(pid=123)
+    primary = RuntimeError("missing mapped stop")
+    with patch.object(os, "killpg", side_effect=PermissionError) as group, patch("sys.stderr"):
+        try:
+            with cleanup_on_failure(proc):
+                raise primary
+        except RuntimeError as error:
+            if error is not primary:
+                raise
+        else:
+            raise RuntimeError("cleanup suppressed the missing stop")
+    group.assert_called_once_with(proc.pid, signal.SIGKILL)
+    proc.kill.assert_called_once_with()
+    proc.wait.assert_called_once_with(timeout=5)
+
+
 def run(root, archive):
     unpacked = root / "Relocated Applications"
     subprocess.run(["ditto", "-x", "-k", archive, unpacked], check=True, timeout=60)
@@ -145,7 +221,7 @@ def run(root, archive):
         [contents / "MacOS/openstorm", source], cwd=cwd, env=environment(root),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
     )
-    try:
+    with cleanup_on_failure(proc):
         deadline = time.monotonic() + 100
         pids = packaged_debug(proc, root, contents, source, deadline)
         packaged_debug_stop(proc, pids, deadline)
@@ -154,14 +230,11 @@ def run(root, archive):
         except ProcessLookupError:
             return
         raise RuntimeError("surviving application process group")
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
+    cleanup_control()
+    with tempfile.TemporaryDirectory() as controls:
+        transport_controls(Path(controls).resolve())
     with tempfile.TemporaryDirectory() as scratch:
         run(Path(scratch).resolve(), Path(sys.argv[1]).resolve(strict=True))

@@ -5,7 +5,7 @@ use gix::{ObjectId, bstr::ByteSlice as _};
 use crate::{
     Result, check_cancelled,
     diff::{MAX_COMPARISON_BYTES, check_path, exceeds_line_limit, text_hunks},
-    open_for_reading,
+    open_at_root,
 };
 
 const COMMITS_PER_PAGE: usize = 50;
@@ -58,7 +58,7 @@ pub fn blame_line(
     if unsupported_text(text) {
         return Ok(LineBlame::Unsupported);
     }
-    let repo = open_for_reading(directory)?;
+    let repo = open_at_root(directory)?;
     let Some(head) = repo.head()?.try_into_peeled_id()? else {
         return Ok(LineBlame::Uncommitted);
     };
@@ -154,7 +154,7 @@ pub fn history_page(
     if let Some(path) = path {
         check_path(path)?;
     }
-    let repo = open_for_reading(directory)?;
+    let repo = open_at_root(directory)?;
     let cursor = match cursor {
         Some(cursor) => cursor,
         None => {

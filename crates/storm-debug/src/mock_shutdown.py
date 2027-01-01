@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import sys
 
@@ -29,6 +31,9 @@ def respond(request, success=True, **body):
 def output(line):
     write("event", event="output", body={"output": line})
 
+
+for fd in (0, 1):
+    assert stat.S_ISFIFO(os.fstat(fd).st_mode)
 
 seq = 0
 evaluations = []
@@ -72,7 +77,20 @@ while True:
         respond(request, stackFrames=[{"id": 1, "name": "main", "line": 1, "column": 1}])
     elif command == "scopes":
         respond(request, scopes=[])
-        output("ready")
+        if Path("hold").exists():
+            # Keep copies of another adapter's stdio until this process exits.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+                receiver.bind("stdio.sock")
+                output("ready")
+                _, held, _, _ = socket.recv_fds(receiver, 1, 2)
+                assert len(held) == 2
+                output("retained")
+        else:
+            if Path("share").exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                    sender.connect("../holder/stdio.sock")
+                    socket.send_fds(sender, [b"x"], [0, 1])
+            output("ready")
     elif command == "evaluate":
         assert session == "worker"
         evaluations.append(request)

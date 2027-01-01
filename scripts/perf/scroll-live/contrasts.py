@@ -1,12 +1,32 @@
 """T139 slot order, own-tape checks and signed comparisons. No capture."""
 from statistics import median
-from timeline import need, unsigned
+from math import isfinite
+import re
 
 PAIRS = "PM MP PP MM UR RU UU RR".split()
 PINS = dict(P="ba6a1ebdb4ee1a5004bdf2d34a7d1157adb37705",
             M="34f33c3cb494039d8cb5540dfd20314e9075aac1",
             B="294326bbce595180d01e0ad97c4cfcf3101b7e6d")
 WINDOWS = dict(all=range(1000), first=range(500), second=range(500, 1000))
+
+
+def need(ok):
+    if not ok:
+        raise ValueError("inconsistent scroll comparison")
+
+
+def unsigned(*values):
+    need(all(type(v) is int and 0 <= v < 2**64 for v in values))
+
+
+def check_binding(b):
+    # Check the report inputs directly, including synthetic slots without a journal.
+    unsigned(b.size)
+    need(0 < b.size <= 8 << 20)
+    for value in (b.fixture, b.binary):
+        need(re.fullmatch("[0-9a-f]{64}", value))
+    need(len(b.canvas) == 5 and b.canvas[2:4] == (800, 550) and b.canvas[4] > 0)
+    need(all(type(v) in (float, int) and isfinite(v) for v in b.canvas))
 
 
 def schedule():
@@ -91,8 +111,8 @@ def report(observed, bindings):
         seen.add(pid)
         tag = f"{block}-{mode}-{pair}-{i}"
         b = slot["binding"]
-        b.check()
-        need(b == bindings[tag] and (b.launch, b.mode, b.side) == (tag, mode, pair[i]))
+        check_binding(b)
+        need(b == bindings.get(tag) and (b.launch, b.mode, b.side) == (tag, mode, pair[i]))
         binary = "B" if b.side in "UR" else b.side
         need(b.source == PINS[binary] and binaries.setdefault(binary, b.binary) == b.binary)
         if geometry is None:

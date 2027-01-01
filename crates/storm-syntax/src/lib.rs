@@ -1,5 +1,5 @@
 //! Syntax highlighting for OpenStorm: tree-sitter grammars for TypeScript, TSX, JavaScript,
-//! JSON, CSS and Markdown, their bundled highlight queries, incremental parsing,
+//! JSON, CSS, HTML, SCSS and Markdown, their bundled highlight queries, incremental parsing,
 //! and light and dark theme colors.
 //!
 //! # Threading

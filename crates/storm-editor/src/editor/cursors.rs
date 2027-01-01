@@ -100,6 +100,7 @@ impl Editor {
                 self.secondary.push(cursor);
             }
         }
+        self.cancel_moved_format();
     }
 
     pub(super) fn prepare_fold_cursors(&mut self, hidden: &Range<usize>) {
@@ -129,6 +130,7 @@ impl Editor {
             self.head = cursor.head;
             self.goal_column = cursor.goal;
         }
+        self.cancel_moved_format();
     }
 
     pub(super) fn shift_cursors(&mut self, start: usize, end: usize, inserted: usize) {
@@ -168,6 +170,7 @@ impl Editor {
             cursors.push((Cursor::new(offset, offset), true));
             self.install_cursors(cursors);
         }
+        self.cancel_moved_format();
         self.selection_history.clear();
         self.goal_column = None;
         self.reveal_caret();

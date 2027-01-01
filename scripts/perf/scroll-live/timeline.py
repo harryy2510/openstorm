@@ -97,7 +97,7 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
     need(not lost and count == len(rows) <= 500_000 and len(samples_us) + missed == 1000)
     unsigned(*samples_us)
     step, stage, now, main_cpu, main_wall = 0, "initial", 0, 0, 0
-    current = closing = accepted = None
+    current = closing = accepted = prepared = None
     completion = []
     ordinary = []
     jobs, pieces, phases, frames, projection = [], [], [], [], []
@@ -113,7 +113,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
         if enabled:
             unsigned(cpu)
         else:
-            need(cpu is None and kind not in ("enter", "leave"))
+            # Preparation boundaries order the frame even without phase probes.
+            need(cpu is None)
+            if kind in ("enter", "leave"):
+                need(args == ["preparation"])
         if worker:
             need(replay is None)
         else:
@@ -123,7 +126,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                     phase = phases[-1] if phases else "residual"
                     pieces.append((step, phase, main_wall, now, cpu-main_cpu))
                 main_cpu, main_wall = cpu, now
-            if kind not in ("enter", "leave"):
+            # Keep the order of ordinary sync and frame construction, including
+            # ties. Native and raster subcalls carry costs only and may vary
+            # with reuse. No stamp or worker event belongs to the replay tape.
+            if kind not in ("enter", "leave") or args in (["sync"], ["preparation"]):
                 projection.append([step, stage, kind, args])
                 tape_steps[step].append([stage, kind, args])
             if closing:
@@ -149,6 +155,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                     need(cpu >= job["cpu_origin"])
                     job["worker_cpu"] = cpu-job["cpu_origin"]
             elif kind == "cancel":
+                # Edit, reset and drop all require mutable editor access.
+                if phases:
+                    raise ValueError(f"foreground cancellation during {phases[-1]}")
                 need(len(args) == 1 and "cancel" not in job)
                 job["cancel"] = t
             elif kind == "receive":
@@ -203,8 +212,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                 closing.update(child=jid)
             else:
                 need(parent == 0 and stage in ("initial", "prepaint"))
-                if enabled and d14 is not None:
-                    need(phases == ["sync"])
+                if d14 is not None:
+                    # An ordinary request precedes row construction in both modes.
+                    need(phases == ["sync"] if enabled else ordinary == ["preparation"])
             if not jobs:
                 need((step, a, rev) == (0, 0, 0))
             revision = rev
@@ -225,11 +235,16 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
                     need(stage == ("paint" if phase == "raster" else "prepaint"))
                     if phase in ("sync", "preparation"):
                         need(ordinary and ordinary.pop(0) == phase)
+                    if phase == "preparation":
+                        # The rows keep their colors even if another job is
+                        # accepted between frame construction and paint.
+                        prepared = accepted
                 phases.append(phase)
             else:
                 need(phases and phases.pop() == phase)
         elif kind == "dispatch":
             need(not args and stage == "gap" and step < 1001)
+            prepared = None
             step += 1
             stage = "dispatch"
             if step <= 1000:
@@ -238,7 +253,9 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
             need(not args and stage == "dispatch")
             # A miss may abandon this sequence. Completion sync belongs to
             # finish_highlight and never advances the canvas prepaint.
-            ordinary = ["sync", "preparation"] if enabled and d14 is not None else []
+            ordinary = []
+            if d14 is not None:
+                ordinary = ["sync", "preparation"] if enabled else ["preparation"]
             stage = "prepaint"
         elif kind == "paint":
             need(not args and stage == "prepaint" and not phases and not ordinary)
@@ -251,7 +268,10 @@ def timeline(binding, rows, *, count, lost, samples_us, missed, replay=None):
         elif kind in ("initial", "painted"):
             jid, a, b, palette, borrowed, output = args
             unsigned(*args)
-            need(accepted and [jid, a, b] == [accepted["id"], *accepted["window"]])
+            # Only the initial and separate clamp paints are outside D14.
+            source = prepared if d14 is not None else accepted
+            if not source or [jid, a, b] != [source["id"], *source["window"]]:
+                raise ValueError("paint coverage differs from frame source")
             need(palette and output and borrowed <= 36 and (not borrowed or binding.side == "R"))
             if kind == "initial":
                 need(stage == "initial" and accepted["id"] == 1)

@@ -113,6 +113,10 @@ pub(super) struct ProjectSearch {
     root: Option<PathBuf>,
     index: FileIndex,
     indexing: Option<Task<()>>,
+    #[cfg(test)]
+    pub(super) hold_index: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pub(super) refactor_rows: Vec<PickerItem>,
     index_cancel: Cancel,
     rebuild: bool,
     pending: Vec<FileEvent>,
@@ -193,6 +197,8 @@ impl MainWindow {
         self.pause_project_search();
         self.search.rebuild = true;
         self.search.pending.clear();
+        #[cfg(all(test, unix))]
+        self.observe_pressure_eviction(cx);
         let index = std::mem::take(&mut self.search.index);
         cx.background_spawn(async move { drop(index) }).detach();
     }
@@ -252,8 +258,14 @@ impl MainWindow {
             }
             Ok(index)
         });
+        #[cfg(test)]
+        let hold = self.search.hold_index.take();
         self.search.indexing = Some(cx.spawn(async move |entity, cx| {
             let index = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.await.unwrap();
+            }
             entity
                 .update(cx, |view, cx| view.finish_project_index(index, cx))
                 .ok();
@@ -429,9 +441,15 @@ impl MainWindow {
         else {
             return false;
         };
+        #[cfg(test)]
+        let delivered = rows.clone();
         popup
             .picker
             .update(cx, |picker, cx| picker.set_items(rows, cx));
+        #[cfg(test)]
+        {
+            self.search.refactor_rows = delivered;
+        }
         true
     }
 
@@ -1013,7 +1031,7 @@ mod tests {
                 assert!(view.search.index.contains(Path::new("finished.ts")));
                 assert!(!view.search.rebuild);
 
-                view.shed_background_resources(cx);
+                view.evict_background_indexes(cx);
                 view.finish_project_index(Ok(completed), cx);
                 assert!(view.search.index.is_empty());
                 assert!(view.search.rebuild);
