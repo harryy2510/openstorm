@@ -653,7 +653,7 @@ T115 and T89 run these checks in Actions for each new language with literal expe
 - done when: Locked CI resolves one tree-sitter 0.27.2 runtime. `html_scss_queries` loads both grammars and compiles both queries, snapshots HTML tags, attributes, values and comments and distinguishes SCSS variables, `@mixin`, `@include` and nested rules from plain CSS. `syntax_paths` checks mixed case, JSX and CSS routing, unknown and non-UTF-8 extensions. All three shared checks pass for HTML and SCSS.
 
 ### T115 Register HTML and SCSS and paint their tokens
-- status: todo
+- status: done
 - needs: T62, T72, T80
 - crates: storm-syntax, Cargo.lock, storm-editor (syntax_editor_paint, its helpers and syntax_window_limits tests only), .claude/skills/syntax
 - scope: Recover T88's complete language support, tests and grammar notes from #74, using [HTML 0.23.2](https://docs.rs/tree-sitter-html/0.23.2/tree_sitter_html/) `LANGUAGE.into()` and [SCSS 1.0.0](https://docs.rs/crate/tree-sitter-scss/1.0.0/source/bindings/rust/lib.rs) `language()`. Keep both SCSS overrides after the bundled query for namespace assignments and complete qualified values.
@@ -902,7 +902,7 @@ For T136 through T142, run named synthetic controls through production paths in 
   - `read_visit_report` compares M minus P and P minus H per matched visit and session against signed second-minus-first same-build controls. Test order and block reversals, ties, control-sized spikes and unmatched work. Show on and off differences separately without subtraction. Use off for whole sessions only. Unexplained elapsed time needs independent runnable or wait evidence before attributing scheduling or I/O. Preserve T133's interrupted-read coverage.
 
 ### T138 Locate the failure in private System Trace export
-- status: todo
+- status: done
 - needs: T129
 - crates: scripts/perf/idle-source, .github/workflows/idle-source.yml, scripts/agent/test.sh
 - scope: [T129](https://github.com/harryy2510/openstorm/pull/140#issuecomment-7799266364) reported export failure before a table count, while T127 found 53 tables. On agent/T138-wake-transport compare the existing child file-size limit with a separately bounded output stream on the same private control trace, without building or launching OpenStorm.
@@ -1385,7 +1385,7 @@ In block one run ES, EE, SS, SE with visit probes off, then the same list on. In
   - `editor_prefix_samples` binds both sets of 15 startup and 15 highlight samples and all 12 indexed entries to those launches. Check first highlight, 5,000 and 10,000 line inputs, logs, 1,000 attempts, contiguous frame slices, percentiles, misses and drops. Reject shifted ranges, duplicate evidence, malformed samples and stale indices. Retain T135's archive and idle checks separately. No live hooks or capture.
 
 ### T166 Observe paired launches in a disposable Find driver
-- status: todo
+- status: done
 - needs: T95, T150
 - crates: scripts/perf/find-editor (driver patch, Rust helpers and tests), scripts/agent/test.sh
 - scope: Patch only A's disposable storm-perf to exercise the two paths above through the original measure_editor_session, measure_project and [measure_search](https://github.com/harryy2510/openstorm/blob/38b26d56fd842136b8aa2aaf056afe8d60d340e5/crates/storm-perf/src/main.rs#L237-L268). Give each Find child its own ticket, mode and exclusive sidecar destination instead of inheriting T150's single ticket throughout.
@@ -1783,7 +1783,7 @@ Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named 
   - `run_click_generation` holds delivery through a rerun with identical cwd and text, then through panel disposal separately. Require no late jump. Fresh clicks still work after normal exit and during output updates. Keep independent panels isolated, lookup state bounded and all filesystem probes off the foreground thread.
 
 ### T205 Show the first differing text in long Local History rows
-- status: todo
+- status: done
 - needs: T61, T163, T187
 - crates: storm-app (git_panel/diff_rows.rs, local_history/panel tests)
 - scope: [Local History clips both sides to their first 512 characters](https://github.com/harryy2510/openstorm/blob/a971a9da56ef9350a79af5cc81df8ce48b5ae073/crates/storm-app/src/git_panel/diff_rows.rs#L81-L151), hiding a later change on a single row. Prepare bounded excerpts starting near the first differing character on the comparison worker, marking omitted text and leaving ordinary Git previews unchanged.
@@ -1946,7 +1946,7 @@ Start T217 and T218 independently. Each gets one ready PR under about 800 change
 Start T231 and T232 independently. Keep each PR under about 800 changed lines. Use mounted GPUI windows and controlled event delivery. Link the failing behavior and correction in Actions, exact head, tested merge, supplying main, run, attempt, Linux and macOS results and ordinary paired Mac report. Preserve all blockers, D15 and the existing candidate and owner gates.
 
 ### T231 Prevent Quit from saving two dirty owners over the same file
-- status: todo
+- status: done
 - needs: T17, T190
 - crates: storm-app (lib.rs Quit handling and close_tests.rs)
 - scope: [Open](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L500-L525) [reuses folders only](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L563-L576), so [Quit then Save](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L360-L373) can launch two [writes to one path](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L1269-L1277) and [accept both by owner](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L297-L307) even though the [last rename wins](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-buffer/src/lib.rs#L165-L175). Protect [daily editing across windows](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/SPEC.md#L147-L152) by detecting distinct unsaved owners of the same absolute path before dispatching any Quit saves, identifying the conflict to the user and leaving the request retired.
@@ -1954,7 +1954,7 @@ Start T231 and T232 independently. Keep each PR under about 800 changed lines. U
   - `quit_distinct_owners` resolves the conflict by explicitly discarding one copy, then issues a fresh Quit and saves. Verify exact disk bytes, one write for a shared split owner and one each for equal basenames in distinct folders. Hold completions out of order and require exactly one quit after the last success. Keep D30 cancellation, failed writes, queued input and ordinary Save behavior.
 
 ### T232 Keep Move File previews valid during unrelated project writes
-- status: todo
+- status: done
 - needs: T17, T40, T65, T157, T196
 - crates: storm-app (lib.rs MainWindow::apply_changes, refactor.rs and its tests)
 - scope: The [shared watcher](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/SPEC.md#L109-L114) [broadcasts to every window](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L474-L480) and [any nonempty batch](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/lib.rs#L1431-L1436) advances [the refactor epoch](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/refactor.rs#L373-L375), rejecting a different project's [pending](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/refactor.rs#L754-L772) or [confirmed preview](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/crates/storm-app/src/refactor.rs#L790-L805). Scope refactor invalidation to relevant paths while preserving [Move File import updates and one undo](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/SPEC.md#L76), open source checks and all other watcher consumers.
@@ -1995,6 +1995,19 @@ Start T219 independently of T217 and T218. Keep T218's console code and tests se
   - `debug_watch_coalescing` exercises DebugSession::send and the worker with barriers. Deliver old successes and rejections between submission and drain and again after replacement, including a new pause reusing thread and frame IDs. No obsolete result may reach the row or console. Require only the final coalesced selection to launch, both request maps to drain and clean Stop with pending requests. Preserve T176, T195 and T206.
   - `debug_watch_progress` holds the first evaluation while later ones succeed and fail in reverse order. Check [DAP request_seq](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json), command and session, one request per selected expression and incremental panel text in user order with the first row pending. A duplicate add keeps the current result without another request. Exercise 16 watches, refusal of a seventeenth and the 1,024-byte UTF-8 limits on input and displayed values and errors. Retain real Node, Chrome and packaged Debug launches.
 
+### M4 Debug commands across consecutive stops
+
+Start T240 independently of the Git, search, memory pressure and performance work. Keep one ready PR under about 800 changed lines. Link the regression and correction in Actions, Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Retain the checks alongside T59 on the T66 candidate. Preserve all blockers, D14, D15, reference budgets and T67.
+
+### T240 Keep Continue and Step on the pause the user saw
+- status: todo
+- needs: T59, T195, T206, T215, T219
+- crates: storm-app (debug_panel.rs and mounted tests), storm-debug (client.rs, controlled adapter and tests)
+- scope: [The panel checks its cached pause](https://github.com/harryy2510/openstorm/blob/b3bb9c766fef33e8c51b3527cf76550fe072daef/crates/storm-app/src/debug_panel.rs#L243-L263), but [the worker assigns the revision at dequeue](https://github.com/harryy2510/openstorm/blob/b3bb9c766fef33e8c51b3527cf76550fe072daef/crates/storm-debug/src/client.rs#L472-L483) and [sends to the latest thread](https://github.com/harryy2510/openstorm/blob/b3bb9c766fef33e8c51b3527cf76550fe072daef/crates/storm-debug/src/client.rs#L942-L955). Carry the originating session and pause from the panel through the bounded queue and breakpoint wait, discarding obsolete commands before any DAP request.
+- done when: Mounted `debug_step_snapshot` shows pause A. Let the worker publish B while holding the panel refresh, then dispatch F8 and separately click the rendered Continue control. Show the unwanted request to B on main in Actions. On the candidate require no resume or step on the wire, then refresh and verify B's frames, variables and watches. Repeat the action and require exactly one correct request for B.
+  - `debug_step_queue` uses barriers around the real worker receive and command queue. Submit each of Continue, Step Over, Step Into and Step Out during A before the worker processes a [new stop](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/threads.ts#L1982-L2007) ahead of dequeue. Cover a [sibling target](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/flatSessionLauncher.ts#L74-L90) and a later pause reusing session, thread and frame IDs. Check the adapter transcript through a fresh command, with no stale request to any target and exactly the expected command, session and thread for the fresh action.
+  - `debug_step_backlog` holds a breakpoint replacement with one step waiting and more queued. Fill the 16 slots and check Busy. Replace A before releasing the reply and require all old steps discarded, a fresh step delivered once and both request maps drained. With A unchanged, watch and console updates must still allow the waiting step after acceptance or rejection. Check Stop with the queue full and retain T195, T206, T215, T219 and real Node, Chrome and packaged launches.
+
 ### M4 File events across a project switch
 
 Start T222 and T223 in parallel. Keep each PR under about 800 changed lines. Use mounted windows, controlled watcher batches and real activation changes. Check the inactive project starts no indexing work until focus and the other project stays unchanged. Link the regression and correction in Actions, Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Include the five-project report where triggered. Retain both checks on the T66 candidate alongside T45 and T65. Preserve all blockers, D14, D15, reference budgets and T67.
@@ -2014,6 +2027,19 @@ Start T222 and T223 in parallel. Keep each PR under about 800 changed lines. Use
 - scope: [Later batches replace a queued create](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-app/src/analysis_index.rs#L89-L110). For an unknown modified source, [check membership before loading](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-analysis/src/project.rs#L190-L232) against the [same rules as initial indexing](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-analysis/src/project.rs#L372-L392), keeping known-file saves incremental.
 - done when: `analysis_deferred_ignore` starts with an indexed project and an ignored directory. While inactive deliver Created then Modified for a new ignored TS file in distinct batches with no other topology event. After focus require no facts or exported symbol for that path. Repeat with an allowed Unicode path and require only its final declaration. Compare both outcomes with clean builds, including after pressure.
   - `analysis_unknown_modified` supplies Modified alone and [coalesced remove then create](https://github.com/harryy2510/openstorm/blob/aa757b1ca2f66ed7c75e504c4bae9641c883dc1f/crates/storm-workspace/src/watch.rs#L117-L140). Cover nested .ignore and .gitignore, a newly allowed file, excluded trees and cancellation without partial publication. Check unchanged facts and revision for ignored-only writes, current import resolution for the added source and no full walk on a known source edit. Retain T35 dependent invalidation and the paired cold and saved-file measurements.
+
+### M4 Memory pressure during ordinary typing
+
+[On #268](https://github.com/harryy2510/openstorm/pull/268#issuecomment-7936014598), pooled Type p50 rose from 2.374 to 2.950 ms. All six ordinary logs were empty. [Editor focus at paint](https://github.com/harryy2510/openstorm/blob/0406b0578e9525bac66c46853edd437bad225482/crates/storm-app/src/perf/typing.rs#L86-L99) cannot establish window activation between paints. The [eight later controls](https://github.com/harryy2510/openstorm/actions/runs/50961369684/artifacts/17507598276) used a separate executable. T233 observes future ordinary sessions only. No new launches, retries or repeat of T173. Keep #265, #268 and #269 unresolved and all existing gates intact.
+
+### T233 Report pressure handling in each ordinary Type log
+- status: todo
+- needs: T65, T95, T125
+- crates: storm-app (perf.rs, project_runtime.rs, language.rs, analysis_index.rs, search_picker.rs and tests), .claude/skills/perf
+- scope: For ordinary Type only, count [shared warning deliveries](https://github.com/harryy2510/openstorm/blob/0406b0578e9525bac66c46853edd437bad225482/crates/storm-app/src/project_runtime.rs#L46-L50), window activation changes and actual resource effects at existing callbacks. Read [driver progress](https://github.com/harryy2510/openstorm/blob/0406b0578e9525bac66c46853edd437bad225482/crates/storm-app/src/perf.rs#L413-L435) only on events and write one bounded numeric summary, including explicit zeros, to [T95 stderr](https://github.com/harryy2510/openstorm/blob/0406b0578e9525bac66c46853edd437bad225482/crates/storm-perf/src/editor_logs.rs#L56-L73) after timing and before end.
+- done when: Mounted `type_pressure_effects` switches two GPUI windows and delivers the shared warning while active, inactive and refocused. Count one delivery per warning across windows. Separate the measured window's blur and return, eligible suspension calls, newly signalled stops, owned servers scheduled for shutdown, Oxc indexes taken and nonempty search indexes removed. Check against actual tokens, peer and index state. Repeat under held shutdown and on a lone file without resources. Exclude peer effects and grace expiry from pressure totals. Scheduling does not prove exit.
+  - `type_pressure_bounds` distinguishes setup from the first attempt through final paint or miss, including events between keys, a synchronous final paint, a final miss and callbacks after completion. Check actual initial window activation and runtime active state, loss and recovery even with unchanged editor focus at both ends. Flag provisional paints with uncertain boundaries, other ambiguous observations or counter overflow explicitly. No attribution to individual samples. Require constant space, no text or paths, no extra work per key or paint, no polling, new subscriptions or timed IO.
+  - `type_pressure_log` checks the exact quiet and busy summaries, isolation across sessions and silence for normal use, ToolType, Scroll and trace controls. Retain D26 truncation, T125 endpoints, stdout, samples, workloads, slowdown checks, D15 and reference budgets. In Actions link Linux and macOS results and all six ordinary T95 entries by revision, role, round, position and report slice with head, tested merge, supplying main, run and attempt. Treat absent, incomplete, duplicate, truncated or legacy evidence as unknown. Observed activity establishes neither cause nor recovery.
 
 ### M4 Returning to a project after memory pressure
 
@@ -2121,7 +2147,7 @@ Start T244 independently of T242 and T243. Keep it under about 800 changed lines
 Start T245, T246 and T247 independently. Keep each PR under about 800 changed lines. Link the failing behavior and passing correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require all three sets of checks on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T245 Recover unsent requests when a newly initialized type server exits
-- status: todo
+- status: done
 - needs: T185, T186, T220, T221
 - crates: storm-app (language.rs worker, mounted tests and controlled peer)
 - scope: A [forced sync before enqueue](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L221-L236) can return disconnected and [put the queued hover in the replacement batch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L424-L435), where [only reused sessions get checked before dispatch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-app/src/language.rs#L381-L397). Apply the worker's [child and transport check](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-lsp/src/project.rs#L156-L162) before each dispatch on a fresh session too, allowing one further recovery per still-current unsent job after successful initialization.
@@ -2130,7 +2156,7 @@ Start T245, T246 and T247 independently. Keep each PR under about 800 changed li
   - `language_replacement_limit` repeats B's successful initialization then exit on C. Require prompt retirement without another launch, timeout or idle polling, then success on new demand. Check an actual initialization failure gets no retry and a live request error keeps its PID. Preserve the newest eight jobs, backpressure, T220 focus behavior, T221 reuse and pinned TypeScript 7 checks. Keep process work off GPUI and bound helper cleanup.
 
 ### T246 Send terminal cursor keys in the active application mode
-- status: todo
+- status: done
 - needs: T23, T24, T197, T242
 - crates: storm-terminal (lib.rs, session.rs, input.rs and tests)
 - scope: [Key dispatch](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-terminal/src/lib.rs#L160-L196) still feeds the last screen or an empty mode to [cursor encoding](https://github.com/harryy2510/openstorm/blob/a3d8fa69cbdd7543803ad6038f6cef32b114fc1f/crates/storm-terminal/src/input.rs#L13-L31) after [Alacritty changes APP_CURSOR](https://github.com/alacritty/alacritty/blob/94e7c8874e526b1e67b349d9ba30ddf81669119e/alacritty_terminal/src/term/mod.rs#L1952-L2015). Use the receiving session's live [DECCKM mode](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-PC-Style-Function-Keys) without waiting on the grid or copying it on GPUI.
@@ -2219,7 +2245,7 @@ Start T254 and T255 independently, one PR each under about 800 changed lines. Us
   - `debug_source_reference` decodes actual stackTrace replies with 1 and 2147483647, zero and omitted references, a missing source and a relative path. Preserve frame order and IDs. Mounted `debug_disk_frame` clicks the caller and checks a later pause with the same absolute path and zero or absent reference automatically opens the right file at the exact UTF-16 position after an emoji. Retain the single navigation per pause, D18 and real Node, Chrome and packaged Debug checks.
 
 ### T255 Prune expired Local History versions after a clock reversal
-- status: todo
+- status: done
 - needs: T60, T196, T244
 - crates: storm-history (lib.rs and store tests)
 - scope: [Writes](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L258-L269) use [nonmonotonic SystemTime](https://github.com/rust-lang/rust/blob/1.90.0/library/std/src/time.rs#L160-L172), but [pruning](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L366-L384) stops at the first unexpired [version ID](https://github.com/harryy2510/openstorm/blob/7c3197ae7d428afffec7ad27c90101d4d2f877f3/crates/storm-history/src/lib.rs#L332-L342) in [redb order](https://github.com/cberner/redb/blob/v5.0.1/src/table.rs#L583-L584). Enforce the existing age cutoff across all IDs at open and write, before evicting survivors by ID for byte and entry limits, without changing timestamps or display order.
@@ -2260,7 +2286,7 @@ Start T256, T257 and T258 independently, one PR each under about 800 changed lin
 Start T265, T266 and T267 independently after this plan lands. Each fits one PR under about 800 changed lines. Use existing Actions jobs and controlled ordering. Link each regression and correction, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain all three results on the T66 candidate. Preserve existing blockers, D14, D15, reference budgets and T67.
 
 ### T265 Report unverified Debug breakpoints and their later resolution
-- status: todo
+- status: done
 - needs: T59, T215, T218
 - crates: storm-debug (client.rs, controlled adapter and tests)
 - scope: [Successful replacements](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L642-L654) retain [requested lines only](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L365-L376), and [events fall through](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L756-L768) even when [js-debug later verifies the breakpoint](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/breakpoints.ts#L663-L696). Match [ordered results](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1359-L1370) to submitted lines and use the bounded Debug console to report unverified locations and subsequent verification changes by target and adapter ID.
@@ -2268,7 +2294,7 @@ Start T265, T266 and T267 independently after this plan lands. Each fits one PR 
   - `debug_breakpoint_identity` reuses an ID in two children. Change only one, reject a replacement and still resolve its previous binding. After successful removal or target termination ignore late changes for retired IDs. Exercise repeated replacements at capacity and a long multiline Unicode reason. Bound retained metadata by T215 limits and output by T218, keeping user selections and real Node and Chrome launches intact.
 
 ### T266 Refresh an open Local History list after saving
-- status: todo
+- status: done
 - needs: T60, T61, T163
 - crates: storm-app (local_history.rs, local_history/panel.rs and mounted tests)
 - scope: [Saving records the snapshot](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-app/src/local_history.rs#L162-L178), but [the panel reads versions once and observes only comparison freshness](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-app/src/local_history/panel.rs#L301-L328). Refresh the displayed file's persisted versions after its save commits, coalescing worker reads separately from comparisons and discarding obsolete deliveries without polling.
@@ -2312,3 +2338,31 @@ Start T259, T260 and T261 independently after this plan lands. Each fits one PR 
 - scope: [T187 detects ending-only changes](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-git/src/diff.rs#L391-L407), but [alignment strips the endings](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/git_panel/diff_rows.rs#L82-L91) before [Restore becomes available](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-app/src/local_history/panel.rs#L389-L411). Use the [original tokens](https://github.com/harryy2510/openstorm/blob/e37ecb11e52ec0404279d6f1839befb33d7da3eb/crates/storm-git/src/diff.rs#L251-L267) on the comparison worker to label both sides of paired changed rows with differing endings as LF, CRLF, CR or no final newline, visible before clipped text.
 - done when: Mounted `history_ending_labels` compares `kept\rline\r` with the same second line ending in LF, CRLF and no newline. Assert the visible Current and Saved labels on row two, equal displayed source text, correct first change and no labels on row one. Reverse the sides. Restore and undo once, checking exact bytes, unchanged disk and T163 invalidation of labels and Restore after a split edit.
   - `history_ending_alignment` checks mixed endings after an insertion and deletion, empty lines, a simultaneous text and ending change, and a 200,000-emoji final row. Verify independent line numbers, no labels on absent sides or matching endings, bounded excerpts and labels visible without scrolling horizontally. Keep ordinary Git rows, T187 limits and BOM refusal unchanged. Leave [#234](https://github.com/harryy2510/openstorm/pull/234) excerpt selection separate and avoid source scans during paint.
+
+### M4 Working tree diffs, Project listings and Vitest line selection
+
+Start T262, T263 and T264 independently, one PR each under about 800 changed lines. Use separate Git, Project and Run test modules. Link the failing regression and passing correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Require all three results on the T66 candidate. Preserve existing prerequisites, blockers, D14, D15, reference budgets and T67.
+
+### T262 Keep staged and unstaged diffs in the worktree selected by status
+- status: todo
+- needs: T49, T50, T235
+- crates: storm-git (diff.rs and tests), storm-app (git_panel.rs mounted tests)
+- scope: Both the [panel](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-app/src/git_panel.rs#L738-L760) and [gutter](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-app/src/git_panel.rs#L806-L843) pass the status root to [diff_file](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-git/src/diff.rs#L131-L149), which can read the parent index if nested Git metadata moves. Apply the [existing root check](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-git/src/lib.rs#L203-L212) before reading either layer, retaining upward discovery for status.
+- done when: `git_diff_root` gives nested and parent repositories the same relative path with distinct HEAD, index and disk versions. Capture the nested status root, move its metadata aside and require NotRepository for both layers using that root. Verify exact parent diffs when requested explicitly and exact nested diffs after restoration. Include a staged rename with matching old and new names, a detached linked worktree, scoped status from a subdirectory and cancellation. Keep driver isolation and content limits.
+  - Mounted `git_diff_before_refresh` holds watcher delivery across removal after loading nested status. Select each layer in the Git panel and require an unavailable notice and no comparison rows. Trigger a fresh gutter read with the parent's after text identical to the open nested buffer but a different changed line. Require no markers. Check the original and restored nested reads show only their own rows and markers.
+
+### T263 Discard superseded Project directory listings
+- status: todo
+- needs: T6, T17, T75
+- crates: storm-app (lib.rs directory loading and dedicated Project tests)
+- scope: A [watcher batch](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-app/src/lib.rs#L1455-L1470) can start another read while [the first is pending](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-app/src/lib.rs#L1168-L1199), and [expansion alone](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-workspace/src/tree.rs#L141-L157) lets an old result replace the new rows or collapse a reopened folder. Accept only the latest request per expanded directory and retire descendant requests on collapse, keeping reads on workers.
+- done when: Mounted `project_listing_order` holds a completed listing before foreground delivery, replaces old.ts with new.ts and delivers a create and removal batch for that directory. Publish the newer listing first, then release the old success or error separately. Require exactly new.ts, still expanded, with no change to a sibling's independent listing. Repeat with the old result arriving while the new request is pending and verify the latter still publishes.
+  - Mounted `project_listing_reopen` collapses and reopens the directory and separately its ancestor while a child read is held. Re-expand the child, finish a fresh read and release the old success or error. Check exact visible paths and loaded counts, current failure followed by successful click retry, and no retained request entries after repeated collapse or completion. Retain the closed-folder and 50,000-entry virtualization tests.
+
+### T264 Suppress a Vitest gutter action when a dynamic name shares its line
+- status: todo
+- needs: T55, T252, T257
+- crates: storm-analysis (vitest.rs), storm-app (run_panel/tests)
+- scope: With `const name = 'b'` in scope, `test('a', fn); test(name, fn)` leaves [only the first declaration](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-analysis/src/vitest.rs#L37-L62) for the [gutter](https://github.com/harryy2510/openstorm/blob/7c2586fdba9922814686787aae2ef11f32815255/crates/storm-app/src/run_panel.rs#L383-L406), but [Vitest selects both by line](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/utils/collect.ts#L42-L74). Account for nonliteral names on recognized Vitest calls when determining ambiguity without evaluating expressions or offering dynamic markers.
+- done when: `vitest_dynamic_collision` pairs a static call with an identifier or interpolated template in both orders, including aliased tests, namespace suites and supported modifiers. Suppress the static marker on that row only. Keep adjacent static calls, exact Unicode spans and labels, shadowed and non-Vitest controls, and no markers for dynamic calls alone. Cover the 512th marker with a dynamic neighbor on either side and a long run of dynamic calls before a unique static one. Keep bounded marker storage and avoid rescanning the file per call.
+  - Mounted `vitest_dynamic_gutter` waits for a known marker in a CRLF test file, then checks neither a marker nor a RunCurrentTest launch on mixed rows. Separate those calls onto different lines and reload. Require only the static actions, with exact labels and recorded canonical file and one-based line for each launch. Preserve edit invalidation and existing ambiguity checks.
