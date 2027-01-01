@@ -1286,7 +1286,7 @@ Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 
   - Use controlled boundaries without sleeps. Retain T111's successful [short reads](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read), T113 accounting and zero ordinary diagnostic clocks. Leave [Interrupted retries](https://doc.rust-lang.org/std/io/trait.Read.html#errors) at the initial and lookahead reads to T133 on #146. Reconcile both sets of tests when the branches meet. Link all six Mac first-hit samples, stages, worker CPU and overlap, 2,501 files, 114,494 bytes, zero skips and streams, and T120 controls.
 
 ### T156 Preserve partial viewport colors when a distant job finishes
-- status: todo
+- status: done
 - needs: T132
 - crates: storm-editor (highlight.rs, editor.rs, editor/highlight_return.rs and scroll-work tests)
 - scope: When current coverage colors part of the visible source and an incoming window misses every visible region, [finish_visible](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/highlight.rs#L521-L563) replaces useful spans. Recover the tree, keep the visible colors and [request the remaining work immediately](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/editor.rs#L1521-L1544) without a redundant repaint or a second cache.
@@ -1736,6 +1736,7 @@ Start T198, T199 and T200 in parallel from main. Each owns a separate module and
   - `navigation_reload_fallback` holds an empty local result across replacement and verifies no request with the old byte offset reaches the server. Separately hold a completed member response before publication, replace the source, then release it. Reject stale definitions and references, including empty results. Keep current UTF-16 navigation, cancellation by a newer request and the existing result limits. Avoid full-text equality on the main thread.
 
 ### T200 Open Node ES module stack frames from Run
+- status: done
 - status: blocked
 - needs: T54, T98
 - crates: storm-run (session.rs and tests), storm-app (run_panel.rs and its tests), Cargo.lock if needed
@@ -1750,6 +1751,7 @@ Keep [T200 blocked](https://github.com/harryy2510/openstorm/pull/229#issuecommen
 Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Show each regression failing on the old behavior and passing through the fix, using T203 for the joined path. Retain the Linux formatting check, D14, D15, all workloads, evidence and thresholds. No new capture or retry.
 
 ### T201 Separate Node frame syntax from plain Run output
+- status: done
 - status: blocked
 - reason: [#237](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922063156) reached four fix rounds. [Review](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922017166) found that after `render (preview/v2).draw`, the parser accepts an unclosed HTTPS frame and includes part of the function name in the filename `a)b.mjs`. T203 still requires T201.
 - needs: T54, T98
@@ -1924,6 +1926,7 @@ Start both independently on main. One PR each under about 800 changed lines. Lin
 Start T217 and T218 independently. Each gets one ready PR under about 800 changed lines. Link named Linux and macOS Actions results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve all review, D14, D15, workload and reference gates. Retain T218 results alongside T59's launches on the T66 candidate. T67 still requires T66 and two weeks of owner use.
 
 ### T217 Recognize balanced groups in a proposed Run receiver name
+- status: done
 - status: blocked
 - needs: T209, T213
 - crates: storm-run (lib.rs test declaration and name_groups.rs only)
@@ -2062,13 +2065,51 @@ Start T224, T225 and T226 independently in separate storm-app modules. Each gets
   - `problems_focus_guards` edits while away and separately closes or reopens the same path at equal version with different text. Only current eligible owners may publish. Verify no duplicate diagnostics or retry loop on repeated focus, persistent server failure or no configured server. Keep lint available, one job per project, the 48 pending and 512 KiB limits and T93 cancellation and teardown.
 
 ### T226 Suspend all background language sessions before evicting indexes
-- status: todo
+- status: done
 - needs: T45, T65, T185, T220, T221
 - crates: storm-app (project_runtime.rs and its tests)
 - scope: The [warning loop](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L46-L50) can [evict both indexes](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L166-L173) before the next background window receives its stop request. Under SPEC Multi-project model, issue every eligible suspension first, then evict background indexes, keeping [shutdown and reaping asynchronous](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/language.rs#L153-L173).
 - done when: `pressure_suspend_order` drives the shared warning with at least two indexed background projects with live servers, a focused project and an empty launcher. At the first actual eviction of either index check every background stop token and cancelled grace timer. Check both indexes leave every background project, the focused PID and indexes survive, and the launcher acquires no resources. Vary activation order and include an in-flight batch.
   - `pressure_repeat_focus` holds shutdown acknowledgement while a second warning arrives. Show foreground input still completes, no duplicate shutdown or inactive launch, then eventual reaping and one restart for the refocused project with current documents and rebuilt indexes. Retain the five-project PID checks and close during retirement. Use no foreground waits or polling.
 
+### M4 Window work during the #265 scroll burst
+
+[Run 50956758485](https://github.com/harryy2510/openstorm/actions/runs/50956758485/artifacts/17506260242) recorded 0/2/9 late paints on A and 2/32/3 on B. In round two 30 of B's late paints fell at movements 105 through 231. The [later controls](https://github.com/harryy2510/openstorm/pull/265#issuecomment-7935265705) used one build and a [capped pane](https://github.com/harryy2510/openstorm/blob/e8b7f3a63fdcfe99227eb01359555fe01d9cc3a2/crates/storm-editor/src/editor.rs#L3025-L3032). Neither archive times the window callbacks. T210 supplies the transition accounting. T211 targets #234 and waits through T145, T144 and T139 on blocked T142.
+
+Start T227, T228 and T229 independently under scripts/perf/scroll-window. Use separate files and append each test command locally in scripts/agent/test.sh. Each PR stays under about 800 changed lines. Only T230 captures. Use disposable copies and completed helpers read-only. Keep #265, every blocker, D14, D15, reference budgets and T66/T67 unchanged.
+
+### T227 Observe window work during a scroll movement
+- status: todo
+- needs: T110, T181
+- crates: scripts/perf/scroll-window (window hooks and tests), scripts/agent/test.sh
+- scope: Time the [editor observer and root notification](https://github.com/harryy2510/openstorm/blob/e8b7f3a63fdcfe99227eb01359555fe01d9cc3a2/crates/storm-app/src/lib.rs#L961-L1014) separately from actual MainWindow::render entry and return at lib.rs:1521. Observe watcher batch application at lib.rs:1431 and [Git completion](https://github.com/harryy2510/openstorm/blob/e8b7f3a63fdcfe99227eb01359555fe01d9cc3a2/crates/storm-app/src/git_panel.rs#L564-L605), including their notification sites.
+- done when: `window_scroll_callbacks` mounts the clean single-file TS path on both T230 sources in preflight. Exercise real scroll notification, multiple requests coalescing into one render, an unrelated window, Git success and no repository, and an empty and a populated watcher batch. Distinguish notification calls, observer deliveries, renders and paints even when one is absent. Never force a draw in capture.
+  - `window_scroll_spans` checks bounded records keyed by T183 ticket, window, movement and ordered event within dispatch, prepaint, paint or gap. Accept injected dispatch boundaries and a foreground thread CPU clock, supplied by T228 at integration. Keep source, nesting and both endpoints across ties and boundaries. Test a delayed render, nested notification, overflow and clock failure. Off keeps order without diagnostic clock reads. No foreground waits, file access or retained paths.
+
+### T228 Follow ordinary Scroll dispatch through editor paint
+- status: todo
+- needs: T184, T192
+- crates: scripts/perf/scroll-window (editor adapter and tests), scripts/agent/test.sh
+- scope: Adapt T181/T182 and T184's natural highlight hooks to the two T230 sources without the old source transplant, viewport cap, reuse switch, replay or extra clamp notification. Bind editor notification, preparation and paint to the [original dispatch and elapsed sample](https://github.com/harryy2510/openstorm/blob/e8b7f3a63fdcfe99227eb01359555fe01d9cc3a2/crates/storm-app/src/perf.rs#L390-L410).
+- done when: `window_scroll_frames` preflights both builds at two ordinary pane sizes. Verify actual host and canvas bounds, scale, line metrics, clipped text and gutter rows, layout and paint identities and the prepared colors consumed at paint. Move a natural highlight delivery across preparation with counts held equal. Retain requests, worker overlap, receipt, acceptance or rejection, follow-up, invalidation and pending work in steps and gaps. Reject cap activation, altered delay hook or a shifted paint endpoint.
+  - `window_scroll_clocks` exercises both modes through the same executable with controlled clocks. Export T143 work identities, D14 elapsed ns and exclusive phase wall and foreground thread CPU ns per movement, including residual, and expose ordered boundaries for T227. Test tied stamps, middle and final misses, extra paints and separate unmoved clamp. Off preserves D14 and work with no added clock reads or invented CPU. Bound to visible work and T181 limits, freeze once and emit off-thread after timing.
+
+### T229 Compare window costs at late and on-time positions
+- status: todo
+- needs: T210
+- crates: scripts/perf/scroll-window (comparison and synthetic tests), scripts/agent/test.sh
+- scope: Use [T210 transitions](https://github.com/harryy2510/openstorm/blob/6cd0d068d0d03e655aef83d7948a8255fde46a35/scripts/perf/scroll-history/history.py#L22-L36) and T143 matching on synthetic T230 sessions. Keep window activity as an observed difference, separate from editor work used to select matches.
+- done when: `window_scroll_positions` checks BA, AA, BB, AB in each mode, letters denoting candidate then baseline. Within each round intersect equal editor work across both modes, orders and controls before looking at times. Show all counts and exclusions, matched transitions, misses and p99, signed B minus A and actual second minus first for controls. Detail one-based 105 through 231 including 137 and 158, 367, 695 and every other crossing alongside same-position on-time samples. Test round-two reversal, 8,333 and 8,334 microseconds, unlocated misses, equal counts with changed colors and zero matches.
+  - `window_scroll_costs` joins T227 spans to T228 intervals by launch and sequence, splits at observed boundaries and charges each foreground interval once. Reconcile exclusive wall and CPU totals with dispatch through paint. Separate gaps, worker overlap and unexplained elapsed time. Use ordered synthetic records here and wire both producers in T230. Reject switched launches, double counting, impossible CPU and missing boundaries. Compare on against off elapsed without subtracting overhead. Reversed effects, probe-only spikes and same-build drift covering the excess are inconclusive.
+
+### T230 Capture one paired window comparison for #265
+- status: todo
+- needs: T173, T183, T227, T228, T229
+- crates: scripts/perf/scroll-window (driver integration and tests), .github/workflows/scroll-window.yml, scripts/agent/test.sh
+- scope: Use one fresh GitHub-hosted arm64 Mac, one A driver and locked disposable builds of A `329b6945edc15542b8b195c26b02a1e383865e65` and [B](https://github.com/harryy2510/openstorm/commit/3d41c136b015f9bce4c714914f8bbb07be764096) `3d41c136b015f9bce4c714914f8bbb07be764096`. Verify B's parents A and `e8b7f3a63fdcfe99227eb01359555fe01d9cc3a2` and shared B/head tree `6acfc874d5bdcbc60e6c85e79d82884da659bf38`.
+- done when: `window_scroll_opening` tests T173's independent GO before opening agent/T230-scroll-window, exact reviewed checkout, same-repo ready OWNER PR to main, opened attempt one only, pinned actions, contents read only, no credentials persisted, secrets or shared caches. Verify source, dependency, patch and executable hashes, identical hooks and named mounted passes before timing. Retain the first failure without retry.
+  - `window_scroll_join` exercises fake children through T165 and T183. Run BA, AA, BB, AB once off then once on. Pass mode and unique private destination only to Scroll. Preserve preparation, warmups, alternating startup and open pairs, Type then Scroll per target with candidate first in rounds one and three and baseline first in two, project sessions and idle. Check 74 editor children, 12 T95 entries and six journals per invocation, first highlight on 10000.ts and 1,000 ten-line movements each. Reject swapped, missing or reused evidence, including equal executables. Bind actual PID, ticket, path, mode, input, role, log, raw samples and report slice. Publish bounded sanitized evidence, hashes, runner image, run and attempt even on failure where available.
+  - Require the full D15 drop regression in both revision orders in both modes and repeated excess on matched work beyond both absolute same-build gaps, with the same measured path contributing in both traced orders. Compare summed three-round B minus A late counts and signed exclusive path costs on the common ordinals against corresponding AA and BB second minus first magnitudes. Otherwise report inconclusive. A repeat identifies a path for investigation only. Preserve the historical failure and require a causal finding, regression test and fresh ordinary D15 before accepting a fix.
 ### M4 Watcher delivery during ordinary Find in Files
 
 [#273](https://github.com/harryy2510/openstorm/pull/273#issuecomment-7937524497) recorded no Git or index overlap in six searches. [#271](https://github.com/harryy2510/openstorm/pull/271#issuecomment-7937368238) recorded Git overlap in one. Neither measured delivered watcher batches. [Filtering Access still admits Any](https://github.com/harryy2510/openstorm/blob/1f1390cc43d82fd21c369582adbe9c17bc7c736b/crates/storm-workspace/src/watch.rs#L57-L71). These observations cannot establish a cause, recover missing per-visit timings or clear either failure.

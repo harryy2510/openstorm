@@ -183,3 +183,116 @@ fn run_path_cleanup() {
     assert_eq!(output.status, RunStatus::Exited(Some(0)));
     assert_eq!(&*output.lines[0], "success");
 }
+
+#[test]
+fn run_esm_location() {
+    use storm_run::SourceLocation;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("project");
+    let cwd = root.join("src");
+    fs::create_dir_all(&cwd).unwrap();
+    let resolve = |text: &str| SourceLocation::resolve(text, &cwd, &root);
+    let path = cwd.join("my λ#?%20.mjs");
+    fs::write(&path, "").unwrap();
+    let url = format!("file://{}/my%20%CE%BB%23%3F%2520.mjs", cwd.display());
+    for line in [
+        format!("at {url}:2:9"),
+        format!("    at start ({url}:2:9)"),
+        format!("{}:2:9", path.display()),
+        format!("at {}:2:9", path.display()),
+        "at start (my λ#?%20.mjs:2:9)".into(),
+        "my λ#?%20.mjs:2:9".into(),
+    ] {
+        assert_eq!(
+            resolve(&line),
+            Some(SourceLocation {
+                path: path.clone(),
+                line: 1,
+                column: 8,
+            }),
+            "{line}"
+        );
+    }
+
+    let nested = cwd.join("2026:/start.mjs");
+    fs::create_dir(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, "").unwrap();
+    assert_eq!(
+        resolve("2026:/start.mjs:2:9"),
+        Some(SourceLocation {
+            path: nested.canonicalize().unwrap(),
+            line: 1,
+            column: 8,
+        })
+    );
+
+    let literal = "part:one%20.mjs";
+    fs::write(cwd.join(literal), "").unwrap();
+    for file in [literal.to_owned(), cwd.join(literal).display().to_string()] {
+        assert_eq!(
+            resolve(&format!("{file}:1:1")).unwrap().path,
+            cwd.join(literal)
+        );
+    }
+
+    for source in [
+        "about:blank",
+        "mailto:user@example.org",
+        "custom+test.v1:one%20.mjs",
+        literal,
+    ] {
+        let decoy = cwd.join(source);
+        fs::write(&decoy, "").unwrap();
+        assert_eq!(resolve(&format!("{source}:2:9")).unwrap().path, decoy);
+        assert_eq!(resolve(&format!("at {source}:2:9")), None, "{source}");
+        assert_eq!(
+            resolve(&format!("at start ({source}:2:9)")),
+            None,
+            "{source}"
+        );
+    }
+
+    fs::write(cwd.join("plain.mjs"), "").unwrap();
+    fs::write(base.join("outside.mjs"), "").unwrap();
+    symlink(base.join("outside.mjs"), cwd.join("escape.mjs")).unwrap();
+    for invalid in [
+        format!("file://remote{}/plain.mjs", cwd.display()),
+        format!("https://localhost{}/plain.mjs", cwd.display()),
+        format!("file://{}/missing.mjs", cwd.display()),
+        "https:example.org/start.mjs".into(),
+        "HtTpS:example.org/start.mjs".into(),
+        "http:example.org/start.mjs".into(),
+        "Ws:example.org/start.mjs".into(),
+        "wss:example.org/start.mjs".into(),
+        "ftp:example.org/start.mjs".into(),
+        "https:[broken/start.mjs".into(),
+        "file://[broken/start.mjs".into(),
+        "webpack://[broken/start.mjs".into(),
+        "webpack://host/code.mjs".into(),
+        "data:text/javascript,throw".into(),
+        "node:internal/modules".into(),
+        "blob:nodedata:d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
+        "blob:https://example.org/d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
+        "BlOb:nodedata:d0360e2f-caee-469f-9a2f-87d5b0456f6f".into(),
+    ] {
+        // Even a matching local file must not rescue a rejected URL.
+        let decoy = cwd.join(&invalid);
+        fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        fs::write(decoy, "").unwrap();
+        assert_eq!(resolve(&format!("at {invalid}:2:9")), None, "{invalid}");
+    }
+    for suffix in ["", "/../../outside.mjs", "/escape.mjs"] {
+        let line = format!("file://{}{suffix}:1:1", cwd.display());
+        assert_eq!(resolve(&line), None, "{line}");
+    }
+    for coordinates in [
+        "0:1",
+        "1:0",
+        "18446744073709551616:1",
+        "1:18446744073709551616",
+    ] {
+        assert_eq!(resolve(&format!("{url}:{coordinates}")), None);
+    }
+}
