@@ -4,6 +4,32 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D32 Ordinary Scroll CPU uncertainty (2026-12-22)
+
+- T95 preserves wall samples but cannot identify CPU spent inside their boundaries. Record thread CPU between two reads just outside D14, and the sum of both extra wall intervals.
+- With absolute error at most e per reading, the CPU delta has uncertainty 2e and the two extra intervals together 4e. Widen both ends by 6e, with zero as the physical lower bound. Reject an impossible CPU delta against the outer wall interval plus 4e, or any overflow.
+- Clock resolution supplies no accuracy guarantee. Store unknown accuracy and range on hosted Macs. Preserve the observed delta and gaps. Separate observer controls cannot establish a cause, correct a measurement or clear a historical gate.
+
+## D31 Choose one source from a Run frame (2026-12-21)
+
+- Run receives text. Different [CallSites](https://v8.dev/docs/stack-trace-api) produce [identical lines](https://github.com/harryy2510/openstorm/actions/runs/50883920436/job/157062400257#step:17:1) on Node 24.24.0, V8 13.6.233.17-node.66. The [formatter](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L864-L897) adds the name wrapper and async marker without escaping the fields. These choices deliberately exclude the competing readings in [#244](https://github.com/harryy2510/openstorm/blob/b005ed4aeedc10fc1430163594027b07af8a510f/docs/run-frame-collisions.md).
+- For `at render (preview/v2).draw (a)b.mjs:2:9)`, take `render (preview/v2).draw` as the name and `a)b.mjs` as the source. Keep literal parentheses and groups within a source. Reject `at render (preview/v2).draw (https://example.org/start.mjs:2:9` even though an anonymous script can print it. With the close, pass the whole HTTPS URL to the resolver for rejection.
+- Only after `at `, prefer the async marker in a bare frame. Keep `at async (source:2:9)` as a function named async. Resolve the file URL to its canonical project file and refuse HTTPS even with matching cwd files. Without the frame marker, keep both async-prefixed paths literal.
+- Choose once from syntax before any filesystem access. Never try another split or a literal fallback if the chosen source fails. The blocked reviews and production integration prerequisites remain in force.
+
+## D30 Close after a save (2026-12-21)
+
+- Undo can return to the last saved version while another snapshot is writing. Keep the owner protected until that write settles. Only successful writes advance the saved version.
+- A close response belongs to the accepted input across all splits. Count queued edits on receipt and include formatting requested by that save. Retire the request on new input, failure or a replacement prompt. An ordinary Save remains independent.
+- Track outstanding owners for window close and Quit. Each notification settles only its own entry. The final successful owner releases the request.
+
+## D29 File changes across a save (2026-12-21)
+
+- A replacement can produce just one watcher batch before foreground save completion. Keep one pending read per document through the entire save queue. A later batch invalidates an outstanding read.
+- Count successful writes separately from edit versions. A save can start and finish during a read without changing that version. Compare disk on a worker against the snapshot from load, accepted reload or successful save. Move File supplies its own disk text until the next save.
+- Keep a watcher conflict through Undo until a successful write, a matching read or an accepted reload resolves it. Clean history alone says nothing about disk equality.
+- Close retires the owner. Never apply an earlier owner's read to a reopened path, even if the versions match.
+
 ## D27 Snapshot lint in Problems (2026-12-16)
 
 - A project runs one Problems job at a time. An edit or final tab close signals cancellation immediately. Keep the slot until the worker has reaped its helper. Dropping the project also signals cancellation.

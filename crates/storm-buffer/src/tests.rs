@@ -152,6 +152,109 @@ fn save_through_temp_file_and_symlink() {
     assert!(!buffer.is_modified());
 }
 
+#[cfg(unix)]
+fn assert_link(link: &Path, expected: &Path) {
+    let entry = fs::symlink_metadata(link).unwrap();
+    assert!(entry.file_type().is_symlink());
+    let actual = fs::read_link(link).unwrap();
+    assert_eq!(actual.as_os_str(), expected.as_os_str());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_missing_link_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for kind in ["relative", "absolute", "chain"] {
+        let dir = TempDir::new();
+        let target = dir.file("target", "\u{feff}old\r\n".as_bytes());
+        let link = dir.0.join("link");
+        let middle = dir.0.join("middle");
+        let destination = match kind {
+            "absolute" => target.as_path(),
+            "chain" => {
+                symlink("target", &middle).unwrap();
+                Path::new("middle")
+            }
+            _ => Path::new("./target"),
+        };
+        symlink(destination, &link).unwrap();
+        let check_links = || {
+            assert_link(&link, destination);
+            if kind == "chain" {
+                assert_link(&middle, Path::new("target"));
+            }
+        };
+        let mut buffer = Buffer::load(&link).unwrap();
+        buffer.edit(0..3, "café");
+        let snapshot = buffer.snapshot();
+        fs::remove_file(&target).unwrap();
+
+        let error = snapshot.save(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{kind}");
+        check_links();
+        let missing = fs::symlink_metadata(&target).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(buffer.is_modified());
+        assert_eq!(text(&buffer), "café\r\n");
+        let links = if kind == "chain" { 2 } else { 1 };
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), links);
+
+        fs::write(&target, b"restored").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        snapshot.save(&link).unwrap();
+        check_links();
+        assert_eq!(fs::read(&target).unwrap(), "\u{feff}café\r\n".as_bytes());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), links + 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn save_new_entry() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new();
+    let bytes = "\u{feff}café\r\n".as_bytes();
+    let snapshot = Buffer::from_bytes(bytes).unwrap().snapshot();
+    let save_new = |path: PathBuf| {
+        snapshot.save(&path).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    };
+    save_new(dir.0.join("new"));
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        save_new(dir.0.join(OsStr::from_bytes(b"new-\xff")));
+    }
+
+    let parent = dir.0.join("missing");
+    let error = snapshot.save(&parent.join("new")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(!parent.try_exists().unwrap());
+
+    let cycle = dir.0.join("cycle");
+    symlink("cycle", &cycle).unwrap();
+    assert!(snapshot.save(&cycle).is_err());
+    assert_link(&cycle, Path::new("cycle"));
+
+    let target = dir.file("target", b"original");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+    let link = dir.0.join("link");
+    symlink("target", &link).unwrap();
+    let error = snapshot.save(&link).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_link(&link, Path::new("target"));
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444);
+}
+
 #[test]
 fn snapshot_save_leaves_later_edits_modified_until_undone() {
     let dir = TempDir::new();
@@ -491,4 +594,100 @@ fn points_and_offsets() {
     assert_eq!(buffer.point_to_offset(Point::new(1, 1)), 5);
     assert_eq!(buffer.point_to_offset(Point::new(0, 99)), 2);
     assert_eq!(buffer.point_to_offset(Point::new(9, 0)), 12);
+}
+
+struct ScriptedReader<'a> {
+    bytes: &'a [u8],
+    consumed: usize,
+    calls: usize,
+    errors: VecDeque<(usize, io::Error)>,
+}
+
+impl<'a> ScriptedReader<'a> {
+    fn new(bytes: &'a [u8], offsets: &[usize]) -> Self {
+        let mut errors = VecDeque::new();
+        for &offset in offsets {
+            for _ in 0..2 {
+                errors.push_back((offset, io::ErrorKind::Interrupted.into()));
+            }
+        }
+        Self {
+            bytes,
+            consumed: 0,
+            calls: 0,
+            errors,
+        }
+    }
+}
+
+impl Read for ScriptedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        let mut end = self.bytes.len();
+        if let Some(&(offset, _)) = self.errors.front() {
+            if offset == self.consumed {
+                return Err(self.errors.pop_front().unwrap().1);
+            }
+            end = offset;
+        }
+        let count = (&self.bytes[self.consumed..end]).read(buf)?;
+        self.consumed += count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn stream_interrupted_body() {
+    fn check(input: &str, offsets: &[usize]) {
+        let bytes = input.as_bytes();
+        let mut reader = ScriptedReader::new(bytes, offsets);
+        let actual = Buffer::from_reader(&mut reader).unwrap();
+        assert!(reader.errors.is_empty());
+        assert_eq!(reader.consumed, bytes.len());
+
+        let expected = Buffer::from_bytes(bytes).unwrap();
+        assert_eq!(actual.rope(), expected.rope());
+        assert_eq!(actual.has_bom(), expected.has_bom());
+        assert_eq!(actual.line_count(), expected.line_count());
+        assert_eq!(actual.line_ending(), expected.line_ending());
+        assert_eq!(written(&actual), bytes);
+    }
+
+    check("", &[0]);
+    check("a", &[0, 1]);
+    check("é", &[1, 2]);
+    check(BOM, &[1, 2, 3]);
+
+    let row = "x".repeat(5 * 1024 * 1024);
+    for prefix in ["abc", BOM, "\u{feff}\u{feff}", "a", "ab"] {
+        let emoji = prefix.len();
+        let lf = emoji + '😀'.len_utf8() + 1;
+        let input = format!("{prefix}😀\r\n{row}\n{row}\rend");
+        assert!(input.len() as u64 > STREAMING_THRESHOLD);
+        let mut offsets = vec![1, 2, 3, emoji + 1, emoji + 2, emoji + 3, lf, input.len()];
+        offsets.sort_unstable();
+        offsets.dedup();
+        check(&input, &offsets);
+    }
+}
+
+#[test]
+fn stream_interrupted_error() {
+    let mut reader = ScriptedReader::new(b"abcdeunread", &[3, 5]);
+    let failure = io::Error::new(io::ErrorKind::PermissionDenied, "body failed");
+    reader.errors.push_back((5, failure));
+    let error = Buffer::from_reader(&mut reader).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "body failed");
+    assert!(reader.errors.is_empty());
+    // Two successful reads, four interruptions, then the permanent error.
+    assert_eq!(reader.calls, 7);
+    assert_eq!(&reader.bytes[reader.consumed..], b"unread");
+
+    let truncated = b"abc\xf0\x9f\x98";
+    let mut reader = ScriptedReader::new(truncated, &[3, 4, truncated.len()]);
+    let error = Buffer::from_reader(&mut reader).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(reader.errors.is_empty());
+    assert_eq!(reader.consumed, truncated.len());
 }

@@ -200,6 +200,17 @@ fn open_for_reading(directory: &Path) -> Result<gix::Repository> {
     Ok(repo)
 }
 
+/// Reads and actions based on an earlier status must stay in that worktree.
+/// Discovery can otherwise fall through to a parent if nested metadata moves.
+fn open_at_root(directory: &Path) -> Result<gix::Repository> {
+    let repo = open_for_reading(directory)?;
+    let root = repo.workdir().ok_or(Error::BareRepository)?;
+    if root.canonicalize()? != directory.canonicalize()? {
+        return Err(Error::NotRepository);
+    }
+    Ok(repo)
+}
+
 fn staged_change(change: IndexChange) -> Result<Status> {
     Ok(match change {
         IndexChange::Addition { .. } => Status::Added,

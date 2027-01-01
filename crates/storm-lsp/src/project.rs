@@ -3,10 +3,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lsp_types::{
@@ -30,6 +30,36 @@ pub struct ProjectSession {
     sync: TextDocumentSyncKind,
     open_close: bool,
     documents: HashMap<PathBuf, Document>,
+}
+
+// One deadline from the first full queue through the final request. Neither
+// cancellation messages nor responses on the reader thread wait for space.
+pub(super) struct Backpressure {
+    stopped: Arc<AtomicBool>,
+    timeout: Duration,
+    started: OnceLock<Instant>,
+    on_full: Box<dyn Fn(bool) + Send>,
+    cancelled: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl Backpressure {
+    pub(super) fn pause(&self, request: bool) -> Result<(), Error> {
+        let started = self.started.get_or_init(|| {
+            (self.on_full)(request);
+            Instant::now()
+        });
+        let remaining = self.timeout.saturating_sub(started.elapsed());
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        if self.stopped.load(Ordering::Acquire)
+            || (request && self.cancelled.as_ref().is_some_and(|cancelled| cancelled()))
+        {
+            return Err(Error::Stale);
+        }
+        if started.elapsed() >= self.timeout {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
 }
 
 struct Document {
@@ -89,9 +119,46 @@ impl<T: serde::de::DeserializeOwned> DocumentRequest<T> {
 }
 
 impl ProjectSession {
+    /// Allow the background worker to wait for outbound capacity this batch.
+    /// The observer receives true if the first refused frame was a request.
+    pub fn begin_batch(
+        &mut self,
+        stopped: Arc<AtomicBool>,
+        timeout: Duration,
+        on_full: impl Fn(bool) + Send + 'static,
+    ) {
+        self.session.backpressure = Some(Backpressure {
+            stopped,
+            timeout,
+            started: OnceLock::new(),
+            on_full: Box::new(on_full),
+            cancelled: None,
+        });
+    }
+
+    /// Stop waiting if the owner drops the current, still unsent request.
+    pub fn cancel_wait_if(&mut self, cancelled: impl Fn() -> bool + Send + 'static) {
+        if let Some(wait) = &mut self.session.backpressure {
+            wait.cancelled = Some(Box::new(cancelled));
+        }
+    }
+
     /// Process owned by this session, for lifecycle measurements.
     pub fn process_id(&self) -> u32 {
         self.session.child.id()
+    }
+
+    /// A transport disconnect, independent of individual JSON-RPC errors.
+    /// Check on the project worker before reusing a session.
+    pub fn is_closed(&self) -> bool {
+        self.session.state.lock().expect("LSP state lock").closed
+    }
+
+    /// A descendant can inherit both pipe ends after the direct child dies.
+    /// Only the project worker probes and reaps it. A failed status check
+    /// leaves us without a known live server, so retire it through Drop.
+    pub fn disconnected(&mut self) -> bool {
+        !matches!(self.session.child.try_wait(), Ok(None)) || self.is_closed()
     }
 
     pub fn start(executable: &Path, root: &Path, timeout: Duration) -> Result<Self, Error> {
@@ -283,6 +350,7 @@ impl ProjectSession {
         for document in self.documents.values_mut() {
             document.invalidate();
         }
+        self.session.backpressure = None;
         self.session.shutdown(timeout)
     }
 }
@@ -383,6 +451,31 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(5);
 
+    #[cfg(unix)]
+    #[test]
+    fn project_probe_reaps_before_drop() {
+        use rustix::{
+            io::Errno,
+            process::{Pid, WaitId, WaitIdOptions, waitid},
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let raw = crate::tests::mock();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        assert!(!session.disconnected());
+        let pid = Pid::from_raw(session.process_id() as i32).unwrap();
+        session.session.child.kill().unwrap();
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let observe = || waitid(WaitId::Pid(pid), options);
+        let start = Instant::now();
+        while observe().unwrap().is_none() {
+            assert!(start.elapsed() < LIMIT);
+            std::thread::yield_now();
+        }
+        assert!(session.disconnected());
+        assert!(matches!(observe(), Err(Errno::CHILD)));
+    }
+
     enum Park {}
 
     impl Request for Park {
@@ -397,6 +490,109 @@ mod tests {
         type Params = ();
         type Result = Vec<serde_json::Value>;
         const METHOD: &'static str = "test/documentEvents";
+    }
+
+    #[test]
+    fn cancelled_queue_wait_preserves_sync_state_and_releases_request_slot() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("busy.ts");
+        let mut command = Command::new("python3");
+        command.args(["-u", "-c", include_str!("mock_server.py")]);
+        let raw = Session::spawn(&mut command).unwrap();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+
+        // Control the receiver independently of the real writer. Cancel only
+        // after the full queue hands the unsent open back to the worker.
+        let (out, frames) = std::sync::mpsc::sync_channel(1);
+        out.try_send(String::new()).unwrap();
+        let writer = std::mem::replace(&mut session.session.out, Arc::new(out));
+        let stopped = Arc::new(AtomicBool::new(false));
+        session.begin_batch(Arc::clone(&stopped), LIMIT, move |request| {
+            assert!(!request);
+            stopped.store(true, Ordering::Release);
+        });
+        assert!(matches!(session.sync(&path, "a".into()), Err(Error::Stale)));
+        assert!(!session.documents.contains_key(&path));
+        assert_eq!(frames.try_recv().unwrap(), "");
+
+        session.begin_batch(Arc::default(), LIMIT, |request| assert!(request));
+        session.sync(&path, "a".into()).unwrap();
+        session.cancel_wait_if(|| true);
+        let request = session.request::<Park>(&path, |_| String::new());
+        assert!(matches!(request, Err(Error::Stale)));
+        let state = session.session.state.lock().unwrap();
+        assert!(state.pending.is_empty());
+        drop(state);
+
+        session.begin_batch(Arc::default(), Duration::ZERO, |_| {});
+        let change = session.sync(&path, "b".into());
+        assert!(matches!(change, Err(Error::Timeout)));
+        assert_eq!(session.documents[&path].version, 1);
+        assert_eq!(session.documents[&path].text, "a");
+        assert!(matches!(session.close(&path), Err(Error::Timeout)));
+        assert!(session.documents.contains_key(&path));
+        assert!(frames.try_recv().unwrap().contains("textDocument/didOpen"));
+        drop(frames);
+        assert!(matches!(session.close(&path), Err(Error::Closed)));
+        session.session.out = writer;
+        session.shutdown(LIMIT).unwrap();
+    }
+
+    #[test]
+    fn project_hover_after_logs() {
+        use lsp_types::{HoverContents, HoverParams, MarkedString, request::HoverRequest};
+
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("unsaved.ts");
+        let raw = crate::tests::mock();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        let pid = session.process_id();
+        for (prefix, name, expected) in [
+            ("/*😀*/", "old", "old: number"),
+            ("/*😀*/  ", "next", "next: string"),
+        ] {
+            session.sync(&path, format!("{prefix}{name};")).unwrap();
+            let hover = session
+                .request_at::<HoverRequest>(&path, prefix.len(), |position| HoverParams {
+                    text_document_position_params: position,
+                    work_done_progress_params: Default::default(),
+                })
+                .unwrap()
+                .wait(LIMIT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hover.contents,
+                HoverContents::Scalar(MarkedString::String(expected.into()))
+            );
+            assert_eq!(session.process_id(), pid);
+            assert!(!session.disconnected());
+        }
+        let events = session
+            .session
+            .request::<Events>(())
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap();
+        let uri = file_uri(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["method"], "textDocument/didOpen");
+        assert_eq!(
+            events[0]["params"]["textDocument"],
+            json!({"uri": uri, "languageId": "typescript", "version": 1, "text": "/*😀*/old;"})
+        );
+        assert_eq!(events[1]["method"], "textDocument/didChange");
+        assert_eq!(
+            events[1]["params"],
+            json!({
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "range": {"start":{"line":0,"character":6},"end":{"line":0,"character":9}},
+                    "text": "  next"
+                }]
+            })
+        );
+        session.shutdown(LIMIT).unwrap();
     }
 
     #[test]

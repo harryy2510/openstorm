@@ -12,6 +12,101 @@ import observer as v
 from pairs import IDS, body
 
 
+ENGINE = v.HERE.parents[2]/"crates/storm-search/src/find.rs"
+# Literal sites from T146 A (38b26d56), also available in a shallow checkout.
+COMMON = ("|| fs::metadata(&path),", "s.metadata += cost;", "s.open.record(s.visited, cost);",
+          "record(stages, diagnostic_now() - start);")
+INLINE = ("|| fs::File::open(&path),", "file.read(&mut small[..=len as usize])",
+          "file.read(&mut small[n..=n])", "s.initial_read.record(s.visited, cost);",
+          "s.eof_check.record(s.visited, cost);")
+SHARED = ("|| open(&path),", "fn read_small(", "operation: impl Fn(&mut FindStages) -> &mut IoCost,",
+          "|| file.read(buffer),", "operation(s).record(visit, cost);",
+          "self.read_small(&mut file, initial, sink, |s| &mut s.initial_read)",
+          "self.read_small(&mut file, spare, sink, |s| &mut s.eof_check)")
+# Bounded source excerpts. No history or archived toolchain needed in CI.
+BASE = """
+record(stages, diagnostic_now() - start);
+let mut file = self.time(open, |s, cost| {
+    s.open.record(s.visited, cost);
+    s.open_read += cost;
+})?;
+let metadata = probe.time(
+    || fs::metadata(&path),
+    |s, cost| {
+        s.visited += 1;
+        s.metadata += cost;
+    },
+);
+"""
+PINNED = BASE + """
+probe.search( || fs::File::open(&path), len,
+n = self.time(
+    || file.read(&mut small[..=len as usize]),
+    |s, cost| {
+        s.initial_read.record(s.visited, cost);
+        s.open_read += cost;
+    },
+)?;
+let extra = self.time(
+    || file.read(&mut small[n..=n]),
+    |s, cost| {
+        s.eof_check.record(s.visited, cost);
+        s.open_read += cost;
+    },
+)?;
+"""
+# #146 at 94dbc80, before the move back to two inline retries.
+ARCHIVED = BASE + """
+probe.search( || open(&path), len,
+fn read_small(
+    &mut self,
+    file: &mut impl Read,
+    buffer: &mut [u8],
+    sink: &mut Collector<'_>,
+    operation: impl Fn(&mut FindStages) -> &mut IoCost,
+) -> io::Result<usize> {
+    loop {
+        let result = self.time(
+            || file.read(buffer),
+            |s, cost| {
+                let visit = s.visited;
+                operation(s).record(visit, cost);
+                s.open_read += cost;
+            },
+        );
+        match result {
+let initial = &mut small[..=len as usize];
+n = self.read_small(&mut file, initial, sink, |s| &mut s.initial_read)?;
+let spare = &mut small[n..=n];
+n += self.read_small(&mut file, spare, sink, |s| &mut s.eof_check)?;
+"""
+
+
+def retry_probe():
+    # Keep both branches through their first match event. Only substitute
+    # the file provider and stop before entering the grep implementation.
+    source = v.instrument(ENGINE.read_text())
+    start = source.index("#[derive(Debug, Default, PartialEq, Eq)]\npub struct IoCost")
+    probe = source[start:source.index("                    normalize_cr(&mut small[..n], None);")]
+    stream = source.index("        #[cfg(test)]\n        observe(Event::Stream);", start)
+    probe += """                    Ok(())
+                },
+                |_, _| unreachable!("unexpected slice match"),
+            );
+        }
+""" + source[stream:source.index("        // Count and limit raw bytes", stream)] + "        Ok(())\n    }\n}\n"
+    check = source[source.index("fn check_cancel("):source.index("struct SnapshotReader")]
+    opener, = [line.strip().removesuffix(",") for line in source.splitlines()
+               if "storm_open_clock::open(" in line]
+    return (check + probe + """
+fn run(probe: &mut Probe<'_>, path: &Path, open: impl FnOnce(&Path) -> io::Result<Attempts>,
+       small: &mut [u8], sink: &mut Collector<'_>) -> io::Result<()> {
+    probe.search(""" + v.once(opener, "fs::File::open", "open") + """,
+                 3, 8192, small, &mut Searcher, sink)
+}
+""")
+
+
 def emit(root):
     total = 3001 * 2501
     log = ("find_worker elapsed_us=40005 thread_cpu_us=31000 process_cpu_us=35500 "
@@ -24,6 +119,7 @@ def emit(root):
     (root/"input").write_text(" ".join(map(str, IDS))+"\n"+log)
     cancel = (v.HERE.parents[2]/"crates/storm-search/src/cancel.rs").read_text()
     (root/"observer.rs").write_text(v.observer(test=True) + "\nmod cancel {\n" + cancel + "}\n")
+    (root/"retry_probe.rs").write_text(retry_probe())
     finish = (v.HERE/"finish.rs").read_text()
     (root/"finish_block.rs").write_text("{\n" + finish + "}\n")
     subprocess.run(["rustc", "--edition=2024", "--test", "observer.rs"], cwd=root, check=True)
@@ -49,10 +145,8 @@ class Controls(unittest.TestCase):
             self.assertNotIn("historic", observer)
             self.assertIn("libc::proc_pidinfo", observer)
             engine = (root/"crates/storm-search/src/find.rs").read_text()
-            for call in ("fs::metadata(&path)", "fs::File::open(&path)", "storm_open_clock::metadata(",
-                         "storm_open_clock::open(", "storm_open_clock::read(1,", "storm_open_clock::read(2,"):
-                self.assertEqual(engine.count(call), 1)
-            self.assertEqual(engine.count("storm_open_clock::outer("), 4)
+            self.assertEqual(engine, v.instrument(ENGINE.read_text()))
+            self.check_inline(engine)
             app = (root/"crates/storm-app/src/perf/search.rs").read_text()
             self.assertEqual(app.count("eprintln!"), original.count("eprintln!"))
             marks = ["if session == Session::FindInFiles {", "ISOLATED_TICKET", "ISOLATED_MODE",
@@ -69,6 +163,62 @@ class Controls(unittest.TestCase):
             self.assertEqual(positions, sorted(positions))
             self.assertNotIn("eprintln!", observer)
             self.assertIn("assert_eq!((h.line, h.column, h.highlight.clone()), (1, 14, 13..24))", app)
+
+    def check_common(self, engine, count):
+        for call in ("fs::metadata(&path)", "storm_open_clock::metadata(", "storm_open_clock::open(",
+                     "record(stages, diagnostic_now().checked_duration_since(start).unwrap());"):
+            self.assertEqual(engine.count(call), 1, call)
+        for anchor in COMMON[1:3]:
+            self.assertEqual(engine.count(anchor + " storm_open_clock::outer(s.visited, cost);"), 1)
+        self.assertEqual(engine.count("storm_open_clock::outer("), count)
+
+    def check_inline(self, engine):
+        self.check_common(engine, 4)
+        for call in ("fs::File::open(&path)", "storm_open_clock::read(1,", "storm_open_clock::read(2,"):
+            self.assertEqual(engine.count(call), 1, call)
+        self.assertEqual(engine.count("storm_open_clock::read("), 2)
+        for call in ("storm_open_clock::open(&path, || fs::File::open(&path))",
+                     "storm_open_clock::read(1, &mut file, &mut small[..=len as usize])",
+                     "storm_open_clock::read(2, &mut file, &mut small[n..=n])"):
+            self.assertEqual(engine.count(call), 1, call)
+        for anchor in INLINE[-2:]:
+            self.assertEqual(engine.count(anchor + " storm_open_clock::outer(s.visited, cost);"), 1)
+        self.assertNotIn("|| file.read(", engine)
+
+    def test_isolated_visit_patch_pinned(self):
+        self.check_inline(v.instrument(PINNED))
+        engine = v.instrument(ARCHIVED)
+        self.check_common(engine, 3)
+        self.assertEqual(engine.count("storm_open_clock::read("), 1)
+        self.assertEqual(engine.count("open(&path)"), 1)
+        for call in ("storm_open_clock::open(&path, || open(&path))",
+                     "storm_open_clock::read(op, file, buffer)",
+                     "initial, sink, 1, |s| &mut s.initial_read", "spare, sink, 2, |s| &mut s.eof_check",
+                     "operation(s).record(visit, cost); storm_open_clock::outer(visit, cost);"):
+            self.assertEqual(engine.count(call), 1, call)
+        self.assertNotIn("|| file.read(", engine)
+
+    def test_isolated_visit_patch_layouts(self):
+        for source, sites, other in ((PINNED, INLINE, SHARED), (ARCHIVED, SHARED, INLINE),
+                                     (ENGINE.read_text(), INLINE, SHARED)):
+            for anchor in COMMON + sites:
+                for copies in (0, 2):
+                    with self.subTest(anchor=anchor, copies=copies), self.assertRaises(ValueError):
+                        v.instrument(source.replace(anchor, anchor * copies))
+            for anchor in other:
+                with self.subTest(mixed=anchor), self.assertRaises(ValueError):
+                    v.instrument(source + "\n" + anchor)
+            for left, right in ((COMMON[1], COMMON[2]), (sites[-2], sites[-1]), (sites[1], sites[2])):
+                swapped = source.replace(left, "SWAP").replace(right, left).replace("SWAP", right)
+                with self.subTest(swapped=left), self.assertRaises(ValueError):
+                    v.instrument(swapped)
+            for cost in ((SHARED[4],) if sites is SHARED else INLINE[-2:]):
+                with self.subTest(moved=cost), self.assertRaises(ValueError):
+                    v.instrument(source.replace(cost, "") + "\n" + cost)
+            with self.assertRaises(ValueError):
+                v.instrument(source + "\nstorm_open_clock::outer(s.visited, cost);")
+        with self.assertRaises(ValueError):
+            v.instrument(ENGINE.read_text().replace("n = loop {", "n = {"))
 
     def test_isolated_visit_patch_sites(self):
         for anchor in ("|| fs::metadata(&path),", "sample.log(&mut log);"):

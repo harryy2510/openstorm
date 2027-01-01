@@ -1,6 +1,8 @@
 //! TypeScript language server transport. Run session operations off the UI thread.
 
 pub mod frame;
+#[cfg(unix)]
+pub mod pipe;
 mod project;
 
 use std::{
@@ -101,10 +103,13 @@ type SharedState = Arc<Mutex<State>>;
 /// One live language server process. Dropping the session stops and reaps it.
 pub struct Session {
     child: Child,
+    backpressure: Option<project::Backpressure>,
     state: SharedState,
     out: Arc<SyncSender<String>>,
     notifications: Receiver<ServerNotification>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(unix)]
+    shutdown: io::PipeWriter,
 }
 
 impl Session {
@@ -117,18 +122,29 @@ impl Session {
     }
 
     fn spawn(command: &mut Command) -> Result<Self, Error> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        command.stderr(Stdio::null());
+        #[cfg(unix)]
+        let pipe::Transport {
+            mut child,
+            stdin,
+            stdout,
+            mut shutdown,
+        } = pipe::spawn(command)?;
+        #[cfg(not(unix))]
+        let (mut child, stdin, stdout) = {
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            (child, stdin, stdout)
+        };
         let state = SharedState::default();
         let (out, outbound) = mpsc::sync_channel::<String>(MAX_QUEUED);
         let out = Arc::new(out);
         let (events, notifications) = mpsc::sync_channel(MAX_QUEUED);
 
+        #[cfg(all(test, unix))]
+        let stdin = shutdown::probe(stdin);
         let writer_state = state.clone();
         let writer = move || {
             let mut writer = BufWriter::new(stdin);
@@ -161,16 +177,21 @@ impl Session {
             Err(error) => {
                 drop(out);
                 terminate(&mut child);
+                #[cfg(unix)]
+                pipe::interrupt(&mut shutdown);
                 let _ = writer.join();
                 return Err(error.into());
             }
         };
         Ok(Self {
             child,
+            backpressure: None,
             state,
             out,
             notifications,
             workers: vec![reader, writer],
+            #[cfg(unix)]
+            shutdown,
         })
     }
 
@@ -211,7 +232,7 @@ impl Session {
         if let Some(params) = params {
             message["params"] = params;
         }
-        if let Err(error) = enqueue(&self.out, message) {
+        if let Err(error) = self.enqueue(message) {
             self.state
                 .lock()
                 .expect("LSP state lock")
@@ -237,7 +258,19 @@ impl Session {
         if !params.is_null() {
             message["params"] = params;
         }
-        enqueue(&self.out, message)
+        self.enqueue(message)
+    }
+
+    fn enqueue(&self, message: Value) -> Result<(), Error> {
+        let request = message.get("id").is_some();
+        enqueue_with(&self.out, message, || {
+            let wait = self.backpressure.as_ref().ok_or(Error::Busy)?;
+            wait.pause(request)?;
+            if self.state.lock().expect("LSP state lock").closed {
+                return Err(Error::Closed);
+            }
+            Ok(())
+        })
     }
 
     pub fn notifications(&self) -> &Receiver<ServerNotification> {
@@ -265,11 +298,15 @@ impl Drop for Session {
     fn drop(&mut self) {
         disconnect(&self.state, None);
         terminate(&mut self.child);
-        // Release the last writer sender once the reader finishes and drops its clone.
+        // Wake a reader holding the last sender and a writer blocked in frame flush.
+        #[cfg(unix)]
+        pipe::interrupt(&mut self.shutdown);
         let (closed, _) = mpsc::sync_channel(0);
         self.out = Arc::new(closed);
         for worker in self.workers.drain(..).rev() {
-            let _ = worker.join();
+            let _joined = worker.join();
+            #[cfg(all(test, unix))]
+            shutdown::joined(_joined.is_ok());
         }
     }
 }
@@ -348,14 +385,28 @@ impl Cancellation {
 }
 
 fn enqueue(out: &SyncSender<String>, message: Value) -> Result<(), Error> {
-    let message = serde_json::to_string(&message)?;
+    enqueue_with(out, message, || Err(Error::Busy))
+}
+
+fn enqueue_with(
+    out: &SyncSender<String>,
+    message: Value,
+    mut wait: impl FnMut() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut message = serde_json::to_string(&message)?;
     if message.len() > frame::MAX_BODY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "LSP message too large").into());
     }
-    out.try_send(message).map_err(|error| match error {
-        mpsc::TrySendError::Full(_) => Error::Busy,
-        mpsc::TrySendError::Disconnected(_) => Error::Closed,
-    })
+    loop {
+        match out.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(Error::Closed),
+            Err(mpsc::TrySendError::Full(unsent)) => {
+                wait()?;
+                message = unsent;
+            }
+        }
+    }
 }
 
 fn disconnect(state: &SharedState, reason: Option<Error>) {
@@ -386,9 +437,11 @@ fn read_server(
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client method"}}),
                 )?;
             } else {
-                events
-                    .try_send(serde_json::from_value(message)?)
-                    .map_err(|_| Error::Busy)?;
+                match events.try_send(serde_json::from_value(message)?) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(log)) if log.method == "window/logMessage" => {}
+                    Err(_) => return Err(Error::Busy),
+                }
             }
         } else {
             let id = fields
@@ -422,5 +475,7 @@ fn invalid_message() -> Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid LSP message").into()
 }
 
+#[cfg(all(test, unix))]
+mod shutdown;
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,9 @@ use storm_workspace::FileChange;
 
 use super::MainWindow;
 
+#[cfg(test)]
+mod focus;
+
 actions!(
     openstorm,
     [
@@ -105,6 +108,10 @@ pub(super) struct ProjectFind {
     replace: Option<ReplaceControls>,
     options: FindOptions,
     hits: Vec<(PathBuf, Point)>,
+    #[cfg(test)]
+    first_row: Option<PickerItem>,
+    #[cfg(test)]
+    hold_preview: Option<futures::channel::oneshot::Receiver<()>>,
     status: SharedString,
     cancel: Cancel,
     task: Option<Task<()>>,
@@ -198,6 +205,10 @@ impl ProjectFind {
             replace,
             options,
             hits: Vec::new(),
+            #[cfg(test)]
+            first_row: None,
+            #[cfg(test)]
+            hold_preview: None,
             status,
             cancel: Cancel::new(),
             task: None,
@@ -261,6 +272,10 @@ impl ProjectFind {
         self.cancel.cancel();
         self.task = None;
         self.hits.clear();
+        #[cfg(test)]
+        {
+            self.first_row = None;
+        }
         self.query
             .update(cx, |picker, cx| picker.set_items(Vec::new(), cx));
         cx.notify();
@@ -318,6 +333,10 @@ impl ProjectFind {
                 entity
                     .update(cx, |find, cx| {
                         let (items, hits): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                        #[cfg(test)]
+                        if find.hits.is_empty() {
+                            find.first_row = items.first().cloned();
+                        }
                         find.hits.extend(hits);
                         find.query
                             .update(cx, |picker, cx| picker.append_items(items, cx));
@@ -363,8 +382,15 @@ impl ProjectFind {
             });
             (summary, plans)
         });
+        #[cfg(test)]
+        let hold = self.hold_preview.take();
         replace.task = Some(cx.spawn(async move |entity, cx| {
             let (summary, plans) = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                assert!(!plans.is_empty());
+                hold.await.unwrap();
+            }
             entity
                 .update(cx, |find, cx| {
                     let Some(replace) = &mut find.replace else {
@@ -622,12 +648,9 @@ impl MainWindow {
         if let Some((find, _)) = &self.project_find {
             find.update(cx, |find, cx| {
                 find.inputs = None;
-                find.cancel.cancel();
-                find.task = None;
-                if let Some(replace) = &mut find.replace {
-                    replace.invalidate();
-                }
-                cx.notify();
+                find.status = "".into();
+                // Clear rows and confirmation targets without starting another search.
+                find.search(cx);
             });
         }
     }
@@ -640,6 +663,88 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
+
+    #[gpui_kit::test]
+    async fn find_cr_enter(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("find-cr-enter");
+        let target = root.join("guide.md");
+        let source = "a\rλ need\r\nnext\n";
+        fs::write(&target, source).unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-f n e e d");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let find = view.project_find.as_ref().unwrap().0.read(cx);
+                assert_eq!(find.hits, [(target.clone(), Point::new(1, 2))]);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.project_find.is_none());
+                assert_eq!(view.tabs().active_path(), Some(target.as_path()));
+                assert_eq!(view.editor().unwrap().read(cx).caret(), 4);
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-r n e e d tab tab x cmd-enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "shift-cmd-enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let buffer = view.editors[&target].read(cx).buffer();
+                assert_eq!(buffer.rope().to_string(), "a\rλ x\r\nnext\n");
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "escape cmd-z");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let buffer = view.editors[&target].read(cx).buffer();
+                assert_eq!(buffer.rope().to_string(), source);
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn find_bom_navigation(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("find-bom-navigation");
+        let target = root.join("guide.md");
+        fs::write(&target, "\u{feff}λ need\r\nnext\r\n").unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+
+        cx.simulate_keystrokes(window.into(), "shift-cmd-f n e e d");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let find = view.project_find.as_ref().unwrap().0.read(cx);
+                assert_eq!(find.hits, [(target.clone(), Point::new(0, 2))]);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.project_find.is_none());
+                assert_eq!(view.tabs().active_path(), Some(target.as_path()));
+                let editor = view.editor().unwrap().read(cx);
+                assert_eq!(editor.caret(), 2);
+                assert!(editor.focus_handle().is_focused(window));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn filters_files_and_opens_at_the_matching_char_column(cx: &mut TestAppContext) {
@@ -681,6 +786,196 @@ mod tests {
                 let editor = view.editor().unwrap().read(cx);
                 assert_eq!(editor.caret(), 8);
                 assert!(editor.focus_handle().is_focused(window));
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn preview_groups(
+        window: gpui_kit::WindowHandle<MainWindow>,
+        cx: &mut TestAppContext,
+        pattern: &str,
+        first: &std::path::Path,
+        expected: [usize; 2],
+    ) {
+        window
+            .update(cx, |view, _, cx| {
+                let panel = &view.project_find.as_ref().unwrap().0;
+                panel.update(cx, |find, cx| {
+                    find.options.regex = true;
+                    find.options.query = pattern.into();
+                    find.replace.as_mut().unwrap().text = "$1$1".into();
+                    find.search(cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "cmd-enter");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let panel = &view.project_find.as_ref().unwrap().0;
+                panel.update(cx, |find, _| {
+                    let plans = find.replace.as_mut().unwrap().plans.as_mut().unwrap();
+                    assert_eq!(plans.len(), 2);
+                    // Exercise both orders independently of directory enumeration.
+                    plans.sort_by_key(|plan| plan.path != first);
+                    assert_eq!(plans[0].path, first);
+                    for (plan, count) in plans.iter().zip(expected) {
+                        assert_eq!(plan.edits.len(), count);
+                        for edit in &plan.edits {
+                            assert_eq!(edit.replacement.len(), 2 * (edit.end - edit.start));
+                        }
+                    }
+                });
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "shift-cmd-enter");
+        cx.run_until_parked();
+    }
+
+    fn assert_undo_error(view: &MainWindow, cx: &gpui_kit::App) {
+        let find = view.project_find.as_ref().unwrap().0.read(cx);
+        let replace = find.replace.as_ref().unwrap();
+        assert!(!replace.applying);
+        let message = replace.status.to_lowercase();
+        assert!(message.contains("large.txt"), "{message}");
+        assert!(message.contains("undo"), "{message}");
+        assert!(message.contains("narrow"), "{message}");
+    }
+
+    #[gpui_kit::test]
+    async fn project_replace_undo_limit(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let large_text = format!("pλ\r\n{}\n", "x".repeat(5 * 1024 * 1024));
+        let small_text = "pλ\r\nxx\n";
+        for (split, large_first) in [(false, false), (true, false), (false, true)] {
+            let name = format!("project-undo-{split}-{large_first}");
+            let root = crate::tests::temp_project(&name);
+            let small = root.join("small.txt");
+            let large = root.join("large.txt");
+            fs::write(&small, small_text).unwrap();
+            fs::write(&large, &large_text).unwrap();
+            let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let window = open.await.unwrap();
+            window
+                .update(cx, |view, _, cx| {
+                    for (path, text) in [(&small, small_text), (&large, large_text.as_str())] {
+                        if *path == large && !split {
+                            continue;
+                        }
+                        // A saved edit leaves real history and matches the disk snapshot.
+                        let mut buffer = storm_buffer::Buffer::new(&text[1..]);
+                        buffer.insert(0, "p");
+                        buffer.mark_saved(buffer.version());
+                        view.add_tab(view.panes.active(), path.clone(), buffer, cx);
+                    }
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if split {
+                cx.dispatch_action(window.into(), crate::SplitVertically);
+                cx.run_until_parked();
+            }
+            let (tabs, selections) = window
+                .update(cx, |view, _, cx| {
+                    let tabs = view.panes.all_tabs().cloned().collect::<Vec<_>>();
+                    let mut selections = Vec::new();
+                    for editor in view.pane_editors.values().flat_map(|pane| pane.values()) {
+                        let end = 1 + selections.len();
+                        editor.update(cx, |editor, cx| editor.select_to(end, true, cx));
+                        selections.push((editor.clone(), end));
+                    }
+                    assert_eq!(selections.len(), if split { 3 } else { 1 });
+                    (tabs, selections)
+                })
+                .unwrap();
+            cx.simulate_keystrokes(window.into(), "shift-cmd-r");
+            cx.run_until_parked();
+            let first = if large_first { &large } else { &small };
+            preview_groups(window, cx, "(x+)", first, [1, 1]);
+            window
+                .update(cx, |view, _, cx| {
+                    assert_undo_error(view, cx);
+                    assert_eq!(view.panes.all_tabs().cloned().collect::<Vec<_>>(), tabs);
+                    assert_eq!(view.editors.len(), if split { 2 } else { 1 });
+                    for (editor, end) in selections {
+                        assert_eq!(editor.read(cx).selection(), 0..end);
+                        assert_eq!(editor.read(cx).caret(), end);
+                    }
+                    for (path, editor) in &view.editors {
+                        let text = if *path == small {
+                            small_text
+                        } else {
+                            &large_text
+                        };
+                        editor.update(cx, |editor, cx| {
+                            let version = editor.buffer().version();
+                            assert_eq!(version, 1);
+                            assert!(!editor.buffer().is_modified());
+                            assert!(editor.buffer().rope() == text);
+                            assert!(editor.undo_replacements(version, cx));
+                            assert!(editor.buffer().rope() == &text[1..]);
+                        });
+                    }
+                })
+                .unwrap();
+            assert!(fs::read(&small).unwrap() == small_text.as_bytes());
+            assert!(fs::read(&large).unwrap() == large_text.as_bytes());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn project_replace_undo_fit(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("project-undo-fit");
+        let small = root.join("small.txt");
+        let large = root.join("large.txt");
+        // Each doubled run costs 4.5 MiB plus one record. Together they exceed D12.
+        let run = "x".repeat(1536 * 1024);
+        let source = format!("\u{feff}λ\r\nA{run}\nB{run}\r終");
+        let small_text = "λ\r\nAx\nAxx\r終";
+        fs::write(&large, &source).unwrap();
+        fs::write(&small, small_text).unwrap();
+        cx.update(crate::init);
+        let open = cx.update(|cx| crate::open(Some(root.clone()), cx));
+        cx.run_until_parked();
+        let window = open.await.unwrap();
+        cx.simulate_keystrokes(window.into(), "shift-cmd-r");
+        cx.run_until_parked();
+        preview_groups(window, cx, "([AB]x+)", &small, [2, 2]);
+        window
+            .update(cx, |view, _, cx| {
+                assert_undo_error(view, cx);
+                assert!(view.editors.is_empty());
+                assert!(view.tabs().is_empty());
+            })
+            .unwrap();
+        preview_groups(window, cx, "(Ax+)", &small, [2, 1]);
+        window
+            .update(cx, |view, _, cx| {
+                let changed = format!("\u{feff}λ\r\nA{run}A{run}\nB{run}\r終");
+                let cases = [
+                    (&small, small_text, "λ\r\nAxAx\nAxxAxx\r終"),
+                    (&large, source.as_str(), changed.as_str()),
+                ];
+                for (path, original, expected) in cases {
+                    view.editors[path].update(cx, |editor, cx| {
+                        let mut bytes = Vec::new();
+                        editor.buffer().write_to(&mut bytes).unwrap();
+                        assert!(bytes == expected.as_bytes());
+                        assert!(editor.buffer().is_modified());
+                        let version = editor.buffer().version();
+                        assert!(editor.undo_replacements(version, cx));
+                        bytes.clear();
+                        editor.buffer().write_to(&mut bytes).unwrap();
+                        assert!(bytes == original.as_bytes());
+                        assert!(!editor.buffer().is_modified());
+                        assert!(!editor.buffer().can_undo());
+                    });
+                    assert!(fs::read(path).unwrap() == original.as_bytes());
+                }
             })
             .unwrap();
         fs::remove_dir_all(root).unwrap();
