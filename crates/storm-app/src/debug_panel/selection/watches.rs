@@ -160,3 +160,57 @@ async fn debug_watch_progress(cx: &mut TestAppContext) {
     }
     run.stop();
 }
+
+#[gpui_kit::test]
+async fn debug_sibling_panel(cx: &mut TestAppContext) {
+    let mut run = Mounted::open(cx, "").await;
+    fs::write(run.root.join("siblings"), "").unwrap();
+    run.launch_watches();
+    run.marker("show B");
+    let b = run.panel.update(&mut run.cx, |panel, _| {
+        assert_eq!(panel.state.variables[0].value, "B1");
+        panel.hold_refresh = true;
+        panel.state.pause_revision
+    });
+    drop(run.frame());
+    let button = run.cx.debug_bounds("debug-Continue").unwrap().center();
+    run.cx.simulate_click(button, Default::default());
+
+    // Let the worker return to A before delivering that snapshot to the panel.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = run.panel.read_with(&run.cx, |panel, _| {
+            panel.session.as_ref().unwrap().changes_since(None).unwrap()
+        });
+        if state
+            .console
+            .back()
+            .is_some_and(|s| s.as_ref() == "reply-0")
+        {
+            assert_eq!(state.status, DebugStatus::Paused);
+            assert!(state.pause_revision > b);
+            assert_eq!(state.frames[0].name, "A2");
+            assert_eq!(state.variables[0].value, "A2");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{state:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    run.cx.dispatch_action(DebugStepOver);
+    run.cx.simulate_click(button, Default::default());
+    run.panel.update(&mut run.cx, |panel, cx| {
+        assert_eq!(panel.state.pause_revision, b);
+        panel.hold_refresh = false;
+        panel.refresh(cx);
+    });
+    run.release(0);
+    run.marker("show A");
+    run.panel.read_with(&run.cx, |panel, _| {
+        assert_eq!(panel.state.status, DebugStatus::Paused);
+        assert_eq!(panel.state.variables[0].value, "A2");
+    });
+    run.cx.dispatch_action(DebugContinue);
+    run.marker("resumed A");
+    run.wait(|state| state.status == DebugStatus::Running);
+    run.stop();
+}

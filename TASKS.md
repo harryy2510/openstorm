@@ -2375,6 +2375,7 @@ Start T265, T266 and T267 independently after this plan lands. Each fits one PR 
 Start T259, T260 and T261 independently after this plan lands. Each fits one PR under about 800 changed lines. Use controlled ordering in existing Actions jobs. Link each failing regression and passing correction, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain the three results on the T66 candidate. Preserve all blockers, prerequisites, D14, D15, reference budgets and T67.
 
 ### T259 Return to a still-paused Debug target after continuing another
+- status: done
 - status: blocked
 - reason: [#311](https://github.com/harryy2510/openstorm/pull/311#issuecomment-7973436060) reached four fix rounds at `16d1996`. [CI passed](https://github.com/harryy2510/openstorm/actions/runs/51201560680). The [corrected independent performance review](https://github.com/harryy2510/openstorm/pull/311#issuecomment-7973399910) blocked the head on scroll p99 (5.764 to 6.711 ms), late scroll frames per session (2 to 6) and Find in Files first hit (76.989 to 137.749 ms). The samples do not establish a cause.
 - needs: T59, T195, T206, T219, T243
