@@ -380,11 +380,14 @@ pub struct Editor {
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
+    viewport: RefCell<Option<PreparedViewport>>,
+    #[cfg(test)]
+    rows_styled: std::cell::Cell<usize>,
     /// The reparse that runs on the background executor, if any.
     highlight_task: Option<Task<()>>,
     brackets: structure::Brackets,
@@ -510,10 +513,13 @@ impl Editor {
             save_error: None,
             format_on_save: false,
             formatting: None,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             held_format: None,
             format_error: None,
             highlighter,
+            viewport: RefCell::default(),
+            #[cfg(test)]
+            rows_styled: std::cell::Cell::new(0),
             highlight_task: None,
             brackets: structure::Brackets::default(),
             folds: fold::Folds::default(),
@@ -601,6 +607,7 @@ impl Editor {
                 }
             }
             DocumentChange::Reload { length } => {
+                self.viewport.take();
                 self.wrap.reset_source();
                 self.horizontal = horizontal::Horizontal::default();
                 self.folds.reset();
@@ -974,6 +981,8 @@ impl Editor {
         }
         let length = buffer.len_chars();
         *self.buffer.borrow_mut() = buffer;
+        // A newly loaded buffer can have the same version as its predecessor.
+        self.viewport.take();
         self.wrap.reset_source();
         self.horizontal = horizontal::Horizontal::default();
         self.folds.reset();
@@ -1051,6 +1060,7 @@ impl Editor {
         if !extend {
             self.anchor = self.head;
         }
+        self.cancel_moved_format();
     }
 
     /// Scrolls the least that shows the caret's line.
@@ -1342,6 +1352,7 @@ impl Editor {
         } else {
             return;
         }
+        self.cancel_moved_format();
         self.goal_column = None;
         self.reveal_caret();
         self.sync_horizontal(cx);
@@ -1580,6 +1591,7 @@ impl Editor {
             return;
         };
         let regions = regions.as_deref().unwrap_or(std::slice::from_ref(&visible));
+        let mut retained = false;
         if let Some(output) = output {
             match highlighter.finish_visible(output, buffer.rope(), regions) {
                 Delivery::Accepted => {
@@ -1591,21 +1603,25 @@ impl Editor {
                     if let Some(probe) = &self.work {
                         probe.job(true);
                     }
+                    // A new syntax window can recolor unchanged text.
+                    self.viewport.take();
                     cx.notify();
                 }
-                Delivery::Retained => {
-                    // There will be no redraw to restart queries waiting for the tree.
-                    drop(buffer);
-                    self.sync_brackets(false, cx);
-                    self.sync_fold(cx);
-                    return;
+                Delivery::Retained => retained = true,
+                Delivery::Disabled => {
+                    self.viewport.take();
+                    cx.notify();
                 }
-                Delivery::Disabled => cx.notify(),
                 Delivery::Stale => {}
             }
         }
-        let job = highlighter.request_regions(buffer.rope(), regions);
-        let Some(job) = job else {
+        // Partial coverage needs a follow-up even though we skipped the redraw.
+        let Some(job) = highlighter.request_regions(buffer.rope(), regions) else {
+            if retained {
+                drop(buffer);
+                self.sync_brackets(false, cx);
+                self.sync_fold(cx);
+            }
             return;
         };
         drop(buffer);
@@ -1655,6 +1671,8 @@ impl Editor {
         let end = rope.line_to_byte(visible.end);
         let mut rows = (end - byte <= 16 * 1024).then(|| rope.lines_at(visible.start));
         visible.map(move |line| {
+            #[cfg(test)]
+            self.rows_styled.set(self.rows_styled.get() + 1);
             let slice = match &mut rows {
                 Some(rows) => rows.next().expect("visible lines are inside the rope"),
                 None => rope.line(line),
@@ -1702,8 +1720,7 @@ impl Editor {
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.secondary.clear();
-        self.head = offset.min(self.buffer.borrow().len_chars());
-        self.anchor = self.head;
+        self.set_head(offset, false);
         self.after_change(cx);
     }
 
@@ -2241,6 +2258,25 @@ impl Editor {
     }
 }
 
+type PreparedLine = (usize, Rc<ColoredLine>, Option<Rc<ShapedLine>>);
+
+#[derive(PartialEq)]
+struct RowStyle {
+    window: gpui_kit::AnyWindowHandle,
+    appearance: WindowAppearance,
+    font: EditorFont,
+    metrics: Metrics,
+    cells: usize,
+    version: u64,
+    syntax_version: Option<u64>,
+}
+
+struct PreparedViewport {
+    style: RowStyle,
+    visible: Range<usize>,
+    lines: Rc<Vec<PreparedLine>>,
+}
+
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
     #[cfg(all(feature = "scroll-work", test))]
@@ -2250,7 +2286,7 @@ struct Frame {
     layout: Layout,
     blank: Option<ink::Blank>,
     colors: EditorColors,
-    lines: Vec<(usize, ColoredLine, Option<ShapedLine>)>,
+    lines: Rc<Vec<PreparedLine>>,
     gutter: Vec<(usize, GutterMarker)>,
     inlay_hints: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     selection: Vec<Bounds<Pixels>>,
@@ -2353,6 +2389,8 @@ impl Editor {
 struct ColoredLine {
     #[cfg(all(feature = "scroll-work", test))]
     trace: Option<scroll_frame::Trace>,
+    #[cfg(test)]
+    text: String,
     layout: Arc<LineLayout>,
     colors: Vec<(usize, Hsla)>,
 }
@@ -2450,44 +2488,97 @@ impl Editor {
         let ranges = map_rows.then(|| self.visible_source_lines(&buffer, visible.clone()));
         let ranges = ranges.as_deref().unwrap_or(std::slice::from_ref(&visible));
         let gutter = self.gutter_markers(&buffer, ranges, &visible, wrapped);
+        // Only plain source rows have stable display indices and tab origins.
+        // Keep one viewport, without retaining a rope snapshot across edits.
+        let plain = !folded && !self.wrap.enabled && self.left == 0;
+        let reusable = plain && self.horizontal.origins.is_empty();
+        // Prepared scroll evidence traces every row, so each frame shapes its own.
+        #[cfg(all(feature = "scroll-work", test))]
+        let reusable = reusable && prepared.is_none();
+        let style = RowStyle {
+            window: window.window_handle(),
+            appearance,
+            font: self.font.clone(),
+            metrics: self.metrics,
+            cells: max_cells,
+            version: buffer.version(),
+            syntax_version: self.highlighter.as_ref().map(Highlighter::version),
+        };
+        let previous = self.viewport.take();
+        let previous = previous.filter(|old| reusable && old.style == style);
+        // Seek directly to the exposed strip on either side of the overlap.
+        let mut missing = [visible.clone(), 0..0];
+        let ranges = if let Some(old) = &previous {
+            missing[0].end = old.visible.start.clamp(visible.start, visible.end);
+            missing[1] = old.visible.end.clamp(visible.start, visible.end)..visible.end;
+            &missing[..]
+        } else {
+            ranges
+        };
         let mut whole_rows = ranges
             .iter()
+            .filter(|range| !range.is_empty())
             .flat_map(|range| self.styled_rows(rope, range.clone(), max_cells));
         for display in visible.clone() {
-            let (line, styled, segment) = if wrapped {
-                let row = self.visual_row(&buffer, display);
-                let start = row.offset(&buffer);
-                let styled = self.styled_row(&buffer, &row, start, max_cells);
-                (row.line, styled, Some((row, start)))
+            let cached = previous.as_ref().filter(|v| v.visible.contains(&display));
+            let (line, shaped, number, segment) = if let Some(old) = cached {
+                let (_, shaped, number) = &old.lines[display - old.visible.start];
+                #[cfg(feature = "scroll-work")]
+                if let Some(probe) = &self.work
+                    && number.is_some()
+                {
+                    probe.reused(display);
+                }
+                (display, shaped.clone(), number.clone(), None)
             } else {
-                let (line, styled) = whole_rows.next().unwrap();
-                (line, styled, None)
+                let (line, styled, segment) = if wrapped {
+                    let row = self.visual_row(&buffer, display);
+                    let start = row.offset(&buffer);
+                    let styled = self.styled_row(&buffer, &row, start, max_cells);
+                    (row.line, styled, Some((row, start)))
+                } else {
+                    let (line, styled) = whole_rows.next().unwrap();
+                    (line, styled, None)
+                };
+                let first = segment
+                    .as_ref()
+                    .is_none_or(|(row, _)| row.columns.start == 0);
+                let StyledLine { text, runs } = styled;
+                let line_colors = runs
+                    .into_iter()
+                    .map(|(bytes, kind)| {
+                        let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
+                        (bytes, color)
+                    })
+                    .collect();
+                run[0].len = text.len();
+                run[0].color = colors.text;
+                let shaped = Rc::new(ColoredLine {
+                    #[cfg(all(feature = "scroll-work", test))]
+                    trace: prepared.as_mut().map(|sample| sample.shape(line, &text)),
+                    layout: text_system.layout_line(text.as_str(), font_size, &run, None),
+                    colors: line_colors,
+                    #[cfg(test)]
+                    text,
+                });
+                #[cfg(feature = "scroll-work")]
+                if let Some(probe) = &self.work {
+                    probe.row(display, false);
+                }
+                let number = first.then(|| {
+                    #[cfg(feature = "scroll-work")]
+                    if let Some(probe) = &self.work {
+                        probe.row(display, true);
+                    }
+                    let number = SharedString::from((line + 1).to_string());
+                    run[0].len = number.len();
+                    run[0].color = colors.line_number;
+                    Rc::new(text_system.shape_line(number, font_size, &run, None))
+                });
+                (line, shaped, number, segment)
             };
-            let first = segment
-                .as_ref()
-                .is_none_or(|(row, _)| row.columns.start == 0);
             let last = segment.as_ref().is_none_or(|(row, _)| row.last);
             let y = px(layout.line_y(display));
-            let StyledLine { text, runs } = styled;
-            let line_colors = runs
-                .into_iter()
-                .map(|(bytes, kind)| {
-                    let color = kind.map_or(colors.text, |kind| token_color(&theme, kind));
-                    (bytes, color)
-                })
-                .collect();
-            run[0].len = text.len();
-            run[0].color = colors.text;
-            let shaped = ColoredLine {
-                #[cfg(all(feature = "scroll-work", test))]
-                trace: prepared.as_mut().map(|sample| sample.shape(line, &text)),
-                layout: text_system.layout_line(text.as_str(), font_size, &run, None),
-                colors: line_colors,
-            };
-            #[cfg(feature = "scroll-work")]
-            if let Some(probe) = &self.work {
-                probe.row(display, false);
-            }
             run[0].color = colors.line_number;
             if last
                 && let Some(hint) = hints.and_then(|hints| hints.get(&line))
@@ -2501,15 +2592,6 @@ impl Editor {
                     inlay_hints.push((point(x, y), glyphs));
                 }
             }
-            let number = first.then(|| {
-                let number = SharedString::from((line + 1).to_string());
-                run[0].len = number.len();
-                #[cfg(feature = "scroll-work")]
-                if let Some(probe) = &self.work {
-                    probe.row(display, true);
-                }
-                text_system.shape_line(number, font_size, &run, None)
-            });
             lines.push((display, shaped, number));
 
             let hits = self.find_hits(display);
@@ -2594,6 +2676,15 @@ impl Editor {
                     ));
                 }
             }
+        }
+
+        let lines = Rc::new(lines);
+        if reusable {
+            self.viewport.replace(Some(PreparedViewport {
+                style,
+                visible: visible.clone(),
+                lines: lines.clone(),
+            }));
         }
 
         let caret_display = self
@@ -2794,7 +2885,8 @@ fn paint(
             }
         }
         let gutter_right = layout.fold_marker_span().start;
-        for (line, text, number) in lines {
+        for (line, text, number) in lines.iter() {
+            let line = *line;
             let y = px(layout.line_y(line));
             #[cfg(all(feature = "scroll-work", test))]
             let gutter = number.as_ref().map(|n| n.text.parse::<usize>().unwrap());
@@ -2812,7 +2904,7 @@ fn paint(
             if let Err(error) = paint_colored(
                 bounds.origin + point(px(layout.text_left()), y),
                 line_height,
-                &text,
+                text,
                 colors.text,
                 blank,
                 window,
@@ -2823,7 +2915,7 @@ fn paint(
             }
             #[cfg(all(feature = "scroll-work", test))]
             if let Some(sample) = &mut captured {
-                sample.row(line, text, gutter);
+                sample.row(line, &**text, gutter);
             }
         }
         for (position, hint) in inlay_hints {
@@ -5551,6 +5643,134 @@ mod tests {
         });
     }
 
+    struct ExpectedRun {
+        text: &'static str,
+        bytes: Range<usize>,
+        kind: TokenKind,
+        light: u32,
+        dark: u32,
+    }
+
+    fn assert_syntax_run(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        row: usize,
+        expected: &ExpectedRun,
+    ) {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let line = editor.styled_line(row, 200);
+            assert_eq!(line.text, expected.text);
+            assert_eq!(line.kind_at(expected.bytes.start), Some(expected.kind));
+            for (appearance, hex) in [
+                (WindowAppearance::Light, expected.light),
+                (WindowAppearance::Dark, expected.dark),
+            ] {
+                let frame = editor.frame(editor.bounds.origin, appearance, true, window);
+                let (_, line, _) = frame.lines.iter().find(|(n, _, _)| *n == row).unwrap();
+                let mut start = 0;
+                let mut runs = line.colors.iter().map(|&(len, color)| {
+                    let bytes = start..start + len;
+                    start += len;
+                    (bytes, color)
+                });
+                assert!(runs.any(|run| run == (expected.bytes.clone(), rgb(hex).into())));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn syntax_editor_paint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (path, original, comment, edited) in [
+            (
+                "index.Htm",
+                ExpectedRun {
+                    text: "<br/>",
+                    bytes: 1..3,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+                "<!--old-->",
+                ExpectedRun {
+                    text: "<img/>",
+                    bytes: 1..4,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+            ),
+            (
+                "main.ScSs",
+                ExpectedRun {
+                    text: ".box {}",
+                    bytes: 1..4,
+                    kind: TokenKind::Property,
+                    light: 0x0550ae,
+                    dark: 0x82aaff,
+                },
+                "/*old*/",
+                ExpectedRun {
+                    text: "@include box;",
+                    bytes: 0..8,
+                    kind: TokenKind::Keyword,
+                    light: 0x8250df,
+                    dark: 0xc678dd,
+                },
+            ),
+        ] {
+            let text = format!("{}\n", original.text).repeat(600);
+            let (editor, window) = open(cx, &text, Some(path.into()));
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &original);
+
+            // Hold a successful result until the next edit, so cancellation
+            // cannot mask a missing version check.
+            let work = editor.update(window, |editor, cx| {
+                editor.replace(0..original.text.len(), comment, cx);
+                let rope = editor.buffer().rope().clone();
+                let highlighter = editor.highlighter.as_mut().unwrap();
+                let job = highlighter.request(&rope, 0..1).unwrap();
+                cx.background_executor().spawn(async move { job.run() })
+            });
+            let output = work.await;
+            let before = dropped_results(&editor, window);
+            editor.update(window, |editor, cx| {
+                editor.replace(0..comment.len(), edited.text, cx);
+                let spans = editor.highlighter.as_ref().unwrap().spans().to_vec();
+                editor.finish_highlight(output, cx);
+                let highlighter = editor.highlighter.as_ref().unwrap();
+                assert_eq!(highlighter.dropped(), before + 1);
+                assert_eq!(highlighter.cancelled(), 0);
+                assert_eq!(highlighter.spans(), spans);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+            window.simulate_keystrokes("cmd-z");
+            run_highlights(&editor, window);
+            let old = ExpectedRun {
+                text: comment,
+                bytes: 0..comment.len(),
+                kind: TokenKind::Comment,
+                light: 0x6a737d,
+                dark: 0x8b93a1,
+            };
+            assert_syntax_run(&editor, window, 0, &old);
+            window.simulate_keystrokes("shift-cmd-z");
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+
+            let token = &original.text[original.bytes.clone()];
+            assert_eq!(kind_in(&editor, window, 400, token), None);
+            editor.update(window, |editor, cx| {
+                editor.scroll_by(400. * f64::from(editor.metrics.line_height), cx);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 400, &original);
+        }
+    }
+
     #[gpui_kit::test]
     fn visible_lines_get_keyword_and_string_colors(cx: &mut TestAppContext) {
         cx.update(crate::init);
@@ -6085,6 +6305,262 @@ mod tests {
             assert!(!frames.is_empty());
             assert!(frames.iter().all(|frame| frame.highlighted));
         }
+    }
+
+    #[gpui_kit::test]
+    fn ten_line_scroll_prepares_only_exposed_typescript_rows(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let text: String = (0..500).map(|n| format!("const v{n} = {n};\r\n")).collect();
+        let (editor, cx) = open_ts(cx, &text);
+        cx.run_until_parked();
+        assert_eq!(kind_in(&editor, cx, 0, "const"), Some(TokenKind::Keyword));
+
+        for step in [10, 10, -10] {
+            let before = editor.update(cx, |editor, cx| {
+                let old = editor.viewport.borrow().as_ref().unwrap().lines.clone();
+                assert!(old.len() > 10);
+                editor.rows_styled.set(0);
+                editor.scroll_by(f64::from(step) * f64::from(editor.metrics.line_height), cx);
+                old
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                let viewport = editor.viewport.borrow();
+                let viewport = viewport.as_ref().unwrap();
+                assert_eq!(viewport.visible, editor.layout().visible_lines());
+                assert_eq!(viewport.lines.len(), viewport.visible.len());
+                assert_eq!(editor.rows_styled.get(), 10);
+                let mut reused = 0;
+                for (line, row, number) in viewport.lines.iter() {
+                    assert_eq!(row.text, format!("const v{line} = {line};"));
+                    let number = number.as_ref().unwrap();
+                    assert_eq!(number.text.as_str(), (line + 1).to_string());
+                    if let Some((_, old, Some(gutter))) = before.iter().find(|r| r.0 == *line) {
+                        assert!(Rc::ptr_eq(row, old));
+                        assert!(Rc::ptr_eq(number, gutter));
+                        reused += 1;
+                    }
+                }
+                assert_eq!(reused, before.len() - 10);
+            });
+        }
+    }
+
+    fn compare_fresh_frame(editor: &Editor, window: &mut Window, appearance: WindowAppearance) {
+        let origin = editor.bounds.origin;
+        let cached = editor.frame(origin, appearance, true, window);
+        editor.viewport.take();
+        let fresh = editor.frame(origin, appearance, true, window);
+        assert_eq!(cached.lines.len(), fresh.lines.len());
+        for (a, b) in cached.lines.iter().zip(fresh.lines.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.text, b.1.text);
+            assert_eq!(a.1.colors, b.1.colors);
+            assert_eq!(a.1.layout.width, b.1.layout.width);
+            assert_eq!(a.1.layout.font_size, b.1.layout.font_size);
+            assert_eq!(a.2.as_ref().unwrap().text, b.2.as_ref().unwrap().text);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn oversized_typescript_viewport(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut text = "let x;\n".repeat(500);
+        text.push_str(&" ".repeat(8 * 1024 * 1024 - 1 - text.len()));
+        let (editor, cx) = open_ts(cx, &text);
+        run_highlights(&editor, cx);
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+
+        let assert_colored = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                let viewport = editor.viewport.borrow();
+                let viewport = viewport.as_ref().unwrap();
+                let theme = syntax_theme(viewport.style.appearance);
+                let row = &viewport.lines[0].1;
+                assert_eq!(row.text, "let x;");
+                assert_eq!(row.colors[0], (3, token_color(&theme, TokenKind::Keyword)));
+            });
+        };
+        assert_colored(cx);
+
+        // Hold the successful reparse at exactly 8 MiB until the next edit paints.
+        let work = editor.update(cx, |editor, cx| {
+            editor.replace(13..13, " ", cx);
+            let rope = editor.buffer().rope().clone();
+            assert_eq!(rope.len_bytes(), 8 * 1024 * 1024);
+            let highlighter = editor.highlighter.as_mut().unwrap();
+            let job = highlighter.request(&rope, 0..2).unwrap();
+            cx.background_executor().spawn(async move { job.run() })
+        });
+        let output = work.await;
+        assert_colored(cx);
+        editor.update(cx, |editor, cx| editor.replace(14..14, " ", cx));
+        let assert_plain = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+                let editor = editor.read(cx);
+                assert_eq!(editor.buffer().rope().len_bytes(), 8 * 1024 * 1024 + 1);
+                let colors = EditorColors::for_appearance(appearance);
+                let viewport = editor.viewport.borrow();
+                let row = &viewport.as_ref().unwrap().lines[0].1;
+                assert_eq!(row.text, "let x;");
+                assert_eq!(row.colors, [(6, colors.text)]);
+                drop(viewport);
+                compare_fresh_frame(editor, window, appearance);
+            });
+        };
+        assert_plain(cx);
+        editor.update(cx, |editor, cx| {
+            let highlighter = editor.highlighter.as_ref().unwrap();
+            assert!(highlighter.is_running());
+            let before = highlighter.dropped();
+            editor.finish_highlight(output, cx);
+            let highlighter = editor.highlighter.as_ref().unwrap();
+            assert_eq!(highlighter.dropped(), before + 1);
+            assert!(!highlighter.is_running());
+            assert_eq!(highlighter.cancelled(), 0);
+            assert!(highlighter.spans().is_empty());
+        });
+        assert_plain(cx);
+        editor.update(cx, |_, cx| cx.notify());
+        assert_plain(cx);
+
+        editor.update(cx, |editor, cx| editor.replace(13..15, "", cx));
+        run_highlights(&editor, cx);
+        assert_colored(cx);
+        assert_eq!(kind_in(&editor, cx, 0, "let"), Some(TokenKind::Keyword));
+    }
+
+    #[gpui_kit::test]
+    fn prepared_rows_follow_edits_highlight_delivery_and_style(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        // Both plain buffers start at version zero, without a syntax revision.
+        let (plain, window) = open(cx, "old text", None);
+        window.update(|window, cx| {
+            plain.update(cx, |editor, cx| {
+                let light = WindowAppearance::Light;
+                compare_fresh_frame(editor, window, light);
+                assert!(editor.reload_from_disk(Buffer::new("new text"), cx));
+                compare_fresh_frame(editor, window, light);
+                let viewport = editor.viewport.borrow();
+                assert_eq!(viewport.as_ref().unwrap().lines[0].1.text, "new text");
+            });
+        });
+
+        let text = "const value = 'abcdef';\n".repeat(500);
+        let (editor, cx) = open_ts(cx, &text);
+        cx.run_until_parked();
+        let pending = cx.update(|window, cx| {
+            let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+            editor.update(cx, |editor, cx| {
+                editor.insert_text("// ", cx);
+                editor.sync_highlights(cx);
+                compare_fresh_frame(editor, window, appearance);
+                let viewport = editor.viewport.borrow();
+                let row = &viewport.as_ref().unwrap().lines[0].1;
+                assert_eq!(row.text, "// const value = 'abcdef';");
+                row.colors.clone()
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let appearance = storm_ui::Theme::effective(window.appearance(), cx).appearance();
+            editor.update(cx, |editor, cx| {
+                compare_fresh_frame(editor, window, appearance);
+                let rows = editor.viewport.borrow().as_ref().unwrap().lines.clone();
+                assert_ne!(rows[0].1.colors, pending);
+                compare_fresh_frame(editor, window, WindowAppearance::Dark);
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                editor.font.size += 2.;
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                editor.bounds.size.width = px(editor.layout().column_x(8));
+                compare_fresh_frame(editor, window, WindowAppearance::Light);
+                for step in [400., -400.] {
+                    let before = editor.layout().visible_lines();
+                    editor.scroll_by(step * f64::from(editor.metrics.line_height), cx);
+                    editor.sync_highlights(cx);
+                    let after = editor.layout().visible_lines();
+                    assert!(before.end <= after.start || after.end <= before.start);
+                    compare_fresh_frame(editor, window, WindowAppearance::Light);
+                    let viewport = editor.viewport.borrow();
+                    assert_eq!(viewport.as_ref().unwrap().visible, after);
+                }
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn viewport_reuse_boundaries(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (editor, first) = open_ts(cx, "function f() {\n\trun();\n}\n");
+        run_highlights(&editor, first);
+        let light = WindowAppearance::Light;
+        first.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let origin = editor.bounds.origin;
+                let before = editor.frame(origin, light, true, window);
+                assert!(before.gutter.is_empty());
+                editor.set_breakpoints(Some(Arc::new(BTreeSet::from([2]))), cx);
+                let marked = editor.frame(origin, light, true, window);
+                assert!(matches!(
+                    marked.gutter.as_slice(),
+                    [(1, GutterMarker::Breakpoint)]
+                ));
+                assert!(Rc::ptr_eq(&before.lines[1].1, &marked.lines[1].1));
+                editor.set_breakpoints(None, cx);
+                let cleared = editor.frame(origin, light, true, window);
+                assert!(cleared.gutter.is_empty());
+                assert!(Rc::ptr_eq(&marked.lines[1].1, &cleared.lines[1].1));
+            });
+        });
+        // Use the same appearance and dimensions in a different window.
+        let other = cx.add_empty_window();
+        other.update(|window, cx| {
+            editor.update(cx, |editor, _| {
+                let origin = editor.bounds.origin;
+                let (original, appearance) = {
+                    let viewport = editor.viewport.borrow();
+                    let previous = viewport.as_ref().unwrap();
+                    (previous.lines.clone(), previous.style.appearance)
+                };
+                let draw = |editor: &Editor, window: &mut Window| {
+                    editor.frame(origin, appearance, true, window).lines
+                };
+                let fresh = draw(editor, window);
+                assert!(!Rc::ptr_eq(&original[0].1, &fresh[0].1));
+                let reject = |editor: &Editor, window: &mut Window| {
+                    let old = editor.viewport.borrow().as_ref().unwrap().lines.clone();
+                    let new = draw(editor, window);
+                    assert!(!Rc::ptr_eq(&old[1].1, &new[1].1));
+                    assert!(editor.viewport.borrow().is_none());
+                };
+                editor.left = 1;
+                reject(editor, window);
+                editor.left = 0;
+                draw(editor, window);
+                editor.horizontal.origins = Arc::new(BTreeMap::from([(1, 2)]));
+                reject(editor, window);
+                editor.horizontal.origins = Arc::default();
+                draw(editor, window);
+                editor.wrap.enabled = true;
+                reject(editor, window);
+                editor.wrap.enabled = false;
+            });
+        });
+        // Exercise an actual folded source range in the mounted editor.
+        editor.update(other, |editor, cx| {
+            editor.select_to(16, false, cx);
+            editor.fold_scope(cx);
+        });
+        other.run_until_parked();
+        other.update(|window, cx| {
+            let editor = editor.read(cx);
+            assert_eq!(editor.folds.display_line(1), None);
+            let folded = editor.frame(editor.bounds.origin, light, true, window);
+            assert_eq!(folded.lines[1].1.text, "}");
+            assert!(editor.viewport.borrow().is_none());
+        });
     }
 
     #[gpui_kit::test]

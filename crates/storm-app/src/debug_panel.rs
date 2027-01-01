@@ -87,6 +87,9 @@ struct DebugPanel {
     adapter: Option<PathBuf>,
     browser: Option<PathBuf>,
     session: Option<DebugSession>,
+    launch_id: u64,
+    #[cfg(test)]
+    hold_refresh: bool,
     state: DebugState,
     watches: Vec<String>,
     watch_revision: u64,
@@ -110,6 +113,9 @@ impl DebugPanel {
             adapter: env::var_os("OPENSTORM_JS_DEBUG").map(PathBuf::from),
             browser: env::var_os("OPENSTORM_CHROME").map(PathBuf::from),
             session: None,
+            launch_id: 0,
+            #[cfg(test)]
+            hold_refresh: false,
             state: DebugState {
                 status: DebugStatus::Stopped,
                 ..DebugState::default()
@@ -142,6 +148,7 @@ impl DebugPanel {
             );
             return;
         }
+        self.launch_id += 1;
         self.state = DebugState::default();
         self.error = None;
         self.pending_breakpoints = None;
@@ -199,6 +206,10 @@ impl DebugPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.hold_refresh {
+            return;
+        }
         let Some(state) = self
             .session
             .as_ref()
@@ -229,7 +240,9 @@ impl DebugPanel {
         {
             self.navigated = state.pause_revision;
             self.set_tab(Tab::Variables, cx);
-            cx.emit(frame.clone());
+            if frame.disk_path().is_some() && frame.line > 0 {
+                cx.emit(frame.clone());
+            }
         }
         if matches!(state.status, DebugStatus::Stopped | DebugStatus::Failed(_)) {
             self.session = None;
@@ -257,8 +270,15 @@ impl DebugPanel {
     }
 
     fn step(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
-        if self.state.status == DebugStatus::Paused && !self.stopping {
-            self.send(command, cx);
+        if self.state.status == DebugStatus::Paused
+            && !self.stopping
+            && let Some(session) = &self.session
+        {
+            self.error = session
+                .send_at_pause(command, self.state.pause_revision)
+                .err()
+                .map(|error| error.to_string());
+            cx.notify();
         }
     }
 
@@ -333,7 +353,10 @@ impl DebugPanel {
         let row = match self.tab {
             Tab::Variables => {
                 let value = self.state.variables.get(index)?;
-                row.child(format!("{} = {}", value.name, value.value))
+                let text = format!("{} = {}", value.name, value.value);
+                #[cfg(test)]
+                let text = self.watch_paint.child(index, text);
+                row.child(text)
             }
             Tab::Watches => {
                 let text = self.watch_text(index)?;
@@ -362,10 +385,24 @@ impl DebugPanel {
                     || frame.name.clone(),
                     |path| format!("{} · {}:{}", frame.name, path.display(), frame.line),
                 );
-                row.child(label).cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
-                )
+                let label = if frame.is_adapter_source() {
+                    format!("Adapter source unavailable · {label}")
+                } else {
+                    label
+                };
+                #[cfg(test)]
+                let label = self.watch_paint.child(index, label);
+                #[cfg(test)]
+                let row = row.debug_selector(|| format!("stack-{index}"));
+                let row = row.child(label);
+                if frame.disk_path().is_some() && frame.line > 0 {
+                    row.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
+                    )
+                } else {
+                    row
+                }
             }
             Tab::Console => row.child(self.state.console.get(index)?.to_string()),
         };
@@ -397,6 +434,7 @@ impl Render for DebugPanel {
                 .child(label)
         };
         let paused = self.state.status == DebugStatus::Paused && !self.stopping;
+        let displayed = (self.launch_id, self.state.pause_revision);
         let controls = [
             ("Continue", DebugCommand::Resume),
             ("Step Over", DebugCommand::StepOver),
@@ -406,10 +444,16 @@ impl Render for DebugPanel {
         .into_iter()
         .map(|(label, command)| {
             if paused {
-                button(label).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _, _, cx| panel.step(command.clone(), cx)),
-                )
+                button(label)
+                    .debug_selector(|| format!("debug-{label}"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, _, _, cx| {
+                            if displayed == (panel.launch_id, panel.state.pause_revision) {
+                                panel.step(command.clone(), cx);
+                            }
+                        }),
+                    )
             } else {
                 button(label).text_color(colors.muted)
             }
@@ -535,7 +579,7 @@ impl MainWindow {
         }
         let panel = cx.new(|_| DebugPanel::new());
         let events = cx.subscribe(&panel, |view, _, frame: &SourceFrame, cx| {
-            if let Some(path) = frame.path().filter(|path| path.is_absolute())
+            if let Some(path) = frame.disk_path()
                 && let Some(line) = frame.line.checked_sub(1)
             {
                 let position = Position::new(line, frame.column.saturating_sub(1));

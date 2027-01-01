@@ -17,6 +17,8 @@ use super::tests::{Defer, LIMIT, check_replies, mock};
 use super::*;
 
 thread_local! {
+    static REGISTRATION: Cell<Option<Registration>> = const { Cell::new(None) };
+    static FRAMES: Cell<Option<Sender<String>>> = const { Cell::new(None) };
     static FULL: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     static JOINED: Cell<usize> = const { Cell::new(0) };
 }
@@ -155,4 +157,114 @@ fn lsp_shutdown_held_stdout() {
 fn lsp_shutdown_full_stdin() {
     exercise("full", false);
     exercise("full", true);
+}
+
+// Observe before enqueue, including Pending::drop. Killing the direct peer
+// can otherwise hide a queued cancellation that lost the race with teardown.
+pub(super) fn observe(message: &Value) {
+    if let Some(frames) = FRAMES.take() {
+        let method = message["method"].as_str().unwrap_or("<response>");
+        frames.send(method.to_owned()).unwrap();
+        FRAMES.set(Some(frames));
+    }
+}
+
+struct Registration {
+    after: bool,
+    reached: Sender<()>,
+    resume: Receiver<()>,
+}
+
+pub(super) fn registration(after: bool) {
+    if let Some(gate) = REGISTRATION.take() {
+        if gate.after == after {
+            gate.reached.send(()).unwrap();
+            if !after {
+                gate.resume.recv_timeout(LIMIT).unwrap();
+            }
+        } else {
+            REGISTRATION.set(Some(gate));
+        }
+    }
+}
+
+fn expect_failure(root: &Path, timeout: Duration, stop: &StartupStop) -> Error {
+    let (send, frames) = channel();
+    FRAMES.set(Some(send));
+    let result = ProjectSession::start_until(&executable(), root, timeout, stop);
+    drop(FRAMES.take());
+    let pid = fs::read_to_string(root.join("received")).unwrap();
+    let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
+    assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+    assert_eq!(JOINED.get(), 2);
+    assert_eq!(frames.into_iter().collect::<Vec<_>>(), ["initialize"]);
+    match result {
+        Ok(_) => panic!("initialization must fail"),
+        Err(error) => error,
+    }
+}
+
+fn failed_start(mode: &str, timeout: Duration) -> Error {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("mode"), mode).unwrap();
+    expect_failure(dir.path(), timeout, &StartupStop::default())
+}
+
+fn stop_initializing(after: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("mode"), "held-init").unwrap();
+    let stop = &StartupStop::default();
+    let (reached, registered) = channel();
+    let (resume, paused) = channel();
+    let (done, finished) = channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            REGISTRATION.set(Some(Registration {
+                after,
+                reached,
+                resume: paused,
+            }));
+            let error = expect_failure(root, Duration::from_secs(60), stop);
+            assert!(matches!(error, Error::Closed));
+            done.send(()).unwrap();
+        });
+        registered.recv_timeout(LIMIT).unwrap();
+        wait(&root.join("held"));
+        wait(&root.join("received"));
+        stop.stop();
+        if !after {
+            resume.send(()).unwrap();
+        }
+        let result = finished.recv_timeout(Duration::from_secs(2));
+        if result.is_ok() {
+            fs::write(root.join("probe"), []).unwrap();
+            wait(&root.join("alive"));
+        }
+        fs::write(root.join("release"), []).unwrap();
+        wait(&root.join("released"));
+        result.unwrap();
+    });
+}
+
+#[test]
+fn lsp_stop_initializing() {
+    stop_initializing(true);
+}
+
+#[test]
+fn lsp_stop_initializing_before_registration() {
+    stop_initializing(false);
+}
+
+#[test]
+fn lsp_stop_initializing_timeout() {
+    let error = failed_start("silent", Duration::from_secs(2));
+    assert!(matches!(error, Error::Timeout));
+}
+
+#[test]
+fn lsp_stop_initializing_error() {
+    let error = failed_start("init-error", LIMIT);
+    assert!(matches!(error, Error::Remote { code: -32603, .. }));
 }

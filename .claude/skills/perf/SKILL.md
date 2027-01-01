@@ -134,6 +134,8 @@ Read signed ns from worker entry. Each `b` lists batch ordinal, change count and
 
 ## Find in Files worker evidence
 
+In the disposable T148 app, set `ISOLATED_TICKET` to a fresh positive decimal u64, `ISOLATED_MODE` to on or off, and `ISOLATED_SIDECAR` to a new absolute file per Find launch (`scripts/perf/find-isolation/visits.py:78-101`). Pass that path, ticket, mode and the three T146 log records to `visits.decode` (lines 154-222). Metadata is operation 3 before T137's 0, 1 and 2. Column 14 is the ns gap since the preceding inner stop, zero on the first row. The 4 MiB sidecar holds numeric evidence and copies of the three ordinary log lines. The log still has its 64 KiB cap. Use the same ordered IDs in both modes. Only on supplies visit costs. Both CPU reads fall inside the outer call (`scripts/perf/find-reads/visit.rs:33-39`). Check combined user and system time per call and across all consecutive CPU samples, including gaps between files. Carry the minimum CPU minus earliest wall time across rows. Allow less than one microsecond per truncated counter once per span. Run the same constraints backwards to find the latest outer start, then forwards from that origin to check the earliest outer finish against first hit (`visits.py:111-151,197-211`).
+
 For the T137 diagnostic, read the scheduled slots and tickets before comparing the two contrasts (`scripts/perf/find-reads/pairs.py:22-29,155-184`). The inner observer calls [Read::read](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read) once per original request and passes short results or interruptions back unchanged. [checked_duration_since](https://doc.rust-lang.org/std/time/struct.Instant.html#method.checked_duration_since) preserves zero and flags a reversed interval (`visit.rs:19-61`). H has only an enclosing open/read cost. Never infer a historical split or subtract disabled runs. The test clock records each CPU and wall sample beside the operation (`visit.rs:77-111,149-171`). Check both signed CPU components per visit and their separate sums (`tests.py:101-130`).
 
 In disposable T151 builds use the same patch for both modes. Set `ISOLATED_TICKET` to a positive decimal u64, `ISOLATED_MODE` to on or off and `ISOLATED_SIDECAR` to a new absolute file per launch. The worker recovers IDs after measurement and copies its three log records before returning results (`scripts/perf/find-isolation/finish.rs:1-14`). Metadata is operation 3 before T137 operations 0, 1 and 2. Column 14 is the gap in ns from the previous inner stop, zero on the first row. The 4 MiB limit and exclusive create apply to the separate sidecar (`sidecar.rs:40-52`). Keep the ordinary 64 KiB log cap (`scripts/perf/find-paths/measure.py:180`). The injected clock reuses libc 0.2.191 `src/unix/bsd/apple/mod.rs:1495-1497,4673,4793,5480-5486` via `scripts/perf/find-opens/clock.rs:20-58`.
@@ -231,6 +233,14 @@ In `comparison.json`, read all six ordinary sessions by role, round and position
 
 Keep raw nanoseconds through reconciliation before D14 truncation. Serde JSON 1.0.157 serializes u128 within u64 range (`src/value/ser.rs:134`). Compare counts and durations without subtracting probe costs. These CPU-side intervals cannot attribute GPU time, replace D15 or clear #116.
 
+## Overlapping editor rows (T119)
+
+GPUI 0.3.16 builds decoration runs in `src/text_system.rs:685-714` and resolves font runs before the layout cache lookup at `:865-881`. Share the clipped text layout and shaped gutter number for one viewport in the same window (`src/window.rs:2959,8486`). Recompute markers every frame. Sync highlights before preparing rows so crossing 8 MiB clears shifted spans. A returned syntax window can recolor unchanged text. See `crates/storm-editor/src/editor.rs:1556-1562,2352-2436`.
+
+In `scroll_work_counts`, the first step starts cold, the second keeps the held job and reuses the overlap, and the third edits the source. Expect ten exposed layout and gutter calls per step and zero overlapping calls only on step two. Compare the six indexed ordinary scroll sessions separately.
+
+In raw steps and on-time and late totals, `reused` counts overlapping rows served with both cached objects (`crates/storm-editor/src/editor.rs:2384-2393`). For each enabled paint, exposed text and gutter calls must each cover every new row. For each kind of call, overlapping calls plus reuse must cover the overlap exactly. At EOF steps 997 through 999 can have zero calls only with 21, 11 and 1 hits respectively. Disabled controls must report zero hits.
+
 ## Typing controls (T123)
 
 Read the separate Mac PR `type-trace` artifact. Match `source.txt` to the merge revision, run and attempt. Check `binary.sha256` against each launch in `order.json` order (AB, BA, AA, BB). A records the trace. B runs the same executable with an empty output path. Each numbered directory keeps its PID, mode, stderr and original D14 event. Use `comparison.json` for control p99s and the six ordinary T95 sources in `perf-report`. Follow their log paths, roles, rounds, positions and frame ranges as in Ordinary editor evidence.
@@ -248,6 +258,16 @@ GPUI 0.3.16 redraws a dirty window before picking the key dispatch path (`src/wi
 Both generated fixtures start with `export` at offset zero. Each scripted character advances the revision and caret by one, including LF. Use the same editor's focused position before and after dispatch and its successful painted view. Use `Window::refresh` to force the pre-delivery draw (`src/window.rs:2964-2969`). Check focus again at paint end (`src/window.rs:514-516,622-624`), along with the live version and caret. A frame can be superseded after shaping (`crates/storm-editor/src/editor.rs`, `d14_focus_after_prepaint`). For a synchronous match, keep the original paint clocks until dispatch confirms the edit. T123 still reconciles those clocks with D14. An unresolved key at the next step stays a miss.
 
 Link all six T95 typing sessions by revision, CI run, round, p50, p99 and misses. Mark pre-T125 binaries as legacy first-paint endpoints. Keep the mandatory D15 result even for a mixed pair. This pair cannot isolate a performance change. T123 controls share the corrected endpoint and remain separate. For T66 require fresh ordinary paired evidence with T125 on both sides.
+
+## Private wake transports (T138)
+
+Python's [stream redirects](https://docs.python.org/3/library/contextlib.html#contextlib.redirect_stdout) leave subprocess output untouched. In `scripts/perf/idle-source/test_transport.py:60-80,151-170,182-197`, duplicate file descriptors 1 and 2 onto separate temporary files around each real transfer. Check that both stay empty even when the child writes to stderr and emits stray stdout in file mode. Check the saved report separately.
+
+In `scripts/perf/idle-source/transport.py:21-79`, drain stdout in bounded chunks to a private file and discard stderr. [Python subprocess](https://docs.python.org/3/library/subprocess.html#subprocess.Popen.communicate) buffers a full response in memory and leaves the child alive on timeout. Stop the process group on cap or deadline and bound reaping. A valid XML prefix at the cap is inconclusive.
+
+In `test_transport.py:83-113,198-203`, retain each timed-out child and inspect its return code before polling or fixture cleanup. For a stalled reap, expire the export immediately and make the sole wait raise `TimeoutExpired`. Check the three-second argument, then restore the real wait and reap the child in the fixture. [CPython 3.14](https://github.com/python/cpython/blob/3.14/Lib/subprocess.py#L2052-L2086) can block indefinitely without a timeout.
+
+Compare both ordered inventories privately before inspecting any candidate (`transport.py:81-135`). Only the stream can supply rows. Match the first attempt and reviewed head to the hosted Mac report. A positive handoff requires a separately reviewed A/B study. No transport result identifies a wake sender for #126.
 
 ## Private wake export (T129)
 
@@ -292,6 +312,10 @@ Read `original/counts.json` and `1` through `8/counts.json` beside each raw repo
 ## Partial highlight comparison (T160)
 
 Use the pinned first parent harness order (2a0ae4b, `crates/storm-perf/src/main.rs:603-622` and `editor_logs.rs:56-76`). Number scroll launches from 1 through 54. Keep the two same-build controls in actual launch order even in round two. Intersect both orders and those controls separately for each contrast (`scripts/perf/scroll-partial/partial_report.py:49-98`). Fingerprint the delivery decision, preparation source and ordered palette without timings or launch-specific IDs. Preserve the selected movements even when excluded.
+
+## Disposable paired driver (T166)
+
+Use `scripts/perf/find-editor/driver.py:1-31` only on a private copy of A. Run the named `editor_driver_preflight` test before any T169 capture. Give Find six positive decimal tickets in launch order. Keep the work directory private. Retain the bounded journal even on errors. The driver records the PID after each measured wait, including failed waits (`driver_mount.rs:10-22`). An interrupted wait can leave only the preceding events. A missing completion or report makes the invocation inconclusive. The S report takes the probe-only return at A's `crates/storm-perf/src/main.rs:354-356`. Use the observed picker and Find order for both paths.
 
 ## Archived Find launch paths (T146)
 

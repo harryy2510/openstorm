@@ -36,7 +36,7 @@ impl Record {
             "elapsed_ns": self.elapsed.map(|d| d.as_nanos()),
             "phases_ns": phases, "residual_ns": residual,
             "clock_reads": w.reads, "text": w.text, "gutter": w.gutter,
-            "jobs": w.jobs, "gap_jobs": w.gap,
+            "reused": w.reused, "jobs": w.jobs, "gap_jobs": w.gap,
         })
     }
 }

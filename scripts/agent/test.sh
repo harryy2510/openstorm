@@ -31,6 +31,7 @@ python3 -IB "$here/../perf/typing-pairs/test_driver.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-rounds/test_round_driver.py" -v || exit 1
 
 # Find visit controls use the disposable observer without launching apps.
+python3 -IB "$here/../perf/find-editor/test_driver.py" -v || exit 1
 rustc --edition=2024 --test "$here/../perf/find-reads/visit.rs" -o "$tmp/read-visits" || exit 1
 "$tmp/read-visits" || exit 1
 rustc --edition=2024 --test "$here/../perf/scroll-partial/delivery.rs" -o "$tmp/delivery" || exit 1
@@ -76,11 +77,20 @@ python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
   REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_export.py -v
 ) || exit 1
 
+# T138 synthetic exports only, including after the one-shot capture.
+(
+  cd "$here/../.." || exit 1
+  REVIEWED_SOURCE="$GITHUB_SHA" python3 -B scripts/perf/idle-source/test_transport.py -v
+) || exit 1
+
 # Run the viewport reuse controls without launching a capture.
 (
   cd "$here/../.." || exit 1
   python3 -I -B scripts/perf/scroll-reuse/isolate.py -v
 ) || exit 1
+
+# T136 exercises only the offline journal and comparison.
+python3 -IB "$here/../perf/scroll-live/tests.py" -v || exit 1
 
 # ---------------------------------------------------------------- gate.jq
 
@@ -316,6 +326,7 @@ check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@githu
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-live/test_join.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-live/test_launch.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/test_gap.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/gap.py" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
