@@ -404,6 +404,9 @@ For a downgrade, reopen the file with redb 5.0.1 `Database::open` (`src/db.rs:88
 
 Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
 
+## Debug adapter sources
+
+A positive [DAP sourceReference](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L3691-L3700) takes precedence over an absolute path. Gate the second stop until the editor is dirty. Check both scopes and watch frame IDs on the wire and accept either order for the watch and variables requests (`crates/storm-debug/src/watch_adapter.py:75-101`).
 ## Local History list delivery
 
 Count list dispatches before spawning the worker. Hold its completed result after releasing the store and before updating the panel. Install the next hold before releasing the first to inspect the visible versions between deliveries (`crates/storm-app/src/local_history/panel/live_saves.rs:8-29,184-225`). Use a small real retention limit to exercise eviction through ordinary saves. GPUI 0.3.16 drains simulated keystrokes in `src/app/test_context.rs:651-662`.
