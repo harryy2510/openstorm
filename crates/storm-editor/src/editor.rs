@@ -380,7 +380,7 @@ pub struct Editor {
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
@@ -510,7 +510,7 @@ impl Editor {
             save_error: None,
             format_on_save: false,
             formatting: None,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             held_format: None,
             format_error: None,
             highlighter,
@@ -1051,6 +1051,7 @@ impl Editor {
         if !extend {
             self.anchor = self.head;
         }
+        self.cancel_moved_format();
     }
 
     /// Scrolls the least that shows the caret's line.
@@ -1342,6 +1343,7 @@ impl Editor {
         } else {
             return;
         }
+        self.cancel_moved_format();
         self.goal_column = None;
         self.reveal_caret();
         self.sync_horizontal(cx);
@@ -1580,6 +1582,7 @@ impl Editor {
             return;
         };
         let regions = regions.as_deref().unwrap_or(std::slice::from_ref(&visible));
+        let mut retained = false;
         if let Some(output) = output {
             match highlighter.finish_visible(output, buffer.rope(), regions) {
                 Delivery::Accepted => {
@@ -1593,19 +1596,18 @@ impl Editor {
                     }
                     cx.notify();
                 }
-                Delivery::Retained => {
-                    // There will be no redraw to restart queries waiting for the tree.
-                    drop(buffer);
-                    self.sync_brackets(false, cx);
-                    self.sync_fold(cx);
-                    return;
-                }
+                Delivery::Retained => retained = true,
                 Delivery::Disabled => cx.notify(),
                 Delivery::Stale => {}
             }
         }
-        let job = highlighter.request_regions(buffer.rope(), regions);
-        let Some(job) = job else {
+        // Partial coverage needs a follow-up even though we skipped the redraw.
+        let Some(job) = highlighter.request_regions(buffer.rope(), regions) else {
+            if retained {
+                drop(buffer);
+                self.sync_brackets(false, cx);
+                self.sync_fold(cx);
+            }
             return;
         };
         drop(buffer);
@@ -1702,8 +1704,7 @@ impl Editor {
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.secondary.clear();
-        self.head = offset.min(self.buffer.borrow().len_chars());
-        self.anchor = self.head;
+        self.set_head(offset, false);
         self.after_change(cx);
     }
 
@@ -5549,6 +5550,134 @@ mod tests {
             assert!(!editor.test_gutter_hit(&layout, x, layout.line_y(1) + 1.));
             assert!(editor.test_gutter_hit(&layout, x, layout.line_y(row) + 1.));
         });
+    }
+
+    struct ExpectedRun {
+        text: &'static str,
+        bytes: Range<usize>,
+        kind: TokenKind,
+        light: u32,
+        dark: u32,
+    }
+
+    fn assert_syntax_run(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        row: usize,
+        expected: &ExpectedRun,
+    ) {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let line = editor.styled_line(row, 200);
+            assert_eq!(line.text, expected.text);
+            assert_eq!(line.kind_at(expected.bytes.start), Some(expected.kind));
+            for (appearance, hex) in [
+                (WindowAppearance::Light, expected.light),
+                (WindowAppearance::Dark, expected.dark),
+            ] {
+                let frame = editor.frame(editor.bounds.origin, appearance, true, window);
+                let (_, line, _) = frame.lines.iter().find(|(n, _, _)| *n == row).unwrap();
+                let mut start = 0;
+                let mut runs = line.colors.iter().map(|&(len, color)| {
+                    let bytes = start..start + len;
+                    start += len;
+                    (bytes, color)
+                });
+                assert!(runs.any(|run| run == (expected.bytes.clone(), rgb(hex).into())));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn syntax_editor_paint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (path, original, comment, edited) in [
+            (
+                "index.Htm",
+                ExpectedRun {
+                    text: "<br/>",
+                    bytes: 1..3,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+                "<!--old-->",
+                ExpectedRun {
+                    text: "<img/>",
+                    bytes: 1..4,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+            ),
+            (
+                "main.ScSs",
+                ExpectedRun {
+                    text: ".box {}",
+                    bytes: 1..4,
+                    kind: TokenKind::Property,
+                    light: 0x0550ae,
+                    dark: 0x82aaff,
+                },
+                "/*old*/",
+                ExpectedRun {
+                    text: "@include box;",
+                    bytes: 0..8,
+                    kind: TokenKind::Keyword,
+                    light: 0x8250df,
+                    dark: 0xc678dd,
+                },
+            ),
+        ] {
+            let text = format!("{}\n", original.text).repeat(600);
+            let (editor, window) = open(cx, &text, Some(path.into()));
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &original);
+
+            // Hold a successful result until the next edit, so cancellation
+            // cannot mask a missing version check.
+            let work = editor.update(window, |editor, cx| {
+                editor.replace(0..original.text.len(), comment, cx);
+                let rope = editor.buffer().rope().clone();
+                let highlighter = editor.highlighter.as_mut().unwrap();
+                let job = highlighter.request(&rope, 0..1).unwrap();
+                cx.background_executor().spawn(async move { job.run() })
+            });
+            let output = work.await;
+            let before = dropped_results(&editor, window);
+            editor.update(window, |editor, cx| {
+                editor.replace(0..comment.len(), edited.text, cx);
+                let spans = editor.highlighter.as_ref().unwrap().spans().to_vec();
+                editor.finish_highlight(output, cx);
+                let highlighter = editor.highlighter.as_ref().unwrap();
+                assert_eq!(highlighter.dropped(), before + 1);
+                assert_eq!(highlighter.cancelled(), 0);
+                assert_eq!(highlighter.spans(), spans);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+            window.simulate_keystrokes("cmd-z");
+            run_highlights(&editor, window);
+            let old = ExpectedRun {
+                text: comment,
+                bytes: 0..comment.len(),
+                kind: TokenKind::Comment,
+                light: 0x6a737d,
+                dark: 0x8b93a1,
+            };
+            assert_syntax_run(&editor, window, 0, &old);
+            window.simulate_keystrokes("shift-cmd-z");
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+
+            let token = &original.text[original.bytes.clone()];
+            assert_eq!(kind_in(&editor, window, 400, token), None);
+            editor.update(window, |editor, cx| {
+                editor.scroll_by(400. * f64::from(editor.metrics.line_height), cx);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 400, &original);
+        }
     }
 
     #[gpui_kit::test]

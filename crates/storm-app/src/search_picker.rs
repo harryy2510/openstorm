@@ -124,7 +124,9 @@ pub(super) struct ProjectSearch {
     index: FileIndex,
     indexing: Option<Task<()>>,
     #[cfg(test)]
-    hold_index: Option<futures::channel::oneshot::Receiver<()>>,
+    pub(super) hold_index: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pub(super) refactor_rows: Vec<PickerItem>,
     index_cancel: Cancel,
     rebuild: bool,
     pending: Vec<FileEvent>,
@@ -202,7 +204,7 @@ impl MainWindow {
     }
 
     pub(super) fn evict_project_search(&mut self, cx: &mut Context<Self>) {
-        self.search.index_cancel.cancel();
+        self.pause_project_search();
         if let Some(popup) = &mut self.search.popup
             && matches!(popup.mode, Mode::Files | Mode::Everywhere)
         {
@@ -210,6 +212,8 @@ impl MainWindow {
         }
         self.search.rebuild = true;
         self.search.pending.clear();
+        #[cfg(all(test, unix))]
+        self.observe_pressure_eviction(cx);
         let index = std::mem::take(&mut self.search.index);
         cx.background_spawn(async move { drop(index) }).detach();
         self.invalidate_project_find(cx);
@@ -463,9 +467,15 @@ impl MainWindow {
         else {
             return false;
         };
+        #[cfg(test)]
+        let delivered = rows.clone();
         popup
             .picker
             .update(cx, |picker, cx| picker.set_items(rows, cx));
+        #[cfg(test)]
+        {
+            self.search.refactor_rows = delivered;
+        }
         true
     }
 
@@ -1447,7 +1457,7 @@ mod tests {
                 assert!(view.search.index.contains(Path::new("finished.ts")));
                 assert!(!view.search.rebuild);
 
-                view.shed_background_resources(cx);
+                view.evict_background_indexes(cx);
                 view.finish_project_index(Ok(completed), cx);
                 assert!(view.search.index.is_empty());
                 assert!(view.search.rebuild);

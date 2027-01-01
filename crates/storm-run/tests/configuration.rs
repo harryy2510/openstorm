@@ -731,4 +731,130 @@ mod tools {
             error(&node(), root, &tools, &["OPENSTORM_NODE", "absolute"]);
         }
     }
+
+    #[test]
+    fn run_manifest_bom() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let bin = root.join("tools");
+        let npm = tool(&bin, "npm", WRAPPER);
+        let node = tool(&bin, "node", RECORDER);
+        let tools = search(&[&bin]);
+        write(&root, "pnpm-lock.yaml", "");
+        let rows = |prefix: &str| {
+            for (file, json) in [
+                (
+                    "package.json",
+                    r#"{"packageManager":"npm@11","scripts":{"build:λ":"x"}}"#,
+                ),
+                ("web/package.json", r#"{"scripts":{"試験 🐈":"x"}}"#),
+                (
+                    "web/lib/package.json",
+                    r#"{"packageManager":"bun@1","scripts":{"lint":"x"}}"#,
+                ),
+            ] {
+                write(&root, file, &format!("{prefix}{json}"));
+            }
+            let found = discover(&root, &AtomicBool::new(false)).unwrap();
+            assert!(!found.truncated);
+            found.configurations
+        };
+        let plain = rows("");
+        let marked = rows("\u{feff}");
+        assert_eq!(marked, plain);
+        assert_eq!(marked.len(), 3);
+        for (row, (name, cwd, manager, script)) in marked.iter().zip([
+            ("build:λ", "", PackageManager::Npm, "build:λ"),
+            ("web · 試験 🐈", "web", PackageManager::Npm, "試験 🐈"),
+            ("web/lib · lint", "web/lib", PackageManager::Bun, "lint"),
+        ]) {
+            assert_eq!(row.name, name);
+            assert_eq!(row.cwd, Path::new(cwd));
+            assert_eq!(
+                row.target,
+                Target::PackageScript {
+                    manager,
+                    script: script.into(),
+                }
+            );
+        }
+
+        let mut saved = marked[1].clone();
+        saved.arguments = vec!["two words".into(), "$literal".into(), "".into()];
+        save(&root, std::slice::from_ref(&saved)).unwrap();
+        let loaded = load(&root).unwrap();
+        assert_eq!(loaded, [saved]);
+        let extra = "--\ntwo words\n$literal\n\n";
+        for (row, suffix) in [(&marked[1], ""), (&loaded[0], extra)] {
+            let (run, path) = row.resolve(&root, &tools).unwrap();
+            assert_eq!(run.executable, npm);
+            assert_eq!(run.cwd, root.join("web"));
+            let wrapper = format!("{}\n{}", node.display(), npm.display());
+            let expected = format!("{wrapper}\nrun\n試験 🐈\n{suffix}");
+            assert_eq!(launch_resolved(&run, &path), expected);
+        }
+        write(&root, "web/package.json", "\u{feff}{}");
+        for row in [&marked[1], &loaded[0]] {
+            let error = row.resolve(&root, &tools).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(error.to_string(), "Package script no longer exists");
+        }
+    }
+
+    #[test]
+    fn run_manifest_bom_bounds() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let bin = root.join("tools");
+        tool(&bin, "npm", WRAPPER);
+        tool(&bin, "node", "configuration/competing.sh");
+        let tools = search(&[&bin]);
+        write(root, "ok/package.json", r#"{"scripts":{"dev":"x"}}"#);
+        write(root, ".openstorm/run.json", "\u{feff}[]");
+        assert!(load(root).is_err());
+
+        let json = "\u{feff}{\"scripts\":{\"a\u{feff}b\":\"x\"}}";
+        let mut bytes = json.as_bytes().to_vec();
+        bytes.resize(1024 * 1024, b' ');
+        let manifest = root.join("web/package.json");
+        fs::create_dir(root.join("web")).unwrap();
+        fs::write(&manifest, &bytes).unwrap();
+        let rows = || {
+            let found = discover(root, &AtomicBool::new(false)).unwrap();
+            assert!(!found.truncated);
+            found.configurations
+        };
+        let [sibling, marked]: [Configuration; 2] = rows().try_into().unwrap();
+        assert_eq!(sibling.name, "ok · dev");
+        assert_eq!(marked.name, "web · a\u{feff}b");
+        let (run, path) = marked.resolve(root, &tools).unwrap();
+        assert_eq!(run.arguments, ["run", "a\u{feff}b"].map(OsString::from));
+        let marker = root.join("web/competing-node");
+        launch_resolved(&run, &path);
+        fs::remove_file(&marker).unwrap();
+
+        bytes.push(b' ');
+        for invalid in [
+            bytes,
+            format!("\u{feff}{json}").into_bytes(),
+            format!(" {json}").into_bytes(),
+            vec![0xef, 0xbb],
+            b"\xef\xbb\xbf{".to_vec(),
+        ] {
+            fs::write(&manifest, invalid).unwrap();
+            assert_eq!(rows(), std::slice::from_ref(&sibling));
+            let result = marked
+                .resolve(root, &tools)
+                .map(|(run, path)| launch_resolved(&run, &path));
+            assert!(!marker.exists());
+            assert!(result.is_err());
+        }
+
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "package.json", json);
+        fs::remove_file(&manifest).unwrap();
+        symlink(outside.path().join("package.json"), &manifest).unwrap();
+        let error = marked.resolve(root, &tools).unwrap_err();
+        assert_eq!(error.to_string(), "Run path is outside the project");
+    }
 }

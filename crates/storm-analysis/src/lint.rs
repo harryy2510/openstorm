@@ -671,12 +671,16 @@ send("await-thenable", last)
     #[cfg(unix)]
     #[test]
     fn lint_child_limits() {
-        use std::{sync::mpsc, thread, time::Instant};
+        use std::{os::unix::fs::symlink, sync::mpsc, thread, time::Instant};
 
         use rustix::process::{Pid, test_kill_process};
 
         let root = fixture("limits");
         let binary = root.join("tsgolint");
+        // A concurrent fork can inherit a writer to a generated executable (ETXTBSY).
+        let helper = Path::new("src/lint/limits.sh").canonicalize().unwrap();
+        symlink(helper, &binary).unwrap();
+        let case = root.join("tsgolint.case");
         let path = root.join("file.ts");
         let source = "x".repeat(512 * 1024);
         let mut plugins = ExternalPluginStore::new(false);
@@ -689,7 +693,8 @@ send("await-thenable", last)
         let run = |timeout, cancelled: &AtomicBool| {
             let before = child::JOINED.get();
             let result = child::run(&binary, input, cancelled, timeout);
-            assert_eq!(child::JOINED.get(), before + 1);
+            let error = result.as_ref().err();
+            assert_eq!(child::JOINED.get(), before + 1, "{error:?}");
             result.and_then(|bytes| request.decode(&bytes))
         };
         let recover = || {
@@ -697,17 +702,17 @@ send("await-thenable", last)
             let size = payload.len();
             assert!(size < 256);
             let body = format!(
-                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '\\{size:03o}\\000\\000\\000\\001{payload}'\n"
+                "/bin/cat >/dev/null\nprintf '\\{size:03o}\\000\\000\\000\\001{payload}'\n"
             );
-            script(&binary, &body);
+            fs::write(&case, body).unwrap();
             let result = run(normal, &AtomicBool::new(false)).unwrap();
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].message, "recovered");
         };
 
         for cancel in [true, false] {
-            let stall = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n";
-            script(&binary, stall);
+            let stall = "echo $$ > \"$0.pid\"\nexec /bin/sleep 30\n";
+            fs::write(&case, stall).unwrap();
             let pid_file = root.join("tsgolint.pid");
             let cancelled = AtomicBool::new(false);
             let short = Duration::from_secs(1);
@@ -717,7 +722,7 @@ send("await-thenable", last)
                 scope.spawn(|| {
                     let before = child::JOINED.get();
                     let error = child::run(&binary, input, &cancelled, timeout).unwrap_err();
-                    assert_eq!(child::JOINED.get(), before + 1);
+                    assert_eq!(child::JOINED.get(), before + 1, "{error}");
                     done.send(error).unwrap();
                 });
                 let start = Instant::now();
@@ -755,8 +760,8 @@ send("await-thenable", last)
             } else {
                 ":"
             };
-            let body = format!("#!/bin/sh\n{read}\n{command}\n");
-            script(&binary, &body);
+            let body = format!("{read}\n{command}\n");
+            fs::write(&case, body).unwrap();
             let error = run(normal, &AtomicBool::new(false)).unwrap_err();
             assert!(error.contains(expected) && error.len() < 512, "{error}");
             recover();

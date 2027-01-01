@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use futures::channel::mpsc;
 use gpui_kit::{AppContext as _, Context, Entity};
 use storm_buffer::Snapshot;
 use storm_editor::Editor;
@@ -27,8 +28,14 @@ pub(super) struct LocalHistory {
     database: PathBuf,
     state: Mutex<State>,
     committed: AtomicBool,
+    list: Mutex<Option<ListUpdates>>,
     #[cfg(test)]
     move_waiting: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
+}
+
+struct ListUpdates {
+    path: PathBuf,
+    sender: mpsc::Sender<()>,
 }
 
 #[derive(Default)]
@@ -67,6 +74,7 @@ impl LocalHistory {
             database: History::database_path(directory, root),
             state: Mutex::default(),
             committed: AtomicBool::new(false),
+            list: Mutex::default(),
             #[cfg(test)]
             move_waiting: Default::default(),
         }
@@ -159,6 +167,14 @@ impl LocalHistory {
         self.store(state)?.moved(source, destination, removed)
     }
 
+    fn watch_versions(&self, path: PathBuf) -> mpsc::Receiver<()> {
+        // One sender reserves one slot. Never take the store lock on GPUI.
+        let (sender, receiver) = mpsc::channel(0);
+        let mut list = self.list.lock().unwrap_or_else(|error| error.into_inner());
+        *list = Some(ListUpdates { path, sender });
+        receiver
+    }
+
     fn saved(&self, snapshot: &Snapshot, path: &Path) -> storm_history::Result<()> {
         let Some(relative) = self.relative(path) else {
             return Ok(());
@@ -169,7 +185,16 @@ impl LocalHistory {
         let mut bytes = Vec::with_capacity(snapshot.len_bytes());
         snapshot.write_to(&mut bytes)?;
         self.with_history(|history| {
-            history.saved(relative, &bytes)?;
+            let saved = history.saved(relative, &bytes)?.is_some();
+            if saved {
+                let mut list = self.list.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(updates) = list.as_mut()
+                    && updates.path == relative
+                {
+                    // A full channel already has a refresh pending. A closed panel needs none.
+                    let _ = updates.sender.try_send(());
+                }
+            }
             if missing(path) {
                 history.deleted(relative)?;
             }
@@ -179,27 +204,31 @@ impl LocalHistory {
 
     fn removed(&self, paths: &[PathBuf]) -> storm_history::Result<()> {
         let mut state = self.serialized();
-        let existing = self.database.is_file();
-        for path in paths {
-            if let Some(pending) = &mut state.pending {
-                if path == &pending.movement.from {
-                    continue;
-                }
-                if path == &pending.movement.to {
-                    // A queued save can recreate the file before its observer
-                    // drains this move. Remember the gap even without a store.
-                    pending.destination_removed |= missing(path);
-                    continue;
-                }
-            }
-            if !existing || !missing(path) {
-                continue;
-            }
-            if let Some(relative) = self.relative(path) {
-                self.store(&mut state)?.deleted(relative)?;
-            }
+        let roots: Vec<_> = paths.iter().filter_map(|p| self.relative(p)).collect();
+        if roots.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // A queued save can recreate the destination before its observer
+        // drains this move. Remember the gap even without a store.
+        if let Some(pending) = &mut state.pending
+            && let Some(to) = self.relative(&pending.movement.to)
+            && roots.iter().any(|root| to.starts_with(root))
+        {
+            pending.destination_removed |= missing(&pending.movement.to);
+        }
+        if state.history.is_none() && !self.database.is_file() {
+            return Ok(());
+        }
+        let pending = state.pending.as_ref().map(|p| p.movement.clone());
+        self.store(&mut state)?.deleted_under(roots, |relative| {
+            let path = self.root.join(relative);
+            if let Some(movement) = &pending
+                && (movement.from == path || movement.to == path)
+            {
+                return false;
+            }
+            self.relative(&path).is_some() && missing(&path)
+        })
     }
 }
 
@@ -267,6 +296,183 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    fn timeline(history: &LocalHistory, path: &Path, expected: &[Option<&[u8]>]) {
+        history
+            .with_history(|store| {
+                let rows = store.versions(path, 10)?;
+                assert_eq!(rows.len(), expected.len(), "{path:?}");
+                for (row, bytes) in rows.iter().rev().zip(expected) {
+                    assert_eq!(row.deleted, bytes.is_none());
+                    assert_eq!(store.content(path, row.id)?.as_deref(), *bytes);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn history_folder_removed(cx: &mut TestAppContext) {
+        let fixture = crate::tests::temp_project("history-folder-removed");
+        let files = ["direct.txt", "nested/child.txt"];
+        let bytes = b"\xef\xbb\xbfxhello\r\n".as_slice();
+        let saved = Some(bytes);
+        cx.update(crate::init);
+        for action in ["rename", "delete"] {
+            let root = fixture.join(action);
+            let folder = root.join("src");
+            fs::create_dir_all(folder.join("nested")).unwrap();
+            let anchor = root.join("keep-open.txt");
+            fs::write(&anchor, "anchor").unwrap();
+            let history = Arc::new(LocalHistory::new(&root, &fixture.join("history")));
+            let task = cx.update(|cx| crate::open(Some(root.clone()), cx));
+            cx.run_until_parked();
+            let window = task.await.unwrap();
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            window
+                .update(&mut cx, |view, _, cx| {
+                    view.local_history = Some(history.clone());
+                    view.open_file(anchor, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            let save_files = |cx: &mut VisualTestContext| {
+                for file in files {
+                    let path = folder.join(file);
+                    fs::write(&path, b"\xef\xbb\xbfhello\r\n").unwrap();
+                    window
+                        .update(cx, |view, _, cx| view.open_file(path.clone(), cx))
+                        .unwrap();
+                    cx.run_until_parked();
+                    cx.simulate_keystrokes("x cmd-s");
+                    cx.run_until_parked();
+                    assert_eq!(fs::read(&path).unwrap(), bytes);
+                    cx.simulate_keystrokes("cmd-w");
+                    cx.run_until_parked();
+                    window
+                        .update(cx, |view, _, _| assert!(!view.editors.contains_key(&path)))
+                        .unwrap();
+                }
+            };
+            save_files(&mut cx);
+            history.state.lock().unwrap().history = None;
+            for file in files {
+                timeline(&history, &Path::new("src").join(file), &[saved]);
+            }
+            history.state.lock().unwrap().history = None;
+            if action == "rename" {
+                fs::rename(&folder, root.join("away")).unwrap();
+            } else {
+                fs::remove_dir_all(&folder).unwrap();
+            }
+            let change = FileChange {
+                path: folder.clone(),
+                kind: ChangeKind::Removed,
+            };
+            window
+                .update(&mut cx, |view, _, cx| view.apply_changes(&[change], cx))
+                .unwrap();
+            cx.run_until_parked();
+            history.state.lock().unwrap().history = None;
+            for file in files {
+                timeline(&history, &Path::new("src").join(file), &[saved, None]);
+                timeline(&history, &Path::new("away").join(file), &[]);
+            }
+            fs::create_dir_all(folder.join("nested")).unwrap();
+            save_files(&mut cx);
+            save_files(&mut cx);
+            history.state.lock().unwrap().history = None;
+            for file in files {
+                let path = Path::new("src").join(file);
+                timeline(&history, &path, &[saved, None, saved]);
+            }
+        }
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn history_folder_overlap() {
+        let fixture = crate::tests::temp_project("history-folder-overlap");
+        for reverse in [false, true] {
+            let root = fixture.join(reverse.to_string());
+            let folder = root.join("src");
+            let directory = fixture.join("history");
+            let history = LocalHistory::new(&root, &directory);
+            let other = LocalHistory::new(&fixture.join("other"), &directory);
+            let saved = Some(b"old".as_slice());
+            let seed = |history: &LocalHistory, file: &Path| {
+                history
+                    .with_history(|store| store.saved(file, b"old"))
+                    .unwrap();
+            };
+            let nested = Path::new("src/sub/child");
+            let sibling = Path::new("src-old/child");
+            let excluded = Path::new("src/node_modules/child");
+            let deleted = Path::new("src/deleted");
+            let recreated = Path::new("src/recreated");
+            let absent = Path::new("src/absent");
+            let blocked = Path::new("src/blocked/child");
+            seed(&other, nested);
+            for path in [nested, sibling, excluded, deleted] {
+                seed(&history, path);
+            }
+            history
+                .with_history(|store| store.deleted(deleted))
+                .unwrap()
+                .unwrap();
+            let mut batch = vec![
+                folder.clone(),
+                folder.clone(),
+                folder.join("sub"),
+                root.join(nested),
+                folder.join("unknown"),
+                other.root.join("src"),
+            ];
+            if reverse {
+                batch.reverse();
+            }
+            history.removed(&batch).unwrap();
+            batch.reverse();
+            history.removed(&batch).unwrap();
+            timeline(&history, nested, &[saved, None]);
+            timeline(&history, deleted, &[saved, None]);
+            timeline(&history, sibling, &[saved]);
+            timeline(&history, excluded, &[saved]);
+            timeline(&history, Path::new("src/unknown"), &[]);
+            timeline(&other, nested, &[saved]);
+
+            fs::create_dir_all(&folder).unwrap();
+            for path in [recreated, absent] {
+                fs::write(root.join(path), "old").unwrap();
+                seed(&history, path);
+            }
+            fs::remove_dir_all(&folder).unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::write(root.join(recreated), "back").unwrap();
+            seed(&history, blocked);
+            fs::write(folder.join("blocked"), "not a directory").unwrap();
+            history.removed(std::slice::from_ref(&folder)).unwrap();
+            timeline(&history, recreated, &[saved]);
+            timeline(&history, absent, &[saved, None]);
+            timeline(&history, blocked, &[saved]);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::{ffi::OsStrExt as _, fs::symlink};
+
+                let raw = Path::new(std::ffi::OsStr::from_bytes(b"src/\xff"));
+                let link = Path::new("src/dangling");
+                seed(&history, raw);
+                seed(&history, link);
+                symlink("missing", root.join(link)).unwrap();
+                history.removed(std::slice::from_ref(&folder)).unwrap();
+                timeline(&history, raw, &[saved, None]);
+                timeline(&history, link, &[saved]);
+            }
+        }
+        fs::remove_dir_all(fixture).unwrap();
+    }
 
     #[gpui_kit::test]
     async fn saves_preserve_file_bytes_and_a_watcher_deletion_retains_the_version(

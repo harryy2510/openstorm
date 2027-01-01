@@ -21,6 +21,7 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_BREAKPOINTS: usize = 256;
 pub(super) const MAX_TARGETS: usize = 16;
 const MAX_ROWS: usize = 100;
+const MAX_SCOPES: usize = 4;
 pub const MAX_WATCHES: usize = 16;
 const MAX_CONSOLE_LINES: usize = 1000;
 const MAX_TEXT: usize = 1024;
@@ -109,14 +110,26 @@ pub struct SourceFrame {
 }
 
 impl SourceFrame {
+    /// Display metadata. A positive DAP sourceReference overrides even an absolute path.
     pub fn path(&self) -> Option<&Path> {
         self.source.path.as_deref()
+    }
+
+    pub fn is_adapter_source(&self) -> bool {
+        self.source.source_reference > 0
+    }
+
+    pub fn disk_path(&self) -> Option<&Path> {
+        self.path()
+            .filter(|path| !self.is_adapter_source() && path.is_absolute())
     }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Source {
     path: Option<PathBuf>,
+    #[serde(default, rename = "sourceReference")]
+    source_reference: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -137,9 +150,11 @@ pub struct DebugState {
     pub console: VecDeque<Arc<str>>,
 }
 
+type QueuedStep = (DebugCommand, u64);
+
 /// A debug launch owns its debuggee until Stop or the project closes.
 pub struct DebugSession {
-    commands: mpsc::SyncSender<DebugCommand>,
+    commands: mpsc::SyncSender<QueuedStep>,
     settings: Arc<Mutex<Settings>>,
     stop: mpsc::SyncSender<()>,
     changed: async_channel::Receiver<()>,
@@ -219,6 +234,15 @@ impl DebugSession {
     }
 
     pub fn send(&self, command: DebugCommand) -> Result<(), Error> {
+        self.submit(command, None)
+    }
+
+    /// The panel can still show the previous pause while its refresh is pending.
+    pub fn send_at_pause(&self, command: DebugCommand, revision: u64) -> Result<(), Error> {
+        self.submit(command, Some(revision))
+    }
+
+    fn submit(&self, command: DebugCommand, displayed: Option<u64>) -> Result<(), Error> {
         match command {
             DebugCommand::SetBreakpoints(breakpoints) => {
                 self.settings
@@ -229,13 +253,19 @@ impl DebugSession {
             DebugCommand::Watch(watches) => {
                 self.select_watches(watches);
             }
-            command => self
-                .commands
-                .try_send(command)
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(_) => Error::Busy,
-                    mpsc::TrySendError::Disconnected(_) => Error::Closed,
-                })?,
+            command => {
+                // A sibling can become visible before the worker drains this command.
+                let revision = match displayed {
+                    Some(revision) => revision,
+                    None => self.state.lock().expect("debug state lock").pause_revision,
+                };
+                self.commands
+                    .try_send((command, revision))
+                    .map_err(|error| match error {
+                        mpsc::TrySendError::Full(_) => Error::Busy,
+                        mpsc::TrySendError::Disconnected(_) => Error::Closed,
+                    })?;
+            }
         }
         Ok(())
     }
@@ -323,6 +353,7 @@ fn shorten(text: &str) -> &str {
 
 #[derive(Default)]
 struct Target {
+    stop: Option<Stop>,
     initialized: bool,
     capabilities: bool,
     attach: Option<Value>,
@@ -331,7 +362,39 @@ struct Target {
     ready: bool,
     replacement: Option<Replacement>,
     acknowledged: Breakpoints,
+    bindings: BTreeMap<PathBuf, HashMap<i64, Binding>>,
     dirty: VecDeque<PathBuf>,
+}
+
+struct Binding {
+    line: u32,
+    verified: bool,
+}
+
+fn report_breakpoint(
+    publish: &Publish,
+    session: Option<&str>,
+    path: &Path,
+    line: u32,
+    verified: bool,
+    point: &Value,
+) {
+    let target = session.unwrap_or("root");
+    let target = &target[..target.floor_char_boundary(128)];
+    let file = path.to_string_lossy();
+    let file = &file[file.ceil_char_boundary(file.len().saturating_sub(512))..];
+    let status = if verified { "verified" } else { "unverified" };
+    let reason = point["message"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| point["reason"].as_str())
+        .unwrap_or_default();
+    let mut row = format!("[{target}] {file}:{line} {status}");
+    if !reason.is_empty() {
+        row.push_str(" - ");
+        row.push_str(shorten(reason));
+    }
+    publish.console(&row.replace(['\r', '\n'], " "));
 }
 
 struct Replacement {
@@ -361,16 +424,58 @@ impl Target {
         }
     }
 
-    fn settle(&mut self, success: bool) {
+    fn settle(&mut self, success: bool, body: &Value, session: Option<&str>, publish: &Publish) {
         let sent = self.replacement.take().expect("matched replacement");
-        // A successful response may describe unverified breakpoints. The
-        // adapter still accepted the source replacement in that case.
-        if success {
-            if sent.lines.is_empty() {
-                self.acknowledged.remove(&sent.path);
-            } else {
-                self.acknowledged.insert(sent.path, sent.lines);
+        if !success {
+            return;
+        }
+        self.bindings.remove(&sent.path);
+        if sent.lines.is_empty() {
+            self.acknowledged.remove(&sent.path);
+            return;
+        }
+
+        // DAP returns one result per submitted line, in request order.
+        // An unverified line is still part of the accepted replacement.
+        let mut bindings = HashMap::new();
+        for (&line, point) in sent.lines.iter().zip(array(body, "breakpoints")) {
+            let Some(verified) = point["verified"].as_bool() else {
+                continue;
+            };
+            if !verified {
+                report_breakpoint(publish, session, &sent.path, line, false, point);
             }
+            if let Some(id) = point["id"].as_i64() {
+                bindings.insert(id, Binding { line, verified });
+            }
+        }
+        if !bindings.is_empty() {
+            self.bindings.insert(sent.path.clone(), bindings);
+        }
+        self.acknowledged.insert(sent.path, sent.lines);
+    }
+
+    fn changed(&mut self, point: &Value, session: Option<&str>, publish: &Publish) {
+        let Some(id) = point["id"].as_i64() else {
+            return;
+        };
+        let Some(verified) = point["verified"].as_bool() else {
+            return;
+        };
+        for (path, bindings) in &mut self.bindings {
+            let Some(binding) = bindings.get_mut(&id) else {
+                continue;
+            };
+            if binding.verified != verified {
+                binding.verified = verified;
+                let line = point["line"]
+                    .as_u64()
+                    .and_then(|line| u32::try_from(line).ok())
+                    .filter(|&line| line > 0)
+                    .unwrap_or(binding.line);
+                report_breakpoint(publish, session, path, line, verified, point);
+            }
+            break;
         }
     }
 
@@ -394,11 +499,19 @@ impl Target {
     }
 }
 
+// A stop keeps its original order even when we inspect it again.
+#[derive(Clone, Copy)]
+struct Stop {
+    id: u64,
+    thread: u64,
+}
+
 struct Pause {
     target: Option<String>,
-    thread: u64,
+    stop: Stop,
     frame: Option<u64>,
     revision: u64,
+    scope_lengths: [usize; MAX_SCOPES],
 }
 
 enum Reply {
@@ -410,7 +523,7 @@ enum Reply {
     Step(u64),
     Stack(u64),
     Scopes(u64),
-    Variables(u64),
+    Variables(u64, usize),
     Watch {
         pause: u64,
         watch: u64,
@@ -456,7 +569,7 @@ impl<'a> Client<'a> {
 
     fn run(
         &mut self,
-        commands: mpsc::Receiver<DebugCommand>,
+        commands: mpsc::Receiver<QueuedStep>,
         settings: Arc<Mutex<Settings>>,
         stop: mpsc::Receiver<()>,
     ) -> Result<(), Error> {
@@ -470,13 +583,7 @@ impl<'a> Client<'a> {
                 return Err(Error::Timeout);
             }
             self.drain_settings(&settings);
-            if step.is_none() {
-                step = commands
-                    .try_recv()
-                    .ok()
-                    .zip(self.pause.as_ref().map(|pause| pause.revision));
-            }
-            self.dispatch_step(&mut step);
+            self.drain_step(&commands, &mut step);
             match self.adapter.receive(POLL) {
                 Ok(message) => self.message(message)?,
                 Err(Error::Timeout) => continue,
@@ -507,7 +614,14 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
+    fn drain_step(&mut self, inbox: &mpsc::Receiver<QueuedStep>, step: &mut Option<QueuedStep>) {
+        if step.is_none() {
+            *step = inbox.try_recv().ok();
+        }
+        self.dispatch_step(step);
+    }
+
+    fn dispatch_step(&mut self, step: &mut Option<QueuedStep>) {
         if step
             .as_ref()
             .is_some_and(|(_, revision)| !self.is_paused(*revision))
@@ -645,7 +759,7 @@ impl<'a> Client<'a> {
                     if target.replacement.as_ref().map(|sent| sent.seq) != Some(request_seq) {
                         return Ok(());
                     }
-                    target.settle(success);
+                    target.settle(success, &body, session.as_deref(), self.publish);
                     self.update_breakpoints(&session)?;
                 }
                 if success {
@@ -680,6 +794,11 @@ impl<'a> Client<'a> {
 
     fn event(&mut self, session: Option<String>, event: &str, body: Value) -> Result<(), Error> {
         match event {
+            "breakpoint" if body["reason"] == "changed" => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.changed(&body["breakpoint"], session.as_deref(), self.publish);
+                }
+            }
             "initialized" => {
                 if let Some(target) = self.targets.get_mut(&session) {
                     target.initialized = true;
@@ -697,6 +816,9 @@ impl<'a> Client<'a> {
                 let Some(thread) = body["threadId"].as_u64() else {
                     return Ok(());
                 };
+                let Some(target) = self.targets.get_mut(&session) else {
+                    return Ok(());
+                };
                 // js-debug binds mapped Node breakpoints before its initial entry stop.
                 // Resume that internal stop while preserving user breakpoints and steps.
                 if self.launch["type"] == "pwa-node"
@@ -710,56 +832,26 @@ impl<'a> Client<'a> {
                         Reply::Entry(self.pause_revision),
                     );
                 }
-                self.pause_revision += 1;
-                let revision = self.pause_revision;
-                self.pause = Some(Pause {
-                    target: session.clone(),
+                let stop = Stop {
+                    id: self.pause_revision + 1,
                     thread,
-                    frame: None,
-                    revision,
-                });
-                self.publish.update(|state| {
-                    state.status = DebugStatus::Paused;
-                    state.pause_revision = revision;
-                    state.frames.clear();
-                    state.variables.clear();
-                    state.watches.clear();
-                });
-                self.request(
-                    session.as_deref(),
-                    "stackTrace",
-                    json!({"threadId": thread, "levels": MAX_ROWS}),
-                    Reply::Stack(revision),
-                )?;
+                };
+                target.stop = Some(stop);
+                self.inspect_stop(session, stop)?;
             }
-            "continued" => {
-                let all = body["allThreadsContinued"] != false;
+            "continued" | "thread" if event == "continued" || body["reason"] == "exited" => {
+                let all = event == "continued" && body["allThreadsContinued"] != false;
                 let thread = body["threadId"].as_u64();
-                if let Some(pause) = &self.pause
-                    && pause.target == session
-                    && (all || thread == Some(pause.thread))
+                if let Some(stop) = self.stop_for(&session)
+                    && (all || thread == Some(stop.thread))
                 {
-                    self.running();
-                }
-            }
-            "thread" if body["reason"] == "exited" => {
-                if let Some(pause) = &self.pause
-                    && pause.target == session
-                    && body["threadId"].as_u64() == Some(pause.thread)
-                {
-                    self.running();
+                    self.retire(&session)?;
                 }
             }
             "terminated" | "exited" if session.is_none() => self.ended = true,
             "terminated" => {
                 self.targets.remove(&session);
-                if self
-                    .pause
-                    .as_ref()
-                    .is_some_and(|pause| pause.target == session)
-                {
-                    self.running();
-                }
+                self.retire(&session)?;
             }
             _ => (),
         }
@@ -787,7 +879,7 @@ impl<'a> Client<'a> {
             Some(Reply::Launch) if self.pause.is_none() => self.running(),
             // Even a single-thread continue resumes the thread we requested.
             // is_current already excluded later stops that reused its thread ID.
-            Some(Reply::Step(_)) => self.running(),
+            Some(Reply::Step(_)) => self.retire(&session)?,
             Some(Reply::Stack(revision)) => {
                 let frames: Vec<SourceFrame> = array(&body, "stackFrames")
                     .take(MAX_ROWS)
@@ -807,32 +899,42 @@ impl<'a> Client<'a> {
                 }
             }
             Some(Reply::Scopes(revision)) => {
-                for reference in array(&body, "scopes")
+                for (scope, reference) in array(&body, "scopes")
                     .filter(|scope| scope["expensive"] != true)
                     .filter_map(|scope| scope["variablesReference"].as_u64())
                     .filter(|reference| *reference > 0)
-                    .take(4)
+                    .take(MAX_SCOPES)
+                    .enumerate()
                 {
                     self.request(
                         session.as_deref(),
                         "variables",
                         json!({"variablesReference": reference, "count": MAX_ROWS}),
-                        Reply::Variables(revision),
+                        Reply::Variables(revision, scope),
                     )?;
                 }
             }
-            Some(Reply::Variables(_)) => self.publish.update(|state| {
-                state.variables.extend(
-                    array(&body, "variables")
-                        .take(MAX_ROWS.saturating_sub(state.variables.len()))
-                        .filter_map(|row| {
-                            Some(ValueRow {
-                                name: shorten(row["name"].as_str()?).into(),
-                                value: shorten(row["value"].as_str()?).into(),
-                            })
-                        }),
-                );
-            }),
+            Some(Reply::Variables(_, scope)) => {
+                // Earlier replies can only push rows out of the visible prefix.
+                // Keep their lengths, never the displaced rows or response bodies.
+                let pause = self.pause.as_mut().expect("checked paused");
+                let preceding: usize = pause.scope_lengths[..scope].iter().sum();
+                let start = preceding.min(MAX_ROWS);
+                let rows: Vec<_> = array(&body, "variables")
+                    .take(MAX_ROWS - start)
+                    .filter_map(|row| {
+                        Some(ValueRow {
+                            name: shorten(row["name"].as_str()?).into(),
+                            value: shorten(row["value"].as_str()?).into(),
+                        })
+                    })
+                    .collect();
+                pause.scope_lengths[scope] = rows.len();
+                self.publish.update(|state| {
+                    state.variables.truncate(MAX_ROWS - rows.len());
+                    state.variables.splice(start..start, rows);
+                });
+            }
             Some(Reply::Watch { expression, .. }) => {
                 if let Some(result) = body["result"].as_str() {
                     self.publish.watch(self.watch_revision, expression, result);
@@ -848,13 +950,8 @@ impl<'a> Client<'a> {
             Reply::Entry(revision) => {
                 self.pause_revision == *revision && self.targets.contains_key(session)
             }
-            Reply::Step(revision) => {
-                let Some(pause) = &self.pause else {
-                    return false;
-                };
-                pause.revision == *revision && &pause.target == session
-            }
-            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause) => {
+            Reply::Step(id) => self.stop_for(session).is_some_and(|stop| stop.id == *id),
+            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause, _) => {
                 self.is_paused(*pause)
             }
             Reply::Watch { pause, watch, .. } => {
@@ -868,6 +965,56 @@ impl<'a> Client<'a> {
         self.pause
             .as_ref()
             .is_some_and(|pause| pause.revision == revision)
+    }
+
+    fn stop_for(&self, session: &Option<String>) -> Option<Stop> {
+        self.targets.get(session)?.stop
+    }
+
+    fn retire(&mut self, session: &Option<String>) -> Result<(), Error> {
+        if let Some(target) = self.targets.get_mut(session) {
+            target.stop = None;
+        }
+        if self.pause.as_ref().is_none_or(|p| &p.target != session) {
+            return Ok(());
+        }
+        let newest = self
+            .targets
+            .iter()
+            .filter_map(|(id, target)| target.stop.map(|stop| (id, stop)))
+            .max_by_key(|(_, stop)| stop.id);
+        if let Some((id, stop)) = newest {
+            self.inspect_stop(id.clone(), stop)?;
+        } else {
+            self.running();
+        }
+        Ok(())
+    }
+
+    fn inspect_stop(&mut self, session: Option<String>, stop: Stop) -> Result<(), Error> {
+        // Inspection replies belong to this selection, even on a return to the same stop.
+        self.pause_revision += 1;
+        let revision = self.pause_revision;
+        self.pause = Some(Pause {
+            target: session.clone(),
+            stop,
+            frame: None,
+            revision,
+            scope_lengths: [0; MAX_SCOPES],
+        });
+        self.publish.update(|state| {
+            state.status = DebugStatus::Paused;
+            state.pause_revision = revision;
+            state.frames.clear();
+            state.variables.clear();
+            state.watches.clear();
+        });
+        self.request(
+            session.as_deref(),
+            "stackTrace",
+            json!({"threadId": stop.thread, "levels": MAX_ROWS}),
+            Reply::Stack(revision),
+        )
     }
 
     fn running(&mut self) {
@@ -945,12 +1092,12 @@ impl<'a> Client<'a> {
             DebugCommand::StepOut => "stepOut",
         };
         if let Some(pause) = &self.pause {
-            let (target, thread) = (pause.target.clone(), pause.thread);
+            let (target, stop) = (pause.target.clone(), pause.stop);
             self.request(
                 target.as_deref(),
                 command,
-                json!({"threadId": thread}),
-                Reply::Step(pause.revision),
+                json!({"threadId": stop.thread}),
+                Reply::Step(stop.id),
             )?;
         }
         Ok(())
@@ -1078,7 +1225,9 @@ mod tests {
     #[cfg(unix)]
     mod path;
     mod resume;
+    mod siblings;
     mod stale;
+    mod variables;
     mod watches;
 
     const TIMEOUT: Duration = Duration::from_secs(30);

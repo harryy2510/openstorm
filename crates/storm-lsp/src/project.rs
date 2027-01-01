@@ -20,7 +20,7 @@ use lsp_types::{
 };
 use serde_json::json;
 
-use crate::{Cancellation, Error, Pending, Session};
+use crate::{Cancellation, Error, Pending, Session, StartupStop};
 
 /// One type server and the documents it knows about, owned by a project worker.
 pub struct ProjectSession {
@@ -166,6 +166,24 @@ impl ProjectSession {
     }
 
     fn initialize(session: Session, root: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::initialize_until(session, root, timeout, &StartupStop::default())
+    }
+
+    pub fn start_until(
+        executable: &Path,
+        root: &Path,
+        timeout: Duration,
+        stop: &StartupStop,
+    ) -> Result<Self, Error> {
+        Self::initialize_until(Session::start(executable, root)?, root, timeout, stop)
+    }
+
+    fn initialize_until(
+        session: Session,
+        root: &Path,
+        timeout: Duration,
+        stop: &StartupStop,
+    ) -> Result<Self, Error> {
         let root = url::Url::from_directory_path(root).map_err(|()| invalid_path())?;
         let params: InitializeParams = serde_json::from_value(json!({
             "rootUri": root.as_str(),
@@ -186,7 +204,9 @@ impl ProjectSession {
                 }
             }
         }))?;
-        let capabilities = session.initialize(params, timeout)?.capabilities;
+        let capabilities = session
+            .initialize_until(params, timeout, stop)?
+            .capabilities;
         let encoding = capabilities
             .position_encoding
             .clone()
@@ -535,6 +555,63 @@ mod tests {
         drop(frames);
         assert!(matches!(session.close(&path), Err(Error::Closed)));
         session.session.out = writer;
+        session.shutdown(LIMIT).unwrap();
+    }
+
+    #[test]
+    fn project_hover_after_logs() {
+        use lsp_types::{HoverContents, HoverParams, MarkedString, request::HoverRequest};
+
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("unsaved.ts");
+        let raw = crate::tests::mock();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        let pid = session.process_id();
+        for (prefix, name, expected) in [
+            ("/*😀*/", "old", "old: number"),
+            ("/*😀*/  ", "next", "next: string"),
+        ] {
+            session.sync(&path, format!("{prefix}{name};")).unwrap();
+            let hover = session
+                .request_at::<HoverRequest>(&path, prefix.len(), |position| HoverParams {
+                    text_document_position_params: position,
+                    work_done_progress_params: Default::default(),
+                })
+                .unwrap()
+                .wait(LIMIT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hover.contents,
+                HoverContents::Scalar(MarkedString::String(expected.into()))
+            );
+            assert_eq!(session.process_id(), pid);
+            assert!(!session.disconnected());
+        }
+        let events = session
+            .session
+            .request::<Events>(())
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap();
+        let uri = file_uri(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["method"], "textDocument/didOpen");
+        assert_eq!(
+            events[0]["params"]["textDocument"],
+            json!({"uri": uri, "languageId": "typescript", "version": 1, "text": "/*😀*/old;"})
+        );
+        assert_eq!(events[1]["method"], "textDocument/didChange");
+        assert_eq!(
+            events[1]["params"],
+            json!({
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "range": {"start":{"line":0,"character":6},"end":{"line":0,"character":9}},
+                    "text": "  next"
+                }]
+            })
+        );
         session.shutdown(LIMIT).unwrap();
     }
 
