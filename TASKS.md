@@ -1286,7 +1286,7 @@ Keep #159 and #154 in attempt 2, #146 and #115 in attempt 1 and #126 in attempt 
   - Use controlled boundaries without sleeps. Retain T111's successful [short reads](https://doc.rust-lang.org/std/io/trait.Read.html#tymethod.read), T113 accounting and zero ordinary diagnostic clocks. Leave [Interrupted retries](https://doc.rust-lang.org/std/io/trait.Read.html#errors) at the initial and lookahead reads to T133 on #146. Reconcile both sets of tests when the branches meet. Link all six Mac first-hit samples, stages, worker CPU and overlap, 2,501 files, 114,494 bytes, zero skips and streams, and T120 controls.
 
 ### T156 Preserve partial viewport colors when a distant job finishes
-- status: todo
+- status: done
 - needs: T132
 - crates: storm-editor (highlight.rs, editor.rs, editor/highlight_return.rs and scroll-work tests)
 - scope: When current coverage colors part of the visible source and an incoming window misses every visible region, [finish_visible](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/highlight.rs#L521-L563) replaces useful spans. Recover the tree, keep the visible colors and [request the remaining work immediately](https://github.com/harryy2510/openstorm/blob/ce7a3a0766ab4658d2e8ad7c33dfaec7030f77de/crates/storm-editor/src/editor.rs#L1521-L1544) without a redundant repaint or a second cache.
@@ -1736,6 +1736,7 @@ Start T198, T199 and T200 in parallel from main. Each owns a separate module and
   - `navigation_reload_fallback` holds an empty local result across replacement and verifies no request with the old byte offset reaches the server. Separately hold a completed member response before publication, replace the source, then release it. Reject stale definitions and references, including empty results. Keep current UTF-16 navigation, cancellation by a newer request and the existing result limits. Avoid full-text equality on the main thread.
 
 ### T200 Open Node ES module stack frames from Run
+- status: done
 - status: blocked
 - needs: T54, T98
 - crates: storm-run (session.rs and tests), storm-app (run_panel.rs and its tests), Cargo.lock if needed
@@ -1750,6 +1751,7 @@ Keep [T200 blocked](https://github.com/harryy2510/openstorm/pull/229#issuecommen
 Keep each PR under about 800 changed lines. Use GitHub Actions only. Link named Linux and macOS results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Show each regression failing on the old behavior and passing through the fix, using T203 for the joined path. Retain the Linux formatting check, D14, D15, all workloads, evidence and thresholds. No new capture or retry.
 
 ### T201 Separate Node frame syntax from plain Run output
+- status: done
 - status: blocked
 - reason: [#237](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922063156) reached four fix rounds. [Review](https://github.com/harryy2510/openstorm/pull/237#issuecomment-7922017166) found that after `render (preview/v2).draw`, the parser accepts an unclosed HTTPS frame and includes part of the function name in the filename `a)b.mjs`. T203 still requires T201.
 - needs: T54, T98
@@ -1924,6 +1926,7 @@ Start both independently on main. One PR each under about 800 changed lines. Lin
 Start T217 and T218 independently. Each gets one ready PR under about 800 changed lines. Link named Linux and macOS Actions results, head, tested merge, supplying main, run, attempt and ordinary paired Mac report. Preserve all review, D14, D15, workload and reference gates. Retain T218 results alongside T59's launches on the T66 candidate. T67 still requires T66 and two weeks of owner use.
 
 ### T217 Recognize balanced groups in a proposed Run receiver name
+- status: done
 - status: blocked
 - needs: T209, T213
 - crates: storm-run (lib.rs test declaration and name_groups.rs only)
@@ -2062,7 +2065,7 @@ Start T224, T225 and T226 independently in separate storm-app modules. Each gets
   - `problems_focus_guards` edits while away and separately closes or reopens the same path at equal version with different text. Only current eligible owners may publish. Verify no duplicate diagnostics or retry loop on repeated focus, persistent server failure or no configured server. Keep lint available, one job per project, the 48 pending and 512 KiB limits and T93 cancellation and teardown.
 
 ### T226 Suspend all background language sessions before evicting indexes
-- status: todo
+- status: done
 - needs: T45, T65, T185, T220, T221
 - crates: storm-app (project_runtime.rs and its tests)
 - scope: The [warning loop](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L46-L50) can [evict both indexes](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/project_runtime.rs#L166-L173) before the next background window receives its stop request. Under SPEC Multi-project model, issue every eligible suspension first, then evict background indexes, keeping [shutdown and reaping asynchronous](https://github.com/harryy2510/openstorm/blob/329b6945edc15542b8b195c26b02a1e383865e65/crates/storm-app/src/language.rs#L153-L173).
