@@ -55,8 +55,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Compare painted watch rows with supplying main
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 258
+        run: python3 -IB crates/storm-app/src/debug_panel/selection/watch_control.py
       - run: cargo test --locked -p storm-editor -p storm-app --features scroll-work --lib scroll_work
       - run: cargo test --locked -p storm-app --features type-trace --lib type_trace_phases
+      - run: cargo test --locked -p storm-app --features scroll-work --lib scroll_cpu_isolation
+      - run: cargo test --locked -p storm-app --features type-trace --lib scroll_cpu_isolation
+      - run: cargo test --locked -p storm-app --features idle-journal --lib scroll_cpu_isolation
       - name: Capture the native workspace in both themes
         if: github.event_name == 'pull_request'
         id: workspace
@@ -104,10 +110,19 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.24.0'
+      - name: Run frame evidence (run_frame_collision and run_async_collision)
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SUPPLYING_MAIN: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "head=${PR_HEAD:-$GITHUB_SHA} tested=$GITHUB_SHA main=${SUPPLYING_MAIN:-$GITHUB_SHA}"
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          node --test --test-reporter=tap crates/storm-run/tests/frame-collisions.mjs
       - name: JavaScript debug adapter stdio smoke test
         run: |
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
+          node --test --test-reporter=tap scripts/release/test-js-debug-esbuild.mjs
           bash scripts/release/build-js-debug.sh "$scratch/dist"
           OPENSTORM_CHROME="$(command -v google-chrome)"
           test -x "$OPENSTORM_CHROME"
@@ -169,6 +184,7 @@ jobs:
       - name: Verify the Mac Nightly bundle
         id: package
         run: |
+          node --test --test-reporter=tap scripts/release/test-js-debug-esbuild.mjs
           bash scripts/release/build-js-debug.sh "$RUNNER_TEMP/js-debug"
           OPENSTORM_JS_DEBUG="$RUNNER_TEMP/js-debug/src/flatSessionLauncher.js" \
             cargo test --locked -p storm-debug js_debug_steps_through_mapped_node -- --ignored
@@ -215,7 +231,9 @@ jobs:
             target/search-fixture/search-fixture-v1.ready
           key: search-fixture-v1-${{ hashFiles('crates/storm-perf/src/search_fixture.rs') }}
       - name: Perf run
+        id: timed
         env:
+          OPENSTORM_SCROLL_CPU: '1'
           BASE_APP: ${{ steps.main.outputs.app }}
           BASE_REVISION: ${{ steps.main.outputs.revision }}
           BASE_RUN_ID: ${{ steps.main.outputs.run_id }}
@@ -292,6 +310,11 @@ jobs:
             target/perf-large/**/*.log
           if-no-files-found: ignore
         id: ordinary
+      - name: Record ordinary Scroll inputs before control builds
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.timed.outcome == 'success' }}
+        run: |
+          mkdir -p target/scroll-cpu
+          shasum -a 256 target/release/openstorm target/perf/10000.ts > target/scroll-cpu/inputs.sha256
       - name: Scroll work controls after ordinary sessions
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: |
@@ -373,3 +396,19 @@ jobs:
               echo "Match samples.find_in_files_first_ms to target/perf/{pr,main}/find-in-files-{0,1,2}.log."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Scroll CPU observer after existing measurements
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.timed.outcome == 'success' }}
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REVISION: ${{ steps.main.outputs.revision }}
+          BASE_RUN_ID: ${{ steps.main.outputs.run_id }}
+        run: |
+          shasum -a 256 -c target/scroll-cpu/inputs.sha256
+          cargo test --locked -p storm-perf --test scroll_cpu -- --ignored --exact scroll_cpu_observer
+          shasum -a 256 -c target/scroll-cpu/inputs.sha256
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: scroll-cpu
+          path: target/scroll-cpu/
+          if-no-files-found: warn

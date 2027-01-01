@@ -7,7 +7,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
 };
 
-use crate::{Error, Result, diff::check_path, open_for_reading};
+use crate::{Error, Result, diff::check_path, open_at_root};
 
 const MAX_OUTPUT: usize = 32 * 1024;
 
@@ -41,13 +41,8 @@ impl ActionOutput {
 /// Run an action at the root returned by the last worktree status scan.
 /// The caller runs this off the UI thread after the user requests it.
 pub fn act(directory: &Path, action: WorktreeAction) -> Result<ActionOutput> {
-    let repo = open_for_reading(directory)?;
+    let repo = open_at_root(directory)?;
     let root = repo.workdir().ok_or(Error::BareRepository)?;
-    // If a nested repository disappeared, discovery could now find its parent.
-    // Never redirect a pending write to that other repository.
-    if root.canonicalize()? != directory.canonicalize()? {
-        return Err(Error::NotRepository);
-    }
     let mut command = Command::new("git");
     command
         .current_dir(root)

@@ -15,6 +15,9 @@ use storm_workspace::FileChange;
 
 use super::MainWindow;
 
+#[cfg(test)]
+mod focus;
+
 actions!(
     openstorm,
     [
@@ -105,6 +108,10 @@ pub(super) struct ProjectFind {
     replace: Option<ReplaceControls>,
     options: FindOptions,
     hits: Vec<(PathBuf, Point)>,
+    #[cfg(test)]
+    first_row: Option<PickerItem>,
+    #[cfg(test)]
+    hold_preview: Option<futures::channel::oneshot::Receiver<()>>,
     status: SharedString,
     cancel: Cancel,
     task: Option<Task<()>>,
@@ -198,6 +205,10 @@ impl ProjectFind {
             replace,
             options,
             hits: Vec::new(),
+            #[cfg(test)]
+            first_row: None,
+            #[cfg(test)]
+            hold_preview: None,
             status,
             cancel: Cancel::new(),
             task: None,
@@ -261,6 +272,10 @@ impl ProjectFind {
         self.cancel.cancel();
         self.task = None;
         self.hits.clear();
+        #[cfg(test)]
+        {
+            self.first_row = None;
+        }
         self.query
             .update(cx, |picker, cx| picker.set_items(Vec::new(), cx));
         cx.notify();
@@ -318,6 +333,10 @@ impl ProjectFind {
                 entity
                     .update(cx, |find, cx| {
                         let (items, hits): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                        #[cfg(test)]
+                        if find.hits.is_empty() {
+                            find.first_row = items.first().cloned();
+                        }
                         find.hits.extend(hits);
                         find.query
                             .update(cx, |picker, cx| picker.append_items(items, cx));
@@ -363,8 +382,15 @@ impl ProjectFind {
             });
             (summary, plans)
         });
+        #[cfg(test)]
+        let hold = self.hold_preview.take();
         replace.task = Some(cx.spawn(async move |entity, cx| {
             let (summary, plans) = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                assert!(!plans.is_empty());
+                hold.await.unwrap();
+            }
             entity
                 .update(cx, |find, cx| {
                     let Some(replace) = &mut find.replace else {
@@ -622,12 +648,9 @@ impl MainWindow {
         if let Some((find, _)) = &self.project_find {
             find.update(cx, |find, cx| {
                 find.inputs = None;
-                find.cancel.cancel();
-                find.task = None;
-                if let Some(replace) = &mut find.replace {
-                    replace.invalidate();
-                }
-                cx.notify();
+                find.status = "".into();
+                // Clear rows and confirmation targets without starting another search.
+                find.search(cx);
             });
         }
     }

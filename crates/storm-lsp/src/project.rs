@@ -154,6 +154,13 @@ impl ProjectSession {
         self.session.state.lock().expect("LSP state lock").closed
     }
 
+    /// A descendant can inherit both pipe ends after the direct child dies.
+    /// Only the project worker probes and reaps it. A failed status check
+    /// leaves us without a known live server, so retire it through Drop.
+    pub fn disconnected(&mut self) -> bool {
+        !matches!(self.session.child.try_wait(), Ok(None)) || self.is_closed()
+    }
+
     pub fn start(executable: &Path, root: &Path, timeout: Duration) -> Result<Self, Error> {
         Self::initialize(Session::start(executable, root)?, root, timeout)
     }
@@ -444,6 +451,31 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(5);
 
+    #[cfg(unix)]
+    #[test]
+    fn project_probe_reaps_before_drop() {
+        use rustix::{
+            io::Errno,
+            process::{Pid, WaitId, WaitIdOptions, waitid},
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let raw = crate::tests::mock();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        assert!(!session.disconnected());
+        let pid = Pid::from_raw(session.process_id() as i32).unwrap();
+        session.session.child.kill().unwrap();
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let observe = || waitid(WaitId::Pid(pid), options);
+        let start = Instant::now();
+        while observe().unwrap().is_none() {
+            assert!(start.elapsed() < LIMIT);
+            std::thread::yield_now();
+        }
+        assert!(session.disconnected());
+        assert!(matches!(observe(), Err(Errno::CHILD)));
+    }
+
     enum Park {}
 
     impl Request for Park {
@@ -503,6 +535,63 @@ mod tests {
         drop(frames);
         assert!(matches!(session.close(&path), Err(Error::Closed)));
         session.session.out = writer;
+        session.shutdown(LIMIT).unwrap();
+    }
+
+    #[test]
+    fn project_hover_after_logs() {
+        use lsp_types::{HoverContents, HoverParams, MarkedString, request::HoverRequest};
+
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("unsaved.ts");
+        let raw = crate::tests::mock();
+        let mut session = ProjectSession::initialize(raw, project.path(), LIMIT).unwrap();
+        let pid = session.process_id();
+        for (prefix, name, expected) in [
+            ("/*😀*/", "old", "old: number"),
+            ("/*😀*/  ", "next", "next: string"),
+        ] {
+            session.sync(&path, format!("{prefix}{name};")).unwrap();
+            let hover = session
+                .request_at::<HoverRequest>(&path, prefix.len(), |position| HoverParams {
+                    text_document_position_params: position,
+                    work_done_progress_params: Default::default(),
+                })
+                .unwrap()
+                .wait(LIMIT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hover.contents,
+                HoverContents::Scalar(MarkedString::String(expected.into()))
+            );
+            assert_eq!(session.process_id(), pid);
+            assert!(!session.disconnected());
+        }
+        let events = session
+            .session
+            .request::<Events>(())
+            .unwrap()
+            .wait(LIMIT)
+            .unwrap();
+        let uri = file_uri(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["method"], "textDocument/didOpen");
+        assert_eq!(
+            events[0]["params"]["textDocument"],
+            json!({"uri": uri, "languageId": "typescript", "version": 1, "text": "/*😀*/old;"})
+        );
+        assert_eq!(events[1]["method"], "textDocument/didChange");
+        assert_eq!(
+            events[1]["params"],
+            json!({
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "range": {"start":{"line":0,"character":6},"end":{"line":0,"character":9}},
+                    "text": "  next"
+                }]
+            })
+        );
         session.shutdown(LIMIT).unwrap();
     }
 
