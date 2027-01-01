@@ -494,3 +494,263 @@ async fn history_move_repeated_separator(cx: &mut TestAppContext) {
     versions(&reopen(), TO, &[None, Some(DISK.as_bytes())]);
     fs::remove_dir_all(fixture).unwrap();
 }
+
+#[gpui_kit::test]
+async fn history_compare_move(cx: &mut TestAppContext) {
+    let fixture = crate::tests::temp_project("history-compare-move");
+    let root = fixture.join("project");
+    let history = Arc::new(LocalHistory::new(&root, &fixture.join("history")));
+    let (window, mut cx) = mount(cx, &history).await;
+    let earlier = history
+        .with_history(|stored| stored.saved(Path::new(FROM), b"\xef\xbb\xbfearlier\n"))
+        .unwrap()
+        .unwrap();
+    cx.dispatch_action(crate::SplitVertically);
+    cx.run_until_parked();
+    let show = |cx: &mut VisualTestContext, path: &str, id: Option<u64>| {
+        cx.dispatch_action(ShowLocalHistory);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                assert_eq!(session.path, root.join(path));
+                assert_eq!(session.relative, Path::new(path));
+                let versions = &session.view.read(cx).versions;
+                let id = id.unwrap_or_else(|| versions[0].id);
+                assert!(versions.iter().any(|entry| entry.id == id));
+                view.compare_local_history(id, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |view, cx| {
+                let session = view.local_history_panel.as_ref().unwrap();
+                let panel = session.view.read(cx);
+                let text = match path {
+                    FROM => "earlier\n",
+                    _ => &DISK[3..],
+                };
+                assert_eq!(panel.restore.as_ref().unwrap().text, text);
+                assert!(!panel.rows.is_empty());
+                (session.view.clone(), session.cancel.clone())
+            })
+            .unwrap()
+    };
+    let retired = |cx: &VisualTestContext, old: Entity<HistoryPanel>, cancel: Arc<AtomicBool>| {
+        assert!(cancel.load(Ordering::Acquire));
+        old.read_with(cx, |panel, _| {
+            assert!(panel.restore.is_none());
+            assert!(panel.rows.is_empty());
+            assert!(panel.versions.is_empty());
+        });
+        window
+            .read_with(cx, |view, _| assert!(view.local_history_panel.is_none()))
+            .unwrap();
+    };
+
+    let (old, cancel) = show(&mut cx, FROM, Some(earlier.id));
+    preview(window, &mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    retired(&cx, old, cancel);
+    let (moved, cancel) = show(&mut cx, TO, None);
+    cx.dispatch_action(crate::git_panel::ToggleGit);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-cmd-z");
+    cx.run_until_parked();
+    retired(&cx, moved, cancel);
+    window
+        .read_with(&cx, |view, cx| {
+            let dock = view.dock.as_ref().unwrap().read(cx);
+            assert_eq!(dock.state().panel(Slot::Bottom), Some("git"));
+        })
+        .unwrap();
+    show(&mut cx, FROM, Some(earlier.id));
+    fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+fn history_move_atomic() {
+    let root = crate::tests::temp_project("history-move-atomic");
+    let directory = root.join("history");
+    let history = LocalHistory::new(&root, &directory);
+    let source = root.join(FROM);
+    fs::create_dir(root.join("lib")).unwrap();
+    fs::create_dir(root.join("deep")).unwrap();
+    fs::write(&source, DISK).unwrap();
+    let movement = FileMove::new(&root, source.clone(), TO).unwrap();
+    history
+        .with_history(|stored| {
+            stored.saved(Path::new(FROM), EARLIER)?;
+            stored.saved(Path::new(TO), ENTRY.as_bytes())?;
+            Ok(())
+        })
+        .unwrap();
+    let disk = Buffer::load(&source).unwrap().text_snapshot();
+    rename(&history, &movement, disk);
+    // Inject an invalid history key after the real rename. The alias still
+    // names the same file, but the store must reject its parent component.
+    {
+        let mut state = history.state.lock().unwrap();
+        let pending = state.pending.as_mut().unwrap();
+        pending.movement.to = root.join("lib/../deep/renamed.ts");
+    }
+    history.committed.store(true, Ordering::Release);
+    drop(history.serialized());
+    assert!(history.state.lock().unwrap().pending.is_none());
+    drop(history);
+    assert!(!source.exists());
+    assert_eq!(fs::read(root.join(TO)).unwrap(), DISK.as_bytes());
+    let reopened = LocalHistory::new(&root, &directory);
+    versions(&reopened, FROM, &[Some(EARLIER)]);
+    versions(&reopened, TO, &[Some(ENTRY.as_bytes())]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+async fn history_move_commit(cx: &mut TestAppContext) {
+    let fixture = crate::tests::temp_project("history-move-commit");
+    let root = fixture.join("project");
+    let directory = fixture.join("history");
+    let history = Arc::new(LocalHistory::new(&root, &directory));
+    let (window, mut cx) = mount(cx, &history).await;
+    let disk = Some(DISK.as_bytes());
+    // An identical destination snapshot must keep its original ID.
+    let original = history
+        .with_history(|stored| stored.saved(Path::new(TO), DISK.as_bytes()))
+        .unwrap()
+        .unwrap();
+    let reopen = || {
+        let mut state = history.state.lock().unwrap();
+        assert!(state.pending.is_none());
+        state.history = None;
+        LocalHistory::new(&root, &directory)
+    };
+    let newest = |store: &LocalHistory, path: &str| {
+        store
+            .with_history(|db| Ok(db.versions(Path::new(path), 1)?[0].id))
+            .unwrap()
+    };
+
+    preview(window, &mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fs::read(root.join(TO)).unwrap(), DISK.as_bytes());
+    window
+        .read_with(&cx, |view, cx| {
+            assert_eq!(
+                view.editors[&root.join(TO)].read(cx).buffer().rope(),
+                "import { helper } from '../lib/helper';\r\nexport const value = helper;\r\n"
+            );
+        })
+        .unwrap();
+    let applied = reopen();
+    versions(&applied, FROM, &[None, Some(EARLIER)]);
+    versions(&applied, TO, &[disk]);
+    versions(&applied, "main.ts", &[]);
+    assert_eq!(newest(&applied, TO), original.id);
+    assert_eq!(newest(&applied, FROM), original.id + 1);
+    drop(applied);
+
+    cx.simulate_keystrokes("ctrl-cmd-z");
+    cx.run_until_parked();
+    assert_eq!(fs::read(root.join(FROM)).unwrap(), DISK.as_bytes());
+    assert!(!root.join(TO).exists());
+    let undone = reopen();
+    versions(&undone, TO, &[None, disk]);
+    versions(&undone, FROM, &[disk, None, Some(EARLIER)]);
+    assert_eq!(newest(&undone, TO), original.id + 2);
+    assert_eq!(newest(&undone, FROM), original.id + 3);
+    drop(undone);
+
+    preview(window, &mut cx);
+    window
+        .update(&mut cx, |view, window, cx| {
+            view.confirm_refactor_preview(window, cx);
+            assert!(view.file_move_pending());
+            view.editors[&root.join(FROM)].update(cx, Editor::save);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let saved = DISK.replace("./helper", "../lib/helper");
+    assert_eq!(fs::read(root.join(TO)).unwrap(), saved.as_bytes());
+    let queued = reopen();
+    versions(&queued, TO, &[Some(saved.as_bytes()), disk, None, disk]);
+    versions(&queued, FROM, &[None, disk, None, Some(EARLIER)]);
+    assert_eq!(newest(&queued, TO), original.id + 6);
+    drop(queued);
+    fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+fn history_move_observes_missing_destination_without_watcher() {
+    let root = crate::tests::temp_project("history-move-unobserved");
+    let history = LocalHistory::new(&root, &root.join("history"));
+    let source = root.join("from.ts");
+    fs::write(&source, DISK).unwrap();
+    let movement = FileMove::new(&root, source.clone(), "to.ts").unwrap();
+    let disk = Buffer::load(&source).unwrap().text_snapshot();
+    rename(&history, &movement, disk);
+    fs::remove_file(&movement.to).unwrap();
+    history.committed.store(true, Ordering::Release);
+    drop(history.serialized());
+    versions(&history, "to.ts", &[None, Some(DISK.as_bytes())]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn history_folder_move_order() {
+    for existing in [false, true] {
+        let root = crate::tests::temp_project("history-folder-move");
+        let history = LocalHistory::new(&root, &root.join("history"));
+        let source = root.join(FROM);
+        let lib = root.join("lib");
+        let deep = root.join("deep");
+        fs::create_dir(&lib).unwrap();
+        fs::create_dir(&deep).unwrap();
+        fs::write(&source, DISK).unwrap();
+        let movement = FileMove::new(&root, source.clone(), TO).unwrap();
+        let disk = Buffer::load(&source).unwrap().text_snapshot();
+        if existing {
+            history
+                .with_history(|stored| stored.saved(Path::new(FROM), EARLIER))
+                .unwrap();
+        }
+
+        let identity = rename(&history, &movement, disk.clone());
+        fs::remove_dir(&lib).unwrap();
+        history.removed(&[lib.clone(), lib.clone()]).unwrap();
+        fs::create_dir(&lib).unwrap();
+        movement.reversed().rename(Some(identity)).unwrap();
+        history.removed(std::slice::from_ref(&deep)).unwrap();
+        history.cancel_move();
+        assert_eq!(history.database.is_file(), existing);
+        if existing {
+            versions(&history, FROM, &[Some(EARLIER)]);
+            versions(&history, TO, &[]);
+        }
+
+        rename(&history, &movement, disk);
+        fs::remove_dir_all(&deep).unwrap();
+        for _ in 0..2 {
+            history.removed(std::slice::from_ref(&deep)).unwrap();
+        }
+        assert_eq!(history.database.is_file(), existing);
+        history.committed.store(true, Ordering::Release);
+        fs::create_dir(&deep).unwrap();
+        let later = b"export const value = 2;\n";
+        let save = Buffer::from_bytes(later).unwrap().text_snapshot();
+        save.save(&movement.to).unwrap();
+        history.saved(&save, &movement.to).unwrap();
+        let expected = [Some(later.as_slice()), None, Some(DISK.as_bytes())];
+        versions(&history, TO, &expected);
+        history.removed(&[lib, deep]).unwrap();
+        versions(&history, TO, &expected);
+        if existing {
+            versions(&history, FROM, &[None, Some(EARLIER)]);
+        } else {
+            versions(&history, FROM, &[]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

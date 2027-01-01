@@ -186,73 +186,146 @@ fn isolated_visit_records_limit() {
     assert!(!dest.exists());
 }
 
-// Use the actual patched retry loop and its caller, with only the reader,
-// collector and unrelated search events supplied by this offline harness.
+// Compile the patched Probe in this module. Keep observer clocks separate
+// from the engine's diagnostic clock and its cfg(test) control-flow events.
 mod retries {
     use super::*;
     use crate as storm_open_clock;
+    use cancel::Cancel;
     const SMALL_FILE_BYTES: usize = 8192;
-    enum Event { ReadSource, Lookahead }
-    fn observe(_: Event) {}
-    struct Collector<'a> { cancel: &'a cancel::Cancel, cancelled: bool }
-    struct Attempts(usize);
-    impl Read for Attempts {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0 += 1;
-            let initial = self.0 <= 3;
-            assert_eq!(buf.len(), if initial { 4 } else { 1 });
-            event(if initial { 'r' } else { 'e' });
-            match self.0 {
-                1 | 2 | 4 | 5 => Err(io::ErrorKind::Interrupted.into()),
-                3 => b"nee".as_slice().read(buf),
-                6 => b"d".as_slice().read(buf),
-                _ => panic!("unexpected retry"),
-            }
-        }
+    struct Searcher;
+    struct Collector<'a> { cancel: &'a Cancel, matcher: () }
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event { Open, ReadSource, Lookahead, Slice, Stream }
+    thread_local! {
+        static FLOW: RefCell<Vec<Event>> = RefCell::default();
+    }
+    fn observe(e: Event) { FLOW.with_borrow_mut(|events| events.push(e)); }
+    mod cancellation {
+        pub fn opened<R>(reader: &mut R) -> &mut R { reader }
     }
 
     include!("retry_probe.rs");
 
-    #[test]
-    fn isolated_visit_retry_costs() {
-        let path = Path::new("Component42.tsx");
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Stop { Recover, CancelAt(usize), FailAt(usize) }
+
+    struct Attempts {
+        cancel: Cancel,
+        stop: Stop,
+        eof: bool,
+        attempt: usize,
+    }
+
+    impl Read for Attempts {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.attempt += 1;
+            let i = self.attempt;
+            assert!(!self.cancel.is_cancelled());
+            assert_eq!(CLOCK_READS.get(), 2 * i as u64 + 1);
+            assert_eq!(buf.len(), if i <= 3 { 4 } else { 1 });
+            event(if i <= 3 { 'r' } else { 'e' });
+            if self.stop == Stop::CancelAt(i) { self.cancel.cancel(); }
+            if self.stop == Stop::FailAt(i) { return Err(io::ErrorKind::PermissionDenied.into()); }
+            match i {
+                1 | 2 | 4 | 5 => Err(io::ErrorKind::Interrupted.into()),
+                3 => b"nee".as_slice().read(buf),
+                6 if self.eof => Ok(0),
+                6 => b"d".as_slice().read(buf),
+                _ => panic!("read past final attempt"),
+            }
+        }
+    }
+
+    fn exercise(stop: Stop, eof: bool) {
+        let last = match stop {
+            Stop::Recover => 6,
+            Stop::CancelAt(i) | Stop::FailAt(i) => i,
+        };
+        let mut expected = [
+            [0,0,0,0], [1,4,-1,-2], [1,4,-1,-2], [1,4,3,0],
+            [2,1,-1,-2], [2,1,-1,-2], [2,1,if eof { 0 } else { 1 },0],
+        ];
+        if let Stop::FailAt(i) = stop {
+            expected[i][2..].copy_from_slice(&[-1, -1]);
+        }
+        let bytes = if last < 3 || stop == Stop::FailAt(3) { 0 }
+                    else if last == 6 && !eof && stop != Stop::FailAt(6) { 4 }
+                    else { 3 };
         for tid in [0, 1] {
             DATA.set(Buffer { tid, visit: 1, file: 42, ..Default::default() });
             CLOCK_READS.set(0);
             let mut s = FindStages { visited: 1, ..Default::default() };
             let mut probe = Probe { stages: Some(&mut s) };
-            let mut sink = Collector { cancel: &cancel::Cancel::new(), cancelled: false };
+            let cancel = Cancel::new();
+            let mut sink = Collector { cancel: &cancel, matcher: () };
             let mut buf = [0; 4];
-            let n = probe.attempt(path, |p| {
+            let path = Path::new("Component42.tsx");
+            let result = run(&mut probe, path, |p| {
                 assert_eq!(path, p);
+                assert_eq!(CLOCK_READS.get(), 1);
                 event('o');
-                Ok(Attempts(0))
-            }, &mut buf, &mut sink).unwrap();
-            assert_eq!((n, buf), (4, *b"need"));
-            assert_eq!(s.bytes_read, 4);
-            assert_eq!((s.open.count, s.initial_read.count, s.eof_check.count), (1, 3, 3));
-            assert_eq!(s.open_read, s.open.total + s.initial_read.total + s.eof_check.total);
-            let rows = DATA.take().rows;
-            let events: String = EVENTS.take().into_iter().collect();
+                Ok(Attempts { cancel: cancel.clone(), stop, eof, attempt: 0 })
+            }, &mut buf, &mut sink);
+            match stop {
+                Stop::Recover => result.unwrap(),
+                Stop::CancelAt(_) => assert_eq!(result.unwrap_err().to_string(), "find cancelled"),
+                Stop::FailAt(_) => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied),
+            }
+            assert_eq!(cancel.is_cancelled(), matches!(stop, Stop::CancelAt(_)));
+            let mut flow = vec![Event::Open, Event::ReadSource];
+            if last >= 4 { flow.push(Event::Lookahead); }
+            if stop == Stop::Recover { flow.push(Event::Stream); }
+            assert_eq!(FLOW.take(), flow);
+            assert_eq!(buf, match bytes { 0 => [0; 4], 3 => *b"nee\0", _ => *b"need" });
+            assert_eq!(CLOCK_READS.get(), 2 * (last + 1) as u64);
+            let mut costs = FindStages { visited: 1, bytes_read: bytes, ..Default::default() };
+            let mut rows = Vec::new();
+            for (i, &[op, request, returned, error]) in expected[..=last].iter().enumerate() {
+                let i = i as i128;
+                let outer = 501 * (2 * i + 1);
+                let cost = Duration::from_nanos(outer as u64);
+                let field = match op {
+                    0 => &mut costs.open,
+                    1 => &mut costs.initial_read,
+                    _ => &mut costs.eof_check,
+                };
+                field.count += 1;
+                field.total += cost;
+                field.max = cost;
+                field.first_max_visit = 1;
+                costs.open_read += cost;
+                let base = (i + 1) * 10000;
+                let elapsed = if i == 1 { 0 } else { 30 + i };
+                let delta = if i == 1 { 0 } else { 1000 };
+                let gap = match i { 0 => 0, 2 => 100, _ => 71 - i };
+                rows.push([1, 42, op, request, returned, error, elapsed,
+                           base, 2 * base, 0, base + delta, 2 * base + 3 * delta, 0, outer, gap]);
+            }
+            assert_eq!(s, costs);
+            let trace: String = EVENTS.take().into_iter().collect();
+            let operations = &"orrreee"[..=last];
+            let b = DATA.take();
+            assert!(!b.overflow);
             if tid == 0 {
-                assert!(rows.is_empty());
-                assert_eq!(events, "orrreee");
-                continue;
+                assert!(b.rows.is_empty() && b.previous.is_none());
+                assert_eq!(trace, operations);
+            } else {
+                assert_eq!(trace, operations.chars().map(|op| format!("cw{op}wc")).collect::<String>());
+                assert_eq!(b.rows, rows);
             }
-            assert_eq!(events, "orrreee".chars().map(|op| format!("cw{op}wc")).collect::<String>());
-            assert_eq!(rows.len(), 7);
-            let mut totals = [0_u128; 3];
-            for (i, expected) in [
-                [0,0,0,0], [1,4,-1,-2], [1,4,-1,-2], [1,4,3,0],
-                [2,1,-1,-2], [2,1,-1,-2], [2,1,1,0],
-            ].iter().enumerate() {
-                let row = rows[i];
-                assert_eq!(&row[..2], &[1, 42]);
-                assert_eq!(&row[2..6], expected);
-                assert_eq!(row[13], 501 * (2 * i as i128 + 1));
-                totals[row[2] as usize] += row[13] as u128;
-            }
-            assert_eq!(totals, [s.open.total, s.initial_read.total, s.eof_check.total].map(|d| d.as_nanos()));
         }
+    }
+
+    #[test]
+    fn isolated_visit_retry_costs() {
+        exercise(Stop::Recover, false);
+    }
+
+    #[test]
+    fn isolated_visit_retry_stop() {
+        for i in [2, 3, 5, 6] { exercise(Stop::CancelAt(i), false); }
+        exercise(Stop::CancelAt(6), true);
+        for i in [3, 6] { exercise(Stop::FailAt(i), false); }
     }
 }

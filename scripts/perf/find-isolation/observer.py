@@ -37,6 +37,47 @@ def observer(test=False):
     return core + "\npub fn prepare(" + functions
 
 
+def check_layout(source, shared):
+    # Counts alone cannot bind a cost to the operation or the retry loop.
+    flat = " ".join(source.split())
+
+    def site(block):
+        if flat.count(block) != 1:
+            raise ValueError(("unexpected visit layout", block))
+
+    if "storm_open_clock::" in source:
+        raise ValueError("observer already present")
+    site("probe.time( || fs::metadata(&path), |s, cost| { s.visited += 1; s.metadata += cost; }, );")
+    site("self.time(open, |s, cost| { s.open.record(s.visited, cost); s.open_read += cost; })?;")
+    opener = "open" if shared else "fs::File::open"
+    site(f"probe.search( || {opener}(&path), len,")
+    site("fs::metadata(&path)")
+    site(f"{opener}(&path)")
+    if flat.count("s.open_read += cost;") != (2 if shared else 3):
+        raise ValueError("unexpected aggregate cost")
+    if shared:
+        site("fn read_small( &mut self, file: &mut impl Read, buffer: &mut [u8], "
+             "sink: &mut Collector<'_>, operation: impl Fn(&mut FindStages) -> &mut IoCost, ) "
+             "-> io::Result<usize> { loop { let result = self.time( || file.read(buffer), |s, cost| { "
+             "let visit = s.visited; operation(s).record(visit, cost); "
+             "s.open_read += cost; }, ); match result {")
+        site("let initial = &mut small[..=len as usize]; "
+             "n = self.read_small(&mut file, initial, sink, |s| &mut s.initial_read)?;")
+        site("let spare = &mut small[n..=n]; "
+             "n += self.read_small(&mut file, spare, sink, |s| &mut s.eof_check)?;")
+        return
+
+    retry = "n = loop {" in flat or "let extra = loop {" in flat
+    for target, span, field in (("n", "..=len as usize", "initial_read"),
+                                ("let extra", "n..=n", "eof_check")):
+        timed = (f"self.time( || file.read(&mut small[{span}]), |s, cost| {{ "
+                 f"s.{field}.record(s.visited, cost); s.open_read += cost; }}, )")
+        if retry:
+            site(target + " = loop { let result = " + timed + "; match result {")
+        else:
+            site(target + " = " + timed + "?;")
+
+
 def instrument(source):
     # T146 A reads inline. T133 shares one loop, so carry the operation
     # from the call site and record the outer cost inside each attempt.
@@ -70,6 +111,7 @@ def instrument(source):
     helpers = source.count("fn read_small(")
     if helpers > 1:
         raise ValueError("duplicate read_small helper")
+    check_layout(source, helpers)
     selected, excluded = (shared, inline) if helpers else (inline, shared)
     replacements = common | selected
     for anchor in (*replacements, *excluded):

@@ -237,15 +237,38 @@ mod tools {
 
     use super::*;
 
-    const WRAPPER: &str = "#!/usr/bin/env node\n";
-    const PRODUCTION: &str = "#!/usr/bin/env -S NODE_ENV=production node\n";
-    const RECORDER: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n";
+    const WRAPPER: &str = "session/npm.sh";
+    const PRODUCTION: &str = "configuration/production.sh";
+    const RECORDER: &str = "configuration/record.sh";
 
-    fn tool(dir: &Path, name: &str, body: &str) -> PathBuf {
-        write(dir, name, body);
+    fn tool(dir: &Path, name: &str, script: &str) -> PathBuf {
+        // A parallel fork can inherit a generated executable's writer and cause ETXTBSY.
+        fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        if path.is_symlink() {
+            fs::remove_file(&path).unwrap();
+        }
+        let scripts = Path::new("tests").canonicalize().unwrap();
+        symlink(scripts.join(script), &path).unwrap();
         path
+    }
+
+    #[test]
+    fn run_tools_use_checked_in_executables() {
+        let project = project();
+        let bin = project.path().join("manager prefix");
+        let scripts = Path::new("tests").canonicalize().unwrap();
+        let npm = bin.join("npm");
+        let launcher = tool(&bin, "npm-cli.js", WRAPPER);
+        symlink(&launcher, &npm).unwrap();
+        let node = tool(&bin, "node", RECORDER);
+        assert_eq!(node.canonicalize().unwrap(), scripts.join(RECORDER));
+        for script in [WRAPPER, PRODUCTION, WRAPPER] {
+            tool(&bin, "npm-cli.js", script);
+            assert_eq!(fs::read_link(&npm).unwrap(), launcher);
+            assert_eq!(npm.canonicalize().unwrap(), scripts.join(script));
+            assert_ne!(fs::metadata(&npm).unwrap().permissions().mode() & 0o111, 0);
+        }
     }
 
     fn config(target: Target) -> Configuration {
@@ -400,11 +423,7 @@ mod tools {
             tools.node = Some(custom.clone());
         }
         tool(&managers, "npm-cli.js", PRODUCTION);
-        let selected = tool(
-            &root.join("selected"),
-            "node",
-            "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$NODE_ENV\" \"$1\"\n",
-        );
+        let selected = tool(&root.join("selected"), "node", "configuration/env.sh");
         tools.node = Some(selected.clone());
         let output = launch(&script(PackageManager::Npm), root, &tools);
         assert_eq!(
@@ -415,7 +434,7 @@ mod tools {
         tools.fallback.clear();
         tools.node = Some(root.join("missing"));
         // The native shell opens its first argument in the configured working directory.
-        write(root, "web/run", RECORDER);
+        tool(&root.join("web"), "run", RECORDER);
         for (manager, name) in [(PackageManager::Bun, "bun"), (PackageManager::Pnpm, "pnpm")] {
             let path = managers.join(name);
             if path.exists() {
@@ -434,9 +453,9 @@ mod tools {
         let root = project.path();
         let bin = root.join("bin");
         let mut tools = search(&[&bin]);
-        tool(&bin, "node", "#!/bin/sh\n: > competing-node\n");
+        tool(&bin, "node", "configuration/competing.sh");
         let stale = root.join("stale");
-        let shim = tool(&stale, "node", "#!/missing/old-prefix/bin/bash\n");
+        let shim = tool(&stale, "node", "configuration/stale.sh");
         tools.node = Some(shim.clone());
         for launcher in [WRAPPER, PRODUCTION] {
             tool(&bin, "npm", launcher);
@@ -460,11 +479,7 @@ mod tools {
         let root = project.path();
         let bin = root.join("bin");
         let mut tools = search(&[&bin]);
-        let npm = tool(
-            &bin,
-            "npm",
-            "#!/usr/bin/env -S NODE_ENV=production node --stack-size=512 --trace-warnings\n",
-        );
+        let npm = tool(&bin, "npm", "configuration/flags.sh");
         let selected = tool(&root.join("node prefix"), "node", RECORDER);
         tools.node = Some(selected.clone());
         let config = script(PackageManager::Npm);
@@ -527,13 +542,13 @@ mod tools {
         tools.node = Some(root.join("missing"));
         error(&npm, root, &tools, &["OPENSTORM_NODE", "absolute"]);
         tools.node = Some(tool(root, "node", RECORDER));
-        for args in [
-            "-S NODE_ENV=production PATH=/usr/bin node",
-            "-S 'PATH=/usr/bin' node",
-            "-S -i node",
-            "-S \"node\"",
+        for invalid in [
+            "configuration/path.sh",
+            "configuration/quoted-path.sh",
+            "configuration/ignore.sh",
+            "configuration/quoted-node.sh",
         ] {
-            tool(&bin, "npm", &format!("#!/usr/bin/env {args}\n"));
+            tool(&bin, "npm", invalid);
             error(&npm, root, &tools, &["OPENSTORM_NODE", "PATH", "Use"]);
         }
         tool(&bin, "npm", WRAPPER);
@@ -560,7 +575,7 @@ mod tools {
         let bins = ["node_modules/.bin", "web/node_modules/.bin"];
         for dir in ["", "web", "web/bin"].into_iter().chain(bins) {
             for name in ["node", "npm"] {
-                tool(&root.join(dir), name, "#!/bin/sh\nexit 99\n");
+                tool(&root.join(dir), name, "configuration/decoy.sh");
             }
         }
         let npm = script(PackageManager::Npm);
@@ -715,5 +730,131 @@ mod tools {
             assert!(message.contains("absolute"), "{message}");
             error(&node(), root, &tools, &["OPENSTORM_NODE", "absolute"]);
         }
+    }
+
+    #[test]
+    fn run_manifest_bom() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let bin = root.join("tools");
+        let npm = tool(&bin, "npm", WRAPPER);
+        let node = tool(&bin, "node", RECORDER);
+        let tools = search(&[&bin]);
+        write(&root, "pnpm-lock.yaml", "");
+        let rows = |prefix: &str| {
+            for (file, json) in [
+                (
+                    "package.json",
+                    r#"{"packageManager":"npm@11","scripts":{"build:λ":"x"}}"#,
+                ),
+                ("web/package.json", r#"{"scripts":{"試験 🐈":"x"}}"#),
+                (
+                    "web/lib/package.json",
+                    r#"{"packageManager":"bun@1","scripts":{"lint":"x"}}"#,
+                ),
+            ] {
+                write(&root, file, &format!("{prefix}{json}"));
+            }
+            let found = discover(&root, &AtomicBool::new(false)).unwrap();
+            assert!(!found.truncated);
+            found.configurations
+        };
+        let plain = rows("");
+        let marked = rows("\u{feff}");
+        assert_eq!(marked, plain);
+        assert_eq!(marked.len(), 3);
+        for (row, (name, cwd, manager, script)) in marked.iter().zip([
+            ("build:λ", "", PackageManager::Npm, "build:λ"),
+            ("web · 試験 🐈", "web", PackageManager::Npm, "試験 🐈"),
+            ("web/lib · lint", "web/lib", PackageManager::Bun, "lint"),
+        ]) {
+            assert_eq!(row.name, name);
+            assert_eq!(row.cwd, Path::new(cwd));
+            assert_eq!(
+                row.target,
+                Target::PackageScript {
+                    manager,
+                    script: script.into(),
+                }
+            );
+        }
+
+        let mut saved = marked[1].clone();
+        saved.arguments = vec!["two words".into(), "$literal".into(), "".into()];
+        save(&root, std::slice::from_ref(&saved)).unwrap();
+        let loaded = load(&root).unwrap();
+        assert_eq!(loaded, [saved]);
+        let extra = "--\ntwo words\n$literal\n\n";
+        for (row, suffix) in [(&marked[1], ""), (&loaded[0], extra)] {
+            let (run, path) = row.resolve(&root, &tools).unwrap();
+            assert_eq!(run.executable, npm);
+            assert_eq!(run.cwd, root.join("web"));
+            let wrapper = format!("{}\n{}", node.display(), npm.display());
+            let expected = format!("{wrapper}\nrun\n試験 🐈\n{suffix}");
+            assert_eq!(launch_resolved(&run, &path), expected);
+        }
+        write(&root, "web/package.json", "\u{feff}{}");
+        for row in [&marked[1], &loaded[0]] {
+            let error = row.resolve(&root, &tools).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(error.to_string(), "Package script no longer exists");
+        }
+    }
+
+    #[test]
+    fn run_manifest_bom_bounds() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let bin = root.join("tools");
+        tool(&bin, "npm", WRAPPER);
+        tool(&bin, "node", "configuration/competing.sh");
+        let tools = search(&[&bin]);
+        write(root, "ok/package.json", r#"{"scripts":{"dev":"x"}}"#);
+        write(root, ".openstorm/run.json", "\u{feff}[]");
+        assert!(load(root).is_err());
+
+        let json = "\u{feff}{\"scripts\":{\"a\u{feff}b\":\"x\"}}";
+        let mut bytes = json.as_bytes().to_vec();
+        bytes.resize(1024 * 1024, b' ');
+        let manifest = root.join("web/package.json");
+        fs::create_dir(root.join("web")).unwrap();
+        fs::write(&manifest, &bytes).unwrap();
+        let rows = || {
+            let found = discover(root, &AtomicBool::new(false)).unwrap();
+            assert!(!found.truncated);
+            found.configurations
+        };
+        let [sibling, marked]: [Configuration; 2] = rows().try_into().unwrap();
+        assert_eq!(sibling.name, "ok · dev");
+        assert_eq!(marked.name, "web · a\u{feff}b");
+        let (run, path) = marked.resolve(root, &tools).unwrap();
+        assert_eq!(run.arguments, ["run", "a\u{feff}b"].map(OsString::from));
+        let marker = root.join("web/competing-node");
+        launch_resolved(&run, &path);
+        fs::remove_file(&marker).unwrap();
+
+        bytes.push(b' ');
+        for invalid in [
+            bytes,
+            format!("\u{feff}{json}").into_bytes(),
+            format!(" {json}").into_bytes(),
+            vec![0xef, 0xbb],
+            b"\xef\xbb\xbf{".to_vec(),
+        ] {
+            fs::write(&manifest, invalid).unwrap();
+            assert_eq!(rows(), std::slice::from_ref(&sibling));
+            let result = marked
+                .resolve(root, &tools)
+                .map(|(run, path)| launch_resolved(&run, &path));
+            assert!(!marker.exists());
+            assert!(result.is_err());
+        }
+
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "package.json", json);
+        fs::remove_file(&manifest).unwrap();
+        symlink(outside.path().join("package.json"), &manifest).unwrap();
+        let error = marked.resolve(root, &tools).unwrap_err();
+        assert_eq!(error.to_string(), "Run path is outside the project");
     }
 }
