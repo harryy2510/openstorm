@@ -1,6 +1,8 @@
 //! The native terminal and its PTY session.
 
 mod input;
+#[cfg(test)]
+mod notice;
 mod session;
 
 use std::path::PathBuf;
@@ -9,7 +11,7 @@ use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{TermMode, point_to_viewport};
+use alacritty_terminal::term::point_to_viewport;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, ContentMask, Context, FocusHandle, Focusable,
@@ -36,6 +38,10 @@ pub struct Terminal {
     focus: FocusHandle,
     session: Option<Session>,
     status: Option<SharedString>,
+    paste_busy: bool,
+    key_busy: bool,
+    #[cfg(test)]
+    notice: notice::Probe,
     bounds: Bounds<Pixels>,
     cell_width: Pixels,
     dimensions: Size,
@@ -43,6 +49,8 @@ pub struct Terminal {
     dragging: bool,
     scroll_lines: f32,
     _events: Task<()>,
+    #[cfg(test)]
+    release: async_channel::Sender<()>,
 }
 
 impl Terminal {
@@ -62,6 +70,8 @@ impl Terminal {
                 Session::login(&root, INITIAL)
             }
         });
+        #[cfg(test)]
+        let (release, start) = async_channel::bounded(1);
         let events = cx.spawn(async move |entity, cx| {
             let rx = match open.await {
                 Ok((session, rx)) => {
@@ -87,7 +97,12 @@ impl Terminal {
             };
             // Native PTY threads cannot wake GPUI's deterministic test executor.
             // Headless integration checks the real screen directly from the test thread.
+            #[cfg(not(test))]
             if headless {
+                return;
+            }
+            #[cfg(test)]
+            if headless && start.recv().await.is_err() {
                 return;
             }
             while let Ok(event) = rx.recv().await {
@@ -102,6 +117,10 @@ impl Terminal {
                             };
                             view.terminal_event(event);
                         }
+                        let exit = view.session.as_ref().and_then(Session::take_exit_message);
+                        if let Some(message) = exit {
+                            view.status = Some(message.into());
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -114,6 +133,10 @@ impl Terminal {
             focus: cx.focus_handle(),
             session: None,
             status: Some("Starting terminal…".into()),
+            paste_busy: false,
+            key_busy: false,
+            #[cfg(test)]
+            notice: notice::Probe::default(),
             bounds: Bounds::default(),
             cell_width,
             dimensions: INITIAL,
@@ -121,6 +144,8 @@ impl Terminal {
             dragging: false,
             scroll_lines: 0.,
             _events: events,
+            #[cfg(test)]
+            release,
         }
     }
 
@@ -138,10 +163,6 @@ impl Terminal {
             Event::TextAreaSizeRequest(format) => {
                 session.write(format(self.dimensions.into()).into_bytes());
             }
-            Event::ChildExit(status) => {
-                self.status = Some(format!("Shell exited ({status})").into())
-            }
-            Event::Exit if self.status.is_none() => self.status = Some("Shell exited".into()),
             _ => {}
         }
     }
@@ -151,10 +172,6 @@ impl Terminal {
             return;
         };
         let key = &event.keystroke;
-        let mode = self
-            .screen
-            .as_ref()
-            .map_or_else(TermMode::empty, |screen| screen.mode);
         let shortcut = if cx.platform_info().is_mac() {
             key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt
         } else {
@@ -167,13 +184,19 @@ impl Terminal {
             }
         } else if shortcut && key.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                session.scroll(Scroll::Bottom);
-                session.write(input::paste(text, mode));
+                let busy = !session.paste(text);
+                if self.paste_busy != busy {
+                    self.paste_busy = busy;
+                    cx.notify();
+                }
             }
             cx.stop_propagation();
-        } else if let Some(bytes) = input::sequence(key, mode) {
-            session.scroll(Scroll::Bottom);
-            session.write(bytes);
+        } else if let Some(key) = input::sequence(key) {
+            let busy = !session.key(key);
+            if self.key_busy != busy {
+                self.key_busy = busy;
+                cx.notify();
+            }
             cx.stop_propagation();
         }
     }
@@ -405,6 +428,13 @@ impl Focusable for Terminal {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::effective(window.appearance(), cx).colors();
+        let retry = match (self.key_busy, self.paste_busy) {
+            (true, true) => Some("Terminal busy. Key not sent. Paste again."),
+            (true, false) => Some("Terminal busy. Key not sent."),
+            (false, true) => Some("Terminal busy. Paste again."),
+            (false, false) => None,
+        };
+        let status = self.status.clone().or_else(|| retry.map(Into::into));
         let prepare = cx.entity();
         let paint = prepare.clone();
         div()
@@ -430,7 +460,9 @@ impl Render for Terminal {
                 )
                 .size_full(),
             )
-            .children(self.status.clone().map(|status| {
+            .children(status.map(|status| {
+                #[cfg(test)]
+                let status = self.notice.child(status);
                 div()
                     .absolute()
                     .bottom_0()

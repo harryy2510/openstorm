@@ -14,9 +14,15 @@ use ignore::overrides::{Override, OverrideBuilder};
 use crate::Cancel;
 use crate::index::Snapshot;
 
+#[cfg(test)]
+mod cancellation;
+#[cfg(test)]
+use cancellation::{Event, observe};
+
 /// Files larger than this are skipped (SPEC: large-file mode).
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const SMALL_FILE_BYTES: usize = 8 * 1024;
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const DEFAULT_PREVIEW_WIDTH: usize = 120;
 const DEFAULT_MAX_RESULTS: usize = 10_000;
 const MAX_REPLACEMENT_BYTES: usize = 32 * 1024 * 1024;
@@ -138,7 +144,7 @@ impl FileEdits {
         let mut edits = self.edits.into_iter().peekable();
         let mut replacements = Vec::new();
         let mut line_start = 0;
-        for (index, line) in source.split_inclusive('\n').enumerate() {
+        for (index, line) in editor_lines(source).enumerate() {
             let number = index as u64 + 1;
             let body = line_body(line);
             let mut last_byte = 0;
@@ -170,16 +176,45 @@ impl FileEdits {
 }
 
 fn source_fingerprint(source: &str) -> u64 {
+    #[cfg(test)]
+    observe(Event::Fingerprint);
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     hasher.finish()
 }
 
+fn check_cancel(cancel: &Cancel) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::other("find cancelled"));
+    }
+    Ok(())
+}
+
+struct SnapshotReader<'a, R> {
+    file: R,
+    cancel: &'a Cancel,
+}
+
+impl<R: Read> Read for SnapshotReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_cancel(self.cancel)?;
+        self.file.read(buf)
+    }
+}
+
 /// Read one bounded UTF-8 snapshot so the search and fingerprint use identical bytes.
-fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
-    let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
+fn read_replace_source(path: &Path, limit: u64, cancel: &Cancel) -> io::Result<String> {
+    #[cfg(test)]
+    observe(Event::Open);
+    let file = fs::File::open(path)?.take(limit.saturating_add(1));
+    #[cfg(test)]
+    let file = cancellation::opened(file);
+    check_cancel(cancel)?;
     let mut source = String::new();
-    file.read_to_string(&mut source)?;
+    #[cfg(test)]
+    observe(Event::ReadSource);
+    SnapshotReader { file, cancel }.read_to_string(&mut source)?;
+    check_cancel(cancel)?;
     if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
         return Err(io::Error::other("replace source exceeds the size limit"));
     }
@@ -189,9 +224,24 @@ fn read_replace_source(path: &Path, limit: u64) -> io::Result<String> {
     Ok(source)
 }
 
+// Keep each original ending in the slice for character offsets and round trips.
+fn editor_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let end = match text.find(['\r', '\n']) {
+            Some(at) => at + 1 + usize::from(text[at..].starts_with("\r\n")),
+            None => text.len(),
+        };
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
+}
+
 fn line_body(line: &str) -> &str {
-    line.strip_suffix('\n')
-        .map_or(line, |body| body.strip_suffix('\r').unwrap_or(body))
+    line.trim_end_matches(['\r', '\n'])
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -287,68 +337,203 @@ impl Probe<'_> {
         &mut self,
         open: impl FnOnce() -> io::Result<R>,
         len: u64,
+        limit: u64,
         small: &mut [u8],
         searcher: &mut Searcher,
         sink: &mut Collector<'_>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        observe(Event::Open);
         let mut file = self.time(open, |s, cost| {
             s.open.record(s.visited, cost);
             s.open_read += cost;
         })?;
+        #[cfg(test)]
+        let mut file = cancellation::opened(&mut file);
+        check_cancel(sink.cancel)?;
         let mut n = 0;
         if len <= SMALL_FILE_BYTES as u64 {
+            #[cfg(test)]
+            observe(Event::ReadSource);
             // Request only the expected bytes plus one for growth.
-            n = self.time(
-                || file.read(&mut small[..=len as usize]),
-                |s, cost| {
-                    s.initial_read.record(s.visited, cost);
-                    s.open_read += cost;
-                },
-            )?;
+            n = loop {
+                let result = self.time(
+                    || file.read(&mut small[..=len as usize]),
+                    |s, cost| {
+                        s.initial_read.record(s.visited, cost);
+                        s.open_read += cost;
+                    },
+                );
+                match result {
+                    Ok(size) => break size,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+                check_cancel(sink.cancel)?;
+            };
             if let Some(s) = &mut self.stages {
                 s.bytes_read += n as u64;
             }
+            check_cancel(sink.cancel)?;
             // A short read can equal stale metadata. Check EOF in the
             // spare byte and keep any lookahead for stream replay.
             if n != 0 && n as u64 == len {
-                let extra = self.time(
-                    || file.read(&mut small[n..=n]),
-                    |s, cost| {
-                        s.eof_check.record(s.visited, cost);
-                        s.open_read += cost;
-                    },
-                )?;
+                #[cfg(test)]
+                observe(Event::Lookahead);
+                let extra = loop {
+                    let result = self.time(
+                        || file.read(&mut small[n..=n]),
+                        |s, cost| {
+                            s.eof_check.record(s.visited, cost);
+                            s.open_read += cost;
+                        },
+                    );
+                    match result {
+                        Ok(size) => break size,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                    check_cancel(sink.cancel)?;
+                };
                 if let Some(s) = &mut self.stages {
                     s.bytes_read += extra as u64;
                 }
+                check_cancel(sink.cancel)?;
                 n += extra;
             }
         }
-        let bytes = &small[..n];
         let matcher = sink.matcher;
         if n as u64 == len {
             return self.time(
-                || searcher.search_slice(matcher, bytes, sink),
+                || {
+                    #[cfg(test)]
+                    observe(Event::Slice);
+                    normalize_cr(&mut small[..n], None);
+                    searcher.search_slice(matcher, without_bom(&small[..n]), sink)
+                },
                 |s, cost| s.slice_match += cost,
             );
         }
-        // Replay the prefix on a short read, counting only new file bytes.
+        #[cfg(test)]
+        observe(Event::Stream);
+        // Count and limit raw bytes below replay. The searcher only sees
+        // editor text, even when a short read splits the mark.
+        let search = |tail: &mut dyn Read| {
+            let remaining = limit
+                .checked_sub(n as u64)
+                .ok_or_else(|| io::Error::other("find source exceeds the size limit"))?;
+            let mut tail = tail.take(remaining);
+            let bytes = stream_prefix(small, n, &mut tail, sink.cancel)?;
+            let reader = EditorReader {
+                inner: bytes.chain(tail),
+                pending: None,
+                cancel: sink.cancel,
+            };
+            searcher.search_reader(matcher, reader, sink)
+        };
         if self.stages.is_none() {
-            return searcher.search_reader(matcher, bytes.chain(file), sink);
+            return search(&mut file);
         }
         let mut tail = Counted { file, bytes: 0 };
-        let result = self.time(
-            || searcher.search_reader(matcher, bytes.chain(&mut tail), sink),
-            |s, cost| {
-                s.streams += 1;
-                s.mixed_stream += cost;
-            },
-        );
+        let run = || search(&mut tail);
+        let result = self.time(run, |s, cost| {
+            s.streams += 1;
+            s.mixed_stream += cost;
+        });
         if let Some(s) = &mut self.stages {
             s.bytes_read += tail.bytes;
         }
         result
     }
+}
+
+// grep's CRLF mode recognizes LF and CRLF. Substitute only lone CR in
+// the matching view so every original byte still occupies one position.
+fn normalize_cr(bytes: &mut [u8], next: Option<u8>) {
+    if !bytes.contains(&b'\r') {
+        return;
+    }
+    let mut following = next;
+    for byte in bytes.iter_mut().rev() {
+        let original = *byte;
+        if original == b'\r' && following != Some(b'\n') {
+            *byte = b'\n';
+        }
+        following = Some(original);
+    }
+}
+
+struct EditorReader<'a, R> {
+    inner: R,
+    pending: Option<u8>,
+    cancel: &'a Cancel,
+}
+
+// Keep retries below grep, inside the same stream timer and raw limit.
+fn read_stream(reader: &mut impl Read, buf: &mut [u8], cancel: &Cancel) -> io::Result<usize> {
+    loop {
+        check_cancel(cancel)?;
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => {
+                check_cancel(cancel)?;
+                return result;
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for EditorReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let prefix = if let Some(byte) = self.pending {
+            buf[0] = byte;
+            1
+        } else {
+            0
+        };
+        let n = if prefix == buf.len() {
+            check_cancel(self.cancel)?;
+            prefix
+        } else {
+            prefix + read_stream(&mut self.inner, &mut buf[prefix..], self.cancel)?
+        };
+        self.pending = None;
+        // A CR at the end of a read might belong to the next LF. Look
+        // ahead below grep, but above the raw byte limit and counters.
+        if buf[..n].last() == Some(&b'\r') {
+            let mut next = [0];
+            if read_stream(&mut self.inner, &mut next, self.cancel)? != 0 {
+                self.pending = Some(next[0]);
+            }
+        }
+        normalize_cr(&mut buf[..n], self.pending);
+        Ok(n)
+    }
+}
+
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
+// Reuse the initial buffer for large files too. Only a possible BOM needs
+// more input before we can hand the prefix to grep-searcher.
+fn stream_prefix<'a>(
+    small: &'a mut [u8],
+    mut n: usize,
+    tail: &mut impl Read,
+    cancel: &Cancel,
+) -> io::Result<&'a [u8]> {
+    while n < UTF8_BOM.len() && UTF8_BOM.starts_with(&small[..n]) {
+        let read = read_stream(tail, &mut small[n..], cancel)?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    Ok(without_bom(&small[..n]))
 }
 
 struct Counted<R> {
@@ -366,9 +551,8 @@ impl<R: Read> Read for Counted<R> {
 
 /// Searches the files of `files` (paths relative to `root`) and calls
 /// `on_file` for each file that has hits, as soon as it is searched. Files
-/// are visited in list order. A cancelled search stops before the next file
-/// and returns a summary with `cancelled` set. Run it on the background
-/// executor.
+/// are visited in list order. Cancellation discards the file in progress and
+/// keeps all files already delivered. Run it on the background executor.
 pub fn find_in_files(
     root: &Path,
     files: &Snapshot,
@@ -449,12 +633,11 @@ pub fn replace_in_files(
     )
 }
 
-/// Applies the edits of one file to its text. Lines are split at `\n`; a
-/// `\r` before it is kept. Edits must come from the same text in ascending line and byte order.
+/// Applies edits in ascending line and byte order, preserving each line ending.
 pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut edits = edits.iter().peekable();
-    for (index, line) in text.split_inclusive('\n').enumerate() {
+    for (index, line) in editor_lines(text).enumerate() {
         let number = index as u64 + 1;
         let (body, eol) = line.split_at(line_body(line).len());
         let mut cursor = 0;
@@ -511,7 +694,6 @@ fn run(
     let mut small = [0; SMALL_FILE_BYTES + 1];
     for entry in files.iter() {
         if cancel.is_cancelled() {
-            summary.cancelled = true;
             break;
         }
         if !mask_allows(mask.as_ref(), entry.relative_path()) {
@@ -527,6 +709,13 @@ fn run(
                 s.metadata += cost;
             },
         );
+        #[cfg(test)]
+        if let Ok(meta) = &metadata {
+            observe(Event::Metadata(meta.len()));
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
         let len = match metadata {
             Ok(meta) if meta.is_file() && meta.len() <= options.max_file_bytes => meta.len(),
             _ => {
@@ -552,36 +741,46 @@ fn run(
         };
         let mut source = 0;
         let search = if replacement.is_some() {
-            read_replace_source(&path, options.max_file_bytes).and_then(|text| {
-                searcher.search_slice(&matcher, text.as_bytes(), &mut sink)?;
-                if !sink.edits.is_empty() {
+            read_replace_source(&path, options.max_file_bytes, cancel).and_then(|text| {
+                #[cfg(test)]
+                observe(Event::Slice);
+                if text.as_bytes().contains(&b'\r') {
+                    // Fingerprint the original before reusing its allocation.
                     source = source_fingerprint(&text);
+                    let mut bytes = text.into_bytes();
+                    normalize_cr(&mut bytes, None);
+                    searcher.search_slice(&matcher, &bytes, &mut sink)?;
+                } else {
+                    searcher.search_slice(&matcher, text.as_bytes(), &mut sink)?;
+                    if !sink.edits.is_empty() && !cancel.is_cancelled() {
+                        source = source_fingerprint(&text);
+                    }
                 }
                 Ok(())
             })
-        } else if len > SMALL_FILE_BYTES as u64 && probe.stages.is_none() {
-            // With mmap and multiline disabled, grep-searcher opens the file
-            // and calls search_reader. The probe counts actual reads there.
-            searcher.search_path(&matcher, &path, &mut sink)
         } else {
             probe.search(
                 || fs::File::open(&path),
                 len,
+                options.max_file_bytes,
                 &mut small,
                 &mut searcher,
                 &mut sink,
             )
         };
+        #[cfg(test)]
+        if search.is_ok() && !sink.cancelled {
+            observe(Event::Collected(sink.hits.len() + sink.edits.len()));
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
         if sink.replacement_too_large {
             return Err(FindError::ReplacementTooLarge);
         }
         if search.is_err() {
             summary.files_skipped += 1;
             continue;
-        }
-        if sink.cancelled {
-            summary.cancelled = true;
-            break;
         }
         if sink.binary {
             summary.files_skipped += 1;
@@ -605,6 +804,8 @@ fn run(
             break;
         }
     }
+    // The last callback can cancel even when the result cap ends the walk.
+    summary.cancelled = cancel.is_cancelled();
     Ok(summary)
 }
 
@@ -616,7 +817,7 @@ fn build_searcher(options: &FindOptions) -> Searcher {
         // Binary files are skipped whole: the sink drops a file's hits when
         // the searcher reports binary data.
         .binary_detection(BinaryDetection::quit(0))
-        // Keep offsets in the raw bytes of the file, not in transcoded text.
+        // The input has already lost one UTF-8 BOM. Never decode a second.
         .bom_sniffing(false)
         .max_bytes(Some(options.max_file_bytes));
     builder.build()
@@ -628,7 +829,9 @@ fn build_matcher(options: &FindOptions) -> Result<RegexMatcher, FindError> {
         .case_insensitive(!options.case_sensitive)
         .word(options.whole_word)
         .fixed_strings(!options.regex)
-        // Line breaks are `\n` or `\r\n`, so `$` matches before either.
+        // Match line anchors before both LF and CRLF. With input anchors,
+        // grep's CRLF line check leaves a bare LF attached to the body.
+        .multi_line(true)
         .crlf(true);
     builder
         .build(&options.query)
@@ -688,10 +891,16 @@ impl Collector<'_> {
         let mut last_column = 1;
         matcher
             .find_iter(bytes, |found| {
+                if self.cancel.is_cancelled() {
+                    self.cancelled = true;
+                    return false;
+                }
                 let column = last_column + count_chars(&bytes[last_byte..found.start()]);
                 last_byte = found.start();
                 last_column = column;
                 let (preview, highlight) = clip_preview(bytes, found.start(), found.end(), width);
+                #[cfg(test)]
+                observe(Event::Preview(hits.len() + 1));
                 hits.push(Hit {
                     line,
                     column,
@@ -701,7 +910,7 @@ impl Collector<'_> {
                 hits.len() < cap
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(self.hits.len() < cap)
+        Ok(!self.cancelled && self.hits.len() < cap)
     }
 
     fn collect_edits(&mut self, line: u64, bytes: &[u8], replacement: &str) -> io::Result<bool> {
@@ -716,6 +925,10 @@ impl Collector<'_> {
             .map_err(|error| io::Error::other(error.to_string()))?;
         matcher
             .captures_iter(bytes, &mut captures, |captures| {
+                if self.cancel.is_cancelled() {
+                    self.cancelled = true;
+                    return false;
+                }
                 let Some(found) = captures.get(0) else {
                     return true;
                 };
@@ -737,6 +950,8 @@ impl Collector<'_> {
                         replacement.as_bytes(),
                         &mut expanded,
                     );
+                    #[cfg(test)]
+                    observe(Event::Interpolate(edits.len() + 1));
                 } else {
                     expanded.extend_from_slice(replacement.as_bytes());
                 }
@@ -755,7 +970,7 @@ impl Collector<'_> {
                 edits.len() < cap
             })
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(!self.replacement_too_large && self.edits.len() < cap)
+        Ok(!self.cancelled && !self.replacement_too_large && self.edits.len() < cap)
     }
 }
 
@@ -958,6 +1173,7 @@ mod tests {
         let result = Probe { stages }.search(
             open,
             len,
+            options.max_file_bytes,
             &mut [0; SMALL_FILE_BYTES + 1],
             &mut build_searcher(&options),
             &mut sink,
@@ -986,6 +1202,285 @@ mod tests {
             preview: "needle".into(),
             highlight: 0..6,
         }
+    }
+
+    fn both_modes(dir: &TempDir, options: &FindOptions) -> (Vec<Hit>, FindSummary, FindStages) {
+        let root = dir.path();
+        let files = files_of(dir);
+        let cancel = Cancel::new();
+        let mut plain = Vec::new();
+        CLOCK_READS.set(0);
+        let summary = find_in_files(root, &files, options, &cancel, |file| plain.push(file));
+        assert_eq!(CLOCK_READS.get(), 0);
+        let mut staged = Vec::new();
+        let measured = find_in_files_with_stages(root, &files, options, &cancel, |file| {
+            staged.push(file);
+        });
+        let (actual, stages) = measured.unwrap();
+        assert_eq!(actual, summary.unwrap());
+        assert_eq!(staged, plain);
+        assert!(plain.len() <= 1);
+        let hits = plain.pop().map(|file| file.hits).unwrap_or_default();
+        (hits, actual, stages)
+    }
+
+    #[test]
+    fn find_cr_lines() {
+        let dir = TempDir::new("find-cr-lines");
+        let text = "a\rλ need\r\nnext\n";
+        dir.file("a.ts", text);
+        for (query, column, highlight, range, expected) in [
+            ("need", 3, 3..7, 4..8, "a\rλ x\r\nnext\n"),
+            ("^λ", 1, 0..2, 2..3, "a\rx need\r\nnext\n"),
+        ] {
+            let mut options = FindOptions::new(query);
+            options.regex = query == "^λ";
+            let (hits, summary, stages) = both_modes(&dir, &options);
+            assert_eq!(summary.total_results, 1);
+            assert_eq!(stages.bytes_read, text.len() as u64);
+            assert_eq!(
+                hits,
+                [Hit {
+                    line: 2,
+                    column,
+                    preview: "λ need".into(),
+                    highlight,
+                }]
+            );
+
+            let plan = replace(&dir, &options, "x").remove(0);
+            assert_eq!(apply_edits(text, &plan.edits), expected);
+            let changed = "a\nλ need\r\nnext\n";
+            assert!(plan.clone().into_text_replacements(changed).is_none());
+            let edits = plan.into_text_replacements(text).unwrap();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0].range, range);
+            let mut chars: Vec<_> = text.chars().collect();
+            chars.splice(range, edits[0].replacement.chars());
+            assert_eq!(chars.into_iter().collect::<String>(), expected);
+        }
+    }
+
+    #[test]
+    fn find_cr_stream() {
+        let raw = b"\xef\xbb\xbfmiss\r\rneedle\r\nneedle\rneedle\r";
+        let cancel = Cancel::new();
+        let mut reader = EditorReader {
+            inner: &raw[3..],
+            pending: None,
+            cancel: &cancel,
+        };
+        let mut translated = Vec::new();
+        let mut byte = [0];
+        while reader.read(&mut byte).unwrap() != 0 {
+            translated.push(byte[0]);
+        }
+        assert_eq!(translated, b"miss\n\nneedle\r\nneedle\nneedle\n");
+
+        for end in 1..raw.len() {
+            for measured in [false, true] {
+                let (prefix, tail) = raw.split_at(end);
+                let reader = prefix.chain(tail);
+                let mut stages = FindStages::default();
+                let probe = measured.then_some(&mut stages);
+                let (result, hits) = search_reader(reader, raw.len() as u64, probe);
+                result.unwrap();
+                assert_eq!(hits, [needle(3), needle(4), needle(5)], "split at {end}");
+                if measured {
+                    assert_eq!(stages.bytes_read, raw.len() as u64);
+                    assert_eq!((stages.open.count, stages.streams), (1, 1));
+                } else {
+                    assert_eq!(CLOCK_READS.get(), 0);
+                }
+            }
+        }
+
+        let dir = TempDir::new("find-cr-stream");
+        let mut options = FindOptions::new("^needle$");
+        options.regex = true;
+        let small = SMALL_FILE_BYTES;
+        let suffix = b"\r\rneedle\r\nneedle\r";
+        let large = 5 * 1024 * 1024 + 3 + suffix.len();
+        for len in [small - 1, small, small + 1, large] {
+            let mut bytes = UTF8_BOM.to_vec();
+            bytes.resize(len - suffix.len(), b'x');
+            bytes.extend_from_slice(suffix);
+            dir.bytes("a.ts", &bytes);
+            let (hits, summary, stages) = both_modes(&dir, &options);
+            assert_eq!(hits, [needle(3), needle(4)], "raw length {len}");
+            assert_eq!(summary.total_results, 2);
+            assert!(!summary.truncated);
+            assert_eq!((summary.files_searched, summary.files_skipped), (1, 0));
+            assert_eq!(stages.open.count, 1);
+            assert_eq!(stages.bytes_read, len as u64);
+            assert_eq!(stages.streams, usize::from(len > small));
+        }
+
+        dir.bytes("a.ts", b"miss\rneedle\r\0");
+        let (hits, summary, _) = both_modes(&dir, &options);
+        assert!(hits.is_empty());
+        assert_eq!(summary.files_skipped, 1);
+        dir.bytes("a.ts", raw);
+        options.max_file_bytes = raw.len() as u64 - 1;
+        let (hits, summary, stages) = both_modes(&dir, &options);
+        assert!(hits.is_empty());
+        assert_eq!(summary.files_skipped, 1);
+        assert_eq!((stages.open.count, stages.bytes_read), (0, 0));
+    }
+
+    #[test]
+    fn find_cr_anchors() {
+        let dir = TempDir::new("find-cr-anchors");
+        // End the raw stream prefix on the CR of a CRLF pair.
+        let padding = "x".repeat(SMALL_FILE_BYTES + 1 - "\rneedle\r".len());
+        let text = format!("{padding}\rneedle\r\nneedle\nxneedle\rneedleX\rneedle\r");
+        dir.file("a.ts", &text);
+        let mut options = FindOptions::new("^needle$");
+        options.regex = true;
+        options.max_file_bytes = text.len() as u64;
+        let (hits, summary, stages) = both_modes(&dir, &options);
+        assert_eq!(hits, [needle(2), needle(3), needle(6)]);
+        assert_eq!(summary.total_results, 3);
+        assert_eq!(stages.bytes_read, options.max_file_bytes);
+        assert_eq!((stages.open.count, stages.streams), (1, 1));
+
+        let plan = replace(&dir, &options, "x").remove(0);
+        let expected = format!("{padding}\rx\r\nx\nxneedle\rneedleX\rx\r");
+        assert_eq!(apply_edits(&text, &plan.edits), expected);
+        let edits = plan.into_text_replacements(&text).unwrap();
+        assert_eq!(edits.len(), 3);
+        let mut actual = text;
+        for edit in edits.into_iter().rev() {
+            actual.replace_range(edit.range, &edit.replacement);
+        }
+        assert_eq!(actual, expected);
+
+        options.max_results = 2;
+        let (hits, summary, _) = both_modes(&dir, &options);
+        assert_eq!(hits, [needle(2), needle(3)]);
+        assert!(summary.truncated);
+    }
+
+    #[test]
+    fn find_bom_parity() {
+        let dir = TempDir::new("find-bom-parity");
+        let text = "λ need\r\nλ need\r\n";
+        let raw = format!("\u{feff}{text}");
+        dir.file("a.ts", &raw);
+        for (query, column, preview, highlight, ranges) in [
+            ("^λ", 1, "λ nee", 0..2, [0..1, 8..9]),
+            ("need", 3, "need", 0..4, [2..6, 10..14]),
+        ] {
+            let mut options = FindOptions::new(query);
+            options.regex = query == "^λ";
+            options.preview_width = 5;
+            let (hits, summary, stages) = both_modes(&dir, &options);
+            assert_eq!(summary.total_results, 2);
+            assert_eq!(stages.bytes_read, raw.len() as u64);
+            assert_eq!(stages.streams, 0);
+            let expected = [1, 2].map(|line| Hit {
+                line,
+                column,
+                preview: preview.into(),
+                highlight: highlight.clone(),
+            });
+            assert_eq!(hits, expected);
+            let mut plans = replace(&dir, &options, "x");
+            assert_eq!(plans.len(), 1);
+            let edits = plans.remove(0).into_text_replacements(text).unwrap();
+            assert_eq!(
+                edits,
+                ranges.map(|range| TextReplacement {
+                    range,
+                    replacement: "x".into(),
+                })
+            );
+        }
+
+        let text = "\u{feff}λ\u{feff}\r\n\u{feff}end";
+        dir.file("a.ts", &format!("\u{feff}{text}"));
+        let options = FindOptions::new("\u{feff}");
+        let (hits, _, _) = both_modes(&dir, &options);
+        let positions: Vec<_> = hits.iter().map(|hit| (hit.line, hit.column)).collect();
+        assert_eq!(positions, [(1, 1), (1, 3), (2, 1)]);
+        assert_eq!(hits[0].preview, "\u{feff}λ\u{feff}");
+        let plan = replace(&dir, &options, "x").remove(0);
+        assert_eq!(apply_edits(text, &plan.edits), "xλx\r\nxend");
+    }
+
+    #[test]
+    fn find_bom_stream() {
+        for measured in [false, true] {
+            for len in [1, 10] {
+                let split = b"\xef".as_slice().chain(b"\xbb".as_slice());
+                let reader = split.chain(b"\xbfneedle\n".as_slice());
+                let mut stages = FindStages::default();
+                let (result, hits) = search_reader(reader, len, measured.then_some(&mut stages));
+                result.unwrap();
+                assert_eq!(hits, [needle(1)]);
+                if measured {
+                    assert_eq!((stages.bytes_read, stages.streams), (10, 1));
+                    assert_eq!(stages.open.count, 1);
+                    assert_eq!(stages.initial_read.count, 1);
+                    assert_eq!(stages.eof_check.count, usize::from(len == 1));
+                } else {
+                    assert_eq!(CLOCK_READS.get(), 0);
+                }
+            }
+        }
+
+        for raw in [b"\xef".as_slice(), b"\xef\xbb", b"\xef\xbbX", b"\xefX"] {
+            let mut small = [0; 8];
+            small[0] = raw[0];
+            let mut tail = &raw[1..];
+            let prefix = stream_prefix(&mut small, 1, &mut tail, &Cancel::new()).unwrap();
+            assert_eq!(prefix, raw);
+            assert_eq!(without_bom(raw), raw);
+        }
+
+        let dir = TempDir::new("find-bom-stream");
+        let mut options = FindOptions::new("^needle");
+        options.regex = true;
+        options.preview_width = 6;
+        let small = SMALL_FILE_BYTES;
+        let max = MAX_FILE_BYTES as usize;
+        for len in [small, small + 1, 5 * 1024 * 1024, max, max + 1] {
+            let mut raw = b"\xef\xbb\xbfneedle".to_vec();
+            raw.resize(len, b'x');
+            dir.bytes("a.ts", &raw);
+            let (hits, summary, stages) = both_modes(&dir, &options);
+            if len > max {
+                assert!(hits.is_empty());
+                assert_eq!(summary.files_skipped, 1);
+                assert_eq!((stages.open.count, stages.bytes_read), (0, 0));
+                continue;
+            }
+            assert_eq!(hits, [needle(1)]);
+            assert_eq!((summary.files_searched, summary.files_skipped), (1, 0));
+            assert_eq!(stages.open.count, 1);
+            assert_eq!(stages.bytes_read, len as u64);
+            assert_eq!(stages.initial_read.count, usize::from(len == small));
+            assert_eq!(stages.eof_check.count, usize::from(len == small));
+            assert_eq!(stages.streams, usize::from(len > small));
+        }
+
+        // Stale metadata must not buy three extra bytes after removing the mark.
+        let mut raw = b"\xef\xbb\xbf".to_vec();
+        raw.resize(max - 3, b'x');
+        raw.extend_from_slice(b"needle");
+        let mut stages = FindStages::default();
+        let (result, hits) = search_reader(&raw[..], MAX_FILE_BYTES, Some(&mut stages));
+        result.unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(stages.bytes_read, MAX_FILE_BYTES);
+
+        let mut binary = b"\xef\xbb\xbfneedle\n".to_vec();
+        binary.resize(200_000, b'x');
+        binary.push(0);
+        dir.bytes("a.ts", &binary);
+        let (hits, summary, _) = both_modes(&dir, &options);
+        assert!(hits.is_empty());
+        assert_eq!(summary.files_skipped, 1);
     }
 
     #[test]

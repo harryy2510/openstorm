@@ -1,81 +1,49 @@
-"""Offline agent-scripts controls for the exact injected clock helpers."""
+"""Run the #166 decoder controls on both T151 writer outputs."""
 import json
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import visits as v
+from test_observer import emit
+from measure import records
+from pairs import IDS
 from sources import Invalid
+from visit_binding import LIMIT
+from visits import decode
 
 
-class Controls(unittest.TestCase):
-    def test_isolated_visit_patch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name in ("Cargo.lock", "crates/storm-search/Cargo.toml",
-                         "crates/storm-search/src/lib.rs", "crates/storm-search/src/find.rs",
-                         "crates/storm-app/src/perf/search.rs"):
-                (root/name).parent.mkdir(exist_ok=True, parents=True)
-                shutil.copyfile(v.HERE.parents[2]/name, root/name)
-            v.patch(root)
-            observer = (root/"crates/storm-open-clock/src/lib.rs").read_text()
-            self.assertNotIn("historic", observer)
-            self.assertIn("libc::proc_pidinfo", observer)
-            engine = (root/"crates/storm-search/src/find.rs").read_text()
-            for call in ("fs::metadata(&path)", "fs::File::open(&path)", "storm_open_clock::metadata(",
-                         "storm_open_clock::open(", "storm_open_clock::read(1,", "storm_open_clock::read(2,"):
-                self.assertEqual(engine.count(call), 1)
-            self.assertEqual(engine.count("storm_open_clock::outer("), 4)
-            app = (root/"crates/storm-app/src/perf/search.rs").read_text()
-            marks = ["isolated::prepare(", "worker::measure(", "files.iter().take(2501)",
-                     "isolated::finish(", "Ok(vec![time])", "first = Some(micros(start));",
-                     "cancel.cancel();", "isolated::hit(", "callback = Some(Instant::now())",
-                     "isolated::returned("]
-            positions = [app.index(mark) for mark in marks]
-            self.assertEqual(positions, sorted(positions))
-            self.assertNotIn("eprintln!", observer)
-            self.assertIn("assert_eq!((h.line, h.column, h.highlight.clone()), (1, 14, 13..24))", app)
-
+class Visits(unittest.TestCase):
     def test_isolated_visit_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            total = 3001 * 2501
-            log = ("find_worker elapsed_us=40005 thread_cpu_us=31000 process_cpu_us=35500 "
-                   "index_jobs=0 index_overlap_us=0 git_jobs=0 git_overlap_us=0\n"
-                   "find_stages first_hit_us=40000 visited=2501 searched=2501 skipped=0 bytes_read=114494 "
-                   f"metadata_us={total//1000} open_read_us={3*total//1000} slice_match_us=18 "
-                   "streams=0 mixed_stream_us=0\nfind_io first_hit_us=40000" + "".join(
-                   f" {op}_count=2501 {op}_total_us={total//1000} {op}_max_us=3 {op}_first_max_visit=1"
-                   for op in v.OPS) + "\n")
+            pid, log, _ = emit(root)
             logs = {}
-            v.records(log.encode(), logs)
-            (root/"input").write_text(" ".join(map(str, v.IDS))+"\n"+log)
-            cancel = (v.HERE.parents[2]/"crates/storm-search/src/cancel.rs").read_text()
-            (root/"observer.rs").write_text(v.observer(test=True) + "\nmod cancel {\n" + cancel + "}\n")
-            subprocess.run(["rustc", "--edition=2024", "--test", "observer.rs"], cwd=root, check=True)
-            subprocess.run([root/"observer"], cwd=root, check=True)
-            on = v.decode(root/"on", 7, "on", logs)
-            off = v.decode(root/"off", 7, "off", logs)
+            records(log.encode(), logs)
+            on = decode(root/"on", 7, "on", logs)
+            off = decode(root/"off", 7, "off", logs)
             self.assertEqual(off, dict(on, visits=[]))
             self.assertEqual(on["callback_return_ns"], 42)
             self.assertEqual(len(on["visits"]), 2501)
-            self.assertEqual(on["ids"], v.IDS)
-            self.assertEqual(on["visits"][0]["metadata_elapsed_ns"], 3)
-            self.assertEqual(on["visits"][-1]["open_elapsed_ns"], 0)
-            self.assertEqual(on["visits"][1]["initial_read_user_ns"], 1000)
-            self.assertEqual(on["visits"][1]["eof_check_system_ns"], 2000)
-            for ticket, mode, evidence in [(8, "on", logs), (7, "off", logs), (7, "on", {})]:
-                with self.assertRaises(Invalid):
-                    v.decode(root/"on", ticket, mode, evidence)
+            self.assertEqual(on["ids"], IDS)
+            self.assertEqual(on["pid"], pid)
+            expected_visit = {}
+            for op, elapsed in (("metadata", 3), ("open", 0), ("initial_read", 1), ("eof_check", 2)):
+                expected_visit[op + "_elapsed_ns"] = elapsed
+                expected_visit[op + "_user_ns"] = 1000
+                expected_visit[op + "_system_ns"] = 2000
+            for visit in on["visits"]:
+                self.assertEqual(visit, expected_visit)
+            for mode, other in (("on", "off"), ("off", "on")):
+                for ticket, claimed, evidence in [(8, mode, logs), (7, other, logs), (7, mode, {})]:
+                    with self.assertRaises(Invalid):
+                        decode(root/mode, ticket, claimed, evidence)
 
             def reject(data, mode="on", expected=logs):
                 (root/"bad").write_bytes(data)
                 with self.assertRaises((Invalid, ValueError)):
-                    v.decode(root/"bad", 7, mode, expected)
+                    decode(root/"bad", 7, mode, expected)
 
             for mode in ("on", "off"):
                 raw = (root/mode).read_bytes()
@@ -112,6 +80,20 @@ class Controls(unittest.TestCase):
                         row[col] = value
                         bad(ops=[*rows[:i], row, *rows[i+1:]])
 
+                # Distinguish each operation's CPU fields and visit index.
+                # Move part of each delta into the following gap.
+                changed = [r.copy() for r in rows]
+                expected = [expected_visit.copy() for _ in ids]
+                for j, op in enumerate(("metadata", "open", "initial_read", "eof_check")):
+                    row = changed[4*j+j]
+                    row[10] -= 1000
+                    row[11] -= 1000
+                    expected[j][op + "_user_ns"] = 0
+                    expected[j][op + "_system_ns"] = 1000
+                rounded = json.dumps(changed).encode() + b"\n"
+                (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
+                self.assertEqual(decode(root/"rounded", 7, mode, logs)["visits"], expected)
+
                 # The open cannot fit at all, or would need the very same
                 # gap as the following read. No outer cost or maximum changes.
                 for gaps in [(0, 0), (0, 3001, 0)]:
@@ -146,11 +128,26 @@ class Controls(unittest.TestCase):
                         changed[-2][14] -= 1
                         rounded = json.dumps(changed).encode() + b"\n"
                         (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
-                        result = v.decode(root/"rounded", 7, mode, logs)
+                        result = decode(root/"rounded", 7, mode, logs)
                         self.assertEqual(result["visits"][-1]["eof_check_user_ns"],
                                          3000 if late else 1000)
                         self.assertEqual(result["visits"][0]["metadata_user_ns"],
                                          3000 if early else 1000)
+
+                        if late and not early:
+                            # Same exact-fit rows, prefix and logs. Only the
+                            # callback tail changes the worker deadline.
+                            fit = (root/"rounded").read_bytes()
+                            for tail in (5000, 5001):
+                                h = header.copy()
+                                h[13] = tail
+                                data = fit.replace(lines[0], json.dumps(h).encode() + b"\n")
+                                if tail == 5001:
+                                    reject(data)
+                                else:
+                                    (root/"tail").write_bytes(data)
+                                    self.assertEqual(decode(root/"tail", 7, mode, logs),
+                                                     dict(result, callback_return_ns=tail))
 
                 # 6,000 ns combined exceeds the 3,001 ns call even with
                 # rounding. The worker still has 985 us to spare.
@@ -166,8 +163,13 @@ class Controls(unittest.TestCase):
                 changed[-1][10] += 2000
                 rounded = json.dumps(changed).encode() + b"\n"
                 (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
-                result = v.decode(root/"rounded", 7, mode, logs)
+                result = decode(root/"rounded", 7, mode, logs)
                 self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 3000)
+                self.assertEqual(result["visits"][-1]["eof_check_system_ns"], 2000)
+                for du, ds in ((5000, 0), (0, 5000)):
+                    last = changed[-1].copy()
+                    last[10:12] = [last[7] + du, last[8] + ds]
+                    bad(ops=[*changed[:-1], last])
                 changed[-1][13] -= 1
                 changed[3][13] += 1
                 bad(ops=changed)
@@ -191,8 +193,13 @@ class Controls(unittest.TestCase):
                 after[14] = 3001
                 rounded = json.dumps(changed).encode() + b"\n"
                 (root/"rounded").write_bytes(raw.replace(lines[2], rounded))
-                result = v.decode(root/"rounded", 7, mode, logs)
+                result = decode(root/"rounded", 7, mode, logs)
                 self.assertEqual(result["visits"][-1]["eof_check_user_ns"], 0)
+                self.assertEqual(result["visits"][-1]["eof_check_system_ns"], 0)
+                for du, ds in ((5000, 0), (0, 5000)):
+                    last = after.copy()
+                    last[7:9] = last[10:12] = [before[10] + du, before[11] + ds]
+                    bad(ops=[*changed[:-1], last])
                 after[14] -= 1
                 bad(ops=changed)
 
@@ -205,12 +212,12 @@ class Controls(unittest.TestCase):
                     data = raw.replace(lines[2], rounded).replace(
                         b"thread_cpu_us=31000", f"thread_cpu_us={cpu}".encode())
                     adjusted = {}
-                    v.records(b"\n".join(data.splitlines()[3:]), adjusted)
+                    records(b"\n".join(data.splitlines()[3:]), adjusted)
                     if cpu == 30009:
                         reject(data, expected=adjusted)
                     else:
                         (root/"rounded").write_bytes(data)
-                        self.assertEqual(v.decode(root/"rounded", 7, mode, adjusted), on)
+                        self.assertEqual(decode(root/"rounded", 7, mode, adjusted), on)
 
                 # Shift the raw maximum to visit two without changing rounded costs.
                 rows[1][13] -= 1
@@ -221,9 +228,9 @@ class Controls(unittest.TestCase):
                 changed = raw.replace(lines[2], json.dumps(rows).encode()+b"\n")
                 moved = changed.replace(b"open_first_max_visit=1", b"open_first_max_visit=2")
                 adjusted = {}
-                v.records(b"\n".join(moved.splitlines()[3:]), adjusted)
+                records(b"\n".join(moved.splitlines()[3:]), adjusted)
                 reject(moved, expected=adjusted)
-            reject(b"0"*v.LIMIT+b"\n")
+            reject(b"0"*LIMIT+b"\n")
 
 
 if __name__ == "__main__":

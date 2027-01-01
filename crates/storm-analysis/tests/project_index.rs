@@ -296,3 +296,72 @@ fn cold_imports_preserve_each_request_and_snapshots_survive_retargeting() {
     let definition = before.definition(&app, &facts, reference, &cancel).unwrap();
     assert_eq!(definition.path, old);
 }
+
+#[test]
+fn analysis_unknown_modified() {
+    let fixture = Fixture::new("unknown-modified");
+    let app = fixture.write("main.ts", "import './src/new.js';");
+    fixture.write("src/.gitignore", "private/\n!private/open.ts\nnew.ts\n");
+    fixture.write("src/.ignore", "local.ts\n");
+    let cancel = AtomicBool::default();
+    let mut index = ProjectIndex::build(&fixture.0, &cancel).unwrap();
+    let before = index.snapshot();
+    assert!(index.imports(&app).is_empty());
+
+    let modified = |path: &Path| FileChange {
+        path: path.to_owned(),
+        kind: ChangeKind::Modified,
+    };
+    let replaced = |path: &Path| {
+        storm_workspace::coalesce(vec![
+            FileChange {
+                path: path.to_owned(),
+                kind: ChangeKind::Removed,
+            },
+            FileChange {
+                path: path.to_owned(),
+                kind: ChangeKind::Created,
+            },
+        ])
+    };
+    for name in [
+        "src/private/open.ts",
+        "src/local.ts",
+        "src/new.ts",
+        "src/node_modules/dependency.ts",
+        "dist/bundle.js",
+    ] {
+        let path = fixture.write(name, "export const hidden = 1;");
+        for batch in [vec![modified(&path)], replaced(&path)] {
+            assert_eq!(batch, [modified(&path)]);
+            assert_eq!(index.apply_changes(&batch, &cancel).unwrap(), 0);
+            assert!(Arc::ptr_eq(&before, &index.snapshot()));
+            assert!(index.facts(&path).is_none());
+        }
+    }
+
+    // Only the source event arrives after the rule change.
+    fixture.write("src/.gitignore", "private/\n");
+    let added = fixture.write("src/new.ts", "export const current = 1;");
+    let batch = replaced(&added);
+    assert!(matches!(
+        index.apply_changes(&batch, &AtomicBool::new(true)),
+        Err(IndexError::Cancelled)
+    ));
+    assert!(Arc::ptr_eq(&before, &index.snapshot()));
+    assert_eq!(index.revision(), 0);
+    assert!(index.imports(&app).is_empty());
+    assert_eq!(index.apply_changes(&batch, &cancel).unwrap(), 1);
+    assert_eq!(index.imports(&app)[0].target, added);
+    assert_eq!(index.symbols("current")[0].0, added);
+    assert!(index.symbols("hidden").is_empty());
+
+    // A rescan would also pick up the unrelated, unannounced file.
+    let other = fixture.write("other.ts", "export const other = 1;");
+    fs::write(&added, "export const saved = 2;").unwrap();
+    let save = [modified(&added)];
+    assert_eq!(index.apply_changes(&save, &cancel).unwrap(), 2);
+    assert_eq!(index.symbols("saved")[0].0, added);
+    assert_eq!(index.file_revision(&app), Some(2));
+    assert!(index.facts(&other).is_none());
+}

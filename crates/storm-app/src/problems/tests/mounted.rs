@@ -6,6 +6,8 @@ use rustix::process::{Pid, test_kill_process};
 
 use super::*;
 
+mod focus;
+
 const CALLS: &str = concat!(
     "// eslint-disable-next-line @typescript-eslint/no-floating-promises\n",
     "build();\n",
@@ -136,6 +138,11 @@ impl Mounted {
                 .map(|quad| quad.bounds.origin)
                 .collect();
             assert_eq!(markers.len(), expected);
+            if expected == 4 {
+                let origin = markers[0];
+                assert_eq!(markers.iter().filter(|p| p.x == origin.x).count(), 2);
+                assert_eq!(markers.iter().filter(|p| p.y == origin.y).count(), 2);
+            }
             if expected == 2 {
                 assert_ne!(markers[0].x, markers[1].x);
                 assert_eq!(markers[0].y, markers[1].y);

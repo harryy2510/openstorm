@@ -132,11 +132,19 @@ impl Snapshot {
 
     /// Writes to a temporary file beside the target, syncs it, then renames it
     /// over the target. Existing symlinks to files are saved through.
+    /// A dangling symlink returns an error and stays in place.
     /// This performs blocking I/O and belongs on a background executor.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let target = match fs::canonicalize(path) {
             Ok(target) => target,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Renaming over a dangling link would replace the link itself.
+                match fs::symlink_metadata(path) {
+                    Ok(_) => return Err(error),
+                    Err(lookup) if lookup.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+                    Err(lookup) => return Err(lookup),
+                }
+            }
             Err(error) => return Err(error),
         };
         let permissions = match fs::metadata(&target) {
@@ -170,6 +178,20 @@ impl Snapshot {
             let _ = fs::remove_file(&temp);
         }
         result
+    }
+}
+
+// Ropey propagates read errors, including interruptions, without retrying.
+struct RetryInterrupted<R>(R);
+
+impl<R: Read> Read for RetryInterrupted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 }
 
@@ -228,16 +250,16 @@ impl Buffer {
 
     /// Builds a buffer from UTF-8 read in chunks, without holding the whole
     /// input in memory twice.
-    pub fn from_reader(mut reader: impl Read) -> io::Result<Self> {
+    pub fn from_reader(reader: impl Read) -> io::Result<Self> {
+        let mut reader = RetryInterrupted(reader);
         let mut head = [0u8; BOM.len()];
         let mut filled = 0;
         while filled < head.len() {
-            match reader.read(&mut head[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+            let n = reader.read(&mut head[filled..])?;
+            if n == 0 {
+                break;
             }
+            filled += n;
         }
         let bom = head[..filled] == *BOM.as_bytes();
         let prefix = if bom { &head[..0] } else { &head[..filled] };

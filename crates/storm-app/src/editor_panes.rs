@@ -33,6 +33,7 @@ impl MainWindow {
         let from = &movement.from;
         let to = &movement.to;
         self.close_language_document(from, cx);
+        self.close_history_for_move(from, cx);
         self.close_problems(from, cx);
         self.observers.remove(from);
         let owner = self
@@ -63,6 +64,7 @@ impl MainWindow {
         owner.update(cx, |editor, cx| {
             editor.finish_path_move(Some(to.clone()), cx)
         });
+        self.move_breakpoints(from, to, cx);
         self.search.opened(to);
         self.sync_language(to, false, cx);
         self.queue_problems(to, cx);

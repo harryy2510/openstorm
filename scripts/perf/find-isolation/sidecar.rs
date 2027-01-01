@@ -45,6 +45,8 @@ pub fn finish(
     for line in logs {
         writeln!(bytes, "{line}")?;
     }
-    assert!(bytes.len() <= 4 << 20);
+    if bytes.len() > 4 << 20 {
+        return Err(io::Error::other("oversized Find sidecar"));
+    }
     std::fs::File::create_new(dest)?.write_all(&bytes)
 }
