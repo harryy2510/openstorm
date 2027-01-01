@@ -404,8 +404,9 @@ async fn run_esm_frame(cx: &mut TestAppContext) {
             .clone()
     });
     assert!(frame.ends_with("throw%20here.mjs:2:9)"), "{frame}");
-    run.panel
-        .update(&mut run.cx, |panel, cx| panel.open_location(frame, cx));
+    run.panel.update(&mut run.cx, |panel, cx| {
+        panel.open_location(panel.row_target(frame), cx)
+    });
     run.cx.run_until_parked();
     run.window
         .update(&mut run.cx, |view, _, cx| {
