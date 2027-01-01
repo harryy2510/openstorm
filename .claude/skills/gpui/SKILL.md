@@ -166,6 +166,14 @@ In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`s
 
 The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
 
+## Debug navigation
+
+Count navigation events with a live subscription before delivering the paused snapshot (gpui-pre 0.3.16 `src/app.rs:1660-1683`). Use the painted Stack child for the explanation and selector bounds for the click (`src/app/test_context.rs:1012-1026,1063`, `crates/storm-app/src/debug_panel/selection/sources.rs:24-57`). A final tab count alone misses navigation to an already open file.
+
+## Debug controls during a pending refresh
+
+Bind a button to the launch and pause it rendered. Keyboard actions use the panel snapshot. A worker can already be inspecting a different child. GPUI 0.3.16 listeners retain their closure (src/app/context.rs:241) and debug_bounds reads the rendered frame (src/app/test_context.rs:1063). Draw before taking the click position and delay the panel refresh while the worker advances, as in debug_sibling_panel.
+
 ## Local History list refresh
 
 With one sender, futures-channel 0.3.34 reserves a single slot for `mpsc::channel(0)` (`src/mpsc/mod.rs:378-385`). Keep that sender unique. Signal with `try_send` after persistence (line 723). After a worker read, use `try_recv` (line 1052) to discard a superseded result, then await `next` when idle (futures-util 0.3.34 `src/stream/stream/mod.rs:273`). GPUI 0.3.16 `AsyncApp::background_spawn` runs the read on the background executor (`src/app/async_context.rs:131-135`).

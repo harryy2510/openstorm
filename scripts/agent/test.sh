@@ -89,6 +89,9 @@ python3 -IB "$here/../perf/scroll-live/test_native.py" || exit 1
   python3 -I -B scripts/perf/scroll-reuse/isolate.py -v
 ) || exit 1
 
+# T136 exercises only the offline journal and comparison.
+python3 -IB "$here/../perf/scroll-live/tests.py" -v || exit 1
+
 # ---------------------------------------------------------------- gate.jq
 
 base="$here/testdata/pr4.json"
@@ -323,6 +326,7 @@ check "an ssh:// remote names the repo" "o/r" "$(remote_repo ssh ssh://git@githu
 check "an scp-style remote names the repo" "o/r" "$(remote_repo scp git@github.com:o/r)"
 
 python3 -IB "$here/../perf/scroll-live/test_contrasts.py" -v || exit 1
+python3 -IB "$here/../perf/scroll-live/test_join.py" -v || exit 1
 python3 -IB "$here/../perf/scroll-live/test_launch.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/test_gap.py" -v || exit 1
 python3 -IB "$here/../perf/find-gap/gap.py" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1

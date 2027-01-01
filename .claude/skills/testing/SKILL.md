@@ -7,6 +7,10 @@ description: OpenStorm test layers, conventions, worst-case inputs and flaky-tes
 
 A test exists to fail when the behavior breaks. Reviewers check this by asking whether the test would still pass with the feature's key line deleted; if it would, it is not a test.
 
+## Debug sibling pauses
+
+Give attached children the same thread, frame and variable IDs. The controlled adapter checks the session on every request and returns distinct local and watch values for each inspection (`crates/storm-debug/src/mock_adapter.py:404-475`). Hold a Continue across another stop and release it while the original is hidden, reselected or replaced (`crates/storm-debug/src/client/tests/siblings.rs:166-207`). Drain the one-slot notification channel before delivering an obsolete reply so a spurious wake cannot hide behind an earlier publication. For commands still in the queue, submit through DebugSession::send, retire the visible target before drain_step and check that the adapter sequence stays unchanged until a fresh Continue (siblings.rs:124-160).
+
 ## Layers
 
 | Layer | Tool | Where | Runs on |
@@ -184,6 +188,18 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
 
+## Shared memory warnings (T226)
+
+Check the original stop tokens and grace timers immediately before each index is taken (`crates/storm-app/src/language/demand/pressure.rs:15-30`). Use the borrowed view for the entity being updated and read the other entities by handle. GPUI 0.3.16 takes the current entity out during an update (`src/app/entity_map.rs:287-306`). For a held shutdown, use the T220 completion handoff and release the peer before delivering the result. Check the old PID is gone before allowing the foreground continuation to restart it.
+## Node ES module frames
+
+Select the actual `at start (file://...)` line from Run output and send it through `RunPanel::open_location` (`crates/storm-app/src/run_panel.rs:197-208`). In url 2.5.9, check `Url::scheme` after parsing (`src/lib.rs:340,902`). On Unix `to_file_path` checks the host and decodes each segment once (`src/lib.rs:2725-2733,3087-3089`). Put local decoys under cwd for rejected URLs so a fallback cannot silently open the wrong file.
+
+Pair a nested literal like `2026:/start.mjs` with a decoy for `HtTpS:example.org/start.mjs`. Without a base, only `RelativeUrlWithoutBase` means no scheme (url 2.5.9 `src/parser.rs:374-413`). Special network schemes take an authority even without slashes (`src/parser.rs:175-182,437-458`). Use `cannot_be_a_base` (`src/lib.rs:1027-1029`) to distinguish opaque names from hierarchical URLs. Include malformed hosts to catch fallback on parse errors.
+
+Keep the [Node frame](https://nodejs.org/api/errors.html#errorstack) prefix until classifying the location (`crates/storm-run/src/session.rs:252-272`). An opaque URL can look like a literal Unix name. In `run_esm_location`, use the same local file for plain output, a bare frame and a named frame. Only plain output should open `part:one%20.mjs`.
+
+Check the normalized `blob` scheme before accepting literal colon paths. Both [Node object URLs](https://nodejs.org/api/url.html#urlcreateobjecturlblob) and `blob:https://example.org/<uuid>` have opaque paths even when the latter carries an HTTPS origin (url 2.5.9 `src/parser.rs:398-408`, `src/lib.rs:1027-1029`, `src/origin.rs:20-26`). Test both with matching local files.
 ## Run output boundaries
 
 For deterministic drains, give the Run reader a byte slice per drain and call finish only after the last slice (`crates/storm-run/src/session/output_tests.rs:5-16`). Test a complete scalar crossing the cut beside an invalid continuation beyond it. Rust [Utf8Error::error_len](https://doc.rust-lang.org/std/str/struct.Utf8Error.html#method.error_len) returns None for a potentially incomplete sequence. Check the omitted bytes before dropping the partial character (`crates/storm-run/src/session.rs:246-269`). For a real child, consume any coalesced notification before releasing its final unterminated line (async-channel 2.5.0 `src/lib.rs:637-648`).
@@ -245,6 +261,8 @@ Keep distinct checked-in launchers for each role. The idle harness compares devi
 ## First paint after a delayed highlight
 
 In a mounted editor, hold the completed output, scroll back and let the view settle. Observe the editor with `Context::observe_self` (gpui-pre 0.3.16, `src/app/context.rs:79-90`). After releasing the output, inspect any immediate paints and force a canvas draw before draining the executor. Call `window.refresh()` then `window.draw(cx).clear(cx)` in one window update (`src/window.rs:2964,4119,490`). Compare all row color runs as in `crates/storm-editor/src/editor/highlight_return.rs`.
+
+For partial coverage, scroll one margin plus five rows before holding the distant job. Release it and arm the next hold in the same entity update. Compare the next paint to the partial palette, then the second delivery to the original fully colored paint (`crates/storm-editor/src/editor/highlight_return.rs:194-287`). The scroll probe counts jobs in the gap after `take` clears the active sample (`crates/storm-editor/src/scroll_work.rs:54-72`).
 
 ## Find cancellation
 
@@ -342,6 +360,8 @@ For Run frame fields, compare the body and bare source with the expected text an
 
 For receiver frames, use a literal key for the anonymous class (`crates/storm-run/tests/frame-collisions.mjs:112-117`). V8 [names the constructor during parsing](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/parsing/parser.cc#L3652-L3675) and [reads its shared debug name](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/js-objects.cc#L556-L573). With a computed key, [Linux observed](https://github.com/harryy2510/openstorm/actions/runs/50905956724/job/157138091450#step:17:1) `getTypeName()` returning `Receiver` even though `constructor.name` matched the key. Check both fields.
 
+For proposed Run names, supply the expected name length separately from each frame and index the borrowed body in bytes (`crates/storm-run/src/name_groups.rs:87-112`). [V8 copies the method name literally](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L843-L849). Pair a nested alias with one missing the outer bracket so stopping at the first closing bracket fails.
+
 ## Debug console bursts
 
 Build expected rows before adding terminators. Compare the entire suffix after changing only the event boundaries. Rust [str::lines](https://doc.rust-lang.org/std/primitive.str.html#method.lines) supports reverse iteration, preserves a lone CR and omits the extra row after a terminal newline. Count row allocations before collection on the calling thread (`crates/storm-debug/src/client/console.rs:5-23`). Drain the one-slot channel between visible [OutputEvents](https://raw.githubusercontent.com/microsoft/debug-adapter-protocol/main/debugAdapterProtocol.json) and check telemetry with the channel empty (async-channel 2.5.0 `src/lib.rs:637,772`).
@@ -388,6 +408,12 @@ For a downgrade, reopen the file with redb 5.0.1 `Database::open` (`src/db.rs:88
 
 Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
 
+## Interrupting language startup (T267)
+
+Observe requests before enqueue to catch cancellation even if teardown wins the race with the writer. Gate each side of wait registration separately and publish the PID by rename after the peer reads initialize. Keep a descendant holding both pipes until the worker has checked the PID and both joins (`crates/storm-lsp/src/shutdown.rs:162-251`, `held_server.py:42-76`). Match the initialize method via lsp-types 0.97.0 `src/request.rs:218-224`.
+## Debug adapter sources
+
+A positive [DAP sourceReference](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L3691-L3700) takes precedence over an absolute path. Gate the second stop until the editor is dirty. Check both scopes and watch frame IDs on the wire and accept either order for the watch and variables requests (`crates/storm-debug/src/watch_adapter.py:75-101`).
 ## Local History list delivery
 
 Count list dispatches before spawning the worker. Hold its completed result after releasing the store and before updating the panel. Install the next hold before releasing the first to inspect the visible versions between deliveries (`crates/storm-app/src/local_history/panel/live_saves.rs:8-29,184-225`). Use a small real retention limit to exercise eviction through ordinary saves. GPUI 0.3.16 drains simulated keystrokes in `src/app/test_context.rs:651-662`.

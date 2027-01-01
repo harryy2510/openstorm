@@ -41,6 +41,12 @@ while line := stream.readline():
         record(method)
         if method == "exit":
             break
+        if Path("retiring").exists():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as gate:
+                gate.settimeout(5)
+                gate.bind("ack")
+                gate.sendto(b"?", "retiring")
+                assert gate.recv(1) == b"!"
     elif "textDocument" in message.get("params", {}):
         params = message["params"]
         doc = params["textDocument"]
