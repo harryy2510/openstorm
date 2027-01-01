@@ -58,6 +58,9 @@ The state lives in `storm-editor/src/highlight.rs` (no GPUI types, so plain test
 
 `cargo bench -p storm-editor` prints `editor_highlight`: `median_main_thread_us` (edit record and job request, on the main thread) and `median_edit_to_spans_us` (the whole path through reparse and the spans of 60 lines, on the background executor).
 
+## Partial viewport coverage
+
+Compare source byte windows separately across folds. [Rust ranges](https://doc.rust-lang.org/std/ops/struct.Range.html) overlap only when the larger start is below the smaller end. A distant completion can return its tree without replacing visible colors (`crates/storm-editor/src/highlight.rs:182-186,527-549`). Request any missing regions before waiting for a repaint (`crates/storm-editor/src/editor.rs:1536-1545`).
 ## HTML and SCSS (T115)
 
 - HTML 0.23.2 uses `LANGUAGE.into()` and `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,38`). SCSS 1.0.0 returns the runtime's Language from `language()` and exposes `HIGHLIGHTS_QUERY` (`bindings/rust/lib.rs:30,40`).
