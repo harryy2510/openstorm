@@ -377,7 +377,7 @@ fn debug_breakpoint_verification() {
 
         client.pause = Some(Pause {
             target: None,
-            thread: 1,
+            stop: Stop { id: 1, thread: 1 },
             frame: None,
             revision: 1,
             scope_lengths: [0; MAX_SCOPES],
