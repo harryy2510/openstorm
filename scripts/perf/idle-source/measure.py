@@ -92,7 +92,7 @@ time.sleep(.02)
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait()
+            child.wait(timeout=3)
         for fd in (one, two, out, other):
             os.close(fd)
 
@@ -122,7 +122,7 @@ def record(folder, work, slot):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=3)
     return trace, [a, b], target, interval, expected, noise
 
 

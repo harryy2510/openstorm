@@ -437,9 +437,11 @@ fn read_server(
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client method"}}),
                 )?;
             } else {
-                events
-                    .try_send(serde_json::from_value(message)?)
-                    .map_err(|_| Error::Busy)?;
+                match events.try_send(serde_json::from_value(message)?) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(log)) if log.method == "window/logMessage" => {}
+                    Err(_) => return Err(Error::Busy),
+                }
             }
         } else {
             let id = fields
