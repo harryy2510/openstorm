@@ -61,7 +61,15 @@ For the native TypeScript smoke tests (storm-lsp), set `OPENSTORM_TYPESCRIPT7` t
 
 The deterministic GPUI executor cannot wait for an external child or watcher thread. For a mounted LSP request, drain the executor with `run_until_parked` (gpui-pre 0.3.16 `src/app/test_context.rs:914`), then take the dispatched request with `try_recv` (futures-channel 0.3.34 `src/oneshot.rs:450`). Wait for its reply with a bounded real timeout. In `crates/storm-app/src/language/restart.rs:120-139`, the peer records each hover after the preceding opens. Wait for EOF before asking again. The [LSP didOpen contract](https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.17/textDocument/didOpen.md) permits one open per URI until close. Check both split views against one wire record per replacement.
 
+For LSP log bursts, make the peer wait for the unsupported request response while the notification queue is full. Wait for both reversed answers before draining the queue. This proves the reader still handles IDs and preserves the oldest notices without relying on sleeps (`crates/storm-lsp/src/mock_server.py:44-66`, `crates/storm-lsp/src/tests.rs:43-82`).
+
 For inherited LSP pipes, signal the parked peer over a separate socket and observe only its direct PID with rustix 1.1.6 `waitid` and `EXITED | NOWAIT | NOHANG` (`src/process/wait.rs:54-67,383-390,488-493`). This leaves reaping to the worker's [Child::try_wait](https://doc.rust-lang.org/std/process/struct.Child.html#method.try_wait). Confirm the replacement's answer before asking the holder to check EOF on stdin and a broken pipe on stdout. In the transport-only control, read the misrouted hover from the inherited stdin instead (`crates/storm-app/src/language/held_pipes.rs:23-47`, `held_peer.py:27-58`).
+
+For a disconnect between two LSP opens, let the peer record the first open and exit. Before syncing the second path, wait on the worker with a deadline for `ProjectSession::is_closed` (`crates/storm-lsp/src/project.rs:153-155`). This checks the same transport flag as `notify` (`src/lib.rs:252-255`). Child exit alone does not establish reader EOF. See `crates/storm-app/src/language/held_pipes.rs:74-85,437-476` and `held_peer.py:88-94`.
+
+For a replacement that exits before dispatch, bind a control socket per PID before replying to initialize. Accept after both opens, then acknowledge from the silent descendant (`crates/storm-app/src/language/held_peer.py:27-62,88-108`). Queue the hover normally so A takes the forced sync first. Install `hold_sync` after enqueue to hold B's result across edits, closes or suspension (`held_pipes.rs:480-523`). [Child::try_wait](https://doc.rust-lang.org/std/process/struct.Child.html#method.try_wait) is nonblocking and reaps on Unix but leaves stdin open. Check both pipe ends separately after recovery.
+
+To cancel during recovery, hold the first sync result on cold demand or the next result after enqueue on a parked server. Drop the reply receiver before releasing the worker result. Check the event log and empty queues before issuing fresh demand (`crates/storm-app/src/language/held_pipes.rs:651-708`). The sender sees cancellation without registering a wake (futures-channel 0.3.34 `src/oneshot.rs:370-378`).
 
 For a slow replacement, gate peer reads after initialize and release on the first [Full](https://doc.rust-lang.org/std/sync/mpsc/enum.TrySendError.html#variant.Full) from [try_send](https://doc.rust-lang.org/std/sync/mpsc/struct.SyncSender.html#method.try_send). The frame is still unsent. With a blocked writer and 32 slots, 33 large opens leave the hover waiting. Use 40 to stop during opens instead (`crates/storm-app/src/language/restart.rs:260-319`). The stuck case leaves the gate closed and checks reaping on fresh demand.
 
@@ -110,9 +118,11 @@ When asserting split warnings after Undo, drain notifications before delivering 
 
 ## Closing a source editor
 
-To hold a real format, call `Editor::hold_next_format` before Save. Drain GPUI, delay the split's next row and use `dispatch_keystroke` for Down and text. It leaves replay pending (gpui-pre 0.3.16 `src/app/test_context.rs:682-687`). Check the advanced edit generation and unchanged buffer before `Editor::release_format` delivers the worker result. Then drain and check disk, writer count and both views (`crates/storm-app/src/close_tests.rs:426-477`).
+For Quit conflicts, open the same path in two windows and hold every writer, including an unrelated file. Headless views receive watcher events only through explicit delivery (`crates/storm-app/src/lib.rs:484-491`). Inspect both strings from `pending_prompt` before answering OK (gpui-pre 0.3.16 `src/app/test_context.rs:444-445`, `src/platform/test/platform.rs:341-347`). Check undo and redo independently in both windows (`crates/storm-app/src/close_tests.rs:526-588`).
 
-To hold a real save, use `Editor::before_write` in a mounted test. Give each write its own futures-channel 0.3.34 oneshot (`src/oneshot.rs:104,341,458`). Release one sender and drain GPUI before inspecting disk, the tab and the next pending writer. The gate runs before the existing saver so success exercises normal snapshot writing and save observers (`crates/storm-app/src/close_tests.rs:36-62`).
+To hold a real format, call `Editor::hold_next_format` before Save. Drain GPUI, delay the split's next row and use `dispatch_keystroke` for Down and text. It leaves replay pending (gpui-pre 0.3.16 `src/app/test_context.rs:682-687`). Check the advanced edit generation and unchanged buffer before `Editor::release_format` delivers the worker result. Then drain and check disk, writer count and both views (`crates/storm-app/src/close_tests.rs:449-500`).
+
+To hold a real save, use `Editor::before_write` in a mounted test. Give each write its own futures-channel 0.3.34 oneshot (`src/oneshot.rs:104,341,458`). Release one sender and drain GPUI before inspecting disk, the tab and the next pending writer. The gate runs before the existing saver so success exercises normal snapshot writing and save observers (`crates/storm-app/src/close_tests.rs:59-85`).
 
 For a tool window that follows an editor, keep a weak handle with `Entity::downgrade` and assert `upgrade().is_none()` after closing and reopening the tab (`gpui-pre` 0.3.16 `src/app/entity_map.rs:550,874`). Keep the old panel handle, send its stale action and check both the new preview and the new buffer. Cover hidden panels too. `Dock::close` hides a slot but leaves registered views alive (`crates/storm-ui/src/dock.rs:165-184`).
 
@@ -174,7 +184,13 @@ To distinguish saved character and cell goals, move two carets onto tabs before 
 
 Test both sides of watch ownership. Inject `AppWatcher` to count one add and remove per window lifetime (`crates/storm-app/src/project_runtime.rs:166`). Use the native watcher separately and remove its registration before releasing the workspace root (`crates/storm-workspace/src/watch.rs:449`). The pinned `notify` 9.0.0 backends report a missing watch in `src/inotify.rs:1320` and `src/fsevent.rs:651,671`. Other errors still propagate.
 
+## Run output boundaries
+
+For deterministic drains, give the Run reader a byte slice per drain and call finish only after the last slice (`crates/storm-run/src/session/output_tests.rs:5-16`). Test a complete scalar crossing the cut beside an invalid continuation beyond it. Rust [Utf8Error::error_len](https://doc.rust-lang.org/std/str/struct.Utf8Error.html#method.error_len) returns None for a potentially incomplete sequence. Check the omitted bytes before dropping the partial character (`crates/storm-run/src/session.rs:246-269`). For a real child, consume any coalesced notification before releasing its final unterminated line (async-channel 2.5.0 `src/lib.rs:637-648`).
+
 ## Run interpreter discovery
+
+For package size limits, pad valid JSON with ASCII spaces after adding the UTF-8 BOM. One more space must fail even though the document still parses without a byte cap. Launch the recorder at the limit and remove its marker before checking that rejected manifests never start it (`crates/storm-run/tests/configuration.rs:805-851`).
 
 When replacing a wrapper, unlink only the temporary name before linking the next checked-in script. Writing or changing permissions through the link would modify the shared fixture. Check both the outer npm link and the resolved script after each replacement (`crates/storm-run/tests/configuration.rs:243-272`, `run_tools_use_checked_in_executables`).
 
@@ -252,6 +268,8 @@ With BOM sniffing disabled, grep-searcher 0.1.18 passes marks through unchanged 
 
 ## Move File and Local History
 
+For Move File, drain only background work with bounded `dispatcher.tick(true)` before writing a new importer. This keeps the old preview pending until the shared batch arrives (gpui-pre 0.3.16 `src/platform/test/dispatcher.rs:68-74`, `crates/storm-app/src/refactor/writes.rs:122-142`). Repeat after the final rows appear. Check both the rows passed to the picker and its item count, then confirm. [Path::starts_with](https://doc.rust-lang.org/std/path/struct.Path.html#method.starts_with) compares components. Use sibling roots `app` and `app-old` plus an open nested project inside `app`.
+
 For move deduplication, seed the matching destination first and the source second. Reopen after the move with two entries to check replacement after eviction and three to check ID reuse (`crates/storm-history/src/lib.rs:440-472`).
 
 For move rollback, leave one or two IDs in the store's counter. The next append then fails at the destination snapshot or its deletion. Reopen and inspect both indexes, blob references and metadata before writing again (`crates/storm-history/src/lib.rs:368-436`). redb 5.0.1 aborts an unfinished transaction on ordinary error return. Drop tables before commit and propagate commit errors, which can occur after durability (`src/transactions.rs:1641-1658,2645-2666`). Inject an invalid destination key after the real rename to catch separate app writes (`crates/storm-app/src/local_history/panel/moves.rs:573-608`).
@@ -268,6 +286,10 @@ For comparison races, hold the publisher after the worker returns and signal whe
 
 For Local History, compare borrowed tokens against Ropey 1.6.1 `RopeSlice::lines` on the same text, excluding only the zero-byte final slice (`src/slice.rs:615,808,1737`). Keep original endings in gix-imara-diff 0.3.4 `update_before` and `update_after` (`src/intern.rs:139-152`). Check both sides after a full 512-character row so clipping cannot hide a missed CR boundary (`crates/storm-app/src/local_history/panel/freshness.rs:232-267`).
 
+## Local History excerpts (T205)
+
+Check the mounted panel's row strings separately from the full editor contents after Restore and one Cmd+Z (`crates/storm-app/src/local_history/panel/freshness.rs:308-335`). The worker aligns the comparison at `crates/storm-app/src/local_history/panel.rs:398`. Count Unicode scalars including both omission marks, and use [char_indices](https://doc.rust-lang.org/std/primitive.str.html#method.char_indices) for UTF-8 byte boundaries in the shared prefix (`crates/storm-app/src/git_panel/diff_rows.rs:95-116,174-183`). Check both complete lines when they fit, including a 512-scalar pair (`history_excerpt_edges`, lines 190-207).
+
 ## Project replacement history
 
 Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` before adding the tab. This keeps undo history while matching disk. Order the mounted preview plans before Apply so directory enumeration cannot hide partial staging (`crates/storm-app/src/project_find.rs:771-856`). Check the complete group after no-op filtering with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`).
@@ -275,6 +297,8 @@ Seed a saved edit with `Buffer::insert` and `mark_saved(buffer.version())` befor
 ## Delayed debugger replies
 
 For [DAP source replacements](https://microsoft.github.io/debug-adapter-protocol/specification#Requests_SetBreakpoints), keep the peer's accepted lines separately for each session. Reject a clear without removing the old lines. A successful response with unverified locations still replaces the source. Send a reverse request between rejection and the next edit to detect unsolicited retries on the wire (`crates/storm-debug/src/mock_adapter.py:209-312`, `crates/storm-debug/src/client/tests/breakpoints.rs:65-97`).
+
+Pair [ordered DAP results](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1359-L1370) with the submitted lines. Reuse an ID across two children, then reject only one replacement. Check retained source and ID counts after each reply as well as late events (crates/storm-debug/src/mock_adapter.py:253-293 and client/tests/breakpoints.rs:247-270,390-465). Read IDs and status with serde_json 1.0.157 Value::as_i64 and Value::as_bool (src/value/mod.rs:658,735) so missing fields cannot create a transition.
 
 On Linux, create real files named `a\xff.js` and `z\xff.js` with byte FF, one per run. They sort on opposite sides of `z.js` after canonicalization. Require the exact empty replacement on both sessions and a later valid edit while the invalid path remains selected (`crates/storm-debug/src/client/tests/breakpoints.rs:99-149`, `crates/storm-debug/src/mock_adapter.py:264-281`).
 
@@ -337,3 +361,33 @@ Keep Unix datagram names short with a private directory under /tmp (tempfile 3.2
 ## Deferred analysis across windows (T223)
 
 Activate two distinct indexed windows and drain the executor after each switch. Activating the same window skips both callbacks (gpui-pre 0.3.16 `src/platform/test/platform.rs:391-410`). Check both projects immediately after each `crate::apply_changes` and again after draining. Keep the focused project's snapshot and compare its Arc identity to catch a rebuild even if the revision and facts match (`crates/storm-analysis/src/project.rs:115-116,133-135`).
+
+## Debug variable order
+
+The [pinned adapter](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/stackTrace.ts#L471-L547) supplies scope order. Use nonmonotonic references and a reverse request after reading every expected Variables request, before sending any result (`crates/storm-debug/src/mock_adapter.py:312-351`). Compare the full visible prefix after each reply in all six orders (`crates/storm-debug/src/client/tests/variables.rs:60-96`). A full last scope exposes a client that appends until the limit.
+
+## Mounted terminal paste (T242)
+
+Feed CSI bytes to the receiving term with a typed `vte::ansi::Processor` (vte 0.15.0 `src/ansi.rs:271,285-304`). Alacritty 0.26.0 uses this parser on a 1 MiB read buffer (`src/event_loop.rs:24,154,404`). Hold the grid through first mount to exercise the missing snapshot path. Read `Term::mode` through `FairMutex::try_lock_unfair` (`src/term/mod.rs:709`, `src/sync.rs:46`). For paste and cursor keys, capture bytes at `Output::write` before the shell can echo or translate them (`crates/storm-terminal/src/session.rs:96-104`).
+
+For T246, send CSI ? 1 h or l through that parser to change APP_CURSOR (Alacritty 0.26.0 `src/term/mod.rs:1952,2015`). Dispatch keys with GPUI 0.3.16 `src/window.rs:6503-6525` while a separate thread holds the grid. After release, wait for the pending count to reach zero before comparing writes. A dequeued key can still be waiting in `FairMutex::lock` (`src/sync.rs:33-38`, async-channel 2.5.0 `src/lib.rs:710`, `crates/storm-terminal/src/session.rs:211-227`).
+
+## Folder removals in Local History
+
+Keep an unrelated tab open before closing the saved files. Closing the last tab removes the window (`crates/storm-app/src/lib.rs:1358-1364`). Drop the store handle before delivering just the parent change and again before inspecting rows (`crates/storm-app/src/local_history.rs:290-366`). Reopen fresh input and edit it before each identical save. A clean Save returns early (`crates/storm-editor/src/editor.rs:1788`).
+
+In redb 5.0.1, the tuple key compares path bytes before version ID (`src/tuple_types.rs:333-360,429-436`). Reverse iteration puts the latest version first (`src/table.rs:630,973`). Count visits inside that loop, probes in the missing-file callback and successful commits around the batch alone (`crates/storm-history/src/lib.rs:138-163,272-274,427-466`).
+
+## Local History expiry (T255)
+
+Seed only the original four tables before testing migration (`crates/storm-history/src/expiry.rs:10-32`). In redb 5.0.1, a fixed-width tuple compares fields in order (`src/tuple_types.rs:363-385,429-436`) and `first` returns the smallest key (`src/table.rs:583-584`). Count visits during backfill, expiry and capacity eviction separately from folder discovery (`crates/storm-history/src/lib.rs:314-332,421-462`). Use a live lowest ID and tie several later timestamps so neither ID order nor a timestamp-only key can pass.
+
+For a downgrade, reopen the file with redb 5.0.1 `Database::open` (`src/db.rs:884-886`) and change only the four original tables. Replace one ID at equal counts and separately prune without advancing the counter (`crates/storm-history/src/expiry.rs:271-373`). Clear stale keys with `retain` (`src/table.rs:195-206`). Drop the repair transaction before commit to check rollback of both keys and markers (`src/transactions.rs:1653-1656,2645-2666`).
+
+## Run discovery cancellation (T253)
+
+Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
+
+## Local History list delivery
+
+Count list dispatches before spawning the worker. Hold its completed result after releasing the store and before updating the panel. Install the next hold before releasing the first to inspect the visible versions between deliveries (`crates/storm-app/src/local_history/panel/live_saves.rs:8-29,184-225`). Use a small real retention limit to exercise eviction through ordinary saves. GPUI 0.3.16 drains simulated keystrokes in `src/app/test_context.rs:651-662`.

@@ -1244,6 +1244,9 @@ fn check_move_disk(
 }
 
 #[cfg(test)]
+mod writes;
+
+#[cfg(test)]
 mod tests {
     use std::{fs, time::Instant};
 
