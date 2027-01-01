@@ -1,26 +1,25 @@
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{
-    Config, Osc52, RenderableCursor, Term, TermMode, viewport_to_point,
-};
-use alacritty_terminal::tty::{self, Options, Shell};
+use alacritty_terminal::term::{Config, Osc52, RenderableCursor, Term, viewport_to_point};
+use alacritty_terminal::tty::{Options, Shell};
 use async_channel::{Receiver, Sender, bounded};
+
+use crate::input::Key;
 
 #[cfg(unix)]
 mod shutdown;
-#[cfg(not(unix))]
-use alacritty_terminal::tty::Pty as SessionPty;
 #[cfg(unix)]
 use shutdown::SessionPty;
 
@@ -59,23 +58,62 @@ impl Dimensions for Size {
     }
 }
 
+#[derive(Default)]
+struct ShellExit {
+    status: OnceLock<ExitStatus>,
+    pending: AtomicBool,
+}
+
 #[derive(Clone)]
-struct TerminalEvents(Sender<Event>);
+struct TerminalEvents(Sender<Event>, Arc<ShellExit>);
 
 impl EventListener for TerminalEvents {
     fn send_event(&self, event: Event) {
-        // Output can arrive faster than the UI paints. Once the queue is full,
-        // an already queued event will still refresh the latest visible grid.
+        // Publish before trying to wake the view. If the queue is full, an
+        // existing event will drive a drain that checks this session's exit.
+        // Never evict queued PTY replies to make room for an exit.
+        match &event {
+            Event::ChildExit(status) => {
+                let _ = self.1.status.set(*status);
+                self.1.pending.store(true, Ordering::SeqCst);
+            }
+            Event::Exit => self.1.pending.store(true, Ordering::SeqCst),
+            _ => {}
+        }
         let _ = self.0.try_send(event);
     }
 }
 
-type Reader = JoinHandle<(EventLoop<SessionPty, TerminalEvents>, State)>;
+const KEY_LIMIT: usize = 64;
+const KEY_BYTES: usize = 4096;
+
+struct Output {
+    sender: EventLoopSender,
+    #[cfg(test)]
+    capture: OnceLock<Sender<Vec<u8>>>,
+}
+
+impl Output {
+    fn write(&self, input: Vec<u8>) {
+        #[cfg(test)]
+        if let Some(capture) = self.capture.get() {
+            capture.try_send(input).unwrap();
+            return;
+        }
+        let _ = self.sender.send(Msg::Input(input.into()));
+    }
+}
 
 pub(crate) struct Session {
     term: Arc<FairMutex<Term<TerminalEvents>>>,
-    sender: EventLoopSender,
-    _reader: Reader,
+    output: Arc<Output>,
+    keys: Sender<Key>,
+    pending: Arc<AtomicUsize>,
+    exit: Arc<ShellExit>,
+    #[cfg(test)]
+    listener: TerminalEvents,
+    #[cfg(unix)]
+    _shutdown: shutdown::Close,
 }
 
 pub(crate) struct VisibleCell {
@@ -89,7 +127,8 @@ pub(crate) struct Screen {
     pub cursor: RenderableCursor,
     pub display_offset: usize,
     pub colors: Colors,
-    pub mode: TermMode,
+    #[cfg(test)]
+    pub mode: alacritty_terminal::term::TermMode,
 }
 
 impl Session {
@@ -102,7 +141,11 @@ impl Session {
     }
 
     pub fn headless(root: &Path, size: Size) -> io::Result<(Self, Receiver<Event>)> {
-        Self::open(root, size, Some(Shell::new("/bin/sh".into(), vec![])))
+        #[cfg(not(test))]
+        let args = vec![];
+        #[cfg(test)]
+        let args = vec!["-c".into(), "read line; printf 'FINAL\\n'; exit 37".into()];
+        Self::open(root, size, Some(Shell::new("/bin/sh".into(), args)))
     }
 
     pub fn visible_text(&self) -> Option<String> {
@@ -134,28 +177,83 @@ impl Session {
             ]
             .into(),
         };
-        let pty = tty::new(&options, size.into(), 0)?;
+        #[cfg(not(unix))]
+        let pty = alacritty_terminal::tty::new(&options, size.into(), 0)?;
         #[cfg(unix)]
-        let pty = SessionPty::new(pty);
+        let (pty, shutdown) = SessionPty::open(&options, size.into())?;
         let (events, receiver) = bounded(32);
-        let events = TerminalEvents(events);
+        let exit = Arc::new(ShellExit::default());
+        let events = TerminalEvents(events, exit.clone());
         let config = Config {
             scrolling_history: HISTORY_LINES,
             osc52: Osc52::Disabled,
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, events.clone())));
+        #[cfg(test)]
+        let listener = events.clone();
         let event_loop = EventLoop::new(term.clone(), events, pty, options.drain_on_exit, false)?;
-        let sender = event_loop.channel();
-        let reader = event_loop.spawn();
+        let output = Arc::new(Output {
+            sender: event_loop.channel(),
+            #[cfg(test)]
+            capture: OnceLock::new(),
+        });
+        let (keys, queue) = bounded::<Key>(KEY_LIMIT);
+        let pending = Arc::new(AtomicUsize::new(0));
+        // Park off GPUI when the PTY owns the grid. Idle input must not keep
+        // the reader or its terminal alive, even with an exited tab still open.
+        let grid = Arc::downgrade(&term);
+        let writer = Arc::downgrade(&output);
+        let count = pending.clone();
+        std::thread::Builder::new()
+            .name("terminal-input".into())
+            .spawn(move || {
+                while let Ok(key) = queue.recv_blocking() {
+                    let Some(grid) = grid.upgrade() else {
+                        break;
+                    };
+                    let mode = {
+                        let mut term = grid.lock();
+                        if queue.is_closed() {
+                            break;
+                        }
+                        term.scroll_display(Scroll::Bottom);
+                        *term.mode()
+                    };
+                    let Some(output) = writer.upgrade() else {
+                        break;
+                    };
+                    output.write(key.encode(mode));
+                    count.fetch_sub(1, Ordering::Release);
+                }
+            })?;
+        // The handle owns the returned loop and PTY once the reader finishes.
+        // Detach here on the opening worker so the UI never drops that result.
+        drop(event_loop.spawn());
         Ok((
             Self {
                 term,
-                sender,
-                _reader: reader,
+                output,
+                keys,
+                pending,
+                exit,
+                #[cfg(test)]
+                listener,
+                #[cfg(unix)]
+                _shutdown: shutdown,
             },
             receiver,
         ))
+    }
+
+    pub fn take_exit_message(&self) -> Option<String> {
+        if !self.exit.pending.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        Some(match self.exit.status.get() {
+            Some(status) => format!("Shell exited ({status})"),
+            None => "Shell exited".into(),
+        })
     }
 
     pub fn screen(&self) -> Option<Screen> {
@@ -176,6 +274,7 @@ impl Session {
             cursor: content.cursor,
             display_offset: content.display_offset,
             colors: *content.colors,
+            #[cfg(test)]
             mode: content.mode,
         })
     }
@@ -185,12 +284,51 @@ impl Session {
             return false;
         };
         term.resize(size);
-        let _ = self.sender.send(Msg::Resize(size.into()));
+        let _ = self.output.sender.send(Msg::Resize(size.into()));
+        true
+    }
+
+    pub fn key(&self, key: Key) -> bool {
+        // The foreground is the sole producer. Include the in-flight write
+        // in the count so a newly unlocked grid cannot let later text pass it.
+        let pending = self.pending.load(Ordering::Acquire);
+        if pending == 0
+            && let Some(mut term) = self.term.try_lock_unfair()
+        {
+            term.scroll_display(Scroll::Bottom);
+            let mode = *term.mode();
+            drop(term);
+            self.write(key.encode(mode));
+            return true;
+        }
+        if pending >= KEY_LIMIT || matches!(&key, Key::Bytes(bytes) if bytes.len() > KEY_BYTES) {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if self.keys.try_send(key).is_err() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    pub fn paste(&self, text: String) -> bool {
+        if self.pending.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mode = {
+            let Some(mut term) = self.term.try_lock_unfair() else {
+                return false;
+            };
+            term.scroll_display(Scroll::Bottom);
+            *term.mode()
+        };
+        self.write(crate::input::paste(text, mode));
         true
     }
 
     pub fn write(&self, input: Vec<u8>) {
-        let _ = self.sender.send(Msg::Input(input.into()));
+        self.output.write(input);
     }
 
     pub fn scroll(&self, scroll: Scroll) {
@@ -224,9 +362,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Dropping the handle detaches it. The loop releases its PTY on the reader
-        // thread after handling Shutdown, without waiting on the UI thread.
-        let _ = self.sender.send(Msg::Shutdown);
+        // Queue first. Dropping _shutdown then leaves a readable EOF even if
+        // the reader has not registered yet or the poll notification failed.
+        self.keys.close();
+        let _ = self.output.sender.send(Msg::Shutdown);
     }
 }
 
@@ -240,14 +379,19 @@ mod tests {
 
     use super::*;
 
-    const INITIAL: Size = Size {
+    #[cfg(unix)]
+    mod exit;
+    #[cfg(unix)]
+    mod paste;
+
+    pub(super) const INITIAL: Size = Size {
         rows: 8,
         columns: 60,
         cell_width: 8,
         cell_height: 16,
     };
 
-    fn await_condition(expected: &str, mut test: impl FnMut() -> bool) {
+    pub(super) fn await_condition(expected: &str, mut test: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(8);
         while !test() {
             assert!(Instant::now() < end, "timed out waiting for {expected}");
@@ -322,6 +466,23 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == "7 50")
             })
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_reader_releases_its_pty_while_the_tab_is_open() {
+        let shell = Shell::new("/bin/sh".into(), vec!["-c".into(), "exit 37".into()]);
+        let (session, events) = Session::open(Path::new("/"), INITIAL, Some(shell)).unwrap();
+        await_condition("shell status", || {
+            let Ok(Event::ChildExit(status)) = events.try_recv() else {
+                return false;
+            };
+            assert_eq!(status.code(), Some(37));
+            true
+        });
+        await_condition("reader to release its terminal", || {
+            Arc::strong_count(&session.term) == 1
         });
     }
 

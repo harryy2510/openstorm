@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,8 +12,11 @@ use super::Editor;
 
 pub(super) struct Formatting {
     version: u64,
+    selected: Option<(usize, usize, u64)>,
     cancel: Arc<AtomicBool>,
     save_to: Option<PathBuf>,
+    close: Option<Weak<u64>>,
+    close_only: bool,
     _task: Task<()>,
 }
 
@@ -28,7 +32,7 @@ struct Edit {
     chars: usize,
 }
 
-struct Formatted {
+pub(super) struct Formatted {
     edits: Vec<Edit>,
     anchor: (usize, usize),
     head: (usize, usize),
@@ -66,6 +70,10 @@ impl Editor {
         let rope = self.buffer.borrow().rope().clone();
         let version = self.buffer.borrow().version();
         let (anchor, head) = (self.anchor, self.head);
+        let selected = selection
+            .as_ref()
+            .filter(|_| language != Language::Json)
+            .map(|_| (anchor, head, self.edit_generation()));
         let cancel = Arc::new(AtomicBool::new(false));
         let work_cancel = cancel.clone();
         let work = cx.background_executor().spawn(async move {
@@ -82,8 +90,11 @@ impl Editor {
         self.format_error = None;
         self.formatting = Some(Formatting {
             version,
+            selected,
             cancel,
             save_to,
+            close: None,
+            close_only: false,
             _task: cx.spawn(async move |entity, cx| {
                 let result = work.await;
                 entity
@@ -93,6 +104,37 @@ impl Editor {
         });
         cx.notify();
         true
+    }
+
+    pub(super) fn bind_format_close(&mut self, accepted: &Rc<u64>, close_only: bool) {
+        if let Some(job) = &mut self.formatting
+            && job.save_to.is_some()
+        {
+            job.close = Some(Rc::downgrade(accepted));
+            job.close_only |= close_only;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_format(&mut self) {
+        self.held_format = Some(None);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_format(&mut self, cx: &mut Context<Self>) {
+        let result = self.held_format.take().unwrap().expect("format returned");
+        let cancel = self.formatting.as_ref().unwrap().cancel.clone();
+        self.finish_format(cancel, result, cx);
+    }
+
+    // Returning to the original endpoints must not revive an obsolete request.
+    pub(super) fn cancel_moved_format(&self) {
+        if let Some(job) = &self.formatting
+            && let Some((anchor, head, _)) = job.selected
+            && (anchor, head) != (self.anchor, self.head)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn cancel_edited_format(&mut self) {
@@ -115,15 +157,51 @@ impl Editor {
         else {
             return;
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(slot) = &mut self.held_format {
+            *slot = Some(result);
+            self.formatting = Some(job);
+            return;
+        }
         let save_to = job.save_to.clone();
+        let live = job
+            .close
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|accepted| **accepted == self.edit_generation());
         // An accepted split edit has no new version until its layout is ready.
         let pending = !self.input_order.borrow().is_empty();
+        let selection = (self.anchor, self.head, self.edit_generation());
         let current = !pending
+            && job.selected.is_none_or(|request| request == selection)
+            && (!job.close_only || live.is_some() || self.save_again)
             && job.version == self.buffer.borrow().version()
             && !cancel.load(Ordering::Relaxed);
         if current {
             match result {
-                Ok(result) => self.apply_format(result, cx),
+                Ok(mut result) => {
+                    // A JS selection produces at most one tightened replacement.
+                    // Check its record, deletion and insertion before opening a group.
+                    if job.selected.is_some()
+                        && let Some(edit) = result.edits.first_mut()
+                    {
+                        let pair = (edit.range.clone(), std::mem::take(&mut edit.text));
+                        let edits = std::slice::from_ref(&pair);
+                        let fits = self.buffer.borrow().replacements_fit_history(edits);
+                        edit.text = pair.1;
+                        if !fits {
+                            self.format_error = Some("Selection exceeds undo history".into());
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let generation = self.edit_generation();
+                    self.apply_format(result, cx);
+                    if save_to.is_some() {
+                        // Formatting is part of the accepted save, not new input.
+                        self.edit_generation.set(generation);
+                    }
+                }
                 Err(error) => self.format_error = Some(error),
             }
         }
@@ -132,9 +210,14 @@ impl Editor {
             if current {
                 // A formatting error must not prevent an explicit save of the source.
                 self.start_save(path, cx);
-            } else if pending || self.save_again {
-                self.save_again = false;
-                self.save(cx);
+            } else {
+                // Pending input restarts an ordinary format. A close response
+                // can only follow the generation that the user accepted.
+                if let Some(accepted) = live {
+                    self.close_again = Rc::downgrade(&accepted);
+                }
+                let explicit = std::mem::take(&mut self.save_again);
+                self.resume_save(explicit || (pending && job.close.is_none()), cx);
             }
         }
         cx.notify();
@@ -206,7 +289,12 @@ fn format(
         return Err(storm_format::FormatError::Cancelled.to_string());
     }
     let range = selection.clone().unwrap_or(0..rope.len_chars());
-    let source = rope.slice(range.clone());
+    let contextual = selection.is_some() && language != Language::Json;
+    let source = if contextual {
+        rope.slice(..)
+    } else {
+        rope.slice(range.clone())
+    };
     if source.len_bytes() > storm_format::MAX_FORMAT_BYTES {
         return Err(storm_format::FormatError::TooLarge {
             len: source.len_bytes(),
@@ -223,6 +311,24 @@ fn format(
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
     let source = source.to_string();
+    if contextual {
+        let bytes = rope.char_to_byte(range.start)..rope.char_to_byte(range.end);
+        let edit = storm_format::format_selection(&source, bytes, language, &options, cancel)
+            .map_err(|error| error.to_string())?;
+        let edits = edit
+            .into_iter()
+            .map(|edit| Edit {
+                range: rope.byte_to_char(edit.start)..rope.byte_to_char(edit.end),
+                chars: edit.text.chars().count(),
+                text: edit.text,
+            })
+            .collect::<Vec<_>>();
+        return Ok(Formatted {
+            anchor: (anchor, map_point(anchor, &edits, None)),
+            head: (head, map_point(head, &edits, None)),
+            edits,
+        });
+    }
     let formatted = storm_format::format_to_string(&source, language, &options, cancel)
         .map_err(|error| error.to_string())?;
     // Formatting a selected expression or statement must not insert a new line into the
@@ -250,6 +356,9 @@ fn format(
         edits,
     })
 }
+
+#[cfg(test)]
+mod selection_tests;
 
 #[cfg(test)]
 mod tests {

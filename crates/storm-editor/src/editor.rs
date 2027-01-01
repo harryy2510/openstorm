@@ -1,4 +1,4 @@
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -42,6 +42,8 @@ mod horizontal;
 mod ink;
 mod reformat;
 mod rows;
+#[cfg(all(feature = "scroll-work", test))]
+mod scroll_frame;
 #[cfg(all(feature = "scroll-work", test))]
 mod scroll_work_tests;
 mod structure;
@@ -365,13 +367,21 @@ pub struct Editor {
     /// A save is writing. Saves of one buffer never overlap, so the saved
     /// version follows the order of the writes on disk.
     saving: bool,
+    /// An actual disk write can replace the version Undo just restored.
+    writing: Option<u64>,
+    /// Shared by splits. Unlike a buffer version this never rewinds on Undo.
+    edit_generation: Rc<Cell<u64>>,
     /// Cmd+S was pressed while a save was writing: save again when it ends.
     save_again: bool,
+    /// A queued close response expires with its request or any newer edit.
+    close_again: std::rc::Weak<u64>,
     path_move_pending: bool,
     save_task: Option<Task<()>>,
     save_error: Option<String>,
     format_on_save: bool,
     formatting: Option<Formatting>,
+    #[cfg(any(test, feature = "test-support"))]
+    held_format: Option<Option<Result<reformat::Formatted, String>>>,
     format_error: Option<String>,
     /// Syntax colors, for a path with a known language.
     highlighter: Option<Highlighter>,
@@ -386,6 +396,8 @@ pub struct Editor {
     scroll_control: bool,
     #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
+    #[cfg(all(feature = "scroll-work", test))]
+    observation: Option<scroll_frame::Observer>,
     #[cfg(test)]
     palettes: Option<highlight_return::Palettes>,
     #[cfg(test)]
@@ -492,12 +504,17 @@ impl Editor {
             focus_handle: cx.focus_handle(),
             saver: Rc::new(write_snapshot),
             saving: false,
+            writing: None,
+            edit_generation: Rc::default(),
             save_again: false,
+            close_again: std::rc::Weak::new(),
             path_move_pending: false,
             save_task: None,
             save_error: None,
             format_on_save: false,
             formatting: None,
+            #[cfg(any(test, feature = "test-support"))]
+            held_format: None,
             format_error: None,
             highlighter,
             viewport: RefCell::default(),
@@ -510,6 +527,8 @@ impl Editor {
             scroll_control: false,
             #[cfg(feature = "scroll-work")]
             work: None,
+            #[cfg(all(feature = "scroll-work", test))]
+            observation: None,
             #[cfg(test)]
             palettes: None,
             #[cfg(test)]
@@ -531,6 +550,7 @@ impl Editor {
         cx.new(|cx| {
             let mut view = Self::with_document(self.buffer.clone(), self.path.clone(), cx);
             view.save_owner = Some(owner);
+            view.edit_generation = self.edit_generation.clone();
             view.input_order = self.input_order.clone();
             view.anchor = self.anchor;
             view.head = self.head;
@@ -652,14 +672,27 @@ impl Editor {
 
     /// Whether a save is writing or waiting for accepted input.
     pub fn is_saving(&self) -> bool {
-        self.saving || self.save_after_input
+        self.saving || self.save_after_input || self.close_again.strong_count() != 0
     }
 
     /// Check the document owner, including edits still waiting on a split's layout.
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
         let queued = |view: &Entity<Editor>| view.read(cx).queued_edit;
         let pending = self.pending_splits.iter().any(queued);
-        self.buffer.borrow().is_modified() || self.queued_edit || pending
+        let buffer = self.buffer.borrow();
+        let writing_other = self.writing.is_some_and(|v| v != buffer.version());
+        buffer.is_modified() || writing_other || self.queued_edit || pending
+    }
+
+    /// Identifies the input accepted by a close prompt, including queued edits.
+    pub fn edit_generation(&self) -> u64 {
+        self.edit_generation.get()
+    }
+
+    fn record_edit(&self) {
+        if !self.replaying {
+            self.edit_generation.set(self.edit_generation.get() + 1);
+        }
     }
 
     fn waiting_for_input(&self) -> bool {
@@ -669,6 +702,23 @@ impl Editor {
     /// Why the last save failed, until a save succeeds.
     pub fn save_error(&self) -> Option<&str> {
         self.save_error.as_deref()
+    }
+
+    /// Suspend a mounted test's write before running the normal saver and observers.
+    #[cfg(feature = "test-support")]
+    pub fn before_write<F>(&mut self, gate: impl Fn() -> F + 'static)
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let saver = Rc::clone(&self.saver);
+        self.saver = Rc::new(move |snapshot, path| {
+            let wait = gate();
+            let write = saver(snapshot, path);
+            Box::pin(async move {
+                wait.await?;
+                write.await
+            })
+        });
     }
 
     /// Observe the exact snapshot after a successful disk write, on the save worker.
@@ -906,6 +956,11 @@ impl Editor {
             self.publish_document(DocumentChange::Edit(edit), cx);
         }
         if let Some(range) = changed {
+            // Shared views already publish each edit through publish_document.
+            if !shared && self.emit_text_changes {
+                cx.emit(TextChanged::Edit);
+            }
+            self.record_edit();
             self.horizontal.finish_edit(self.buffer.borrow().rope());
             self.set_caret(range.end, cx);
         }
@@ -1005,6 +1060,7 @@ impl Editor {
         if !extend {
             self.anchor = self.head;
         }
+        self.cancel_moved_format();
     }
 
     /// Scrolls the least that shows the caret's line.
@@ -1062,6 +1118,9 @@ impl Editor {
             ),
             _ => false,
         };
+        if edit {
+            self.record_edit();
+        }
         self.input.push_back(input);
         if !first && (!edit || self.queued_edit) {
             return;
@@ -1081,8 +1140,9 @@ impl Editor {
     }
 
     fn finish_input(&mut self, cx: &mut Context<Self>) {
-        if !self.waiting_for_input() && std::mem::take(&mut self.save_after_input) {
-            self.save(cx);
+        if !self.waiting_for_input() {
+            let save = std::mem::take(&mut self.save_after_input);
+            self.resume_save(save, cx);
         }
         cx.notify();
     }
@@ -1292,6 +1352,7 @@ impl Editor {
         } else {
             return;
         }
+        self.cancel_moved_format();
         self.goal_column = None;
         self.reveal_caret();
         self.sync_horizontal(cx);
@@ -1473,9 +1534,12 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Range<usize> {
+        let changed = !range.is_empty() || !text.is_empty();
+        if changed {
+            self.record_edit();
+        }
         let mut buffer = self.buffer.borrow_mut();
         let track = self.document_changes.is_some() || self.horizontal.has_index();
-        let changed = !range.is_empty() || !text.is_empty();
         let record = changed && (self.highlighter.is_some() || track);
         let coordinates = record.then(|| {
             let syntax = text_edit(buffer.rope(), range.clone(), text);
@@ -1527,9 +1591,14 @@ impl Editor {
             return;
         };
         let regions = regions.as_deref().unwrap_or(std::slice::from_ref(&visible));
+        let mut retained = false;
         if let Some(output) = output {
             match highlighter.finish_visible(output, buffer.rope(), regions) {
                 Delivery::Accepted => {
+                    #[cfg(all(feature = "scroll-work", test))]
+                    if let Some(observer) = &mut self.observation {
+                        observer.accept(highlighter.scroll_coverage());
+                    }
                     #[cfg(feature = "scroll-work")]
                     if let Some(probe) = &self.work {
                         probe.job(true);
@@ -1538,13 +1607,7 @@ impl Editor {
                     self.viewport.take();
                     cx.notify();
                 }
-                Delivery::Retained => {
-                    // There will be no redraw to restart queries waiting for the tree.
-                    drop(buffer);
-                    self.sync_brackets(false, cx);
-                    self.sync_fold(cx);
-                    return;
-                }
+                Delivery::Retained => retained = true,
                 Delivery::Disabled => {
                     self.viewport.take();
                     cx.notify();
@@ -1552,8 +1615,13 @@ impl Editor {
                 Delivery::Stale => {}
             }
         }
-        let job = highlighter.request_regions(buffer.rope(), regions);
-        let Some(job) = job else {
+        // Partial coverage needs a follow-up even though we skipped the redraw.
+        let Some(job) = highlighter.request_regions(buffer.rope(), regions) else {
+            if retained {
+                drop(buffer);
+                self.sync_brackets(false, cx);
+                self.sync_fold(cx);
+            }
             return;
         };
         drop(buffer);
@@ -1561,6 +1629,10 @@ impl Editor {
         if let Some(palettes) = &self.palettes {
             let incremental = job.incremental_edit();
             palettes.incremental.borrow_mut().push(incremental);
+        }
+        #[cfg(all(feature = "scroll-work", test))]
+        if let Some(observer) = &mut self.observation {
+            observer.launched += 1;
         }
         let work = cx.background_executor().spawn(async move { job.run() });
         #[cfg(feature = "scroll-work")]
@@ -1648,8 +1720,7 @@ impl Editor {
 
     fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.secondary.clear();
-        self.head = offset.min(self.buffer.borrow().len_chars());
-        self.anchor = self.head;
+        self.set_head(offset, false);
         self.after_change(cx);
     }
 
@@ -1744,6 +1815,20 @@ impl Editor {
         self.start_save(path, cx);
     }
 
+    /// Keep the returned input generation alive while closing this owner.
+    /// A close response must never redirect a queued write to newer input.
+    pub fn save_for_close(&mut self, cx: &mut Context<Self>) -> Rc<u64> {
+        let accepted = Rc::new(self.edit_generation());
+        if self.saving && self.writing.is_none() {
+            // Join the formatter without requesting another ordinary Save.
+            self.bind_format_close(&accepted, false);
+        } else {
+            self.close_again = Rc::downgrade(&accepted);
+            self.resume_save(false, cx);
+        }
+        accepted
+    }
+
     /// Keeps a save from writing the old path while the project moves this document.
     pub fn begin_path_move(&mut self) {
         debug_assert!(self.save_owner.is_none() && !self.saving && !self.path_move_pending);
@@ -1772,6 +1857,7 @@ impl Editor {
         self.save_again = false;
         let snapshot = self.buffer.borrow_mut().snapshot();
         let version = snapshot.version();
+        self.writing = Some(version);
         let write = cx.background_executor().spawn((self.saver)(snapshot, path));
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = write.await;
@@ -1782,6 +1868,7 @@ impl Editor {
 
     fn finish_save(&mut self, version: u64, result: io::Result<()>, cx: &mut Context<Self>) {
         self.saving = false;
+        self.writing = None;
         match result {
             Ok(()) => {
                 self.buffer.borrow_mut().mark_saved(version);
@@ -1792,11 +1879,28 @@ impl Editor {
                 self.save_error = Some(error.to_string());
             }
         }
-        if self.save_again {
-            self.save(cx);
-        }
+        let save = std::mem::take(&mut self.save_again);
+        self.resume_save(save, cx);
         self.publish_document(DocumentChange::Save, cx);
         cx.notify();
+    }
+
+    fn resume_save(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if self.saving || self.waiting_for_input() {
+            if explicit {
+                self.save(cx);
+            }
+            return;
+        }
+        let close = std::mem::take(&mut self.close_again)
+            .upgrade()
+            .filter(|accepted| **accepted == self.edit_generation());
+        if explicit || close.is_some() {
+            self.save(cx);
+            if let Some(accepted) = close {
+                self.bind_format_close(&accepted, !explicit);
+            }
+        }
     }
 
     #[cfg(feature = "scroll-work")]
@@ -2175,6 +2279,8 @@ struct PreparedViewport {
 
 /// Everything the paint step needs, shaped during prepaint.
 struct Frame {
+    #[cfg(all(feature = "scroll-work", test))]
+    prepared: Option<scroll_frame::Prepared>,
     #[cfg(feature = "scroll-work")]
     work: Option<Probe>,
     layout: Layout,
@@ -2281,6 +2387,8 @@ impl Editor {
 /// one run and coloring the glyphs at paint time keeps the cost of a line to one shape, cached
 /// by its text alone.
 struct ColoredLine {
+    #[cfg(all(feature = "scroll-work", test))]
+    trace: Option<scroll_frame::Trace>,
     #[cfg(test)]
     text: String,
     layout: Arc<LineLayout>,
@@ -2359,6 +2467,11 @@ impl Editor {
 
         let theme = syntax_theme(appearance);
 
+        #[cfg(all(feature = "scroll-work", test))]
+        let mut prepared = self
+            .observation
+            .as_ref()
+            .map(|observer| observer.prepare(self.bounds, &layout, window));
         let mut lines = Vec::with_capacity(visible.len());
         let mut inlay_hints = Vec::new();
         let hints = self.current_hints();
@@ -2379,6 +2492,9 @@ impl Editor {
         // Keep one viewport, without retaining a rope snapshot across edits.
         let plain = !folded && !self.wrap.enabled && self.left == 0;
         let reusable = plain && self.horizontal.origins.is_empty();
+        // Prepared scroll evidence traces every row, so each frame shapes its own.
+        #[cfg(all(feature = "scroll-work", test))]
+        let reusable = reusable && prepared.is_none();
         let style = RowStyle {
             window: window.window_handle(),
             appearance,
@@ -2438,6 +2554,8 @@ impl Editor {
                 run[0].len = text.len();
                 run[0].color = colors.text;
                 let shaped = Rc::new(ColoredLine {
+                    #[cfg(all(feature = "scroll-work", test))]
+                    trace: prepared.as_mut().map(|sample| sample.shape(line, &text)),
                     layout: text_system.layout_line(text.as_str(), font_size, &run, None),
                     colors: line_colors,
                     #[cfg(test)]
@@ -2588,6 +2706,8 @@ impl Editor {
             ))
         });
         Frame {
+            #[cfg(all(feature = "scroll-work", test))]
+            prepared,
             #[cfg(feature = "scroll-work")]
             work: self.work.clone(),
             view: self.view_probe.clone().map(|probe| {
@@ -2645,6 +2765,10 @@ fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
+    #[cfg(all(feature = "scroll-work", test))]
+    if frame.prepared.as_ref().is_some_and(|s| s.deliver) {
+        entity.update(cx, scroll_work_tests::release);
+    }
     #[cfg(feature = "scroll-work")]
     let painting = Probe::time(&frame.work, Phase::Paint);
     #[cfg(test)]
@@ -2666,6 +2790,8 @@ fn paint(
         }
     });
     let Frame {
+        #[cfg(all(feature = "scroll-work", test))]
+            prepared: mut captured,
         #[cfg(feature = "scroll-work")]
             work: _,
         layout,
@@ -2760,7 +2886,10 @@ fn paint(
         }
         let gutter_right = layout.fold_marker_span().start;
         for (line, text, number) in lines.iter() {
-            let y = px(layout.line_y(*line));
+            let line = *line;
+            let y = px(layout.line_y(line));
+            #[cfg(all(feature = "scroll-work", test))]
+            let gutter = number.as_ref().map(|n| n.text.parse::<usize>().unwrap());
             if let Some(number) = number {
                 let number_x = px(gutter_right) - number.width();
                 report(number.paint(
@@ -2784,6 +2913,10 @@ fn paint(
                 view = None;
                 report(Err(error));
             }
+            #[cfg(all(feature = "scroll-work", test))]
+            if let Some(sample) = &mut captured {
+                sample.row(line, &**text, gutter);
+            }
         }
         for (position, hint) in inlay_hints {
             report(hint.paint(
@@ -2804,6 +2937,10 @@ fn paint(
     });
     #[cfg(feature = "scroll-work")]
     drop(painting);
+    #[cfg(all(feature = "scroll-work", test))]
+    if let Some(sample) = captured {
+        sample.finish(bounds);
+    }
     if let Some((probe, painted)) = probe {
         probe(painted);
     }
@@ -2857,6 +2994,10 @@ fn paint_colored(
                 window.paint_emoji(at, run.font_id, glyph.id, layout.font_size)?;
             } else {
                 window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color)?;
+            }
+            #[cfg(all(feature = "scroll-work", test))]
+            if let Some(trace) = &line.trace {
+                trace.glyph(glyph.index, at, color);
             }
         }
     }
@@ -5502,6 +5643,134 @@ mod tests {
         });
     }
 
+    struct ExpectedRun {
+        text: &'static str,
+        bytes: Range<usize>,
+        kind: TokenKind,
+        light: u32,
+        dark: u32,
+    }
+
+    fn assert_syntax_run(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        row: usize,
+        expected: &ExpectedRun,
+    ) {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let line = editor.styled_line(row, 200);
+            assert_eq!(line.text, expected.text);
+            assert_eq!(line.kind_at(expected.bytes.start), Some(expected.kind));
+            for (appearance, hex) in [
+                (WindowAppearance::Light, expected.light),
+                (WindowAppearance::Dark, expected.dark),
+            ] {
+                let frame = editor.frame(editor.bounds.origin, appearance, true, window);
+                let (_, line, _) = frame.lines.iter().find(|(n, _, _)| *n == row).unwrap();
+                let mut start = 0;
+                let mut runs = line.colors.iter().map(|&(len, color)| {
+                    let bytes = start..start + len;
+                    start += len;
+                    (bytes, color)
+                });
+                assert!(runs.any(|run| run == (expected.bytes.clone(), rgb(hex).into())));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn syntax_editor_paint(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (path, original, comment, edited) in [
+            (
+                "index.Htm",
+                ExpectedRun {
+                    text: "<br/>",
+                    bytes: 1..3,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+                "<!--old-->",
+                ExpectedRun {
+                    text: "<img/>",
+                    bytes: 1..4,
+                    kind: TokenKind::Tag,
+                    light: 0x116329,
+                    dark: 0xe06c75,
+                },
+            ),
+            (
+                "main.ScSs",
+                ExpectedRun {
+                    text: ".box {}",
+                    bytes: 1..4,
+                    kind: TokenKind::Property,
+                    light: 0x0550ae,
+                    dark: 0x82aaff,
+                },
+                "/*old*/",
+                ExpectedRun {
+                    text: "@include box;",
+                    bytes: 0..8,
+                    kind: TokenKind::Keyword,
+                    light: 0x8250df,
+                    dark: 0xc678dd,
+                },
+            ),
+        ] {
+            let text = format!("{}\n", original.text).repeat(600);
+            let (editor, window) = open(cx, &text, Some(path.into()));
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &original);
+
+            // Hold a successful result until the next edit, so cancellation
+            // cannot mask a missing version check.
+            let work = editor.update(window, |editor, cx| {
+                editor.replace(0..original.text.len(), comment, cx);
+                let rope = editor.buffer().rope().clone();
+                let highlighter = editor.highlighter.as_mut().unwrap();
+                let job = highlighter.request(&rope, 0..1).unwrap();
+                cx.background_executor().spawn(async move { job.run() })
+            });
+            let output = work.await;
+            let before = dropped_results(&editor, window);
+            editor.update(window, |editor, cx| {
+                editor.replace(0..comment.len(), edited.text, cx);
+                let spans = editor.highlighter.as_ref().unwrap().spans().to_vec();
+                editor.finish_highlight(output, cx);
+                let highlighter = editor.highlighter.as_ref().unwrap();
+                assert_eq!(highlighter.dropped(), before + 1);
+                assert_eq!(highlighter.cancelled(), 0);
+                assert_eq!(highlighter.spans(), spans);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+            window.simulate_keystrokes("cmd-z");
+            run_highlights(&editor, window);
+            let old = ExpectedRun {
+                text: comment,
+                bytes: 0..comment.len(),
+                kind: TokenKind::Comment,
+                light: 0x6a737d,
+                dark: 0x8b93a1,
+            };
+            assert_syntax_run(&editor, window, 0, &old);
+            window.simulate_keystrokes("shift-cmd-z");
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 0, &edited);
+
+            let token = &original.text[original.bytes.clone()];
+            assert_eq!(kind_in(&editor, window, 400, token), None);
+            editor.update(window, |editor, cx| {
+                editor.scroll_by(400. * f64::from(editor.metrics.line_height), cx);
+            });
+            run_highlights(&editor, window);
+            assert_syntax_run(&editor, window, 400, &original);
+        }
+    }
+
     #[gpui_kit::test]
     fn visible_lines_get_keyword_and_string_colors(cx: &mut TestAppContext) {
         cx.update(crate::init);
@@ -5939,6 +6208,36 @@ mod tests {
         assert!(!running, "the follow-up reparse for the latest text ended");
         assert_eq!(state(&editor, cx).0, "let a = 't';\n");
         assert_eq!(kind_in(&editor, cx, 0, "'t'"), Some(TokenKind::String));
+    }
+
+    #[gpui_kit::test]
+    fn unsplit_history_emits_once_per_successful_group(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = open(cx, "ab", None);
+        view.update(cx, |editor, cx| {
+            let source = editor.buffer().rope().clone();
+            let edits = vec![(0..1, "x".into()), (1..2, "y".into())];
+            assert!(editor.apply_replacements(&source, edits, cx));
+            editor.enable_text_changes();
+        });
+        let count = Rc::new(Cell::new(0));
+        let seen = count.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TextChanged, _| {
+                assert!(matches!(event, TextChanged::Edit));
+                seen.set(seen.get() + 1);
+            })
+        });
+        for (key, text, expected) in [
+            ("cmd-z", "ab", 1),
+            ("cmd-z", "ab", 1),
+            ("shift-cmd-z", "xy", 2),
+            ("shift-cmd-z", "xy", 2),
+        ] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(state(&view, cx).0, text);
+            assert_eq!(count.get(), expected);
+        }
     }
 
     #[gpui_kit::test]

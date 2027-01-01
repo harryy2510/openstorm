@@ -87,8 +87,14 @@ struct DebugPanel {
     adapter: Option<PathBuf>,
     browser: Option<PathBuf>,
     session: Option<DebugSession>,
+    launch_id: u64,
+    #[cfg(test)]
+    hold_refresh: bool,
     state: DebugState,
     watches: Vec<String>,
+    watch_revision: u64,
+    #[cfg(test)]
+    watch_paint: watch_paint::Probe,
     error: Option<String>,
     pending_breakpoints: Option<Breakpoints>,
     task: Option<Task<()>>,
@@ -107,11 +113,17 @@ impl DebugPanel {
             adapter: env::var_os("OPENSTORM_JS_DEBUG").map(PathBuf::from),
             browser: env::var_os("OPENSTORM_CHROME").map(PathBuf::from),
             session: None,
+            launch_id: 0,
+            #[cfg(test)]
+            hold_refresh: false,
             state: DebugState {
                 status: DebugStatus::Stopped,
                 ..DebugState::default()
             },
             watches: Vec::new(),
+            watch_revision: 0,
+            #[cfg(test)]
+            watch_paint: watch_paint::Probe::default(),
             error: None,
             pending_breakpoints: None,
             task: None,
@@ -136,6 +148,7 @@ impl DebugPanel {
             );
             return;
         }
+        self.launch_id += 1;
         self.state = DebugState::default();
         self.error = None;
         self.pending_breakpoints = None;
@@ -193,13 +206,21 @@ impl DebugPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(mut state) = self
+        #[cfg(test)]
+        if self.hold_refresh {
+            return;
+        }
+        let Some(state) = self
             .session
             .as_ref()
             .and_then(|session| session.changes_since(Some(self.state.revision)))
         else {
             return;
         };
+        self.apply_snapshot(state, cx);
+    }
+
+    fn apply_snapshot(&mut self, mut state: DebugState, cx: &mut Context<Self>) {
         if self.state.status == DebugStatus::Starting
             && let DebugStatus::Failed(message) = &mut state.status
         {
@@ -219,7 +240,9 @@ impl DebugPanel {
         {
             self.navigated = state.pause_revision;
             self.set_tab(Tab::Variables, cx);
-            cx.emit(frame.clone());
+            if frame.disk_path().is_some() && frame.line > 0 {
+                cx.emit(frame.clone());
+            }
         }
         if matches!(state.status, DebugStatus::Stopped | DebugStatus::Failed(_)) {
             self.session = None;
@@ -232,7 +255,12 @@ impl DebugPanel {
 
     fn send(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            self.error = session.send(command).err().map(|error| error.to_string());
+            self.error = if let DebugCommand::Watch(watches) = command {
+                self.watch_revision = session.select_watches(watches);
+                None
+            } else {
+                session.send(command).err().map(|error| error.to_string())
+            };
             cx.notify();
         } else if self.task.is_some()
             && let DebugCommand::SetBreakpoints(breakpoints) = command
@@ -242,8 +270,15 @@ impl DebugPanel {
     }
 
     fn step(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
-        if self.state.status == DebugStatus::Paused && !self.stopping {
-            self.send(command, cx);
+        if self.state.status == DebugStatus::Paused
+            && !self.stopping
+            && let Some(session) = &self.session
+        {
+            self.error = session
+                .send_at_pause(command, self.state.pause_revision)
+                .err()
+                .map(|error| error.to_string());
+            cx.notify();
         }
     }
 
@@ -295,6 +330,20 @@ impl DebugPanel {
         }
     }
 
+    fn watch_text(&self, index: usize) -> Option<String> {
+        let expression = self.watches.get(index)?;
+        if self.state.watch_revision == self.watch_revision
+            && let Some(row) = self
+                .state
+                .watches
+                .iter()
+                .find(|row| &row.name == expression)
+        {
+            return Some(format!("{expression} = {}", row.value));
+        }
+        Some(expression.clone())
+    }
+
     fn row(&self, index: usize, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         let row = div()
             .h(px(20.))
@@ -304,19 +353,18 @@ impl DebugPanel {
         let row = match self.tab {
             Tab::Variables => {
                 let value = self.state.variables.get(index)?;
-                row.child(format!("{} = {}", value.name, value.value))
+                let text = format!("{} = {}", value.name, value.value);
+                #[cfg(test)]
+                let text = self.watch_paint.child(index, text);
+                row.child(text)
             }
             Tab::Watches => {
-                let expression = self.watches.get(index)?.clone();
-                let value = self
-                    .state
-                    .watches
-                    .iter()
-                    .find(|value| value.name == expression);
-                row.flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().cursor_pointer().child("×").on_mouse_down(
+                let text = self.watch_text(index)?;
+                let remove = div()
+                    .debug_selector(|| format!("remove-watch-{index}"))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |panel, _, _, cx| {
                             if index < panel.watches.len() {
@@ -325,11 +373,11 @@ impl DebugPanel {
                                 cx.notify();
                             }
                         }),
-                    ))
-                    .child(value.map_or_else(
-                        || expression.clone(),
-                        |value| format!("{} = {}", expression, value.value),
-                    ))
+                    );
+                #[cfg(test)]
+                let text = self.watch_paint.child(index, text);
+                let content = row.flex().gap_2().items_center();
+                content.child(remove).child(text)
             }
             Tab::Stack => {
                 let frame = self.state.frames.get(index)?.clone();
@@ -337,10 +385,24 @@ impl DebugPanel {
                     || frame.name.clone(),
                     |path| format!("{} · {}:{}", frame.name, path.display(), frame.line),
                 );
-                row.child(label).cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
-                )
+                let label = if frame.is_adapter_source() {
+                    format!("Adapter source unavailable · {label}")
+                } else {
+                    label
+                };
+                #[cfg(test)]
+                let label = self.watch_paint.child(index, label);
+                #[cfg(test)]
+                let row = row.debug_selector(|| format!("stack-{index}"));
+                let row = row.child(label);
+                if frame.disk_path().is_some() && frame.line > 0 {
+                    row.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| cx.emit(frame.clone())),
+                    )
+                } else {
+                    row
+                }
             }
             Tab::Console => row.child(self.state.console.get(index)?.to_string()),
         };
@@ -372,6 +434,7 @@ impl Render for DebugPanel {
                 .child(label)
         };
         let paused = self.state.status == DebugStatus::Paused && !self.stopping;
+        let displayed = (self.launch_id, self.state.pause_revision);
         let controls = [
             ("Continue", DebugCommand::Resume),
             ("Step Over", DebugCommand::StepOver),
@@ -381,10 +444,16 @@ impl Render for DebugPanel {
         .into_iter()
         .map(|(label, command)| {
             if paused {
-                button(label).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _, _, cx| panel.step(command.clone(), cx)),
-                )
+                button(label)
+                    .debug_selector(|| format!("debug-{label}"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, _, _, cx| {
+                            if displayed == (panel.launch_id, panel.state.pause_revision) {
+                                panel.step(command.clone(), cx);
+                            }
+                        }),
+                    )
             } else {
                 button(label).text_color(colors.muted)
             }
@@ -510,7 +579,7 @@ impl MainWindow {
         }
         let panel = cx.new(|_| DebugPanel::new());
         let events = cx.subscribe(&panel, |view, _, frame: &SourceFrame, cx| {
-            if let Some(path) = frame.path().filter(|path| path.is_absolute())
+            if let Some(path) = frame.disk_path()
                 && let Some(line) = frame.line.checked_sub(1)
             {
                 let position = Position::new(line, frame.column.saturating_sub(1));
@@ -692,7 +761,25 @@ impl MainWindow {
         } else {
             return;
         }
-        self.debug_gutter(&path, cx);
+        self.publish_breakpoints(&path, cx);
+    }
+
+    pub(super) fn move_breakpoints(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        // Both Move File and Undo commit here. A closed destination can still
+        // have markers. Removing first keeps the union within both limits.
+        let selected = &mut self.debug.breakpoints;
+        if let Some(lines) = selected.remove(from) {
+            selected.entry(to.to_owned()).or_default().extend(lines);
+        } else if !selected.contains_key(to) {
+            return;
+        }
+        // A missing destination was filtered out at launch. Submit it now
+        // even if all the selected lines came from that closed document.
+        self.publish_breakpoints(to, cx);
+    }
+
+    fn publish_breakpoints(&self, path: &Path, cx: &mut Context<Self>) {
+        self.debug_gutter(path, cx);
         if let Some((panel, _)) = &self.debug.panel {
             let breakpoints = self.debug.breakpoints.clone();
             panel.update(cx, |panel, cx| {
@@ -837,4 +924,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod moves;
+#[cfg(test)]
 mod selection;
+#[cfg(test)]
+mod watch_paint;

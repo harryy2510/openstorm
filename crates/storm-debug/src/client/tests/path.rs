@@ -157,6 +157,27 @@ fn debug_path_isolation() {
 }
 
 #[test]
+fn debug_path_inherited_stdio() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let holder = Project::new(&root, "holder");
+    let peer = Project::new(&root, "peer");
+    fs::write(holder.root.join("hold"), []).unwrap();
+    fs::write(peer.root.join("share"), []).unwrap();
+
+    let other = holder.start(holder.node(), true);
+    let storage = holder.ready(&other, &holder.path);
+    let session = peer.start(peer.node(), true);
+    let private = peer.ready(&session, &peer.path);
+    snapshot(&other, |state| {
+        let retained = |entry: &Arc<str>| entry.as_ref() == "retained";
+        state.console.iter().any(retained)
+    });
+    peer.finish(session, &private, false);
+    holder.finish(other, &storage, true);
+}
+
+#[test]
 fn debug_launch_arguments() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
