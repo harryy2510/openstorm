@@ -23,6 +23,7 @@ pub use config::{
     CONFIG_NAMES, ConfigError, MAX_CONFIG_BYTES, find_config, load_config, options_from_json,
 };
 pub use edits::{Edit, apply_edits, minimal_edits};
+pub use js::selection::format_selection;
 pub use language::Language;
 pub use options::{
     ArrowParens, EndOfLine, FormatOptions, IndentStyle, MAX_PRINT_WIDTH, MAX_TAB_WIDTH,

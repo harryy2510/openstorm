@@ -110,14 +110,26 @@ pub struct SourceFrame {
 }
 
 impl SourceFrame {
+    /// Display metadata. A positive DAP sourceReference overrides even an absolute path.
     pub fn path(&self) -> Option<&Path> {
         self.source.path.as_deref()
+    }
+
+    pub fn is_adapter_source(&self) -> bool {
+        self.source.source_reference > 0
+    }
+
+    pub fn disk_path(&self) -> Option<&Path> {
+        self.path()
+            .filter(|path| !self.is_adapter_source() && path.is_absolute())
     }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Source {
     path: Option<PathBuf>,
+    #[serde(default, rename = "sourceReference")]
+    source_reference: i64,
 }
 
 #[derive(Clone, Debug)]
