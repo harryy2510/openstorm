@@ -1736,6 +1736,7 @@ Start T198, T199 and T200 in parallel from main. Each owns a separate module and
   - `navigation_reload_fallback` holds an empty local result across replacement and verifies no request with the old byte offset reaches the server. Separately hold a completed member response before publication, replace the source, then release it. Reject stale definitions and references, including empty results. Keep current UTF-16 navigation, cancellation by a newer request and the existing result limits. Avoid full-text equality on the main thread.
 
 ### T200 Open Node ES module stack frames from Run
+- status: done
 - status: blocked
 - needs: T54, T98
 - crates: storm-run (session.rs and tests), storm-app (run_panel.rs and its tests), Cargo.lock if needed
