@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 mod discovery;
 #[cfg(test)]
+mod discovery_cancel;
+#[cfg(test)]
 mod frame_fields;
 #[cfg(test)]
 mod name_groups;
@@ -111,7 +113,7 @@ struct VitestManifest {
     version: String,
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+fn read_json_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_JSON_BYTES as u64 + 1)
@@ -121,7 +123,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
             "JSON file exceeds the run configuration size limit",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(bytes)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_slice(&read_json_bytes(path)?).map_err(io::Error::other)
+}
+
+fn read_manifest(path: &Path) -> io::Result<Manifest> {
+    let bytes = read_json_bytes(path)?;
+    // npm accepts one leading UTF-8 BOM. It still counts toward the raw size limit.
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(json).map_err(io::Error::other)
 }
 
 fn checked_relative(path: &Path) -> io::Result<()> {
@@ -147,36 +160,64 @@ fn within(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn lockfile_manager(directory: &Path) -> Option<PackageManager> {
-    [
-        ("pnpm-workspace.yaml", PackageManager::Pnpm),
-        ("pnpm-lock.yaml", PackageManager::Pnpm),
-        ("bun.lock", PackageManager::Bun),
-        ("bun.lockb", PackageManager::Bun),
-        ("package-lock.json", PackageManager::Npm),
-        ("npm-shrinkwrap.json", PackageManager::Npm),
-        ("yarn.lock", PackageManager::Yarn),
-    ]
-    .into_iter()
-    .find_map(|(name, manager)| directory.join(name).is_file().then_some(manager))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Walked,
+    Ancestor,
+    Probe,
+    Script,
+    Candidate,
+    Sort,
+    Comparison,
+    Publish,
+}
+
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Run discovery cancelled",
+        ));
+    }
+    Ok(())
 }
 
 fn manager_for(
     root: &Path,
     directory: &Path,
     manifests: &BTreeMap<PathBuf, Manifest>,
-) -> PackageManager {
-    directory
-        .ancestors()
-        .take_while(|path| path.starts_with(root))
-        .find_map(|path| {
-            manifests
-                .get(path)
-                .and_then(|manifest| manifest.manager.as_deref())
-                .and_then(|value| PackageManager::named(value.split('@').next().unwrap_or(value)))
-                .or_else(|| lockfile_manager(path))
-        })
-        .unwrap_or_default()
+    cancel: &AtomicBool,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<PackageManager> {
+    let ancestors = directory.ancestors();
+    for path in ancestors.take_while(|path| path.starts_with(root)) {
+        check_cancel(cancel)?;
+        let declared = manifests
+            .get(path)
+            .and_then(|manifest| manifest.manager.as_deref())
+            .and_then(|value| PackageManager::named(value.split('@').next().unwrap_or(value)));
+        observe(Step::Ancestor);
+        if let Some(manager) = declared {
+            return Ok(manager);
+        }
+        for (name, manager) in [
+            ("pnpm-workspace.yaml", PackageManager::Pnpm),
+            ("pnpm-lock.yaml", PackageManager::Pnpm),
+            ("bun.lock", PackageManager::Bun),
+            ("bun.lockb", PackageManager::Bun),
+            ("package-lock.json", PackageManager::Npm),
+            ("npm-shrinkwrap.json", PackageManager::Npm),
+            ("yarn.lock", PackageManager::Yarn),
+        ] {
+            check_cancel(cancel)?;
+            let found = path.join(name).is_file();
+            observe(Step::Probe);
+            if found {
+                return Ok(manager);
+            }
+        }
+    }
+    Ok(PackageManager::default())
 }
 
 fn is_node_file(path: &Path) -> bool {
@@ -194,6 +235,15 @@ fn is_node_file(path: &Path) -> bool {
 }
 
 pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
+    scan(root, cancel, MAX_CANDIDATES, &mut |_| {})
+}
+
+fn scan(
+    root: &Path,
+    cancel: &AtomicBool,
+    limit: usize,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<Discovery> {
     let root = root.canonicalize()?;
     if !root.is_dir() {
         return Err(invalid("The run project must be a directory"));
@@ -210,13 +260,8 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
         })
         .build();
     for (visited, entry) in walker.enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Run discovery cancelled",
-            ));
-        }
-        if visited == MAX_CANDIDATES {
+        check_cancel(cancel)?;
+        if visited == limit {
             truncated = true;
             break;
         }
@@ -227,7 +272,7 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
         let path = entry.path();
         if path.file_name() == Some(OsStr::new("package.json")) {
             if let Some(directory) = path.parent()
-                && let Ok(manifest) = read_json(path)
+                && let Ok(manifest) = read_manifest(path)
             {
                 manifests.insert(directory.to_path_buf(), manifest);
             }
@@ -241,16 +286,20 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
             });
         }
     }
+    observe(Step::Walked);
     for (directory, manifest) in &manifests {
-        let manager = manager_for(&root, directory, &manifests);
+        let manager = manager_for(&root, directory, &manifests, cancel, observe)?;
         let cwd = directory
             .strip_prefix(&root)
             .expect("walked project descendant");
-        for script in manifest
-            .scripts
-            .keys()
-            .filter(|script| valid_script(script))
-        {
+        for script in manifest.scripts.keys() {
+            check_cancel(cancel)?;
+            let valid = valid_script(script);
+            observe(Step::Script);
+            check_cancel(cancel)?;
+            if !valid {
+                continue;
+            }
             let name = if cwd.as_os_str().is_empty() {
                 script.clone()
             } else {
@@ -265,17 +314,85 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> io::Result<Discovery> {
                 },
                 arguments: Vec::new(),
             });
+            observe(Step::Candidate);
         }
     }
-    configurations.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.cwd.cmp(&right.cwd))
-    });
+    drop(manifests);
+    finish(configurations, truncated, cancel, observe)
+}
+
+fn finish(
+    mut configurations: Vec<Configuration>,
+    truncated: bool,
+    cancel: &AtomicBool,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<Discovery> {
+    check_cancel(cancel)?;
+    observe(Step::Sort);
+    order(&mut configurations, cancel, observe)?;
+    observe(Step::Publish);
+    check_cancel(cancel)?;
     Ok(Discovery {
         configurations,
         truncated,
     })
+}
+
+// Merge indices so cancellation can return normally without cloning any strings.
+// Check before every output index, including tails. At most one comparison can
+// be in flight when the picker closes, regardless of the number of candidates.
+fn order(
+    items: &mut [Configuration],
+    cancel: &AtomicBool,
+    observe: &mut impl FnMut(Step),
+) -> io::Result<()> {
+    let mut indices = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        check_cancel(cancel)?;
+        indices.push(i);
+    }
+    let mut merged = Vec::with_capacity(items.len());
+    let mut width = 1;
+    while width < items.len() {
+        merged.clear();
+        for pair in indices.chunks(2 * width) {
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            while !left.is_empty() || !right.is_empty() {
+                check_cancel(cancel)?;
+                let take_left = match (left.first(), right.first()) {
+                    (Some(&a), Some(&b)) => {
+                        let a = &items[a];
+                        let b = &items[b];
+                        let first = (&a.name, &a.cwd) <= (&b.name, &b.cwd);
+                        observe(Step::Comparison);
+                        first
+                    }
+                    _ => right.is_empty(),
+                };
+                let run = if take_left { &mut left } else { &mut right };
+                merged.push(run[0]);
+                *run = &run[1..];
+            }
+        }
+        std::mem::swap(&mut indices, &mut merged);
+        width *= 2;
+    }
+
+    // indices[destination] names the source. Follow each cycle, marking each
+    // slot fixed as we move its source into place.
+    for start in 0..indices.len() {
+        check_cancel(cancel)?;
+        let mut slot = start;
+        while indices[slot] != start {
+            check_cancel(cancel)?;
+            let source = indices[slot];
+            items.swap(slot, source);
+            indices[slot] = slot;
+            slot = source;
+        }
+        indices[slot] = slot;
+    }
+    Ok(())
 }
 
 fn valid_script(script: &str) -> bool {
@@ -321,7 +438,7 @@ impl Configuration {
         let (program, mut arguments) = match &self.target {
             Target::PackageScript { manager, script } => {
                 let manifest_path = self.cwd.join("package.json");
-                let manifest: Manifest = read_json(&within(&root, &manifest_path)?)?;
+                let manifest = read_manifest(&within(&root, &manifest_path)?)?;
                 if !manifest.scripts.contains_key(script) {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,

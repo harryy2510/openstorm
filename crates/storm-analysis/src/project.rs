@@ -193,11 +193,14 @@ impl ProjectIndex {
             if path.extension().is_some_and(|ext| ext == "json") {
                 topology_changed = true;
             }
-            // Directory renames and ignore changes may arrive without events for their children.
+            // A deferred write can replace a create, and remove/create coalesces
+            // to Modified. Only known sources can skip the membership walk.
+            let source = SourceType::from_path(&path).is_ok();
+            let needs_membership = source || change.kind != ChangeKind::Modified;
             if path
                 .file_name()
                 .is_some_and(|name| name == ".gitignore" || name == ".ignore")
-                || (change.kind != ChangeKind::Modified && !self.files.contains_key(&path))
+                || (needs_membership && !self.files.contains_key(&path))
                 || (change.kind == ChangeKind::Removed
                     && self
                         .files
@@ -206,7 +209,7 @@ impl ProjectIndex {
             {
                 rescan = true;
             }
-            if SourceType::from_path(&path).is_ok() {
+            if source {
                 changed_files.insert(path);
             }
         }

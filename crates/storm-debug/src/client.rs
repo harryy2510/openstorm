@@ -21,6 +21,7 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_BREAKPOINTS: usize = 256;
 pub(super) const MAX_TARGETS: usize = 16;
 const MAX_ROWS: usize = 100;
+const MAX_SCOPES: usize = 4;
 pub const MAX_WATCHES: usize = 16;
 const MAX_CONSOLE_LINES: usize = 1000;
 const MAX_TEXT: usize = 1024;
@@ -129,6 +130,7 @@ pub struct ValueRow {
 pub struct DebugState {
     pub revision: u64,
     pub pause_revision: u64,
+    pub watch_revision: u64,
     pub status: DebugStatus,
     pub frames: Vec<SourceFrame>,
     pub variables: Vec<ValueRow>,
@@ -148,7 +150,9 @@ pub struct DebugSession {
 #[derive(Default)]
 struct Settings {
     breakpoints: Option<Breakpoints>,
-    watches: Option<Vec<String>>,
+    watches: Option<(u64, Vec<String>)>,
+    #[cfg(feature = "test-support")]
+    hold_watches: bool,
 }
 
 impl DebugSession {
@@ -224,7 +228,7 @@ impl DebugSession {
                     .breakpoints = Some(breakpoints);
             }
             DebugCommand::Watch(watches) => {
-                self.settings.lock().expect("debug settings lock").watches = Some(watches);
+                self.select_watches(watches);
             }
             command => self
                 .commands
@@ -235,6 +239,19 @@ impl DebugSession {
                 })?,
         }
         Ok(())
+    }
+
+    /// Invalidate old results before a remove and re-add can coalesce.
+    pub fn select_watches(&self, watches: Vec<String>) -> u64 {
+        let mut settings = self.settings.lock().expect("debug settings lock");
+        let revision = accept_watches(&self.state);
+        settings.watches = Some((revision, watches));
+        revision
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_watch_drain(&self, hold: bool) {
+        self.settings.lock().unwrap().hold_watches = hold;
     }
 
     pub fn stop(&self) {
@@ -249,6 +266,14 @@ impl DebugSession {
         let state = self.state.lock().expect("debug state lock");
         (revision != Some(state.revision)).then(|| state.clone())
     }
+}
+
+fn accept_watches(state: &Mutex<DebugState>) -> u64 {
+    let mut state = state.lock().expect("debug state lock");
+    state.watch_revision += 1;
+    state.watches.clear();
+    state.revision += 1;
+    state.watch_revision
 }
 
 impl Drop for DebugSession {
@@ -268,6 +293,19 @@ impl Publish {
         update(&mut state);
         state.revision += 1;
         let _ = self.changed.try_send(());
+    }
+
+    fn watch(&self, revision: u64, expression: String, result: &str) {
+        let mut state = self.state.lock().expect("debug state lock");
+        // A submission can race the worker even after is_current.
+        if state.watch_revision == revision {
+            state.watches.push(ValueRow {
+                name: expression,
+                value: shorten(result).into(),
+            });
+            state.revision += 1;
+            let _ = self.changed.try_send(());
+        }
     }
 
     fn console(&self, output: &str) {
@@ -294,7 +332,39 @@ struct Target {
     ready: bool,
     replacement: Option<Replacement>,
     acknowledged: Breakpoints,
+    bindings: BTreeMap<PathBuf, HashMap<i64, Binding>>,
     dirty: VecDeque<PathBuf>,
+}
+
+struct Binding {
+    line: u32,
+    verified: bool,
+}
+
+fn report_breakpoint(
+    publish: &Publish,
+    session: Option<&str>,
+    path: &Path,
+    line: u32,
+    verified: bool,
+    point: &Value,
+) {
+    let target = session.unwrap_or("root");
+    let target = &target[..target.floor_char_boundary(128)];
+    let file = path.to_string_lossy();
+    let file = &file[file.ceil_char_boundary(file.len().saturating_sub(512))..];
+    let status = if verified { "verified" } else { "unverified" };
+    let reason = point["message"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| point["reason"].as_str())
+        .unwrap_or_default();
+    let mut row = format!("[{target}] {file}:{line} {status}");
+    if !reason.is_empty() {
+        row.push_str(" - ");
+        row.push_str(shorten(reason));
+    }
+    publish.console(&row.replace(['\r', '\n'], " "));
 }
 
 struct Replacement {
@@ -324,16 +394,58 @@ impl Target {
         }
     }
 
-    fn settle(&mut self, success: bool) {
+    fn settle(&mut self, success: bool, body: &Value, session: Option<&str>, publish: &Publish) {
         let sent = self.replacement.take().expect("matched replacement");
-        // A successful response may describe unverified breakpoints. The
-        // adapter still accepted the source replacement in that case.
-        if success {
-            if sent.lines.is_empty() {
-                self.acknowledged.remove(&sent.path);
-            } else {
-                self.acknowledged.insert(sent.path, sent.lines);
+        if !success {
+            return;
+        }
+        self.bindings.remove(&sent.path);
+        if sent.lines.is_empty() {
+            self.acknowledged.remove(&sent.path);
+            return;
+        }
+
+        // DAP returns one result per submitted line, in request order.
+        // An unverified line is still part of the accepted replacement.
+        let mut bindings = HashMap::new();
+        for (&line, point) in sent.lines.iter().zip(array(body, "breakpoints")) {
+            let Some(verified) = point["verified"].as_bool() else {
+                continue;
+            };
+            if !verified {
+                report_breakpoint(publish, session, &sent.path, line, false, point);
             }
+            if let Some(id) = point["id"].as_i64() {
+                bindings.insert(id, Binding { line, verified });
+            }
+        }
+        if !bindings.is_empty() {
+            self.bindings.insert(sent.path.clone(), bindings);
+        }
+        self.acknowledged.insert(sent.path, sent.lines);
+    }
+
+    fn changed(&mut self, point: &Value, session: Option<&str>, publish: &Publish) {
+        let Some(id) = point["id"].as_i64() else {
+            return;
+        };
+        let Some(verified) = point["verified"].as_bool() else {
+            return;
+        };
+        for (path, bindings) in &mut self.bindings {
+            let Some(binding) = bindings.get_mut(&id) else {
+                continue;
+            };
+            if binding.verified != verified {
+                binding.verified = verified;
+                let line = point["line"]
+                    .as_u64()
+                    .and_then(|line| u32::try_from(line).ok())
+                    .filter(|&line| line > 0)
+                    .unwrap_or(binding.line);
+                report_breakpoint(publish, session, path, line, verified, point);
+            }
+            break;
         }
     }
 
@@ -362,6 +474,7 @@ struct Pause {
     thread: u64,
     frame: Option<u64>,
     revision: u64,
+    scope_lengths: [usize; MAX_SCOPES],
 }
 
 enum Reply {
@@ -373,7 +486,7 @@ enum Reply {
     Step(u64),
     Stack(u64),
     Scopes(u64),
-    Variables(u64),
+    Variables(u64, usize),
     Watch {
         pause: u64,
         watch: u64,
@@ -432,19 +545,7 @@ impl<'a> Client<'a> {
             {
                 return Err(Error::Timeout);
             }
-            let Settings {
-                breakpoints,
-                watches,
-            } = std::mem::take(&mut *settings.lock().expect("debug settings lock"));
-            for command in breakpoints
-                .map(DebugCommand::SetBreakpoints)
-                .into_iter()
-                .chain(watches.map(DebugCommand::Watch))
-            {
-                if let Err(error) = self.command(command) {
-                    self.publish.console(&error.to_string());
-                }
-            }
+            self.drain_settings(&settings);
             if step.is_none() {
                 step = commands
                     .try_recv()
@@ -459,6 +560,27 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    fn drain_settings(&mut self, settings: &Mutex<Settings>) {
+        let (breakpoints, watches) = {
+            let mut pending = settings.lock().expect("debug settings lock");
+            #[cfg(feature = "test-support")]
+            if pending.hold_watches {
+                return;
+            }
+            (pending.breakpoints.take(), pending.watches.take())
+        };
+        if let Some(breakpoints) = breakpoints
+            && let Err(error) = self.command(DebugCommand::SetBreakpoints(breakpoints))
+        {
+            self.publish.console(&error.to_string());
+        }
+        if let Some((revision, watches)) = watches
+            && let Err(error) = self.select_watches(revision, watches)
+        {
+            self.publish.console(&error.to_string());
+        }
     }
 
     fn dispatch_step(&mut self, step: &mut Option<(DebugCommand, u64)>) {
@@ -599,7 +721,7 @@ impl<'a> Client<'a> {
                     if target.replacement.as_ref().map(|sent| sent.seq) != Some(request_seq) {
                         return Ok(());
                     }
-                    target.settle(success);
+                    target.settle(success, &body, session.as_deref(), self.publish);
                     self.update_breakpoints(&session)?;
                 }
                 if success {
@@ -622,12 +744,7 @@ impl<'a> Client<'a> {
                         let line = error.lines().find(|line| !line.is_empty());
                         self.publish.console(line.unwrap_or("Resume rejected"));
                     } else if let Some(Reply::Watch { expression, .. }) = reply {
-                        self.publish.update(|state| {
-                            state.watches.push(ValueRow {
-                                name: expression,
-                                value: shorten(&error).into(),
-                            })
-                        });
+                        self.publish.watch(self.watch_revision, expression, &error);
                     } else {
                         self.publish.console(&error);
                     }
@@ -639,6 +756,11 @@ impl<'a> Client<'a> {
 
     fn event(&mut self, session: Option<String>, event: &str, body: Value) -> Result<(), Error> {
         match event {
+            "breakpoint" if body["reason"] == "changed" => {
+                if let Some(target) = self.targets.get_mut(&session) {
+                    target.changed(&body["breakpoint"], session.as_deref(), self.publish);
+                }
+            }
             "initialized" => {
                 if let Some(target) = self.targets.get_mut(&session) {
                     target.initialized = true;
@@ -676,6 +798,7 @@ impl<'a> Client<'a> {
                     thread,
                     frame: None,
                     revision,
+                    scope_lengths: [0; MAX_SCOPES],
                 });
                 self.publish.update(|state| {
                     state.status = DebugStatus::Paused;
@@ -766,40 +889,47 @@ impl<'a> Client<'a> {
                 }
             }
             Some(Reply::Scopes(revision)) => {
-                for reference in array(&body, "scopes")
+                for (scope, reference) in array(&body, "scopes")
                     .filter(|scope| scope["expensive"] != true)
                     .filter_map(|scope| scope["variablesReference"].as_u64())
                     .filter(|reference| *reference > 0)
-                    .take(4)
+                    .take(MAX_SCOPES)
+                    .enumerate()
                 {
                     self.request(
                         session.as_deref(),
                         "variables",
                         json!({"variablesReference": reference, "count": MAX_ROWS}),
-                        Reply::Variables(revision),
+                        Reply::Variables(revision, scope),
                     )?;
                 }
             }
-            Some(Reply::Variables(_)) => self.publish.update(|state| {
-                state.variables.extend(
-                    array(&body, "variables")
-                        .take(MAX_ROWS.saturating_sub(state.variables.len()))
-                        .filter_map(|row| {
-                            Some(ValueRow {
-                                name: shorten(row["name"].as_str()?).into(),
-                                value: shorten(row["value"].as_str()?).into(),
-                            })
-                        }),
-                );
-            }),
-            Some(Reply::Watch { expression, .. }) => self.publish.update(|state| {
+            Some(Reply::Variables(_, scope)) => {
+                // Earlier replies can only push rows out of the visible prefix.
+                // Keep their lengths, never the displaced rows or response bodies.
+                let pause = self.pause.as_mut().expect("checked paused");
+                let preceding: usize = pause.scope_lengths[..scope].iter().sum();
+                let start = preceding.min(MAX_ROWS);
+                let rows: Vec<_> = array(&body, "variables")
+                    .take(MAX_ROWS - start)
+                    .filter_map(|row| {
+                        Some(ValueRow {
+                            name: shorten(row["name"].as_str()?).into(),
+                            value: shorten(row["value"].as_str()?).into(),
+                        })
+                    })
+                    .collect();
+                pause.scope_lengths[scope] = rows.len();
+                self.publish.update(|state| {
+                    state.variables.truncate(MAX_ROWS - rows.len());
+                    state.variables.splice(start..start, rows);
+                });
+            }
+            Some(Reply::Watch { expression, .. }) => {
                 if let Some(result) = body["result"].as_str() {
-                    state.watches.push(ValueRow {
-                        name: expression,
-                        value: shorten(result).into(),
-                    });
+                    self.publish.watch(self.watch_revision, expression, result);
                 }
-            }),
+            }
             _ => (),
         }
         Ok(())
@@ -816,7 +946,7 @@ impl<'a> Client<'a> {
                 };
                 pause.revision == *revision && &pause.target == session
             }
-            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause) => {
+            Reply::Stack(pause) | Reply::Scopes(pause) | Reply::Variables(pause, _) => {
                 self.is_paused(*pause)
             }
             Reply::Watch { pause, watch, .. } => {
@@ -842,6 +972,17 @@ impl<'a> Client<'a> {
         });
     }
 
+    fn select_watches(&mut self, revision: u64, watches: Vec<String>) -> Result<(), Error> {
+        self.watch_revision = revision;
+        self.watches = watches
+            .into_iter()
+            .filter(|expression| !expression.trim().is_empty() && expression.len() <= MAX_TEXT)
+            .take(MAX_WATCHES)
+            .collect();
+        let _ = self.publish.changed.try_send(());
+        self.evaluate_watches()
+    }
+
     fn evaluate_watches(&mut self) -> Result<(), Error> {
         let Some(pause) = &self.pause else {
             return Ok(());
@@ -851,10 +992,14 @@ impl<'a> Client<'a> {
         };
         let target = pause.target.clone();
         let revision = pause.revision;
-        self.watch_revision += 1;
         let watch = self.watch_revision;
-        self.publish.update(|state| state.watches.clear());
         for expression in self.watches.clone() {
+            // A stack reply can arrive before the next settings drain.
+            let state = self.publish.state.lock().expect("debug state lock");
+            if state.watch_revision != watch {
+                break;
+            }
+            drop(state);
             self.request(
                 target.as_deref(),
                 "evaluate",
@@ -883,14 +1028,8 @@ impl<'a> Client<'a> {
                 return Ok(());
             }
             DebugCommand::Watch(watches) => {
-                self.watches = watches
-                    .into_iter()
-                    .filter(|expression| {
-                        !expression.trim().is_empty() && expression.len() <= MAX_TEXT
-                    })
-                    .take(MAX_WATCHES)
-                    .collect();
-                return self.evaluate_watches();
+                let revision = accept_watches(&self.publish.state);
+                return self.select_watches(revision, watches);
             }
             DebugCommand::Resume => "continue",
             DebugCommand::StepOver => "next",
@@ -1032,6 +1171,8 @@ mod tests {
     mod path;
     mod resume;
     mod stale;
+    mod variables;
+    mod watches;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 

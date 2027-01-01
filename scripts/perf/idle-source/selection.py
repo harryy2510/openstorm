@@ -218,6 +218,10 @@ def select(trace, report, writer=export):
     toc = trace.parent / "toc.xml"
     fetch(toc, 2 << 20, "--toc")
     queries = candidates(ET.parse(toc).getroot(), report)
+    return inspect_all(trace, report, queries, fetch)
+
+
+def inspect_all(trace, report, queries, fetch):
     report.update(inspected=0, complete=0, missing=dict.fromkeys(FIELDS, 0))
     for i, (query, name) in enumerate(queries.items()):
         xml = trace.parent / f"private-{i}.xml"
