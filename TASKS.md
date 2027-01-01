@@ -902,7 +902,7 @@ For T136 through T142, run named synthetic controls through production paths in 
   - `read_visit_report` compares M minus P and P minus H per matched visit and session against signed second-minus-first same-build controls. Test order and block reversals, ties, control-sized spikes and unmatched work. Show on and off differences separately without subtraction. Use off for whole sessions only. Unexplained elapsed time needs independent runnable or wait evidence before attributing scheduling or I/O. Preserve T133's interrupted-read coverage.
 
 ### T138 Locate the failure in private System Trace export
-- status: todo
+- status: done
 - needs: T129
 - crates: scripts/perf/idle-source, .github/workflows/idle-source.yml, scripts/agent/test.sh
 - scope: [T129](https://github.com/harryy2510/openstorm/pull/140#issuecomment-7799266364) reported export failure before a table count, while T127 found 53 tables. On agent/T138-wake-transport compare the existing child file-size limit with a separately bounded output stream on the same private control trace, without building or launching OpenStorm.
