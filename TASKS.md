@@ -2260,7 +2260,7 @@ Start T256, T257 and T258 independently, one PR each under about 800 changed lin
 Start T265, T266 and T267 independently after this plan lands. Each fits one PR under about 800 changed lines. Use existing Actions jobs and controlled ordering. Link each regression and correction, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain all three results on the T66 candidate. Preserve existing blockers, D14, D15, reference budgets and T67.
 
 ### T265 Report unverified Debug breakpoints and their later resolution
-- status: todo
+- status: done
 - needs: T59, T215, T218
 - crates: storm-debug (client.rs, controlled adapter and tests)
 - scope: [Successful replacements](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L642-L654) retain [requested lines only](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L365-L376), and [events fall through](https://github.com/harryy2510/openstorm/blob/0f33ee9754ae29190988305e84df171eed642d7a/crates/storm-debug/src/client.rs#L756-L768) even when [js-debug later verifies the breakpoint](https://github.com/microsoft/vscode-js-debug/blob/2509223932b4728cba8e46a0934ef6b48302b45c/src/adapter/breakpoints.ts#L663-L696). Match [ordered results](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1359-L1370) to submitted lines and use the bounded Debug console to report unverified locations and subsequent verification changes by target and adapter ID.
