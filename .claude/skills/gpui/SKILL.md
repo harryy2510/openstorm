@@ -15,6 +15,12 @@ Capture the active editor ID and a clone of its buffer rope before analysis. Rec
 
 In gpui-pre 0.3.16, `App::quit` delegates to the platform (`src/app.rs:1456`). The test platform ignores it (`src/platform/test/platform.rs:536`). Count calls at the production request with a test-only app global (`src/app.rs:2810,2829`). Check actual window removal separately. The test prompt takes the first pending prompt and resolves its button by label (`src/platform/test/platform.rs:319-333`).
 
+## Split breakpoint markers
+
+In gpui-pre 0.3.16, painted quad bounds use scaled pixels (`src/scene.rs:866-870`). Scale the expected row position with `Pixels::scale` before comparing it with `ScaledPixels::as_f32` (`src/geometry.rs:2927,3178`). Allow for snapping at the device pixel boundary (`src/window.rs:3954-3964,5422-5430`). Deduplicate bounds for round fills and require two distinct horizontal positions per row (`crates/storm-app/src/debug_panel/moves.rs:90-125`).
+
+For a move during a held adapter reply, emit an output event after release and before the reply (`crates/storm-app/src/debug_panel/move_adapter.py:24-33`). The worker drains the new selection between messages (`crates/storm-debug/src/client.rs:474-501`).
+
 ## Packaged Debug actions
 
 Check `Window::is_action_available` after switching editors. It uses the focused node from the rendered frame. `dispatch_action` defers delivery to that node (gpui-pre 0.3.16 `src/window.rs:3141-3153,4021-4054`). Let the watch picker render before typing through `dispatch_keystroke` (`src/window.rs:3302,6503`). The picker takes text from `key_char` and emits the confirmation that opens the panel (`crates/storm-ui/src/picker.rs:219-231,245-259`).
@@ -159,3 +165,7 @@ For full-content checks in mounted tests, compare the rope directly with the exp
 In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`src/elements/canvas.rs:10-12,54-79`). Capture the accepted job and byte window in that value. Read the host with `Window::bounds` and scale with `scale_factor` (`src/window.rs:3474,3751`). The canvas bounds are local to the window. Vary both host height and scale with `VisualTestContext` (`src/app/test_context.rs:1045-1057`).
 
 The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
+
+## Local History list refresh
+
+With one sender, futures-channel 0.3.34 reserves a single slot for `mpsc::channel(0)` (`src/mpsc/mod.rs:378-385`). Keep that sender unique. Signal with `try_send` after persistence (line 723). After a worker read, use `try_recv` (line 1052) to discard a superseded result, then await `next` when idle (futures-util 0.3.34 `src/stream/stream/mod.rs:273`). GPUI 0.3.16 `AsyncApp::background_spawn` runs the read on the background executor (`src/app/async_context.rs:131-135`).

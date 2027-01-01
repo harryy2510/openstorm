@@ -4,6 +4,12 @@ One entry per decision that SPEC.md does not already make. Newest first.
 
 Format: `## D<n> <title> (<date>)`, then context, decision and consequences in a few lines each.
 
+## D32 Ordinary Scroll CPU uncertainty (2026-12-22)
+
+- T95 preserves wall samples but cannot identify CPU spent inside their boundaries. Record thread CPU between two reads just outside D14, and the sum of both extra wall intervals.
+- With absolute error at most e per reading, the CPU delta has uncertainty 2e and the two extra intervals together 4e. Widen both ends by 6e, with zero as the physical lower bound. Reject an impossible CPU delta against the outer wall interval plus 4e, or any overflow.
+- Clock resolution supplies no accuracy guarantee. Store unknown accuracy and range on hosted Macs. Preserve the observed delta and gaps. Separate observer controls cannot establish a cause, correct a measurement or clear a historical gate.
+
 ## D31 Choose one source from a Run frame (2026-12-21)
 
 - Run receives text. Different [CallSites](https://v8.dev/docs/stack-trace-api) produce [identical lines](https://github.com/harryy2510/openstorm/actions/runs/50883920436/job/157062400257#step:17:1) on Node 24.24.0, V8 13.6.233.17-node.66. The [formatter](https://github.com/nodejs/node/blob/v24.24.0/deps/v8/src/objects/call-site-info.cc#L864-L897) adds the name wrapper and async marker without escaping the fields. These choices deliberately exclude the competing readings in [#244](https://github.com/harryy2510/openstorm/blob/b005ed4aeedc10fc1430163594027b07af8a510f/docs/run-frame-collisions.md).

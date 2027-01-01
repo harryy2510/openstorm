@@ -82,3 +82,69 @@ test('run_async_collision', async () => {
     assert.notDeepEqual(control, awaited);
   }
 });
+
+function firstFrame(invoke, expected) {
+  const previous = Error.prepareStackTrace;
+  const [site] = sites(invoke());
+  assert.equal(Error.prepareStackTrace, previous);
+  const fields = {
+    type: site.getTypeName(),
+    name: site.getFunctionName(),
+    method: site.getMethodName(),
+    topLevel: site.isToplevel(),
+    file: site.getFileName(),
+    line: site.getLineNumber(),
+    column: site.getColumnNumber(),
+  };
+  assert.deepEqual(fields, { ...expected, line: 2, column: 9 });
+
+  // Read a fresh Error with Node's normal formatter, keeping all indentation.
+  const rendered = site.toString();
+  const line = invoke().stack.split('\n')[1];
+  console.log(JSON.stringify({ ...fields, rendered, line }));
+  const bytes = Buffer.from(line);
+  assert.deepEqual(bytes, Buffer.from(`    at ${rendered}`));
+  return bytes;
+}
+
+const https = 'https://example.org/start.mjs';
+
+function receiverFrame(file, method) {
+  const type = 'render(preview/v2)';
+  // A literal key gives V8 the constructor's debug name at parse time.
+  const Receiver = { 'render(preview/v2)': class {} }[type];
+  const receiver = new Receiver();
+  assert.equal(receiver.constructor.name, type);
+  receiver.draw = runInThisContext('(function draw() { return (\n        new Error()); })', {
+    filename: file,
+  });
+  if (method !== 'draw') {
+    // V8 looks up the function's own name before searching for an alias.
+    receiver[method] = receiver.draw;
+    delete receiver.draw;
+  }
+  return firstFrame(() => receiver[method](), {
+    type, name: 'draw', method, topLevel: false, file,
+  });
+}
+
+test('run_receiver_group', () => {
+  for (const file of [https, 'a)b.mjs']) {
+    const bytes = receiverFrame(file, 'draw');
+    assert.deepEqual(bytes, Buffer.from(`    at render(preview/v2).draw (${file}:2:9)`));
+  }
+});
+
+test('run_receiver_alias', () => {
+  const alias = receiverFrame(https, 'draw[0]');
+  assert.deepEqual(alias, Buffer.from(
+    '    at render(preview/v2).draw [as draw[0]] (https://example.org/start.mjs:2:9)',
+  ));
+
+  const file = 'render(preview/v2).draw (https://example.org/start.mjs';
+  const bare = firstFrame(() => runInThisContext('\n        new Error()', { filename: file }), {
+    type: null, name: null, method: null, topLevel: true, file,
+  });
+  assert.deepEqual(bare, Buffer.from('    at render(preview/v2).draw (https://example.org/start.mjs:2:9'));
+  assert.deepEqual(receiverFrame(https, 'draw'), Buffer.concat([bare, Buffer.from(')')]));
+});
