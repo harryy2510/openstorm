@@ -20,6 +20,8 @@ use crate::Invocation;
 
 #[cfg(test)]
 mod frame;
+#[cfg(test)]
+mod wrapper;
 
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_LINES: usize = 2000;
