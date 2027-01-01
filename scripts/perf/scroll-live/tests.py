@@ -135,7 +135,7 @@ class Controls(unittest.TestCase):
         playback = journal(True)
         copy = inspect(playback, replay=live)
         self.assertEqual(copy["tape"], live["tape"])
-        off = [r[:6]+[None, r[7]] for r in rows if r[5] not in ("enter", "leave")]
+        off = [r[:6]+[None, r[7]] for r in rows if r[5] not in ("enter", "leave") or r[7] == ["preparation"]]
         for i, row in enumerate(off):
             row[0], row[2] = i, row[1] - (off[i-1][1] if i else 0)
         self.assertEqual(inspect(off, replace(BASE, mode="off"))["costs"], {})
@@ -266,9 +266,13 @@ class Controls(unittest.TestCase):
                 rows = journal(replay is not None)
                 events = [r for r in rows if r[3] == 502]
                 if phase == "sync":
+                    # Keep job 3's cancellation outside the enlarged sync.
+                    next(r for r in events if r[5] == "cancel")[1] = 50210
+                    next(r for r in events if r[5] == "enter")[1] = 50211
                     next(r for r in events if r[5] == "leave")[1] = 50223
                 else:
                     # Wrap job 4's receipt and completion in the selected phase.
+                    next(r for r in events if r[7] == [4] and r[5] == "cancel")[1] = 50223
                     enter, leave = [r for r in events if r[7] == ["preparation"]]
                     enter[1] = 50223
                     if phase in ("paint", "raster"):

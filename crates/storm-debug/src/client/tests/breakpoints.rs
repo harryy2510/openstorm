@@ -375,9 +375,11 @@ fn debug_breakpoint_verification() {
         assert_eq!(client.breakpoints, selection);
         assert_eq!(client.targets[&None].acknowledged, selection);
 
+        let stop = Stop { id: 1, thread: 1 };
+        client.targets.get_mut(&None).unwrap().stop = Some(stop);
         client.pause = Some(Pause {
             target: None,
-            stop: Stop { id: 1, thread: 1 },
+            stop,
             frame: None,
             revision: 1,
             scope_lengths: [0; MAX_SCOPES],
