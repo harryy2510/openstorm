@@ -18,6 +18,9 @@ use url::{ParseError, Url};
 
 use crate::Invocation;
 
+#[cfg(test)]
+mod frame;
+
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_LINES: usize = 2000;
 const MAX_READS: usize = 32;
