@@ -74,3 +74,17 @@ The default plugins include Unicorn and correctness rules warn by default (pinne
 Build empty edge maps from the shared facts snapshot in path order. Only an incremental replacement needs to remove old reverse edges first (`crates/storm-analysis/src/project.rs:106-111,278-289,332-372`). Preserve each resolved request in source order even when two specifiers have one target.
 
 [Take forwards bounded reads](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/util.rs#L235-L305) and uses the [default read_to_end](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/read.rs#L846-L931), which can start with a 32-byte probe. Reserve the checked metadata length and still read to EOF or one byte past the 2 MiB limit. Count nonempty reads with a reader that fills each request, then test stale lengths separately (`crates/storm-analysis/src/project.rs:427-496`).
+
+## Deferred source writes
+
+A watcher replacement and two deferred batches can both leave just a Modified event for a new path (storm-workspace/src/watch.rs:117-140 and storm-app/src/analysis_index.rs:89-110 under crates/). Oxc's pinned `crates/oxc_span/src/source_type.rs:591-612` checks the extension only. For unknown sources, share the initial membership walk before reading text (crates/storm-analysis/src/project.rs:194-232,375-396). In ignore 0.4.35, `src/walk.rs:615,900,972,1072` builds the configured walk with dotfiles visible, Git rules outside repositories and directory pruning. Keep saves of indexed files on the direct read path.
+
+## Static Vitest names
+
+At the pinned revision, `TemplateLiteral::single_quasi` returns the cooked JSStr only for a single quasi (`crates/oxc_ast/src/ast_impl/js.rs:675-689`). Use the same character limit as for quoted names. Vitest passes string names through unchanged ([v3.2.4](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L821-L827)).
+
+Oxc can leave a value reference to a type import unresolved (`crates/oxc_semantic/src/builder.rs:831-853`, `crates/oxc_syntax/src/symbol.rs:141-143,237-239`). Before treating it as a global, check `get_root_binding` and `symbol_flags` (`crates/oxc_semantic/src/scoping.rs:1010,454`) for `is_type_import` (`crates/oxc_syntax/src/symbol.rs:210`).
+
+## Vitest modifier chains
+
+Walk static members through `get_inner_expression` (pinned `crates/oxc_ast/src/ast_impl/js.rs:239-249`) before resolving the binding. Keep every restriction until the imported or global name is known. Vitest v3.2.4 exposes [shuffle on suites](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L655-L658) and [fails on tests](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L794-L797). Count both before the marker cutoff because [line selection can match multiple declarations](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/utils/collect.ts#L42-L74).
