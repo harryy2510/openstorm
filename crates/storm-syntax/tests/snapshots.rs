@@ -1,7 +1,9 @@
 //! Highlight spans for a small sample of each language. Each line of a snapshot is the token
 //! kind and the span's text between bars. Read a changed snapshot before accepting it.
 
-use storm_syntax::{Language, SyntaxTree};
+use std::ops::Range;
+
+use storm_syntax::{Language, SyntaxTree, TokenKind};
 
 fn snapshot(language: Language, text: &str) -> Vec<String> {
     let mut tree = SyntaxTree::new(language).unwrap();
@@ -136,4 +138,110 @@ fn css_spans() {
             "punctuation.bracket |}|",
         ]
     );
+}
+
+#[test]
+fn syntax_paths() {
+    use std::path::Path;
+    use storm_syntax::CommentStyle;
+
+    for (path, expected) in [
+        ("page.HtMl", Some(Language::Html)),
+        ("page.HTM", Some(Language::Html)),
+        ("theme.ScSs", Some(Language::Scss)),
+        ("theme.CsS", Some(Language::Css)),
+        ("page.JsX", Some(Language::JavaScript)),
+        ("page.html.bak", None),
+        ("theme.sass", None),
+    ] {
+        assert_eq!(Language::from_path(Path::new(path)), expected, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"page.html\xff"));
+        assert_eq!(Language::from_path(path), None);
+        let path = Path::new(OsStr::from_bytes(b"\xff.scss"));
+        assert_eq!(Language::from_path(path), Some(Language::Scss));
+    }
+    for (language, name, style) in [
+        (Language::Html, "html", CommentStyle::Block("<!--", "-->")),
+        (Language::Scss, "scss", CommentStyle::Line("//")),
+    ] {
+        assert!(Language::ALL.contains(&language));
+        assert_eq!(language.name(), name);
+        assert_eq!(language.comment_style(), Some(style));
+    }
+}
+
+#[test]
+fn html_scss_queries() {
+    let html = r#"<p id="one">hi</p><!-- ok -->"#;
+    assert_eq!(
+        snapshot(Language::Html, html),
+        [
+            "punctuation.bracket |<|",
+            "tag |p|",
+            "attribute |id|",
+            "string |one|",
+            "punctuation.bracket |>|",
+            "punctuation.bracket |</|",
+            "tag |p|",
+            "punctuation.bracket |>|",
+            "comment |<!-- ok -->|",
+        ]
+    );
+
+    let scss = "$ink: red; @mixin box { .inner { color: $ink; } } .outer { @include box; }";
+    assert_eq!(
+        snapshot(Language::Scss, scss),
+        [
+            "variable |$ink|",
+            "string |red|",
+            "keyword |@mixin|",
+            "function |box|",
+            "property |inner|",
+            "property |color|",
+            "variable |$ink|",
+            "property |outer|",
+            "keyword |@include|",
+            "function |box|",
+        ]
+    );
+    assert_scss_spans(
+        ".outer { .child { color: $ink; } }",
+        [
+            (10..15, "child", TokenKind::Property),
+            (18..23, "color", TokenKind::Property),
+            (25..29, "$ink", TokenKind::Variable),
+        ],
+    );
+    assert_scss_spans(
+        "@use 'library'; library.$color: blue; .a { color: library.$color; }",
+        [
+            (16..30, "library.$color", TokenKind::Variable),
+            (32..36, "blue", TokenKind::String),
+            (43..48, "color", TokenKind::Property),
+            (50..64, "library.$color", TokenKind::Variable),
+        ],
+    );
+    let css = snapshot(Language::Css, scss);
+    assert!(!css.iter().any(|token| token == "variable |$ink|"));
+    assert!(!css.iter().any(|token| token == "function |box|"));
+}
+
+fn assert_scss_spans<const N: usize>(text: &str, expected: [(Range<usize>, &str, TokenKind); N]) {
+    let mut tree = SyntaxTree::new(Language::Scss).unwrap();
+    tree.parse(text).unwrap();
+    assert!(!tree.has_errors());
+    let spans = tree.highlights(text, 0..text.len());
+    for (range, token, kind) in expected {
+        assert_eq!(&text[range.clone()], token);
+        assert!(
+            spans.iter().any(|s| s.range == range && s.kind == kind),
+            "expected {kind:?} at {range:?} for {token:?}, actual spans {spans:?}"
+        );
+    }
 }

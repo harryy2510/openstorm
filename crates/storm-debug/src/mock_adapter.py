@@ -208,6 +208,8 @@ def inspection(held, mode):
 
 def breakpoint_peer(mode, project):
     state = {None: {}, "worker": {}}
+    if mode == "identity":
+        state["other"] = {}
     a, b = project + "/a.js", project + "/b.js"
 
     def request(command, target=None):
@@ -215,7 +217,7 @@ def breakpoint_peer(mode, project):
         assert req["command"] == command and req.get("sessionId") == target
         return req
 
-    def replace(req, path, lines, success=True, verified=True):
+    def replace(req, path, lines, success=True, verified=True, results=None):
         target = req.get("sessionId")
         assert req["command"] == "setBreakpoints"
         assert req["arguments"] == {
@@ -231,7 +233,9 @@ def breakpoint_peer(mode, project):
                 state[target][path] = lines
             else:
                 del state[target][path]
-            reply["body"] = {"breakpoints": [{"verified": verified} for _ in lines]}
+            if results is None:
+                results = [{"verified": verified} for _ in lines]
+            reply["body"] = {"breakpoints": results}
         else:
             reply["message"] = "A rejected"
         write(reply)
@@ -239,7 +243,55 @@ def breakpoint_peer(mode, project):
     def root(path, lines, **options):
         replace(request("setBreakpoints"), path, lines, **options)
 
-    if mode == "progress":
+    def change(target, **point):
+        event = dict(seq=60, type="event", event="breakpoint",
+                     body={"reason": "changed", "breakpoint": point})
+        if target is not None:
+            event["sessionId"] = target
+        write(event)
+
+    pending = {"id": 41, "verified": False, "message": "waiting for source map"}
+    if mode == "verification":
+        root(a, [12, 37], results=[{"id": 99, "verified": True}, pending])
+        respond(request("configurationDone"))
+        change(None, id=41, line=80)
+        change(None, verified=True, line=81)
+        change(None, id=42, verified=True, line=82)
+        root(b, [7])
+        for _ in range(2):
+            change(None, id=41, verified=True, line=83)
+        change(None, id=99, verified=False, reason="pending")
+        step = request("next")
+        assert step["arguments"] == {"threadId": 1}
+        respond(step)
+    elif mode == "identity":
+        def pair():
+            requests = [read(), read()]
+            return {req["sessionId"]: req for req in requests}
+
+        first = pair()
+        for child in ("worker", "other"):
+            replace(first[child], a, [37], results=[pending])
+        change("worker", id=41, verified=True, line=83)
+        second = pair()
+        replace(second["other"], a, [48], success=False)
+        replace(second["worker"], a, [48], results=[dict(pending, id=42)])
+        change("other", id=41, verified=True, line=84)
+        change("worker", id=41, verified=False, line=83)
+        write(dict(seq=61, type="event", event="terminated", sessionId="other"))
+        change("other", id=41, verified=False, line=84)
+        replace(request("setBreakpoints", "worker"), a, [])
+        change("worker", id=42, verified=True, line=85)
+        respond(request("disconnect", "worker"), "worker")
+    elif mode == "capacity":
+        for start in range(1, 1281, 256):
+            lines = list(range(start, start + 256))
+            points = [dict(pending, id=line) for line in lines]
+            points[-1]["message"] = "遅延🦀\r\n" * 2048
+            root(a, lines, results=points)
+            if start > 1:
+                change(None, id=start - 1, verified=True, line=9000)
+    elif mode == "progress":
         # Root and child requests may be queued in either order. The root
         # keeps rejecting A even while the child accepts the same selection.
         first = [read(), read()]

@@ -249,6 +249,16 @@ Both generated fixtures start with `export` at offset zero. Each scripted charac
 
 Link all six T95 typing sessions by revision, CI run, round, p50, p99 and misses. Mark pre-T125 binaries as legacy first-paint endpoints. Keep the mandatory D15 result even for a mixed pair. This pair cannot isolate a performance change. T123 controls share the corrected endpoint and remain separate. For T66 require fresh ordinary paired evidence with T125 on both sides.
 
+## Private wake transports (T138)
+
+Python's [stream redirects](https://docs.python.org/3/library/contextlib.html#contextlib.redirect_stdout) leave subprocess output untouched. In `scripts/perf/idle-source/test_transport.py:60-80,151-170,182-197`, duplicate file descriptors 1 and 2 onto separate temporary files around each real transfer. Check that both stay empty even when the child writes to stderr and emits stray stdout in file mode. Check the saved report separately.
+
+In `scripts/perf/idle-source/transport.py:21-79`, drain stdout in bounded chunks to a private file and discard stderr. [Python subprocess](https://docs.python.org/3/library/subprocess.html#subprocess.Popen.communicate) buffers a full response in memory and leaves the child alive on timeout. Stop the process group on cap or deadline and bound reaping. A valid XML prefix at the cap is inconclusive.
+
+In `test_transport.py:83-113,198-203`, retain each timed-out child and inspect its return code before polling or fixture cleanup. For a stalled reap, expire the export immediately and make the sole wait raise `TimeoutExpired`. Check the three-second argument, then restore the real wait and reap the child in the fixture. [CPython 3.14](https://github.com/python/cpython/blob/3.14/Lib/subprocess.py#L2052-L2086) can block indefinitely without a timeout.
+
+Compare both ordered inventories privately before inspecting any candidate (`transport.py:81-135`). Only the stream can supply rows. Match the first attempt and reviewed head to the hosted Mac report. A positive handoff requires a separately reviewed A/B study. No transport result identifies a wake sender for #126.
+
 ## Private wake export (T129)
 
 [XNU records the current thread](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kdebug.c#L892-L899) separately from the runnable target. In `scripts/perf/idle-source/wake.py:118-123`, check each reader before applying the switch. Only dispatch starts execution. Startup can clear a wait (`osfmk/kern/thread_act.c:184-187`). [MACH_SCHED can select self](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/sched_prim.c#L3058-L3077) without leaving the CPU. Preemption requeues the outgoing thread without a new wake (`sched_prim.c:3548-3554`). Termination is enqueued after switching out (`sched_prim.c:3573-3626`), so the exiting thread is the argument, not the executing reader.
@@ -292,6 +302,10 @@ Read `original/counts.json` and `1` through `8/counts.json` beside each raw repo
 ## Partial highlight comparison (T160)
 
 Use the pinned first parent harness order (2a0ae4b, `crates/storm-perf/src/main.rs:603-622` and `editor_logs.rs:56-76`). Number scroll launches from 1 through 54. Keep the two same-build controls in actual launch order even in round two. Intersect both orders and those controls separately for each contrast (`scripts/perf/scroll-partial/partial_report.py:49-98`). Fingerprint the delivery decision, preparation source and ordered palette without timings or launch-specific IDs. Preserve the selected movements even when excluded.
+
+## Disposable paired driver (T166)
+
+Use `scripts/perf/find-editor/driver.py:1-31` only on a private copy of A. Run the named `editor_driver_preflight` test before any T169 capture. Give Find six positive decimal tickets in launch order. Keep the work directory private. Retain the bounded journal even on errors. The driver records the PID after each measured wait, including failed waits (`driver_mount.rs:10-22`). An interrupted wait can leave only the preceding events. A missing completion or report makes the invocation inconclusive. The S report takes the probe-only return at A's `crates/storm-perf/src/main.rs:354-356`. Use the observed picker and Find order for both paths.
 
 ## Archived Find launch paths (T146)
 

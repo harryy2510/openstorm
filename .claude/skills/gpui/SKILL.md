@@ -169,3 +169,6 @@ The headless text system shapes one glyph per ASCII character and reports empty 
 ## Debug controls during a pending refresh
 
 Bind a button to the launch and pause it rendered. Keyboard actions use the panel snapshot. A worker can already be inspecting a different child. GPUI 0.3.16 listeners retain their closure (src/app/context.rs:241) and debug_bounds reads the rendered frame (src/app/test_context.rs:1063). Draw before taking the click position and delay the panel refresh while the worker advances, as in debug_sibling_panel.
+## Local History list refresh
+
+With one sender, futures-channel 0.3.34 reserves a single slot for `mpsc::channel(0)` (`src/mpsc/mod.rs:378-385`). Keep that sender unique. Signal with `try_send` after persistence (line 723). After a worker read, use `try_recv` (line 1052) to discard a superseded result, then await `next` when idle (futures-util 0.3.34 `src/stream/stream/mod.rs:273`). GPUI 0.3.16 `AsyncApp::background_spawn` runs the read on the background executor (`src/app/async_context.rs:131-135`).

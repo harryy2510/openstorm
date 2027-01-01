@@ -76,7 +76,7 @@ fn diff_side(side: Option<&Side>, color: u32) -> Div {
 pub(crate) fn align(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     let before: Vec<_> = diff.before.as_deref().unwrap_or("").lines().collect();
     let after: Vec<_> = diff.after.as_deref().unwrap_or("").lines().collect();
-    align_lines(&before, &after, diff.hunks)
+    align_lines(&before, &after, diff.hunks, |_, _| 0)
 }
 
 pub(crate) fn align_history(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
@@ -87,20 +87,44 @@ pub(crate) fn align_history(diff: TextDiff) -> (Vec<Row>, Option<usize>) {
     }
     let before = lines(diff.before.as_deref().unwrap_or(""));
     let after = lines(diff.after.as_deref().unwrap_or(""));
-    align_lines(&before, &after, diff.hunks)
+    align_lines(&before, &after, diff.hunks, history_start)
 }
 
-fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, Option<usize>) {
+// The comparison worker can scan the shared prefix once. Both sides have the
+// same UTF-8 boundaries there, even when one ends at the first difference.
+fn history_start(left: &str, right: &str) -> usize {
+    let fits = |line: &str| line.chars().nth(MAX_PREVIEW_CHARS).is_none();
+    if fits(left) && fits(right) {
+        return 0;
+    }
+    let shared: usize = left
+        .chars()
+        .zip(right.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    if shared == left.len() && shared == right.len() {
+        // A change in the line ending alone has no differing display text.
+        return 0;
+    }
+    // Keep an early difference in place. Otherwise retain four shared scalars.
+    let prefix = &left[..shared];
+    if prefix.chars().nth(15).is_none() {
+        return 0;
+    }
+    prefix.char_indices().rev().nth(3).map_or(0, |(i, _)| i)
+}
+
+fn align_lines(
+    before: &[&str],
+    after: &[&str],
+    hunks: Vec<Hunk>,
+    excerpt_start: impl Fn(&str, &str) -> usize,
+) -> (Vec<Row>, Option<usize>) {
     let mut rows = Vec::with_capacity(before.len().max(after.len()));
     let mut first_change = None;
     let mut before_end = 0;
     let mut after_end = 0;
-    let side = |source: &[&str], number: usize| {
-        source.get(number).map(|line| Side {
-            number: number + 1,
-            text: preview(line),
-        })
-    };
     let mut push = |before_range: Range<usize>, after_range: Range<usize>, kind| {
         if kind == Kind::Changed {
             first_change.get_or_insert(rows.len());
@@ -108,15 +132,19 @@ fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, 
         for offset in 0..before_range.len().max(after_range.len()) {
             let left = before_range.start + offset;
             let right = after_range.start + offset;
+            let old = before.get(left).filter(|_| before_range.contains(&left));
+            let new = after.get(right).filter(|_| after_range.contains(&right));
+            let start = match (kind, old, new) {
+                (Kind::Changed, Some(a), Some(b)) => excerpt_start(a, b),
+                _ => 0,
+            };
+            let side = |line: &str, number: usize| Side {
+                number: number + 1,
+                text: preview(line, start),
+            };
             rows.push(Row {
-                before: before_range
-                    .contains(&left)
-                    .then(|| side(before, left))
-                    .flatten(),
-                after: after_range
-                    .contains(&right)
-                    .then(|| side(after, right))
-                    .flatten(),
+                before: old.map(|line| side(line, left)),
+                after: new.map(|line| side(line, right)),
                 kind,
             });
         }
@@ -143,16 +171,93 @@ fn align_lines(before: &[&str], after: &[&str], hunks: Vec<Hunk>) -> (Vec<Row>, 
     (rows, first_change)
 }
 
-fn preview(line: &str) -> String {
-    match line.char_indices().nth(MAX_PREVIEW_CHARS) {
-        Some((offset, _)) => format!("{}…", &line[..offset]),
-        None => line.to_owned(),
+fn preview(line: &str, start: usize) -> String {
+    let line = &line[start..];
+    let prefix = if start == 0 { "" } else { "…" };
+    let limit = MAX_PREVIEW_CHARS - usize::from(start != 0);
+    match line.char_indices().nth(limit) {
+        Some((offset, _)) => format!("{prefix}{}…", &line[..offset]),
+        None if start == 0 => line.to_owned(),
+        None => format!("{prefix}{line}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_excerpt_edges() {
+        let prefix = "λ".repeat(511);
+        let before = format!("const primary = 1;\nconst standby = 1;\n{prefix}a");
+        let after = format!("const primary = 2;\nconst standby = 2;\n{prefix}b");
+        let (rows, first) = align_history(TextDiff {
+            before: Some(before.clone()),
+            after: Some(after.clone()),
+            hunks: vec![Hunk {
+                before: 0..3,
+                after: 0..3,
+            }],
+        });
+        assert_eq!(first, Some(0));
+        assert_eq!(rows.len(), 3);
+        for (row, (old, new)) in rows.iter().zip(before.lines().zip(after.lines())) {
+            assert_eq!(row.before.as_ref().unwrap().text, old);
+            assert_eq!(row.after.as_ref().unwrap().text, new);
+        }
+
+        let context = "λ".repeat(600);
+        let suffix = "z".repeat(600);
+        for count in [511, 512, 513] {
+            let prefix = "λ".repeat(count);
+            let (rows, first) = align_history(TextDiff {
+                before: Some(format!("{context}\r\n{prefix}a{suffix}\r{prefix}\n")),
+                after: Some(format!("{context}\r\n{prefix}b{suffix}\r{prefix}\tmore\n")),
+                hunks: vec![Hunk {
+                    before: 1..3,
+                    after: 1..3,
+                }],
+            });
+            assert_eq!(first, Some(1));
+            assert_eq!(rows.len(), 3);
+            let clipped = format!("{}…", "λ".repeat(512));
+            assert_eq!(rows[0].before.as_ref().unwrap().text, clipped);
+            assert_eq!(rows[0].after.as_ref().unwrap().text, clipped);
+            for (side, letter) in [(&rows[1].before, 'a'), (&rows[1].after, 'b')] {
+                let text = &side.as_ref().unwrap().text;
+                assert!(text.starts_with('…') && text.ends_with('…'));
+                assert!(text.chars().take(10).any(|ch| ch == letter));
+                assert!(text.chars().count() <= 513);
+            }
+            let end = &rows[2].before.as_ref().unwrap().text;
+            assert!(end.starts_with('…') && end.chars().count() <= 9);
+            assert_eq!(rows[2].after.as_ref().unwrap().text, format!("{end}\tmore"));
+        }
+
+        let prefix = "x".repeat(520);
+        let (rows, first) = align_history(TextDiff {
+            before: Some(format!("{prefix}e\u{301}\rold\rkeep")),
+            after: Some(format!("{prefix}e\u{300}\rkeep\rnew")),
+            hunks: vec![
+                Hunk {
+                    before: 0..2,
+                    after: 0..1,
+                },
+                Hunk {
+                    before: 3..3,
+                    after: 2..3,
+                },
+            ],
+        });
+        assert_eq!(first, Some(0));
+        assert!(rows[0].before.as_ref().unwrap().text.ends_with("e\u{301}"));
+        assert!(rows[0].after.as_ref().unwrap().text.ends_with("e\u{300}"));
+        assert_eq!(rows[1].before.as_ref().unwrap().text, "old");
+        assert!(rows[1].after.is_none());
+        assert_eq!(rows[2].after.as_ref().unwrap().number, 2);
+        assert!(rows[3].before.is_none());
+        assert_eq!(rows[3].after.as_ref().unwrap().text, "new");
+    }
 
     #[test]
     fn history_cr_tokens_match_editor_boundaries_without_changing_git_rows() {
