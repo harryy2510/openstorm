@@ -1638,6 +1638,7 @@ For each fix link the named regression failing on the old behavior and passing t
 Start T241 independently of Debug, Git, search and performance work. Keep one PR under about 800 changed lines. Link the regression and correction in Actions, Linux and macOS results and ordinary paired Mac report by head, tested merge, supplying main, run and attempt. Retain the named checks on the T66 candidate. Preserve all blockers, D14, D15, reference budgets and T67.
 
 ### T241 Keep selected JavaScript and TypeScript in context during Reformat Code
+- status: done
 - status: blocked
 - reason: [#284](https://github.com/harryy2510/openstorm/pull/284#issuecomment-7950518680) reached four fix rounds. [Review](https://github.com/harryy2510/openstorm/pull/284#issuecomment-7950464437) found that Tree-sitter can hide unary operators in a regex after `yield`. Oxc parses division and can exhaust the worker stack before the visitor runs.
 - needs: T27, T80, T190
