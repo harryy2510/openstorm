@@ -13,6 +13,7 @@ unicode-width = { version = "0.2.3", default-features = false }
 # oxc_formatter is not on crates.io, so every oxc crate comes from this one git rev (D16).
 oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_ast = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
+oxc_ast_visit = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_diagnostics = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_linter = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }
 oxc_formatter = { git = "https://github.com/oxc-project/oxc", rev = "f6bebcc93578755daa0e9701e19090cefb0fd284" }

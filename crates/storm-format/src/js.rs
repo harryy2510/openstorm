@@ -1,5 +1,7 @@
 //! TS, TSX, JS and JSX through Oxc's formatter, in process.
 
+pub(crate) mod selection;
+
 use oxc_allocator::Allocator;
 use oxc_formatter::{
     ArrowParentheses, BracketSameLine, BracketSpacing, Expand, FormatReturn, JsFormatOptions,
