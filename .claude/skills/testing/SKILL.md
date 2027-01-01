@@ -404,6 +404,9 @@ For a downgrade, reopen the file with redb 5.0.1 `Database::open` (`src/db.rs:88
 
 Set the worker's atomic flag from a synchronous observer. Count completed lockfile probes separately from ancestor lookups, and validated keys separately from emitted candidates. A block of leading-dash script names exercises cancellation without a single candidate. Compare the entire sorted result against a stable sort with distinct file targets for equal keys (`crates/storm-run/src/discovery_cancel.rs:4-97`). A small walk limit exercises truncation without creating 50,000 files (lines 132-142).
 
+## Interrupting language startup (T267)
+
+Observe requests before enqueue to catch cancellation even if teardown wins the race with the writer. Gate each side of wait registration separately and publish the PID by rename after the peer reads initialize. Keep a descendant holding both pipes until the worker has checked the PID and both joins (`crates/storm-lsp/src/shutdown.rs:162-251`, `held_server.py:42-76`). Match the initialize method via lsp-types 0.97.0 `src/request.rs:218-224`.
 ## Debug adapter sources
 
 A positive [DAP sourceReference](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L3691-L3700) takes precedence over an absolute path. Gate the second stop until the editor is dirty. Check both scopes and watch frame IDs on the wire and accept either order for the watch and variables requests (`crates/storm-debug/src/watch_adapter.py:75-101`).
