@@ -74,3 +74,30 @@ The default plugins include Unicorn and correctness rules warn by default (pinne
 Build empty edge maps from the shared facts snapshot in path order. Only an incremental replacement needs to remove old reverse edges first (`crates/storm-analysis/src/project.rs:106-111,278-289,332-372`). Preserve each resolved request in source order even when two specifiers have one target.
 
 [Take forwards bounded reads](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/util.rs#L235-L305) and uses the [default read_to_end](https://github.com/rust-lang/rust/blob/stable/library/alloc/src/io/read.rs#L846-L931), which can start with a 32-byte probe. Reserve the checked metadata length and still read to EOF or one byte past the 2 MiB limit. Count nonempty reads with a reader that fills each request, then test stale lengths separately (`crates/storm-analysis/src/project.rs:427-496`).
+
+## Deferred source writes
+
+A watcher replacement and two deferred batches can both leave just a Modified event for a new path (storm-workspace/src/watch.rs:117-140 and storm-app/src/analysis_index.rs:89-110 under crates/). Oxc's pinned `crates/oxc_span/src/source_type.rs:591-612` checks the extension only. For unknown sources, share the initial membership walk before reading text (crates/storm-analysis/src/project.rs:194-232,375-396). In ignore 0.4.35, `src/walk.rs:615,900,972,1072` builds the configured walk with dotfiles visible, Git rules outside repositories and directory pruning. Keep saves of indexed files on the direct read path.
+
+## Selection formatting
+
+At the D16 pin, the parser preserves parentheses by default (`crates/oxc_parser/src/lib.rs:302-309`). The printer requires them disabled (`crates/oxc_formatter/src/lib.rs:246-263`). Use fresh parser trees for the original and the proposed splice. Check every diagnostic. Never hand a tree with preserved parentheses to the printer.
+
+Match the exact byte span in `Visit::visit_expression` or `visit_statement`. Call arguments reach the expression visitor (`crates/oxc_ast_visit/src/generated/visit.rs:44-52,315-318,1762-1768`). For an initializer, extract the printed expression with `Span::source_text` (`crates/oxc_span/src/span.rs:481`). Compare the complete trees with `Program::content_eq`. It includes directives, statement structure and grouping but skips comments (`crates/oxc_ast/src/generated/derive_content_eq.rs:14-23,49,700-713`). Decline overlapping comments separately. Bound expression traversal before comparison because the binary walker recursively visits both sides (`crates/oxc_ast_visit/src/generated/visit.rs:1789-1796`).
+
+The pinned parser loops over array suffixes and qualified names (`crates/oxc_parser/src/ts/types.rs:421-452,905-915`). Their visitors recurse through `visit_ts_type` and `visit_ts_type_name` without visiting expressions. Dotted JSX tags recurse through `visit_jsx_member_expression` (`crates/oxc_ast_visit/src/generated/visit.rs:3178-3206,3430,3514-3519,3710-3726`). Share the depth limit across these paths on both trees before comparison.
+
+For `import("m").A.B`, the parser loops over dots (`crates/oxc_parser/src/ts/types.rs:1505-1521`). The walker recurses through `visit_ts_import_type_qualifier` on each left qualifier without visiting `TSTypeName` (`crates/oxc_ast_visit/src/generated/visit.rs:4126-4159`). Count that path toward the same depth limit on both trees.
+
+Oxc recurses during parsing, before any visitor runs (pinned `crates/oxc_parser/src/js/expression.rs:339-369,1361-1399`). Preflight both selection snapshots with the editor grammars. Tree-sitter 0.27.2 polls the progress callback roughly every 100 operations (`src/parser.c:81,1577-1595`). Use `parse_with_options` and an iterative cursor to bound work and depth (`binding_rust/lib.rs:227,953,1544,2236-2291`). The JS 0.25.0 grammar includes JSX (`bindings/rust/lib.rs:31`). TypeScript 0.23.2 has separate TS and TSX grammars (`bindings/rust/lib.rs:36-41`).
+
+Inspect token spans during that walk (`binding_rust/lib.rs:1668,1776-1791,2205`). The JS, TS and TSX hashbang lexers stop at LF (`src/parser.c:5438-5441`, `typescript/src/parser.c:11124-11127`, `tsx/src/parser.c:11725-11728`). Oxc checks the first two bytes and stops at any JS line terminator (`oxc_parser/src/lexer/mod.rs:283-293`, `lexer/comment.rs:334-340`, `oxc_syntax/src/line_terminator.rs:19-32`). Allow the trailing CR of CRLF. Decline embedded CR, LS or PS and displaced hashbangs. Decline HTML comments too. Both scanners consume lone CR (`src/scanner.c:281-287`, `common/scanner.h:265-271`).
+## Static Vitest names
+
+At the pinned revision, `TemplateLiteral::single_quasi` returns the cooked JSStr only for a single quasi (`crates/oxc_ast/src/ast_impl/js.rs:675-689`). Use the same character limit as for quoted names. Vitest passes string names through unchanged ([v3.2.4](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L821-L827)).
+
+Oxc can leave a value reference to a type import unresolved (`crates/oxc_semantic/src/builder.rs:831-853`, `crates/oxc_syntax/src/symbol.rs:141-143,237-239`). Before treating it as a global, check `get_root_binding` and `symbol_flags` (`crates/oxc_semantic/src/scoping.rs:1010,454`) for `is_type_import` (`crates/oxc_syntax/src/symbol.rs:210`).
+
+## Vitest modifier chains
+
+Walk static members through `get_inner_expression` (pinned `crates/oxc_ast/src/ast_impl/js.rs:239-249`) before resolving the binding. Keep every restriction until the imported or global name is known. Vitest v3.2.4 exposes [shuffle on suites](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L655-L658) and [fails on tests](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/suite.ts#L794-L797). Count both before the marker cutoff because [line selection can match multiple declarations](https://github.com/vitest-dev/vitest/blob/v3.2.4/packages/runner/src/utils/collect.ts#L42-L74).

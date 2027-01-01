@@ -8885,8 +8885,15 @@ name = "storm-format"
 version = "0.0.1"
 dependencies = [
  "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_formatter",
  "oxc_formatter_core",
+ "oxc_parser",
+ "oxc_span",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-typescript",
 ]
 
 [[package]]
@@ -8912,6 +8919,7 @@ name = "storm-lsp"
 version = "0.0.1"
 dependencies = [
  "lsp-types",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -8937,6 +8945,7 @@ dependencies = [
  "serde_json",
  "storm-workspace",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -8957,9 +8966,11 @@ version = "0.0.1"
 dependencies = [
  "tree-sitter",
  "tree-sitter-css",
+ "tree-sitter-html",
  "tree-sitter-javascript",
  "tree-sitter-json",
  "tree-sitter-md",
+ "tree-sitter-scss",
  "tree-sitter-typescript",
 ]
 
@@ -9629,6 +9640,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-html"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "261b708e5d92061ede329babaaa427b819329a9d427a1d710abb0f67bbef63ee"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-javascript"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9663,6 +9684,16 @@ dependencies = [
  "cc",
  "tree-sitter",
  "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-scss"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33909a9ca86390ebbf3461e9949c4bbe2767d2d024b486306d27616641d4ba24"
+dependencies = [
+ "cc",
+ "tree-sitter",
 ]
 
 [[package]]

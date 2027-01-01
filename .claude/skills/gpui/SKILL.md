@@ -7,6 +7,20 @@ description: Verified patterns for building OpenStorm UI with GPUI and gpui-kit 
 
 GPUI changes fast upstream, so blog posts, Zed's own code and older examples are often wrong for our pinned version. Every pattern here was checked against the pinned source.
 
+## Navigation after reload
+
+Capture the active editor ID and a clone of its buffer rope before analysis. Recheck both before fallback and publication. GPUI 0.3.16 returns the entity ID without retaining the editor (`src/app/entity_map.rs:544`). Ropey 1.6.1 checks root identity in constant time with `Arc::ptr_eq` (`src/rope.rs:1195-1196`). A split shares the rope and a reload can reuse a version (`crates/storm-editor/src/editor.rs:545,972`).
+
+## Mounted Quit requests
+
+In gpui-pre 0.3.16, `App::quit` delegates to the platform (`src/app.rs:1456`). The test platform ignores it (`src/platform/test/platform.rs:536`). Count calls at the production request with a test-only app global (`src/app.rs:2810,2829`). Check actual window removal separately. The test prompt takes the first pending prompt and resolves its button by label (`src/platform/test/platform.rs:319-333`).
+
+## Split breakpoint markers
+
+In gpui-pre 0.3.16, painted quad bounds use scaled pixels (`src/scene.rs:866-870`). Scale the expected row position with `Pixels::scale` before comparing it with `ScaledPixels::as_f32` (`src/geometry.rs:2927,3178`). Allow for snapping at the device pixel boundary (`src/window.rs:3954-3964,5422-5430`). Deduplicate bounds for round fills and require two distinct horizontal positions per row (`crates/storm-app/src/debug_panel/moves.rs:90-125`).
+
+For a move during a held adapter reply, emit an output event after release and before the reply (`crates/storm-app/src/debug_panel/move_adapter.py:24-33`). The worker drains the new selection between messages (`crates/storm-debug/src/client.rs:474-501`).
+
 ## Packaged Debug actions
 
 Check `Window::is_action_available` after switching editors. It uses the focused node from the rendered frame. `dispatch_action` defers delivery to that node (gpui-pre 0.3.16 `src/window.rs:3141-3153,4021-4054`). Let the watch picker render before typing through `dispatch_keystroke` (`src/window.rs:3302,6503`). The picker takes text from `key_char` and emits the confirmation that opens the panel (`crates/storm-ui/src/picker.rs:219-231,245-259`).
@@ -133,3 +147,28 @@ In gpui-pre 0.3.16, `src/window.rs:2453-2470,3596` updates the active bit before
 ## Native row costs (T126)
 
 Trace the platform call after both cache lookups in gpui-pre 0.3.16 `src/text_system/line_layout.rs:895-914`. In gpui-pre-apple 0.3.16 `src/text_system.rs:618-633,664-710`, the auxiliary space sets the tab interval on a style miss. Time it separately from the row [CTLine](https://developer.apple.com/documentation/coretext/ctline) and glyph runs. A glyph request can skip rasterization on an atlas hit and still submit a sprite. Count the callback in `src/window.rs:5639-5679,5731-5760` and use the boolean from `src/scene.rs:225-252` for clipping in disposable GPUI copies only.
+
+## Live scroll native work (T192)
+
+In T139, call `native_patch.extend(root, side)` once after T184 mounts each clean source. Use T126's verified archives and evidence directory. Run `native_patch.preflight(root, binary, mode, temp)` with a fresh temp directory for each of P, M, R and U. The native child checks both levels of cache hits, tabs, clipping and atlas callbacks before the first movement. Require the exact `live_native_delivery` pass.
+
+In gpui-pre 0.3.16, `src/text_system.rs:1123-1147` hashes a local font ID in the atlas key. Keep it out of cross-process identities. Use T130's resolved names, the glyph and placement, and the actual sprite bounds, mask and insertion result (`src/window.rs:5639-5679,5731-5760`). Use the Copy sprite passed to the scene (`src/scene.rs:1063-1074,1128-1160`). Hash its effective HSLA color (`src/color.rs:401-408,637-644`) or emoji opacity bits (`src/window.rs:5660,5670,5746,5756`). Feed the journal and separate per-step counters to `scripts/perf/scroll-live/native_work.py:decode`. Only platform and raster misses open nested T181 phases. Leave their finer measurements out of D14 sums.
+
+## Editor replacements (T177)
+
+Trim both ends on UTF-8 boundaries before converting offsets. Ropey 1.6.1 `src/rope.rs:619-635` maps an interior byte to its containing character. For bounded expansion, compare emitted pieces with regex 1.13.2 `Captures::expand` (`src/regex/string.rs:1933`). Its parser handles escaped dollars, names and numeric references in regex-automata 0.4.19 `src/util/interpolate.rs:94-134,260-325`. Check the final character range and insertion with `Buffer::replacements_fit_history` (`crates/storm-buffer/src/lib.rs:427-444`) to include record overhead.
+
+For full-content checks in mounted tests, compare the rope directly with the expected string. Ropey 1.6.1 implements `PartialEq<String>` through a full slice (`src/rope.rs:2032-2037`), so the assertion needs no copy of the document.
+
+## Prepared scroll frames (T182)
+
+In gpui-pre 0.3.16, canvas prepaint returns the value consumed once by paint (`src/elements/canvas.rs:10-12,54-79`). Capture the accepted job and byte window in that value. Read the host with `Window::bounds` and scale with `scale_factor` (`src/window.rs:3474,3751`). The canvas bounds are local to the window. Vary both host height and scale with `VisualTestContext` (`src/app/test_context.rs:1045-1057`).
+
+The headless text system shapes one glyph per ASCII character and reports empty raster bounds (`src/platform.rs:1719-1824`). Compare successful paint calls using byte index, position and color. The gutter's shaped string is available as `ShapedLine::text` (`src/text_system/line.rs:43-49`). These checks cannot prove GPU presentation.
+
+## Debug navigation
+
+Count navigation events with a live subscription before delivering the paused snapshot (gpui-pre 0.3.16 `src/app.rs:1660-1683`). Use the painted Stack child for the explanation and selector bounds for the click (`src/app/test_context.rs:1012-1026,1063`, `crates/storm-app/src/debug_panel/selection/sources.rs:24-57`). A final tab count alone misses navigation to an already open file.
+## Local History list refresh
+
+With one sender, futures-channel 0.3.34 reserves a single slot for `mpsc::channel(0)` (`src/mpsc/mod.rs:378-385`). Keep that sender unique. Signal with `try_send` after persistence (line 723). After a worker read, use `try_recv` (line 1052) to discard a superseded result, then await `next` when idle (futures-util 0.3.34 `src/stream/stream/mod.rs:273`). GPUI 0.3.16 `AsyncApp::background_spawn` runs the read on the background executor (`src/app/async_context.rs:131-135`).

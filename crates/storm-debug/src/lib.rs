@@ -15,10 +15,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storm_lsp::frame;
+#[cfg(unix)]
+use storm_lsp::pipe;
 
 mod client;
-#[cfg(unix)]
-mod pipe;
 
 pub use client::{
     Breakpoints, DebugCommand, DebugLaunch, DebugSession, DebugState, DebugStatus, MAX_BREAKPOINTS,
@@ -153,16 +153,12 @@ impl Session {
     fn spawn(mut command: Command) -> Result<Self, Error> {
         command.stderr(Stdio::null());
         #[cfg(unix)]
-        let (child, stdin, stdout, shutdown) = {
-            let (input, stdin) = io::pipe()?;
-            let (stdout, output) = io::pipe()?;
-            let (stop, shutdown) = io::pipe()?;
-            let stdin = pipe::Pipe::new(stdin, stop.try_clone()?)?;
-            let stdout = pipe::Pipe::new(stdout, stop)?;
-            let child = command.stdin(input).stdout(output).spawn()?;
-            drop(command);
-            (child, stdin, stdout, shutdown)
-        };
+        let pipe::Transport {
+            child,
+            stdin,
+            stdout,
+            shutdown,
+        } = pipe::spawn(&mut command)?;
         #[cfg(not(unix))]
         let (child, stdin, stdout) = {
             command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -337,11 +333,7 @@ impl Drop for Session {
         // A concurrent spawn can inherit the peer before close-on-exec is set.
         // Reaping our adapter alone then guarantees neither EOF nor a broken pipe.
         #[cfg(unix)]
-        {
-            use std::io::Write;
-
-            let _ = self.shutdown.write_all(&[1]);
-        }
+        pipe::interrupt(&mut self.shutdown);
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }

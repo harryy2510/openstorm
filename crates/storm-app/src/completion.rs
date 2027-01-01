@@ -1,6 +1,6 @@
 use std::{collections::HashSet, ops::Range, path::PathBuf, time::Duration};
 
-use gpui_kit::{AppContext as _, Context, KeyBinding, Window, actions};
+use gpui_kit::{AppContext as _, Context, EntityId, KeyBinding, Window, actions};
 use storm_analysis::{FileFacts, ScopeId};
 use storm_buffer::{Buffer, Rope};
 use storm_lsp::lsp_types::{
@@ -29,6 +29,8 @@ pub(super) fn key_bindings() -> Vec<KeyBinding> {
 
 #[derive(Clone)]
 pub(super) struct CompletionOrigin {
+    editor: EntityId,
+    generation: u64,
     path: PathBuf,
     prefix: Range<usize>,
     source: Rope,
@@ -37,8 +39,12 @@ pub(super) struct CompletionOrigin {
 
 impl CompletionOrigin {
     fn current(&self, view: &MainWindow, cx: &Context<MainWindow>) -> bool {
-        view.tabs().active_path() == Some(&self.path)
+        self.generation == view.completion_request
+            && view.tabs().active_path() == Some(&self.path)
             && view.editor().is_some_and(|editor| {
+                if editor.entity_id() != self.editor {
+                    return false;
+                }
                 let editor = editor.read(cx);
                 let buffer = editor.buffer();
                 editor.selection() == (self.prefix.end..self.prefix.end)
@@ -63,6 +69,7 @@ impl MainWindow {
             return;
         };
         let Some(editor) = self.editor() else { return };
+        let id = editor.entity_id();
         let editor = editor.read(cx);
         let buffer = editor.buffer();
         if !editor.selection().is_empty() || buffer.rope().len_bytes() > MAX_SOURCE_BYTES {
@@ -75,6 +82,8 @@ impl MainWindow {
             .is_some_and(|before| buffer.rope().char(before) == '.');
         let prefix = buffer.rope().slice(start..caret).to_string();
         let origin = CompletionOrigin {
+            editor: id,
+            generation: self.completion_request.wrapping_add(1),
             path: path.to_path_buf(),
             prefix: start..caret,
             source: buffer.rope().clone(),
@@ -83,8 +92,7 @@ impl MainWindow {
         let byte = buffer.rope().char_to_byte(caret);
         let snapshot = buffer.text_snapshot();
         drop(buffer);
-        self.completion_request = self.completion_request.wrapping_add(1);
-        let generation = self.completion_request;
+        self.completion_request = origin.generation;
         let pending = self.request_language::<Completion>(
             origin.path.clone(),
             byte,
@@ -117,11 +125,17 @@ impl MainWindow {
             };
             candidates(locals, resolved, &prefix)
         });
+        #[cfg(test)]
+        let hold = cx.default_global::<delivery::Holds>().suggestions.take();
         cx.spawn_in(window, async move |entity, cx| {
             let candidates = work.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.pause((origin.clone(), candidates.clone())).await;
+            }
             let _ = cx.update(|window, cx| {
                 entity.update(cx, |view, cx| {
-                    if view.completion_request == generation && origin.current(view, cx) {
+                    if origin.current(view, cx) {
                         view.show_completion_items(origin, candidates, window, cx);
                     }
                 })
@@ -158,8 +172,14 @@ impl MainWindow {
                 };
                 request.wait(IO_TIMEOUT).ok()
             });
+            #[cfg(test)]
+            let hold = cx.default_global::<delivery::Holds>().resolution.take();
             cx.spawn(async move |entity, cx| {
                 if let Some(resolved) = work.await {
+                    #[cfg(test)]
+                    if let Some(hold) = hold {
+                        hold.pause(resolved.clone()).await;
+                    }
                     let _ = entity.update(cx, |view, cx| {
                         if let Candidate::Server(mut original, _) = candidate {
                             original.additional_text_edits = resolved.additional_text_edits;
@@ -372,6 +392,9 @@ fn protocol_edit(
 }
 
 #[cfg(test)]
+mod delivery;
+
+#[cfg(test)]
 mod tests {
     use std::{fs, time::Instant};
 
@@ -528,10 +551,13 @@ mod tests {
         cx.run_until_parked();
         window
             .update(&mut cx, |view, _, cx| {
+                let generation = view.completion_request;
                 let origin = view.editor().unwrap().update(cx, |editor, cx| {
                     editor.select_to(3, false, cx);
                     let buffer = editor.buffer();
                     let origin = CompletionOrigin {
+                        editor: cx.entity_id(),
+                        generation,
                         path: path.clone(),
                         prefix: 0..3,
                         source: buffer.rope().clone(),

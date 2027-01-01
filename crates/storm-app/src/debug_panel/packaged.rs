@@ -1,5 +1,6 @@
 //! Opt-in release smoke. The harness owns the deadline and observes both processes
 //! while this window is still open, before and after the normal Stop action.
+use std::cell::Cell;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -98,6 +99,34 @@ fn position(view: &MainWindow, line: usize, cx: &mut App) {
     }
 }
 
+fn source_step(
+    view: &MainWindow,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+    source: &Path,
+    previous: &Cell<Option<(bool, bool, bool)>>,
+) -> bool {
+    let line = at_line(view, cx, source, 1);
+    let active = window.is_window_active();
+    let action = window.is_action_available(&ToggleBreakpoint, cx);
+    if !line || !active || !action {
+        let state = Some((line, active, action));
+        if previous.replace(state) != state {
+            eprintln!("packaged_debug: source line={line} active={active} action={action}");
+            // The initial key-window request can precede the start handshake.
+            // Request activation on the mounted window, then wait for GPUI.
+            if !active {
+                cx.activate(true);
+                window.activate_window();
+            }
+        }
+        return false;
+    }
+    position(view, 1, cx);
+    window.dispatch_action(Box::new(ToggleBreakpoint), cx);
+    true
+}
+
 async fn exercise(handle: Handle, cx: &AsyncApp) -> io::Result<()> {
     let source = cx
         .update(|cx| {
@@ -111,16 +140,9 @@ async fn exercise(handle: Handle, cx: &AsyncApp) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("expected fixture.ts"))?;
     let program = source.with_extension("js");
     exchange(cx, "ready".into(), "start").await?;
+    let previous = Cell::new(None);
     wait(handle, cx, "source editor", |view, window, cx| {
-        if !at_line(view, cx, &source, 1)
-            || !window.is_window_active()
-            || !window.is_action_available(&ToggleBreakpoint, cx)
-        {
-            return false;
-        }
-        position(view, 1, cx);
-        window.dispatch_action(Box::new(ToggleBreakpoint), cx);
-        true
+        source_step(view, window, cx, &source, &previous)
     })
     .await?;
     wait(handle, cx, "breakpoint", |view, window, cx| {
@@ -240,4 +262,60 @@ async fn exercise(handle: Handle, cx: &AsyncApp) -> io::Result<()> {
     exchange(cx, "Stopped".into(), "exit").await?;
     cx.background_spawn(async { writeln!(io::stdout(), "packaged_debug complete") })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use std::collections::BTreeSet;
+
+    #[gpui_kit::test]
+    async fn packaged_debug_inactive_source(cx: &mut TestAppContext) {
+        let root = crate::tests::temp_project("packaged-debug-inactive");
+        let source = root.join("fixture.ts");
+        std::fs::write(&source, "let answer = 40;\nanswer += 2;\n").unwrap();
+        cx.update(crate::init);
+        let target = cx.update(|cx| crate::open(Some(source.clone()), cx));
+        cx.run_until_parked();
+        let target = target.await.unwrap();
+        let other = cx.update(|cx| crate::open_main_window(None, cx));
+        cx.run_until_parked();
+        let other = other.await.unwrap();
+        other.update(cx, |_, w, _| w.activate_window()).unwrap();
+        cx.run_until_parked();
+
+        let previous = Cell::new(None);
+        target
+            .update(cx, |view, window, cx| {
+                assert!(at_line(view, cx, &source, 1));
+                assert!(window.is_action_available(&ToggleBreakpoint, cx));
+                assert!(!window.is_window_active());
+                assert!(!source_step(view, window, cx, &source, &previous));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        target
+            .update(cx, |view, window, cx| {
+                assert!(window.is_window_active());
+                assert!(view.debug.breakpoints.is_empty());
+                assert!(at_line(view, cx, &source, 1));
+                assert!(source_step(view, window, cx, &source, &previous));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        target
+            .update(cx, |view, _, cx| {
+                assert!(at_line(view, cx, &source, 2));
+                assert_eq!(view.debug.breakpoints[&source], BTreeSet::from([2]));
+            })
+            .unwrap();
+        other
+            .update(cx, |view, window, _| {
+                assert!(!window.is_window_active());
+                assert!(view.debug.breakpoints.is_empty());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

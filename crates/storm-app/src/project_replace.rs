@@ -43,37 +43,47 @@ fn prepare(
         })?;
         let disk = Buffer::from_bytes(&bytes)
             .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
-        let (source, buffer) = match open_files.remove(&path) {
-            Some((source, bom)) if &source == disk.rope() && bom == disk.has_bom() => {
-                (source, None)
-            }
-            Some(_) => {
-                return Err(format!(
-                    "Save or reload {}, then preview again.",
-                    path.display()
-                ));
-            }
-            None => (disk.rope().clone(), Some(disk)),
-        };
+        let open = open_files.remove(&path);
+        if let Some((source, bom)) = &open
+            && (source != disk.rope() || *bom != disk.has_bom())
+        {
+            return Err(format!(
+                "Save or reload {}, then preview again.",
+                path.display()
+            ));
+        }
         let edits = plan
-            .into_text_replacements(&source.to_string())
+            .into_text_replacements(&disk.rope().to_string())
             .ok_or_else(|| {
                 format!(
                     "{} changed. Preview the replacements again.",
                     path.display()
                 )
             })?;
-        if !edits.is_empty() {
-            prepared.push(Prepared {
-                path,
-                buffer,
-                source,
-                edits: edits
-                    .into_iter()
-                    .map(|edit| (edit.range, edit.replacement))
-                    .collect(),
-            });
+        if edits.is_empty() {
+            continue;
         }
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|edit| (edit.range, edit.replacement))
+            .collect();
+        if !disk.replacements_fit_history(&edits) {
+            return Err(format!(
+                "Undo limit exceeded for {}. Narrow the search and preview again.",
+                path.display()
+            ));
+        }
+        // Keep the open rope's identity for the final UI freshness check.
+        let (source, buffer) = match open {
+            Some((source, _)) => (source, None),
+            None => (disk.rope().clone(), Some(disk)),
+        };
+        prepared.push(Prepared {
+            path,
+            buffer,
+            source,
+            edits,
+        });
     }
     Ok(prepared)
 }
